@@ -155,6 +155,24 @@ int main() {
     event_index("dir-sync", store_dir.parent_path());
     event_index("dir-sync", root);
 
+    // Lexical normalization: a trailing separator must not make the same level
+    // get created/synced twice ("store/" -> parent "store").
+    {
+        const auto trail_root = root / "trailing";
+        events.clear();
+        check(VolumeStore::create_directories_durable((trail_root / "store").string() + "/"),
+              "Trailing-slash directory creation failed");
+        check(fs::is_directory(trail_root / "store"), "Trailing-slash directory missing");
+        size_t store_syncs = 0, root_syncs = 0;
+        for (const auto& event : events) {
+            if (event.operation != "dir-sync") continue;
+            if (event.path == (trail_root / "store").string()) ++store_syncs;
+            if (event.path == trail_root.string()) ++root_syncs;
+        }
+        check(store_syncs == 1, "Trailing slash synced the same new directory more than once");
+        check(root_syncs == 1, "Trailing slash synced the parent directory more than once");
+    }
+
     const auto alive = chunk(500, 1);
     const auto dead = chunk(3000, 2);
     events.clear();
@@ -210,6 +228,19 @@ int main() {
     event_index("dir-sync", vfs_dir);
     const auto pending_rename = event_index("rename", pending_dir / "pending_v0002.bin");
     event_index("dir-sync", pending_dir, pending_rename + 1);
+
+    // Activating the pending version must also persist the unlink of its file:
+    // an unconfirmed unlink can resurrect a manifest whose chunks GC reclaimed.
+    events.clear();
+    check(vfs.activate_manifest(second), "Activation of pending version failed");
+    event_index("rename", vfs_dir / "current_manifest.bin");
+    event_index("dir-sync", pending_dir);
+
+    // Explicit cleanup must sync the pending directory too.
+    check(vfs.register_pending_manifest(second), "Re-register pending failed");
+    events.clear();
+    vfs.clear_pending_manifests();
+    event_index("dir-sync", pending_dir);
 
     // A failed current-manifest directory sync can leave the NEW version on
     // disk while the old one remains in memory. GC must not erase that new data.

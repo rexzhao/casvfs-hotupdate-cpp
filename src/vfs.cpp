@@ -29,6 +29,21 @@ std::string expected_envelope_aad(uint32_t manifest_version, uint32_t key_id) {
     return "v" + std::to_string(manifest_version) + ":key" + std::to_string(key_id);
 }
 
+// Matches the names written by pending_manifest_path(): "pending_vNNNN.bin".
+bool is_pending_manifest_filename(const std::string& name) {
+    constexpr const char* kPrefix = "pending_v";
+    constexpr const char* kExt    = ".bin";
+    constexpr size_t kPrefixLen   = 9; // strlen("pending_v")
+    constexpr size_t kExtLen      = 4; // strlen(".bin")
+    if (name.size() <= kPrefixLen + kExtLen) return false;
+    if (name.compare(0, kPrefixLen, kPrefix) != 0) return false;
+    if (name.compare(name.size() - kExtLen, kExtLen, kExt) != 0) return false;
+    for (size_t i = kPrefixLen; i < name.size() - kExtLen; ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    return true;
+}
+
 } // namespace
 
 CasVfs::CasVfs(const VfsConfig& cfg)
@@ -119,6 +134,13 @@ bool CasVfs::save_keyring() const {
 }
 
 void CasVfs::rebuild_file_table_locked() {
+    // Called on every unlock/version switch (caller holds state_mu_ exclusively),
+    // so drop snapshots that no longer have a live handle here rather than
+    // letting them accumulate until the next GC pass.
+    auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
+        [](const std::weak_ptr<const FileEntry>& weak) { return weak.expired(); });
+    file_snapshots_.erase(expired, file_snapshots_.end());
+
     file_table_.clear();
     if (!has_current_manifest_) return;
     for (const auto& env : current_manifest_.envelopes) {
@@ -179,8 +201,17 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
     if (it != pending_manifests_.end()) {
         pending_manifests_.erase(it, pending_manifests_.end());
         if (persist_atomic) {
+            // An unpersisted unlink can resurrect the file after a crash and
+            // point it at chunks GC has already reclaimed, so confirm the
+            // directory entry too. The memory state above is already committed,
+            // hence the persistence flag rather than a failure return.
             std::error_code ec;
-            fs::remove(pending_manifest_path(cfg_.storage_dir, manifest.version), ec);
+            const std::string ppath = pending_manifest_path(cfg_.storage_dir, manifest.version);
+            if (!fs::remove(ppath, ec) || ec) {
+                manifest_persistence_uncertain_ = true;
+            } else if (!VolumeStore::fsync_directory(pending_manifest_dir(cfg_.storage_dir))) {
+                manifest_persistence_uncertain_ = true;
+            }
         }
     }
 
@@ -216,14 +247,23 @@ void CasVfs::clear_pending_manifests() {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     pending_manifests_.clear();
-    std::error_code ec;
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
-    if (fs::exists(pdir, ec)) {
-        for (const auto& entry : fs::directory_iterator(pdir, ec)) {
-            if (entry.is_regular_file(ec)) {
-                fs::remove(entry.path(), ec);
-            }
-        }
+    std::error_code ec;
+    if (!fs::exists(pdir, ec)) return;
+
+    bool removed_any = false;
+    for (const auto& entry : fs::directory_iterator(pdir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        // Only our own manifest files: never delete unrelated data that happens
+        // to live in the pending-manifest directory.
+        if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
+        if (fs::remove(entry.path(), ec) && !ec) removed_any = true;
+    }
+
+    // Unconfirmed unlinks can resurrect a pending manifest after a crash and
+    // point it at chunks GC has already reclaimed, so persist the directory.
+    if (removed_any && !VolumeStore::fsync_directory(pdir)) {
+        manifest_persistence_uncertain_ = true;
     }
 }
 
@@ -487,6 +527,11 @@ bool CasVfs::rebuild_index() {
 
 size_t CasVfs::indexed_chunk_count() const {
     return store_.chunk_count();
+}
+
+size_t CasVfs::tracked_snapshot_count() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return file_snapshots_.size();
 }
 
 uint32_t CasVfs::current_version() const {

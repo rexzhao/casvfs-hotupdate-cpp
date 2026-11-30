@@ -52,6 +52,9 @@ public:
 
     // Registers a pending (pre-downloaded, not yet unlocked) manifest so GC protects its chunks.
     bool register_pending_manifest(const Manifest& manifest);
+    // Drops every pending manifest and durably unlinks its pending_vNNNN.bin file.
+    // A failed directory sync marks manifest persistence uncertain (GC pauses)
+    // because an unconfirmed unlink could resurrect a manifest after a crash.
     void clear_pending_manifests();
 
     // Computes missing chunks and merges them into HTTP Range requests
@@ -87,6 +90,8 @@ public:
     // Maintenance & diagnostics
     bool rebuild_index();
     size_t indexed_chunk_count() const;
+    // Weak file snapshots retained for GC pinning (pruned on rebuild and GC).
+    size_t tracked_snapshot_count() const;
     uint32_t current_version() const;
     // Low-level access: callers must externally serialize direct store mutations
     // with VFS updates/GC. Prefer the coordinated CasVfs methods below/above.

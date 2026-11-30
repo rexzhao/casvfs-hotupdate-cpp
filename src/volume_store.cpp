@@ -218,11 +218,19 @@ uint64_t VolumeStore::get_file_size_bytes(const std::string& path) const {
 
 bool VolumeStore::create_directories_durable(const std::string& path) {
     std::error_code ec;
+    // A trailing separator makes parent_path() round-trip to the same directory
+    // ("store/" -> "store"), which would queue that level twice in `missing` and
+    // fsync it twice. Normalize once so every level appears exactly once.
+    fs::path normalized = fs::path(path).lexically_normal();
+    while (!normalized.empty() && normalized.filename().empty() &&
+           normalized.has_parent_path() && normalized != normalized.parent_path()) {
+        normalized = normalized.parent_path();
+    }
 #if defined(_WIN32)
-    fs::create_directories(path, ec);
+    fs::create_directories(normalized, ec);
     return !ec;
 #else
-    fs::path dir = fs::absolute(path, ec);
+    fs::path dir = fs::absolute(normalized, ec);
     if (ec) return false;
     std::vector<fs::path> missing;
     for (;;) {

@@ -763,6 +763,54 @@ void test_concurrent_keyring_saves() {
     std::cout << "[PASS] test_concurrent_keyring_saves\n";
 }
 
+void test_clear_pending_manifests_scope() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_pending_clear";
+    fs::remove_all(root);
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "Pending-clear setup failed");
+        Manifest pending{};
+        pending.version = 7;
+        check(vfs.register_pending_manifest(pending), "Pending registration failed");
+        const fs::path pdir = root / "pending_manifests";
+        check(fs::exists(pdir / "pending_v0007.bin"), "Pending manifest file missing");
+        write_file(pdir / "unrelated.txt", {'k', 'e', 'e', 'p'});
+        vfs.clear_pending_manifests();
+        check(!fs::exists(pdir / "pending_v0007.bin"), "clear_pending_manifests kept our manifest");
+        check(fs::exists(pdir / "unrelated.txt"), "clear_pending_manifests deleted unrelated data");
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_clear_pending_manifests_scope\n";
+}
+
+void test_snapshot_table_pruning() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_snapshot_pruning";
+    fs::remove_all(root);
+    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("PruningKey_0"), 13);
+    std::vector<FileEntry> entries(4);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        entries[i].virtual_path = "asset/file_" + std::to_string(i) + ".ab";
+    }
+    Manifest manifest{};
+    manifest.version = 1;
+    manifest.envelopes.push_back(seal_envelope(0, "v1:key0", key, entries));
+
+    CasVfs vfs({root.string(), 4096, 0});
+    check(vfs.init(), "Snapshot pruning setup failed");
+    vfs.add_key(0, key);
+    check(vfs.activate_manifest(manifest), "Snapshot pruning activation failed");
+    check(vfs.list_files().size() == entries.size(), "Snapshot pruning lost files");
+    const size_t per_version = vfs.tracked_snapshot_count();
+    check(per_version == entries.size(), "Snapshot table size mismatch");
+    // Every unlock/version switch rebuilds the table; expired weak refs from the
+    // previous table must be dropped there instead of accumulating until GC.
+    for (uint32_t i = 0; i < 10; ++i) vfs.add_key(i + 1, key);
+    check(vfs.tracked_snapshot_count() <= 2 * per_version,
+          "rebuild_file_table_locked leaked expired snapshots");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_snapshot_table_pruning (snapshots=" << vfs.tracked_snapshot_count() << ")\n";
+}
+
 #if defined(_WIN32)
 void test_windows_atomic_replace_contention() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_replace_contention";
@@ -815,6 +863,8 @@ int main() {
     test_gc_preserves_open_file_snapshots();
     test_reads_during_gc_compaction();
     test_concurrent_keyring_saves();
+    test_clear_pending_manifests_scope();
+    test_snapshot_table_pruning();
 #if defined(_WIN32)
     test_windows_atomic_replace_contention();
 #endif
