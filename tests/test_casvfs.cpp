@@ -442,6 +442,12 @@ void test_release_full_and_delta_outputs() {
     check(!r1.manifest_path.empty() && !r1.cdn_pack_path.empty(), "Delta outputs missing");
     check(!r1.full_manifest_path.empty() && !r1.full_pack_path.empty(), "Full outputs missing");
     check(fs::exists(r1.release_index_path), "Release index missing");
+    // Shared pack_id => the full kit defaults into "<delta-out>/full" instead of
+    // colliding with the delta pack in the same directory.
+    check(fs::path(r1.full_pack_path).parent_path() == fs::path(cdn) / "full",
+          "Full pack should default into <delta-out>/full");
+    check(fs::file_size(r1.cdn_pack_path) == fs::file_size(r1.full_pack_path),
+          "Baseline versions publish identical delta and full payloads");
     check(r1.full_pack_bytes >= r1.new_pack_bytes, "Full pack should not be smaller than the first delta pack");
 
     Manifest full1{};
@@ -449,7 +455,7 @@ void test_release_full_and_delta_outputs() {
     const uint64_t full_pack_size = fs::file_size(r1.full_pack_path, ec);
     uint64_t covered = 0;
     for (const auto& dp : full1.download_plan) {
-        check(dp.remote_pack_id == kFullPackIdBase + v1.pack_id, "Full plan points outside the full pack");
+        check(dp.remote_pack_id == v1.pack_id, "Full plan should reuse the same pack_id as the delta set");
         check(dp.remote_offset == covered, "Full plan has a hole or reordering");
         covered += dp.comp_len;
     }
@@ -516,6 +522,27 @@ void test_release_full_and_delta_outputs() {
     check(client.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) && got == only_v2,
           "Fresh install from full pack produced wrong content");
 
+    // Sharing a pack_id while sharing a directory must be refused instead of
+    // silently letting one pack truncate the other.
+    {
+        IngestOptions clash = v1;
+        clash.version         = 4;
+        clash.output_dir      = (root / "clash").string();
+        clash.full_output_dir = clash.output_dir; // explicitly the same directory
+        IngestReport rc{};
+        const bool clash_ok = run_ingest(clash, rc, err);
+        check(!clash_ok && err.find("share") != std::string::npos,
+              ("Same-directory pack_id clash was not rejected: " + err).c_str());
+        // An explicit distinct id is the documented escape hatch.
+        clash.full_pack_id = 900;
+        clash.version      = 5;
+        const bool escape_ok = run_ingest(clash, rc, err);
+        check(escape_ok, ("Explicit full_pack_id escape hatch failed: " + err).c_str());
+        check(fs::exists(fs::path(clash.output_dir) / "cdn_pack_v0900.bin"),
+              "Explicit full_pack_id was ignored");
+        fs::remove_all(root / "clash");
+    }
+
     // A salt change against a previous manifest must be rejected unless forced.
     IngestOptions v3 = v2;
     v3.version   = 3;
@@ -558,7 +585,7 @@ void test_release_output_directories_can_differ() {
     check(fs::exists(delta_dir / "manifest_v0011.bin"), "delta manifest not in --out");
     check(fs::exists(delta_dir / "cdn_pack_v0011.bin"), "delta pack not in --out");
     check(fs::exists(full_dir / "manifest_v0011.full.bin"), "full manifest not in --full-out");
-    check(fs::exists(full_dir / "cdn_pack_v1000011.bin"), "full pack not in --full-out");
+    check(fs::exists(full_dir / "cdn_pack_v0011.bin"), "full pack not in --full-out");
     check(fs::exists(delta_dir / "release_v0011.json"), "release index left the release root");
     check(!fs::exists(full_dir / "manifest_v0011.bin"), "delta artifacts leaked into --full-out");
 
@@ -569,6 +596,14 @@ void test_release_output_directories_can_differ() {
           "delta section should resolve to the index directory");
     check(index.find("\"dir\": \"../cdn_bulk\"") != std::string::npos,
           "full section must point at the separate directory");
+    // Full and delta share pack_id 11; only the directory keeps them apart.
+    check(index.find("\"pack_id\": 11") != std::string::npos,
+          "both sides should report the shared pack_id");
+    // This version has no base, so both kits carry identical bytes - including the
+    // manifests, which is the point of sharing the pack_id.
+    check(read_file(delta_dir / "manifest_v0011.bin") ==
+          read_file(full_dir / "manifest_v0011.full.bin"),
+          "identical content should produce byte-identical delta and full manifests");
 
     // A fresh install still works from the moved full pair.
     const fs::path store_dir = root / "client";
@@ -578,7 +613,7 @@ void test_release_output_directories_can_differ() {
     CasVfs client({store_dir.string(), 8 * 1024 * 1024, 0});
     check(client.init(), "split-dir client init failed");
     client.add_key(0, Key32{});
-    const auto pack_bytes = read_file(full_dir / "cdn_pack_v1000011.bin");
+    const auto pack_bytes = read_file(full_dir / "cdn_pack_v0011.bin");
     std::vector<VolumeStore::PendingChunk> chunks;
     for (const auto& dp : full.download_plan) {
         VolumeStore::PendingChunk pc{};

@@ -25,21 +25,19 @@ enum class PackMode {
     Both  = 2, // publish both: new installs use full, updates use delta
 };
 
-// Full packs live in their own id space so a single pack_id can never name both
-// the delta and the full pack, and clients keep mapping pack_id -> file name.
-constexpr uint32_t kFullPackIdBase = 1000000u;
-
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
-    // Where the self-contained full manifest/pack land. Empty => output_dir. A
-    // separate directory lets full downloads live on their own CDN path or bucket;
-    // the release index records the relative directory for each side.
+    // Where the self-contained full manifest/pack land. Empty => "<output_dir>/full"
+    // when both kits are produced (they share a pack_id), otherwise output_dir.
+    // A separate directory also lets full downloads live on their own CDN path or
+    // bucket; the release index records the relative directory for each side.
     std::string full_output_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
     uint32_t    pack_id    = 1;
-    // 0 => kFullPackIdBase + pack_id. Only used when pack_mode includes Full.
+    // 0 => same as pack_id. The full and delta pack files may only share an id
+    // when they live in different directories (see full_output_dir).
     uint32_t    full_pack_id = 0;
     PackMode    pack_mode  = PackMode::Both;
     Key32       global_salt{};

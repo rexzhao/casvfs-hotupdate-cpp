@@ -190,8 +190,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         return false;
     }
     // Full artifacts may target a different CDN path/bucket than the delta set.
-    const std::string full_output_dir = opts.full_output_dir.empty() ? opts.output_dir
-                                                                    : opts.full_output_dir;
+    // When both are produced and no directory was given, they go into a "full"
+    // subdirectory: both kits share one pack_id (so the manifests stay byte
+    // identical for identical content), therefore they must not share a directory.
+    const std::string full_output_dir =
+        !opts.full_output_dir.empty() ? opts.full_output_dir
+        : (opts.pack_mode == PackMode::Both ? opts.output_dir + "/full" : opts.output_dir);
     if (full_output_dir != opts.output_dir &&
         !VolumeStore::create_directories_durable(full_output_dir)) {
         out_error = "Failed to create full output directory: " + full_output_dir;
@@ -237,14 +241,23 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     const bool want_delta = opts.pack_mode != PackMode::Full;
     const bool want_full  = opts.pack_mode != PackMode::Delta;
 
-    uint32_t full_pack_id = opts.full_pack_id;
-    if (want_full && full_pack_id == 0) {
-        if (opts.pack_id >= kFullPackIdBase) {
-            out_error = "pack_id must be below " + std::to_string(kFullPackIdBase) +
-                        " (or set full_pack_id explicitly) so full and delta packs cannot collide";
+    // Full and delta share one pack_id by default: the only thing that ever
+    // distinguished them was the file name, and identical content should hash
+    // identically. Two pack files with the same id may therefore only coexist in
+    // different directories.
+    const uint32_t full_pack_id = opts.full_pack_id == 0 ? opts.pack_id : opts.full_pack_id;
+    if (want_full && want_delta && full_pack_id == opts.pack_id) {
+        std::error_code dir_ec;
+        auto normalized = [&](const std::string& dir) {
+            auto abs = fs::weakly_canonical(fs::absolute(dir, dir_ec), dir_ec);
+            return dir_ec ? fs::path(dir).lexically_normal() : abs;
+        };
+        if (normalized(full_output_dir) == normalized(opts.output_dir)) {
+            out_error = "full and delta packs would share " +
+                        pack_file_path(full_output_dir, full_pack_id) +
+                        "; pass --full-out <dir> or --full-pack-id <other id>";
             return false;
         }
-        full_pack_id = kFullPackIdBase + opts.pack_id;
     }
 
     const std::string delta_pack_path = want_delta ? pack_file_path(opts.output_dir, opts.pack_id)
