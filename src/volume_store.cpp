@@ -135,8 +135,22 @@ bool fsync_directory_path(const fs::path& path) {
 
 bool atomic_rename_path(const std::string& tmp_path, const std::string& dst_path) {
 #if defined(_WIN32)
-    return MoveFileExA(tmp_path.c_str(), dst_path.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    // Scanners and other readers may briefly deny delete sharing. Retry only
+    // contention-like failures, with a bounded wait; never unlink the destination
+    // as a fallback since that would break atomic replacement.
+    constexpr unsigned kMaxAttempts = 10;
+    for (unsigned attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (MoveFileExA(tmp_path.c_str(), dst_path.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD error = GetLastError();
+        if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
+             error != ERROR_LOCK_VIOLATION) || attempt + 1 == kMaxAttempts) {
+            SetLastError(error);
+            return false;
+        }
+        Sleep(10);
+    }
+    return false;
 #else
     return ::rename(tmp_path.c_str(), dst_path.c_str()) == 0;
 #endif

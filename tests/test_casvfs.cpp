@@ -19,6 +19,13 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 using namespace casvfs;
 
@@ -686,6 +693,41 @@ void test_reads_during_gc_compaction() {
     std::cout << "[PASS] test_reads_during_gc_compaction (reads=" << reads.load() << ")\n";
 }
 
+#if defined(_WIN32)
+void test_windows_atomic_replace_contention() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_replace_contention";
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const std::string target = (root / "state.bin").string();
+    const std::vector<uint8_t> old_data{1, 2, 3}, new_data{4, 5, 6};
+    check(VolumeStore::atomic_write_file(target, old_data.data(), old_data.size()), "Replace setup failed");
+    auto hold_target = [&] {
+        HANDLE handle = CreateFileA(target.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(handle != INVALID_HANDLE_VALUE, "Cannot hold destination file");
+        return handle;
+    };
+    // Simulate a scanner/reader that briefly opens the target without delete sharing.
+    HANDLE handle = hold_target();
+    std::thread release([handle] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CloseHandle(handle);
+    });
+    const bool replaced = VolumeStore::atomic_write_file(target, new_data.data(), new_data.size());
+    release.join();
+    check(replaced && read_file(target) == new_data, "Transient target contention broke atomic replacement");
+
+    // Persistent contention must still return failure and preserve the old target.
+    handle = hold_target();
+    const bool blocked = VolumeStore::atomic_write_file(target, old_data.data(), old_data.size());
+    CloseHandle(handle);
+    check(!blocked && read_file(target) == new_data, "Failed replacement damaged the destination");
+    check(!fs::exists(target + ".tmp"), "Failed replacement left its temporary file");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_windows_atomic_replace_contention\n";
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -698,6 +740,9 @@ int main() {
     test_restart_recovers_tail_with_valid_index();
     test_gc_preserves_open_file_snapshots();
     test_reads_during_gc_compaction();
+#if defined(_WIN32)
+    test_windows_atomic_replace_contention();
+#endif
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

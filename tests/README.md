@@ -10,7 +10,8 @@ ctest --test-dir build/tests --output-on-failure
 
 `casvfs_unit_and_e2e` includes multi-volume compaction, concurrent GC/commits,
 concurrent reads during relocation, old open-file snapshots, and recovery from
-partial/unindexed frames with a valid old index.
+partial/unindexed frames with a valid old index. On Windows it also exercises
+atomic replacement under transient and persistent file-sharing contention.
 
 On Linux, `casvfs_posix_durability` additionally wraps `fsync` and `rename` at
 link time. It checks the persistence order and injects EINTR/EIO failures:
