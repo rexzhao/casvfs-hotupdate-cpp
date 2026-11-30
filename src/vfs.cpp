@@ -133,6 +133,11 @@ void CasVfs::rebuild_file_table_locked() {
 }
 
 bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    return activate_manifest_locked(manifest, persist_atomic);
+}
+
+bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_atomic) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     if (persist_atomic) {
         if (has_current_manifest_ && current_manifest_.version != manifest.version) {
@@ -170,6 +175,7 @@ bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
 }
 
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     std::error_code ec;
     fs::create_directories(pending_manifest_dir(cfg_.storage_dir), ec);
@@ -192,6 +198,7 @@ bool CasVfs::register_pending_manifest(const Manifest& manifest) {
 }
 
 void CasVfs::clear_pending_manifests() {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     pending_manifests_.clear();
     std::error_code ec;
@@ -262,13 +269,14 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
 bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                       const Manifest* manifest_to_activate,
                                       bool verify_hash) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
     // Phase 1 & 2: append chunks + fsync + persist index
     if (!store_.append_and_commit_chunks(chunks, verify_hash)) {
         return false;
     }
     // Phase 3: atomic rename of current_manifest.bin (when activating)
     if (manifest_to_activate != nullptr) {
-        return activate_manifest(*manifest_to_activate, true);
+        return activate_manifest_locked(*manifest_to_activate, true);
     }
     return true;
 }
@@ -426,6 +434,7 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
 }
 
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
     // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
     // AND all pending manifests' download_plan to prevent deleting pre-downloaded chunks.
     std::unordered_set<Hash32, Hash32Hash> live_set;
@@ -446,6 +455,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
 }
 
 bool CasVfs::rebuild_index() {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
     return store_.rebuild_index_from_volumes();
 }
 

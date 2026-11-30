@@ -6,6 +6,7 @@
 #include "casvfs/volume_store.hpp"
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -61,7 +62,9 @@ public:
     // 3-phase crash-safe commit:
     // 1. Append verified ciphertext chunks to volume + fsync
     // 2. Commit local index
-    // 3. Optionally atomically switch current_manifest (set activate=false for pre-download)
+    // 3. Optionally atomically switch current_manifest.
+    // For chunks-only pre-download, register the pending manifest BEFORE committing;
+    // otherwise unreferenced chunks may be collected after this call returns.
     bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                   const Manifest* manifest_to_activate = nullptr,
                                   bool verify_hash = true);
@@ -83,10 +86,14 @@ public:
     bool rebuild_index();
     size_t indexed_chunk_count() const;
     uint32_t current_version() const;
+    // Low-level access: callers must externally serialize direct store mutations
+    // with VFS updates/GC. Prefer the coordinated CasVfs methods below/above.
     VolumeStore& store() noexcept { return store_; }
     const ChunkLruCache& cache() const noexcept { return cache_; }
 
 private:
+    // Requires update_mu_; acquires state_mu_ internally.
+    bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
     void rebuild_file_table_locked();
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref) const;
 
@@ -94,6 +101,9 @@ private:
     VolumeStore store_;
     mutable ChunkLruCache cache_;
 
+    // Lock order: update_mu_ -> state_mu_ -> VolumeStore's mutex. This mutex
+    // spans all commit phases and the complete GC mark/sweep transaction.
+    std::mutex update_mu_;
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
     Manifest current_manifest_;

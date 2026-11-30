@@ -5,7 +5,9 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/vfs.hpp"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -492,6 +494,78 @@ void test_gc_multiple_compaction_candidates() {
     std::cout << "[PASS] test_gc_multiple_compaction_candidates\n";
 }
 
+struct TestVersion {
+    Manifest manifest;
+    VolumeStore::PendingChunk chunk;
+    std::vector<uint8_t> plaintext;
+};
+
+TestVersion make_test_version(uint32_t version, uint8_t value) {
+    TestVersion result{};
+    result.plaintext.assign(100, value);
+    const auto encrypted = mle_encrypt_chunk(Key32{}, result.plaintext.data(), result.plaintext.size());
+    result.chunk = {encrypted.chunk_id, encrypted.ciphertext};
+    FileEntry file{};
+    file.virtual_path = "asset.bin";
+    file.raw_size = result.plaintext.size();
+    file.file_hash = blake3_hash(result.plaintext.data(), result.plaintext.size());
+    ChunkRef ref{};
+    ref.chunk_id = encrypted.chunk_id;
+    ref.enc_key = encrypted.enc_key;
+    ref.raw_len = static_cast<uint32_t>(file.raw_size);
+    ref.comp_len = static_cast<uint32_t>(encrypted.ciphertext.size());
+    file.chunks.push_back(ref);
+    result.manifest.version = version;
+    result.manifest.download_plan.push_back({ref.chunk_id, version, 0, ref.comp_len});
+    result.manifest.envelopes.push_back(seal_envelope(
+        0, "v" + std::to_string(version) + ":key0", Key32{}, {file}));
+    return result;
+}
+
+void test_gc_concurrent_commits() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_gc_commits";
+    fs::remove_all(root);
+    CasVfs vfs({root.string(), 4096, 0});
+    check(vfs.init(), "Concurrent commit init failed");
+    vfs.add_key(0, Key32{});
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> gc_runs{0};
+    std::thread gc([&] {
+        while (!stop.load()) {
+            vfs.run_gc(0.35, 3);
+            ++gc_runs;
+            std::this_thread::yield();
+        }
+    });
+    unsigned missing = 0;
+    for (uint32_t version = 1; version <= 64; ++version) {
+        const auto data = make_test_version(version, static_cast<uint8_t>(version));
+        check(vfs.commit_downloaded_chunks({data.chunk}, &data.manifest), "Concurrent commit failed");
+        // Let at least one GC finish after this successful activation.
+        const unsigned before = gc_runs.load();
+        while (gc_runs.load() == before) std::this_thread::yield();
+        if (!vfs.store().has_chunk(data.chunk.chunk_id)) ++missing;
+    }
+    // The chunks-only API requires a pending manifest registered before download.
+    const auto pending = make_test_version(65, 65);
+    check(vfs.register_pending_manifest(pending.manifest), "Concurrent pending registration failed");
+    check(vfs.commit_downloaded_chunks({pending.chunk}), "Concurrent pending commit failed");
+    check(vfs.activate_manifest(pending.manifest), "Concurrent pending activation failed");
+    const unsigned before = gc_runs.load();
+    while (gc_runs.load() == before) std::this_thread::yield();
+    if (!vfs.store().has_chunk(pending.chunk.chunk_id)) ++missing;
+    stop = true;
+    gc.join();
+    check(missing == 0, "GC deleted successfully committed current/pending chunks");
+    auto handle = vfs.open("asset.bin");
+    check(handle != nullptr, "Current file missing after concurrent commits");
+    std::vector<uint8_t> got(pending.plaintext.size());
+    check(vfs.read_at(*handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+          got == pending.plaintext, "Current contents corrupted by concurrent GC");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_gc_concurrent_commits\n";
+}
+
 } // namespace
 
 int main() {
@@ -500,6 +574,7 @@ int main() {
     test_end_to_end_lifecycle();
     test_security_and_crash_hardening();
     test_gc_multiple_compaction_candidates();
+    test_gc_concurrent_commits();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }
