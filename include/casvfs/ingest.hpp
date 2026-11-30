@@ -16,12 +16,28 @@ struct EnvelopeRule {
     Key32       domain_salt{};
 };
 
+// CDN output modes. A delta pack only carries chunks that no earlier version
+// published, so its manifest can reference historical packs; a full pack carries
+// every chunk of the version and is self-contained.
+enum class PackMode {
+    Delta = 0, // manifest_vNNNN.bin only (plan = new chunks + chunks reused from previous manifests)
+    Full  = 1, // manifest_vNNNN.full.bin only (plan = every chunk inside one self-contained pack)
+    Both  = 2, // publish both: new installs use full, updates use delta
+};
+
+// Full packs live in their own id space so a single pack_id can never name both
+// the delta and the full pack, and clients keep mapping pack_id -> file name.
+constexpr uint32_t kFullPackIdBase = 1000000u;
+
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
     uint32_t    pack_id    = 1;
+    // 0 => kFullPackIdBase + pack_id. Only used when pack_mode includes Full.
+    uint32_t    full_pack_id = 0;
+    PackMode    pack_mode  = PackMode::Both;
     Key32       global_salt{};
     std::unordered_map<uint32_t, Key32> envelope_keys; // key_id -> 32B envelope key
     std::vector<EnvelopeRule> rules;
@@ -29,6 +45,9 @@ struct IngestOptions {
     int         compression_level = 3;
     // Optional previous manifests for deduplication against historical CDN packs
     std::vector<Manifest> previous_manifests;
+    // A previous manifest with a different salt_id can never share chunks, so the
+    // pack would silently publish a full baseline. Require an explicit opt-in.
+    bool        allow_salt_change = false;
 };
 
 struct IngestReport {
@@ -39,15 +58,34 @@ struct IngestReport {
     uint64_t new_unique_chunks  = 0;
     uint64_t new_pack_bytes     = 0;
     uint64_t raw_fallback_chunks = 0;
-    std::string manifest_path;
-    std::string cdn_pack_path;
+    // Full (self-contained) pack statistics; zero when pack_mode is Delta.
+    uint64_t full_plan_chunks   = 0;
+    uint64_t full_pack_bytes    = 0;
+    std::string manifest_path;       // delta manifest (legacy manifest_vNNNN.bin)
+    std::string cdn_pack_path;       // delta pack
+    std::string full_manifest_path;  // empty unless pack_mode includes Full
+    std::string full_pack_path;      // empty unless pack_mode includes Full
+    std::string release_index_path;  // empty when no full/delta pair was published
 };
 
 // Offline Ingest Pipeline:
 // Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
 // + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, packs new unique
 // chunks into cdn_pack_vXXXX.bin, and writes manifest_vXXXX.bin.
+// With PackMode::Both it additionally writes a self-contained full pack
+// (cdn_pack_v1MMMMMM.bin), its manifest (manifest_vXXXX.full.bin), and the release
+// index (release_vXXXX.json) that tells hosts which one to consume.
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error);
+
+// Loads one manifest file, or every older manifest in a directory. Pass a release
+// output directory to start from the earliest base version: the chain is closed
+// transitively over each release index's base_versions, so the resulting delta pack
+// can reference any historical pack that is still reachable.
+// Results are sorted ascending by version, so when two historical manifests carry
+// the same chunk the newest location wins (older packs become retireable sooner).
+bool load_previous_manifest_chain(const std::string& path_or_dir,
+                                  std::vector<Manifest>& out_chain,
+                                  std::string& out_error);
 
 // Utility: measure FastCDC chunk reuse ratio between two uncompressed files/directories
 struct DedupComparison {

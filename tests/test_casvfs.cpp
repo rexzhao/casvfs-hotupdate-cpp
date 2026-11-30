@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <unordered_set>
 #include <random>
@@ -397,6 +398,129 @@ void test_end_to_end_lifecycle() {
 }
 
 // 4. Regression tests for security, crash-safety, and deserialization hardening
+void test_release_full_and_delta_outputs() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_release_modes";
+    fs::remove_all(root);
+    const Key32 base_key = blake3_hash(reinterpret_cast<const uint8_t*>("ReleaseBaseKey_0"), 17);
+    const std::string cdn = (root / "cdn").string();
+    std::error_code ec;
+
+    // Two versions share most of their content so the delta pack can be much
+    // smaller than the full pack. Pseudo-random data keeps FastCDC boundaries
+    // meaningful and stops the codec from collapsing whole files into one chunk.
+    std::mt19937 release_rng(777);
+    std::vector<uint8_t> shared(400 * 1024);
+    for (auto& b : shared) b = static_cast<uint8_t>(release_rng() & 0xFF);
+    std::vector<uint8_t> tail_v1(64 * 1024), tail_v2(96 * 1024);
+    for (auto& b : tail_v1) b = static_cast<uint8_t>(release_rng() & 0xFF);
+    for (auto& b : tail_v2) b = static_cast<uint8_t>(release_rng() & 0xFF);
+    std::vector<uint8_t> only_v1 = shared, only_v2 = shared;
+    only_v1.insert(only_v1.end(), tail_v1.begin(), tail_v1.end());
+    only_v2.insert(only_v2.end(), tail_v2.begin(), tail_v2.end());
+    write_file(root / "src_v1/ab/scene.ab", only_v1);
+    write_file(root / "src_v2/ab/scene.ab", only_v2);
+
+    IngestOptions opts{};
+    opts.output_dir  = cdn;
+    opts.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("ReleaseSalt_v1"), 14);
+    opts.salt_id     = 3;
+    opts.envelope_keys[0] = base_key;
+    opts.pack_mode   = PackMode::Both;
+
+    IngestOptions v1 = opts;
+    v1.input_dir = (root / "src_v1").string();
+    v1.version   = 1;
+    IngestReport r1{};
+    std::string err;
+    check(run_ingest(v1, r1, err), ("Pack v1 failed: " + err).c_str());
+
+    // Every output of the contract exists and the full pair is self-contained.
+    check(!r1.manifest_path.empty() && !r1.cdn_pack_path.empty(), "Delta outputs missing");
+    check(!r1.full_manifest_path.empty() && !r1.full_pack_path.empty(), "Full outputs missing");
+    check(fs::exists(r1.release_index_path), "Release index missing");
+    check(r1.full_pack_bytes >= r1.new_pack_bytes, "Full pack should not be smaller than the first delta pack");
+
+    Manifest full1{};
+    check(load_manifest_file(r1.full_manifest_path, full1), "Load full manifest v1 failed");
+    const uint64_t full_pack_size = fs::file_size(r1.full_pack_path, ec);
+    uint64_t covered = 0;
+    for (const auto& dp : full1.download_plan) {
+        check(dp.remote_pack_id == kFullPackIdBase + v1.pack_id, "Full plan points outside the full pack");
+        check(dp.remote_offset == covered, "Full plan has a hole or reordering");
+        covered += dp.comp_len;
+    }
+    check(covered == full_pack_size, "Full plan does not exactly cover the full pack");
+
+    IngestOptions v2 = v1;
+    v2.input_dir = (root / "src_v2").string();
+    v2.version   = 2;
+    check(load_previous_manifest_chain(cdn, v2.previous_manifests, err),
+          ("Manifest chain discovery failed: " + err).c_str());
+    check(v2.previous_manifests.size() == 1 && v2.previous_manifests[0].version == 1,
+          "Chain discovery did not resolve the earliest base version");
+
+    IngestReport r2{};
+    check(run_ingest(v2, r2, err), ("Pack v2 failed: " + err).c_str());
+    check(r2.new_pack_bytes < r2.full_pack_bytes, "Delta pack should be smaller than the full pack");
+
+    Manifest delta2{}, full2{};
+    check(load_manifest_file(r2.manifest_path, delta2), "Load delta v2 failed");
+    check(load_manifest_file(r2.full_manifest_path, full2), "Load full v2 failed");
+
+    std::unordered_set<Hash32, Hash32Hash> delta_ids, full_ids;
+    for (const auto& dp : delta2.download_plan) delta_ids.insert(dp.chunk_id);
+    for (const auto& dp : full2.download_plan) full_ids.insert(dp.chunk_id);
+    check(delta_ids.size() == full_ids.size(), "Delta and full plans should describe the same version");
+    for (const auto& id : delta_ids) check(full_ids.count(id) == 1, "Delta plan has a chunk missing from full");
+
+    // Both manifests must expose the identical file table: they are the same version.
+    auto file_table_of = [&](const Manifest& m) {
+        std::map<std::string, Hash32> table;
+        for (const auto& env : m.envelopes) {
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, base_key, entries)) continue;
+            for (const auto& fe : entries) table[fe.virtual_path] = fe.file_hash;
+        }
+        return table;
+    };
+    check(file_table_of(delta2) == file_table_of(full2), "Full and delta manifests disagree on files");
+
+    // A fresh install can activate the full manifest using only its own pack.
+    const fs::path store_dir = root / "client_fresh";
+    CasVfs client({store_dir.string(), 16 * 1024 * 1024, 0});
+    check(client.init(), "Fresh install init failed");
+    client.add_key(0, base_key);
+    check(client.activate_manifest(full2), "Fresh install failed to activate full manifest");
+    auto h = client.open("ab/scene.ab");
+    check(h != nullptr, "Full manifest did not unlock files");
+    const auto full_bytes = read_file(r2.full_pack_path);
+    std::vector<VolumeStore::PendingChunk> chunks;
+    for (const auto& dp : full2.download_plan) {
+        VolumeStore::PendingChunk pc{};
+        pc.chunk_id = dp.chunk_id;
+        pc.ciphertext.assign(full_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                             full_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
+        chunks.push_back(std::move(pc));
+    }
+    check(client.commit_downloaded_chunks(chunks, &full2), "Fresh install commit from full pack failed");
+    std::vector<uint8_t> got(only_v2.size());
+    check(client.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) && got == only_v2,
+          "Fresh install from full pack produced wrong content");
+
+    // A salt change against a previous manifest must be rejected unless forced.
+    IngestOptions v3 = v2;
+    v3.version   = 3;
+    v3.salt_id   = 4;
+    IngestReport r3{};
+    check(!run_ingest(v3, r3, err) && err.find("salt_id mismatch") != std::string::npos,
+          "Salt change was not rejected");
+    v3.allow_salt_change = true;
+    check(run_ingest(v3, r3, err), "Explicit salt change override failed");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_release_full_and_delta_outputs\n";
+}
+
 void test_security_and_crash_hardening() {
     const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_hardening";
     fs::remove_all(tmp_root);
@@ -947,6 +1071,7 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
+    test_release_full_and_delta_outputs();
     test_security_and_crash_hardening();
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();

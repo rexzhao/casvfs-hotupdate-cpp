@@ -2,12 +2,15 @@
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/volume_store.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -33,6 +36,129 @@ const EnvelopeRule* match_rule(const std::string& vpath, const std::vector<Envel
     return best;
 }
 
+std::string pack_file_path(const std::string& output_dir, uint32_t pack_id) {
+    std::ostringstream oss;
+    oss << output_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
+    return oss.str();
+}
+
+std::string manifest_file_path(const std::string& output_dir, uint32_t version, bool full) {
+    std::ostringstream oss;
+    oss << output_dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
+        << (full ? ".full" : "") << ".bin";
+    return oss.str();
+}
+
+std::string release_index_path(const std::string& output_dir, uint32_t version) {
+    std::ostringstream oss;
+    oss << output_dir << "/release_v" << std::setw(4) << std::setfill('0') << version << ".json";
+    return oss.str();
+}
+
+std::string file_name_of(const std::string& path) {
+    return fs::path(path).filename().generic_string();
+}
+
+std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (char c : in) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:   out += c; break;
+        }
+    }
+    return out;
+}
+
+// Release index: the authoritative "go live" switch that tells a host which
+// manifest to consume. New installs take `full`, updates take `delta`.
+std::string build_release_index(const IngestOptions& opts,
+                                const IngestReport& report,
+                                uint32_t full_pack_id,
+                                bool want_full,
+                                bool want_delta) {
+    std::ostringstream js;
+    js << "{\n"
+       << "  \"version\": " << opts.version << ",\n"
+       << "  \"salt_id\": " << opts.salt_id << ",\n"
+       << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
+       << ", \"avg\": " << opts.cdc_config.avg_size
+       << ", \"max\": " << opts.cdc_config.max_size << "},\n";
+    if (want_full) {
+        js << "  \"full\": {\n"
+           << "    \"manifest\": \"" << json_escape(file_name_of(report.full_manifest_path)) << "\",\n"
+           << "    \"pack_id\": " << full_pack_id << ",\n"
+           << "    \"pack\": \"" << json_escape(file_name_of(report.full_pack_path)) << "\",\n"
+           << "    \"pack_bytes\": " << report.full_pack_bytes << ",\n"
+           << "    \"chunks\": " << report.full_plan_chunks << "\n"
+           << "  }";
+        if (want_delta) js << ",";
+        js << "\n";
+    }
+    if (want_delta) {
+        js << "  \"delta\": {\n"
+           << "    \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
+           << "    \"pack_id\": " << opts.pack_id << ",\n"
+           << "    \"pack\": \"" << json_escape(file_name_of(report.cdn_pack_path)) << "\",\n"
+           << "    \"pack_bytes\": " << report.new_pack_bytes << ",\n"
+           << "    \"base_versions\": [";
+        for (size_t i = 0; i < opts.previous_manifests.size(); ++i) {
+            if (i) js << ", ";
+            js << opts.previous_manifests[i].version;
+        }
+        js << "]\n  }\n";
+    }
+    js << "}\n";
+    return js.str();
+}
+
+bool parse_manifest_filename(const std::string& name, uint32_t& version, bool& full) {
+    static const std::string kPrefix = "manifest_v";
+    if (name.rfind(kPrefix, 0) != 0) return false;
+    size_t i = kPrefix.size();
+    if (i >= name.size() || !std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+    uint64_t parsed = 0;
+    while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+        parsed = parsed * 10 + static_cast<uint64_t>(name[i] - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+        ++i;
+    }
+    version = static_cast<uint32_t>(parsed);
+    const std::string rest = name.substr(i);
+    if (rest == ".bin") { full = false; return true; }
+    if (rest == ".full.bin") { full = true; return true; }
+    return false;
+}
+
+// Minimal reader for the base_versions array of a release index we wrote ourselves.
+bool read_index_base_versions(const std::string& index_path, std::vector<uint32_t>& out) {
+    std::ifstream ifs(index_path, std::ios::binary);
+    if (!ifs) return false;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto key_pos = text.find("\"base_versions\"");
+    if (key_pos == std::string::npos) return true; // no delta section
+    const auto open_pos = text.find('[', key_pos);
+    const auto close_pos = open_pos == std::string::npos ? std::string::npos : text.find(']', open_pos);
+    if (close_pos == std::string::npos) return false;
+    size_t i = open_pos + 1;
+    while (i < close_pos) {
+        if (!std::isdigit(static_cast<unsigned char>(text[i]))) { ++i; continue; }
+        uint64_t parsed = 0;
+        while (i < close_pos && std::isdigit(static_cast<unsigned char>(text[i]))) {
+            parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
+            if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+            ++i;
+        }
+        out.push_back(static_cast<uint32_t>(parsed));
+    }
+    return true;
+}
+
 } // namespace
 
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
@@ -51,6 +177,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
     for (const auto& pm : opts.previous_manifests) {
+        // salt_id 0 means "unspecified" (manifests built by hand or by tooling).
+        // A real mismatch means no chunk_id can ever match: the delta pack would
+        // silently become a full baseline, so require an explicit opt-in.
+        if (pm.salt_id != 0 && pm.salt_id != opts.salt_id && !opts.allow_salt_change) {
+            out_error = "salt_id mismatch: previous manifest v" + std::to_string(pm.version) +
+                        " uses salt_id=" + std::to_string(pm.salt_id) + " but this pack uses salt_id=" +
+                        std::to_string(opts.salt_id) +
+                        "; chunk reuse would be zero (pass allow_salt_change to override)";
+            return false;
+        }
         for (const auto& dp : pm.download_plan) {
             known_chunks[dp.chunk_id] = dp;
         }
@@ -67,26 +203,58 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    // Prepare CDN merged pack file
-    std::ostringstream pack_name;
-    pack_name << opts.output_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-              << opts.pack_id << ".bin";
-    const std::string pack_path = pack_name.str();
-    std::ofstream pack_ofs(pack_path, std::ios::binary | std::ios::trunc);
-    if (!pack_ofs) {
-        out_error = "Failed to open CDN pack for writing: " + pack_path;
-        return false;
+    // CDN outputs: a delta pack (incremental, references historical packs) and/or
+    // a full pack (self-contained, so new installs need only one file and old
+    // packs become retireable).
+    const bool want_delta = opts.pack_mode != PackMode::Full;
+    const bool want_full  = opts.pack_mode != PackMode::Delta;
+
+    uint32_t full_pack_id = opts.full_pack_id;
+    if (want_full && full_pack_id == 0) {
+        if (opts.pack_id >= kFullPackIdBase) {
+            out_error = "pack_id must be below " + std::to_string(kFullPackIdBase) +
+                        " (or set full_pack_id explicitly) so full and delta packs cannot collide";
+            return false;
+        }
+        full_pack_id = kFullPackIdBase + opts.pack_id;
+    }
+
+    const std::string delta_pack_path = want_delta ? pack_file_path(opts.output_dir, opts.pack_id)
+                                                   : std::string{};
+    const std::string full_pack_path  = want_full  ? pack_file_path(opts.output_dir, full_pack_id)
+                                                   : std::string{};
+
+    std::ofstream delta_ofs;
+    std::ofstream full_ofs;
+    if (want_delta) {
+        delta_ofs.open(delta_pack_path, std::ios::binary | std::ios::trunc);
+        if (!delta_ofs) {
+            out_error = "Failed to open CDN pack for writing: " + delta_pack_path;
+            return false;
+        }
+    }
+    if (want_full) {
+        full_ofs.open(full_pack_path, std::ios::binary | std::ios::trunc);
+        if (!full_ofs) {
+            out_error = "Failed to open full CDN pack for writing: " + full_pack_path;
+            return false;
+        }
     }
 
     FastCdcChunker chunker(opts.cdc_config);
-    Manifest manifest{};
-    manifest.version = opts.version;
-    manifest.salt_id = opts.salt_id;
+    Manifest delta_manifest{};
+    Manifest full_manifest{};
+    delta_manifest.version = opts.version;
+    delta_manifest.salt_id = opts.salt_id;
+    full_manifest.version  = opts.version;
+    full_manifest.salt_id  = opts.salt_id;
 
     // Group FileEntries by envelope key_id (ordered map for deterministic envelope ordering)
     std::map<uint32_t, std::vector<FileEntry>> env_groups;
-    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted_in_plan;
-    uint64_t pack_cursor = 0;
+    // Chunks emitted by this run, so a chunk shared by several files is written once.
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted;
+    uint64_t delta_cursor = 0;
+    uint64_t full_cursor  = 0;
 
     for (const auto& fp : files) {
         const std::string& vpath = fp.first;
@@ -128,34 +296,53 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 cref.flags      = cr.flags;
                 fe.chunks.push_back(cref);
 
-                // Deduplicate against historical manifests and current build
-                if (emitted_in_plan.find(mle.chunk_id) == emitted_in_plan.end()) {
+                // Deduplicate within this run, then route to the delta and/or full pack.
+                if (emitted.find(mle.chunk_id) != emitted.end()) {
+                    out_report.reused_chunks++;
+                    return true;
+                }
+                const auto comp_len = static_cast<uint32_t>(mle.ciphertext.size());
+                DownloadPlanEntry full_dp{};
+                if (want_full) {
+                    // Every chunk of this version goes into the self-contained pack,
+                    // regardless of whether an older version already published it.
+                    full_dp.chunk_id       = mle.chunk_id;
+                    full_dp.remote_pack_id = full_pack_id;
+                    full_dp.remote_offset  = full_cursor;
+                    full_dp.comp_len       = comp_len;
+
+                    full_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                                   static_cast<std::streamsize>(comp_len));
+                    if (!full_ofs) return false;
+                    full_cursor += comp_len;
+                    full_manifest.download_plan.push_back(full_dp);
+                    out_report.full_pack_bytes += comp_len;
+                    out_report.full_plan_chunks++;
+                }
+                if (want_delta) {
                     auto hist_it = known_chunks.find(mle.chunk_id);
                     if (hist_it != known_chunks.end()) {
                         out_report.reused_chunks++;
-                        emitted_in_plan[mle.chunk_id] = hist_it->second;
-                        manifest.download_plan.push_back(hist_it->second);
+                        delta_manifest.download_plan.push_back(hist_it->second);
                     } else {
                         DownloadPlanEntry dp{};
                         dp.chunk_id       = mle.chunk_id;
                         dp.remote_pack_id = opts.pack_id;
-                        dp.remote_offset  = pack_cursor;
-                        dp.comp_len       = static_cast<uint32_t>(mle.ciphertext.size());
+                        dp.remote_offset  = delta_cursor;
+                        dp.comp_len       = comp_len;
 
-                        pack_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
-                                       static_cast<std::streamsize>(mle.ciphertext.size()));
-                        if (!pack_ofs) return false;
-                        pack_cursor += mle.ciphertext.size();
+                        delta_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                                        static_cast<std::streamsize>(comp_len));
+                        if (!delta_ofs) return false;
+                        delta_cursor += comp_len;
 
                         out_report.new_unique_chunks++;
-                        out_report.new_pack_bytes += mle.ciphertext.size();
-                        emitted_in_plan[mle.chunk_id] = dp;
-                        known_chunks[mle.chunk_id]    = dp;
-                        manifest.download_plan.push_back(dp);
+                        out_report.new_pack_bytes += comp_len;
+                        known_chunks[mle.chunk_id] = dp;
+                        delta_manifest.download_plan.push_back(dp);
                     }
-                } else {
-                    out_report.reused_chunks++;
                 }
+                emitted.emplace(mle.chunk_id, full_dp);
                 return true;
             });
 
@@ -167,32 +354,157 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         env_groups[key_id].push_back(std::move(fe));
         out_report.total_files++;
     }
-    pack_ofs.flush();
-    if (!pack_ofs) {
-        out_error = "Failed to flush CDN pack: " + pack_path;
-        return false;
+    if (want_delta) {
+        delta_ofs.flush();
+        if (!delta_ofs) {
+            out_error = "Failed to flush CDN pack: " + delta_pack_path;
+            return false;
+        }
+        delta_ofs.close();
     }
-    pack_ofs.close();
+    if (want_full) {
+        full_ofs.flush();
+        if (!full_ofs) {
+            out_error = "Failed to flush full CDN pack: " + full_pack_path;
+            return false;
+        }
+        full_ofs.close();
+    }
 
-    // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>")
+    // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>"). Both
+    // outputs carry identical envelopes: they differ only in download_plan/pack.
     for (const auto& kv : env_groups) {
         const uint32_t kid = kv.first;
         const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
         const Key32& env_key = opts.envelope_keys.at(kid);
-        manifest.envelopes.push_back(seal_envelope(kid, aad, env_key, kv.second));
+        delta_manifest.envelopes.push_back(seal_envelope(kid, aad, env_key, kv.second));
+        full_manifest.envelopes.push_back(seal_envelope(kid, aad, env_key, kv.second));
     }
 
-    std::ostringstream man_name;
-    man_name << opts.output_dir << "/manifest_v" << std::setw(4) << std::setfill('0')
-             << opts.version << ".bin";
-    const std::string man_path = man_name.str();
-    if (!save_manifest_file(man_path, manifest)) {
-        out_error = "Failed to write manifest: " + man_path;
+    if (want_full) {
+        // The full manifest must cover the full pack exactly; a mismatch means the
+        // published pair is unusable by a fresh install and cannot be recovered by
+        // falling back to delta.
+        if (full_cursor != out_report.full_pack_bytes ||
+            static_cast<uint64_t>(fs::file_size(full_pack_path, ec)) != out_report.full_pack_bytes) {
+            out_error = "Full pack self-check failed: plan covers " + std::to_string(full_cursor) +
+                        " bytes but the pack holds " +
+                        std::to_string(fs::file_size(full_pack_path, ec));
+            return false;
+        }
+    }
+
+    if (want_delta) {
+        const std::string man_path = manifest_file_path(opts.output_dir, opts.version, false);
+        if (!save_manifest_file(man_path, delta_manifest)) {
+            out_error = "Failed to write manifest: " + man_path;
+            return false;
+        }
+        out_report.manifest_path  = man_path;
+        out_report.cdn_pack_path  = delta_pack_path;
+    }
+    if (want_full) {
+        const std::string full_man_path = manifest_file_path(opts.output_dir, opts.version, true);
+        if (!save_manifest_file(full_man_path, full_manifest)) {
+            out_error = "Failed to write full manifest: " + full_man_path;
+            return false;
+        }
+        out_report.full_manifest_path = full_man_path;
+        out_report.full_pack_path     = full_pack_path;
+    }
+
+    // The release index is the atomic "go live" switch, so publish it last.
+    const std::string idx_path = release_index_path(opts.output_dir, opts.version);
+    const std::string idx_body = build_release_index(opts, out_report, full_pack_id,
+                                                     want_full, want_delta);
+    if (!VolumeStore::atomic_write_file(idx_path,
+                                        reinterpret_cast<const uint8_t*>(idx_body.data()),
+                                        idx_body.size())) {
+        out_error = "Failed to write release index: " + idx_path;
         return false;
     }
+    out_report.release_index_path = idx_path;
+    return true;
+}
 
-    out_report.manifest_path = man_path;
-    out_report.cdn_pack_path = pack_path;
+namespace {
+
+void push_unique_manifest(std::vector<Manifest>& chain, Manifest manifest) {
+    for (const auto& existing : chain) {
+        if (existing.version == manifest.version) return;
+    }
+    chain.push_back(std::move(manifest));
+}
+
+} // namespace
+
+bool load_previous_manifest_chain(const std::string& path_or_dir,
+                                  std::vector<Manifest>& out_chain,
+                                  std::string& out_error) {
+    std::error_code ec;
+    std::vector<std::string> manifests;
+    std::vector<std::string> indexes;
+
+    if (fs::is_directory(path_or_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(path_or_dir, ec)) {
+            if (ec) { out_error = "Cannot scan manifest directory: " + path_or_dir; return false; }
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            uint32_t version = 0;
+            bool full = false;
+            if (parse_manifest_filename(name, version, full)) {
+                // A full manifest describes the same version as its delta sibling;
+                // loading both would duplicate every chunk lookup entry.
+                if (!full) manifests.push_back(entry.path().string());
+            } else if (name.rfind("release_v", 0) == 0 && name.size() > 5 &&
+                       name.compare(name.size() - 5, 5, ".json") == 0) {
+                indexes.push_back(entry.path().string());
+            }
+        }
+        if (manifests.empty()) {
+            out_error = "No manifest_v*.bin found in " + path_or_dir;
+            return false;
+        }
+        std::sort(manifests.begin(), manifests.end());
+        std::sort(indexes.begin(), indexes.end());
+
+        // Transitively pull in the versions an earlier delta was built against, so
+        // "the earliest base version" really is in the closure.
+        bool grew = true;
+        std::vector<uint32_t> wanted;
+        for (size_t guard = 0; grew && guard < 64; ++guard) {
+            grew = false;
+            for (const auto& idx : indexes) {
+                std::vector<uint32_t> bases;
+                if (!read_index_base_versions(idx, bases)) continue;
+                for (uint32_t v : bases) {
+                    if (std::find(wanted.begin(), wanted.end(), v) != wanted.end()) continue;
+                    wanted.push_back(v);
+                    grew = true;
+                }
+            }
+        }
+        for (const auto& p : manifests) {
+            Manifest m{};
+            if (!load_manifest_file(p, m)) {
+                out_error = "Failed to load previous manifest: " + p;
+                return false;
+            }
+            const bool in_closure = wanted.empty() ||
+                std::find(wanted.begin(), wanted.end(), m.version) != wanted.end();
+            if (in_closure) push_unique_manifest(out_chain, std::move(m));
+        }
+    } else {
+        Manifest m{};
+        if (!load_manifest_file(path_or_dir, m)) {
+            out_error = "Failed to load previous manifest: " + path_or_dir;
+            return false;
+        }
+        push_unique_manifest(out_chain, std::move(m));
+    }
+
+    std::sort(out_chain.begin(), out_chain.end(),
+              [](const Manifest& a, const Manifest& b) { return a.version < b.version; });
     return true;
 }
 

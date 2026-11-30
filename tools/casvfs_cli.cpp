@@ -78,6 +78,22 @@ bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_
     return casvfs::from_hex(arg.substr(sep + 1), out_key);
 }
 
+bool parse_pack_mode(const std::string& s, casvfs::PackMode& out) {
+    if (s == "delta") { out = casvfs::PackMode::Delta; return true; }
+    if (s == "full")  { out = casvfs::PackMode::Full;  return true; }
+    if (s == "both")  { out = casvfs::PackMode::Both;  return true; }
+    return false;
+}
+
+const char* pack_mode_name(casvfs::PackMode m) {
+    switch (m) {
+        case casvfs::PackMode::Delta: return "delta";
+        case casvfs::PackMode::Full:  return "full";
+        case casvfs::PackMode::Both:  return "both";
+    }
+    return "?";
+}
+
 std::string cdn_pack_path(const std::string& cdn_dir, uint32_t pack_id) {
     std::ostringstream oss;
     oss << cdn_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
@@ -103,6 +119,9 @@ void print_usage(const char* prog) {
         << "  genkey        Derive a deterministic 32-byte hex key via BLAKE3\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 100 --salt <64hex> --key 0:<64hex>\n"
+        << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 201 --salt <64hex> --key 0:<64hex> --prev-manifest ./cdn\n"
+        << "       (--pack-mode delta|full|both, default both: manifest_v0201.bin for updates,\n"
+        << "        manifest_v0201.full.bin for fresh installs, release_v0201.json to route them)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
@@ -174,6 +193,17 @@ int cmd_pack(int argc, char** argv) {
             r.use_domain_salt = true;
             if (!casvfs::from_hex(s.substr(p2 + 1), r.domain_salt)) { std::cerr << "Invalid domain salt hex\n"; return 1; }
             opts.rules.push_back(std::move(r));
+        } else if (a == "--pack-mode") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_pack_mode(v, opts.pack_mode)) {
+                std::cerr << "Invalid --pack-mode (expected delta|full|both)\n";
+                return 1;
+            }
+        } else if (a == "--full-pack-id") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.full_pack_id)) { std::cerr << "Invalid --full-pack-id\n"; return 1; }
+        } else if (a == "--allow-salt-change") {
+            opts.allow_salt_change = true;
         } else if (a == "--prev-manifest") {
             const char* v = need_val(); if (!v) return 1;
             prev_manifest_paths.emplace_back(v);
@@ -201,32 +231,60 @@ int cmd_pack(int argc, char** argv) {
     }
     if (!has_pack_id) opts.pack_id = opts.version;
 
+    std::string err;
+
+    // Resolve the version chain starting from the earliest base version: a
+    // manifest file or the pack output directory both work, and the chain is
+    // closed over each release index so the delta pack can reference history.
     for (const auto& p : prev_manifest_paths) {
-        casvfs::Manifest pm{};
-        if (!casvfs::load_manifest_file(p, pm)) {
-            std::cerr << "Failed to load previous manifest: " << p << "\n";
+        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err)) {
+            std::cerr << err << "\n";
             return 1;
         }
-        opts.previous_manifests.push_back(std::move(pm));
     }
 
     casvfs::IngestReport rep{};
-    std::string err;
     if (!casvfs::run_ingest(opts, rep, err)) {
         std::cerr << "Pack failed: " << err << "\n";
         return 1;
     }
 
-    std::cout << "Pack succeeded (codec=" << casvfs::active_codec_name() << ")\n"
-              << "  Manifest:        " << rep.manifest_path << "\n"
-              << "  CDN Pack:        " << rep.cdn_pack_path << "\n"
+    std::cout << "Pack succeeded (codec=" << casvfs::active_codec_name()
+              << ", mode=" << pack_mode_name(opts.pack_mode) << ")\n"
+              << "  Release Index:   " << rep.release_index_path << "\n"
               << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
               << "  Total Chunks:    " << rep.total_chunks << "\n"
-              << "  Reused Chunks:   " << rep.reused_chunks << "\n"
-              << "  New Chunks:      " << rep.new_unique_chunks << "\n"
               << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
-              << "  CDN Pack Bytes:  " << rep.new_pack_bytes << "\n";
+              << "  Delta Manifest:  " << (rep.manifest_path.empty() ? "(none)" : rep.manifest_path) << "\n"
+              << "  Delta Pack:      " << (rep.cdn_pack_path.empty() ? "(none)" : rep.cdn_pack_path) << "\n"
+              << "  Delta New Chunks:" << rep.new_unique_chunks << "\n"
+              << "  Delta Pack Bytes:" << rep.new_pack_bytes << "\n"
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n"
+              << "  Full Manifest:   " << (rep.full_manifest_path.empty() ? "(none)" : rep.full_manifest_path) << "\n"
+              << "  Full Pack:       " << (rep.full_pack_path.empty() ? "(none)" : rep.full_pack_path) << "\n"
+              << "  Full Chunks:     " << rep.full_plan_chunks << "\n"
+              << "  Full Pack Bytes: " << rep.full_pack_bytes << "\n";
+
+    // Operational aid: the delta chain is only as long as the packs it still
+    // references, so publish the set of historical packs a client may need.
+    if (!rep.manifest_path.empty()) {
+        casvfs::Manifest delta{};
+        if (casvfs::load_manifest_file(rep.manifest_path, delta)) {
+            std::vector<uint32_t> packs;
+            for (const auto& dp : delta.download_plan) {
+                if (std::find(packs.begin(), packs.end(), dp.remote_pack_id) == packs.end()) {
+                    packs.push_back(dp.remote_pack_id);
+                }
+            }
+            std::sort(packs.begin(), packs.end());
+            std::cout << "  Delta Pack Refs: ";
+            const size_t listed = std::min<size_t>(packs.size(), 8);
+            for (size_t i = 0; i < listed; ++i) std::cout << "v" << packs[i] << ' ';
+            if (packs.size() > listed) std::cout << "... (" << packs.size() << " total)";
+            std::cout << "\n";
+        }
+    }
     return 0;
 }
 
