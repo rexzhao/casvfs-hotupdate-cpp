@@ -202,21 +202,44 @@ uint64_t VolumeStore::get_file_size_bytes(const std::string& path) const {
 
 bool VolumeStore::create_directories_durable(const std::string& path) {
     std::error_code ec;
+#if defined(_WIN32)
+    fs::create_directories(path, ec);
+    return !ec;
+#else
     fs::path dir = fs::absolute(path, ec);
     if (ec) return false;
-    fs::create_directories(dir, ec);
-    if (ec) return false;
-#if !defined(_WIN32)
-    // fsync of a new directory alone does not persist its entry in its parent.
-    // Include ancestors, also on retries after a previous directory sync failed.
+    std::vector<fs::path> missing;
     for (;;) {
-        if (!fsync_directory_path(dir)) return false;
+        const auto status = fs::status(dir, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) return false;
+        if (fs::exists(status)) {
+            if (!fs::is_directory(status)) return false;
+            break;
+        }
+        missing.push_back(dir);
         const auto parent = dir.parent_path();
-        if (parent.empty() || parent == dir) break;
+        if (parent.empty() || parent == dir) return false;
         dir = parent;
     }
-#endif
+    // Persist each new level before creating its children. Existing ancestors
+    // belong to the caller/OS; syncing all the way to / would require read access
+    // to execute-only sandbox ancestors (e.g. Android /data/user).
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        const bool created = fs::create_directory(*it, ec);
+        if (ec) return false;
+        if (!fsync_directory_path(*it) || !fsync_directory_path(it->parent_path())) {
+            if (created) {
+                // Still empty: remove our unconfirmed entry so a retry cannot
+                // mistake it for a previously durable directory.
+                std::error_code cleanup_ec;
+                fs::remove(*it, cleanup_ec);
+                fsync_directory_path(it->parent_path());
+            }
+            return false;
+        }
+    }
     return true;
+#endif
 }
 
 bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data, size_t len) {

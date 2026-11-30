@@ -60,7 +60,8 @@ public:
                    double compaction_dead_ratio_threshold = 0.35,
                    uint32_t max_volumes_to_compact = 3);
 
-    // Create the directory tree and persist its ancestor entries on POSIX.
+    // Create the directory tree and persist newly created entries on POSIX.
+    // Already-existing ancestors are assumed to have been prepared by the caller/OS.
     static bool create_directories_durable(const std::string& path);
 
     // Durable file replacement: write temp -> fsync -> rename -> fsync parent.

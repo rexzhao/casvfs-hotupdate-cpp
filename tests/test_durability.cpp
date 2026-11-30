@@ -109,6 +109,32 @@ int main() {
           "Directory fsync failure was reported as a durable success");
     fail_after_rename.clear();
 
+    // Existing app directories may be below execute-only OS/sandbox ancestors.
+    // Initialization must not attempt to open/fsync those unrelated ancestors.
+    const auto sandbox = root / "sandbox";
+    const auto app_dir = sandbox / "app";
+    fs::create_directories(app_dir);
+    fs::permissions(sandbox, fs::perms::owner_exec);
+    events.clear();
+    VolumeStore sandbox_store({app_dir.string(), 4096});
+    const bool sandbox_ok = sandbox_store.init();
+    fs::permissions(sandbox, fs::perms::owner_all);
+    check(sandbox_ok, "Init required read access to an existing sandbox ancestor");
+    for (const auto& event : events) {
+        if (event.operation == "dir-sync") {
+            check(event.path == app_dir.string(), "Init synced an unrelated existing ancestor");
+        }
+    }
+
+    // A mkdir sync failure must not leave an unconfirmed directory that a retry
+    // treats as durable merely because it already exists.
+    const auto mkdir_parent = root / "failed_mkdir";
+    VolumeStore mkdir_store({(mkdir_parent / "store").string(), 4096});
+    next_directory_error = EIO;
+    check(!mkdir_store.init(), "Init ignored a new-directory sync failure");
+    check(!fs::exists(mkdir_parent), "Failed mkdir left an unconfirmed directory");
+    check(mkdir_store.init(), "Retry after mkdir sync failure failed");
+
     const auto store_dir = root / "new" / "store";
     VolumeStore store({store_dir.string(), 4096});
     events.clear();

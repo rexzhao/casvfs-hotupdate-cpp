@@ -16,7 +16,8 @@ atomic replacement under transient and persistent file-sharing contention.
 On Linux, `casvfs_posix_durability` additionally wraps `fsync` and `rename` at
 link time. It checks the persistence order and injects EINTR/EIO failures:
 
-1. Persist newly created directory entries, including ancestor directories.
+1. Persist each newly created directory entry before creating its children;
+   do not require read access to unrelated, already-existing sandbox ancestors.
 2. Fsync volume data and its parent directory before publishing the index.
 3. Fsync the index temporary file, rename it, then fsync its parent directory.
 4. Only after successful index persistence may GC remove an old volume.
