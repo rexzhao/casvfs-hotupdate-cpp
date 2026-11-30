@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <set>
 #include <sstream>
 #include <string>
@@ -35,7 +36,8 @@ struct OptionSpec {
 
 inline const std::vector<OptionSpec>& all_options() {
     static const std::vector<OptionSpec> options = {
-        {"in", true},              {"out", true},             {"full-out", true},
+        {"in", true},              {"delta-out", true},       {"full-out", true},
+        {"out", true},
         {"store", true},
         {"cdn", true},             {"manifest", true},        {"file", true},
         {"old", true},             {"new", true},             {"version", true},
@@ -57,7 +59,7 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "full-out", "version", "salt", "salt-id", "pack-id", "pack-mode",
+        "in", "delta-out", "full-out", "version", "salt", "salt-id", "pack-id", "pack-mode",
         "full-pack-id", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "min", "avg", "max", "level",
     };
@@ -374,6 +376,12 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
         if (!entry.section.empty() && entry.section != command) continue;
         if (supported != nullptr &&
             std::find(supported->begin(), supported->end(), entry.key) == supported->end()) {
+            // Renamed options get an explicit nudge, otherwise the pack parser would
+            // only report the resulting missing argument.
+            if (command == "pack" && entry.key == "out") {
+                std::cerr << "config: " << entry.source << ":" << std::to_string(entry.line)
+                          << ": 'out' is not used by pack any more; rename it to 'delta-out'\n";
+            }
             // Not accepted by this command: silently skipped so one file can be
             // shared, but --dump-config still shows the reason.
             trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +

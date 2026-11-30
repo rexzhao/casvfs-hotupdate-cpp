@@ -83,7 +83,7 @@ include = common.conf
 
 [pack]
 in            = ../../assets_v201
-out           = ../../cdn
+delta-out     = ../../cdn
 version       = 201
 pack-mode     = both
 key           = 20101:env:CASVFS_KEY_EVENT   # 版本专属密钥：放这里，common 不用改
@@ -99,7 +99,7 @@ manifest = ../../cdn/manifest_v0201.bin
 | 规则 | 说明 |
 | :--- | :--- |
 | 语法 | `key = value`；`#` / `;` 整行注释；`[section]` 分节，无节或 `[global]` 对所有命令生效 |
-| 键名 | 就是命令行参数去掉 `--`（`pack-mode`、`prev-manifest`、`max-gap`…） |
+| 键名 | 就是命令行参数去掉 `--`（`pack-mode`、`delta-out`、`full-out`、`prev-manifest`、`max-gap`…）。`pack` 的增量目录用 `delta-out`；`out` 只属于 `dump`（导出文件路径），写错会提示改名 |
 | 优先级 | **内置默认 < 配置文件 < 命令行**；标量后者覆盖前者，列表（`key`/`rule`/`prev-manifest`）合并，**同一 `key_id` 以最后出现的为准** |
 | 分层建议 | `common.conf` 只放**跨版本不变**的东西（`salt`/`salt-id`/公共 `key` 0/切块参数）；版本专属 `key`、`rule`、`prev-manifest`、`version` 写进 `vNNNN.conf` 的 `[pack]` 段，**加版本时不用改 common** |
 | 分节 | 只应用当前命令的节；其它节直接跳过（因此一个文件可同时服务 `pack` 和 `sync`） |
@@ -155,7 +155,8 @@ Effective configuration for 'pack' (lowest -> highest precedence):
 
 ```
 casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<64hex>...
-               [--salt-id N] [--pack-id N] [--full-out <dir>] [--rule <prefix>:<key_id>]...
+               [--salt-id N] [--pack-id N] [--delta-out <dir>] [--full-out <dir>]
+               [--rule <prefix>:<key_id>]...
                [--domain-rule <prefix>:<key_id>:<64hex>]...
                [--prev-manifest <path|dir>]... [--pack-mode delta|full|both]
                [--full-pack-id N] [--allow-salt-change]
@@ -165,7 +166,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | 参数 | 必填 | 说明 |
 | :--- | :--- | :--- |
 | `--in` | ✔ | 输入资源目录（递归遍历，路径即虚拟路径） |
-| `--out` | ✔ | 输出目录，产出 `manifest_v%04u.bin` / `cdn_pack_v%04u.bin`（以及 full 与索引，见下） |
+| `--delta-out` | ✔ | 增量产物目录：`manifest_v%04u.bin` / `cdn_pack_v%04u.bin` + `release_v%04u.json`。旧名 `--out` 仍可用（`dump --out` 是另一个含意） |
 | `--version` | ✔ | 版本号，同时写入信封 `aad`（`v201:key0`） |
 | `--salt` | ✔ | 64 位 hex 全局盐 |
 | `--key` | ✔ | 信封密钥，至少一个 |
@@ -173,7 +174,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--pack-id` | | CDN 包编号，默认等于 `--version` |
 | `--pack-mode` | | `delta` / `full` / `both`，**默认 `both`**（见下节） |
 | `--full-pack-id` | | full 包编号，默认 `1000000 + --pack-id`（两套包不能同名） |
-| `--full-out` | | full 清单/包的输出目录，默认同 `--out`。可指向另一个 CDN 路径/桶（见下节） |
+| `--full-out` | | full 清单/包的输出目录，默认同 `--delta-out`。可指向另一个 CDN 路径/桶（见下节） |
 | `--allow-salt-change` | | 允许 `--prev-manifest` 的 `salt_id` 与本次不一致（默认直接报错） |
 | `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
@@ -200,7 +201,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 - **salt 必须稳定**：salt 变 → `enc_key`/`chunk_id` 全变 → 复用归零。`--prev-manifest` 的 `salt_id` 与本次不符时默认报错，确需轮换加 `--allow-salt-change`。
 - **历史 pack 的保留窗口**只由 delta 客户端决定：全量走 full 的客户端不再需要老 pack，因此可以"保留最近 N 版 delta 基座，更早的 pack 退役"。
 - 发布顺序：**先传 pack → 再传两份 manifest → 最后传 `release_v*.json`**（索引即上线开关）。
-- **full 与 delta 可以放不同目录**：`--full-out ../cdn_bulk` 时 full 清单/包进该目录，delta 与 `release_v*.json` 仍在 `--out`。索引里每一侧都有 `"dir"`（相对索引文件），宿主拼 URL 时用它。客户端侧无需改：解 full 清单时把 `--cdn` 指向 full 目录即可（full 清单只引用 full 包 id）。
+- **full 与 delta 可以放不同目录**：`--full-out ../cdn_bulk` 时 full 清单/包进该目录，delta 与 `release_v*.json` 仍在 `--delta-out`。索引里每一侧都有 `"dir"`（相对索引文件），宿主拼 URL 时用它。客户端侧无需改：解 full 清单时把 `--cdn` 指向 full 目录即可（full 清单只引用 full 包 id）。
 
 输出样例：
 
@@ -492,14 +493,14 @@ key     = 0:env:CASVFS_KEY_PUB
 include = common.conf
 [pack]
 in = ../../assets_v100
-out = ../../cdn_out
+delta-out = ../../cdn_out
 version = 100
 
 # deploy/casvfs/v0201.conf —— 只写这一版特有的东西
 include = common.conf
 [pack]
 in = ../../assets_v201
-out = ../../cdn_out
+delta-out = ../../cdn_out
 version = 201
 key = 20101:env:CASVFS_KEY_EVENT     # 活动密钥只属于这一版
 rule = event/:20101

@@ -109,7 +109,8 @@ int main() {
         check(find_token_value(out, "--salt") == hex64('a'), "salt was not resolved from env:");
         check(find_token_value(out, "--salt-id") == "2", "salt-id from include was lost");
         check(find_token_value(out, "--version") == "201", "version from [pack] was lost");
-        check(find_token_value(out, "--pack-mode") == "both", "pack-mode was lost");
+        check(find_token_value(out, "--delta-out") == "../../cdn", "delta-out was lost");
+        check(!has_token(out, "--out"), "pack must not emit the legacy --out token");
         check(find_token_value(out, "--rule") == "event/:20101", "rule was lost");
         check(count_token(out, "--key") == 2, "both envelope keys should be present");
         // The [sync] section must not leak into `pack`.
@@ -182,12 +183,12 @@ int main() {
     // 4b. Trailing comments are stripped, but '#' inside a value is preserved.
     {
         const fs::path conf = root / "comments.conf";
-        write_file(conf, "[pack]\nout = ./cdn   # trailing note\nin = ./assets ; another style\nversion = 4#notacomment\n");
+        write_file(conf, "[pack]\ndelta-out = ./cdn   # trailing note\nin = ./assets ; another style\nversion = 4#notacomment\n");
         std::vector<std::string> out, trace;
         std::string err;
         check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
               (std::string("comment stripping failed: ") + err).c_str());
-        check(find_token_value(out, "--out") == "./cdn",
+        check(find_token_value(out, "--delta-out") == "./cdn",
               ("inline '#' comment was not stripped: " + find_token_value(out, "--out")).c_str());
         check(find_token_value(out, "--in") == "./assets",
               "inline ';' comment was not stripped");
@@ -214,6 +215,22 @@ int main() {
                   line.find("trace.conf:3") != std::string::npos,
                   ("trace should carry file:line provenance: " + line).c_str());
         }
+    }
+
+    // 5b. Legacy pack key 'out' is ignored in favour of 'delta-out'.
+    {
+        const fs::path conf = root / "legacy-out.conf";
+        write_file(conf, "[pack]\nout = ./legacy\ndelta-out = ./cdn\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("legacy out expansion failed: ") + err).c_str());
+        check(last_token_value(out, "--delta-out") == "./cdn", "delta-out should win");
+        check(!has_token(out, "--out"), "legacy 'out' must not reach the pack parser");
+        check(trace.size() == 2 && trace[0].find("skipped") != std::string::npos &&
+              trace[0].find("out = ./legacy") != std::string::npos,
+              ("the skipped legacy 'out' should still be visible: " +
+               (trace.empty() ? std::string("(no trace)") : trace[0])).c_str());
     }
 
     // 6. No --config on the command line is a pure pass-through.

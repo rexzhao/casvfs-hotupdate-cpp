@@ -128,10 +128,10 @@ void print_usage(const char* prog) {
         << "                   Command line overrides the file. --dump-config shows the result.\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 100 --salt <64hex> --key 0:<64hex>\n"
-        << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 201 --salt <64hex> --key 0:<64hex> --prev-manifest ./cdn\n"
+        << "  " << prog << " pack --in ./assets_v2 --delta-out ./cdn/history --full-out ./cdn/v0201 \\\n"
+        << "            --version 201 --salt <64hex> --key 0:<64hex> --prev-manifest ./cdn/history\n"
         << "       (--pack-mode delta|full|both, default both: manifest_v0201.bin for updates,\n"
-        << "        manifest_v0201.full.bin for fresh installs, release_v0201.json to route them;\n"
-        << "        --full-out <dir> keeps the full pair on a separate CDN path)\n"
+        << "        manifest_v0201.full.bin for fresh installs, release_v0201.json to route them)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
@@ -158,7 +158,9 @@ int cmd_pack(int argc, char** argv) {
         if (a == "--in") {
             const char* v = need_val(); if (!v) return 1;
             opts.input_dir = v;
-        } else if (a == "--out") {
+        } else if (a == "--out" || a == "--delta-out") {
+            // --delta-out is the config-file spelling; both name the directory that
+            // receives the incremental manifest/pack and the release index.
             const char* v = need_val(); if (!v) return 1;
             opts.output_dir = v;
         } else if (a == "--full-out") {
@@ -240,7 +242,7 @@ int cmd_pack(int argc, char** argv) {
     }
 
     if (opts.input_dir.empty() || opts.output_dir.empty() || !has_salt || opts.envelope_keys.empty()) {
-        std::cerr << "Missing required arguments (--in, --out, --salt, --key)\n";
+        std::cerr << "Missing required arguments (--in, --delta-out, --salt, --key)\n";
         return 1;
     }
     if (!has_pack_id) opts.pack_id = opts.version;
