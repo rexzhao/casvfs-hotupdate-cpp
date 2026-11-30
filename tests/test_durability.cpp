@@ -246,6 +246,30 @@ int main() {
     vfs.clear_pending_manifests();
     event_index("dir-sync", pending_dir);
 
+    // An unwalkable pending directory means the unlinks were never confirmed,
+    // so GC must pause exactly like it does for a failed unlink. chmod cannot
+    // deny root, so skip the case there.
+    if (::geteuid() != 0) {
+        const auto enum_dir = root / "pending_enum";
+        CasVfs enum_vfs({enum_dir.string(), 4096, 0});
+        check(enum_vfs.init(), "Enumeration-failure VFS init failed");
+        const auto pending_chunk = chunk(512, 9);
+        check(enum_vfs.commit_downloaded_chunks({pending_chunk}), "Enumeration-failure download failed");
+        Manifest enumerating{};
+        enumerating.version = 4;
+        enumerating.download_plan.push_back({pending_chunk.chunk_id, 2, 0,
+                                             static_cast<uint32_t>(pending_chunk.ciphertext.size())});
+        check(enum_vfs.register_pending_manifest(enumerating),
+              "Enumeration-failure pending registration failed");
+        check(enum_vfs.run_gc().volumes_scanned >= 1, "Enumeration-failure GC baseline failed");
+        const auto enum_pdir = enum_dir / "pending_manifests";
+        fs::permissions(enum_pdir, fs::perms::none);
+        enum_vfs.clear_pending_manifests();
+        fs::permissions(enum_pdir, fs::perms::owner_all);
+        check(enum_vfs.run_gc().volumes_scanned == 0,
+              "GC collected while a pending manifest may still be on disk");
+    }
+
     // A failed current-manifest directory sync can leave the NEW version on
     // disk while the old one remains in memory. GC must not erase that new data.
     for (bool pending : {false, true}) {

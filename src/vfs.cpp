@@ -292,12 +292,28 @@ void CasVfs::clear_pending_manifests() {
 
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
-    if (!fs::exists(pdir, ec)) return;
+    if (!fs::exists(pdir, ec)) {
+        // A directory we cannot even stat cannot be confirmed empty either.
+        if (ec) manifest_persistence_uncertain_ = true;
+        return;
+    }
 
     bool removed_any = false;
     bool remove_failed = false;
-    for (const auto& entry : fs::directory_iterator(pdir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
+    // Bind the iterator explicitly so a failure to open the directory (EC in the
+    // constructor) or to advance it surfaces here instead of silently ending
+    // the loop like a completed walk.
+    for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        // Keep the walk's error_code clean: a per-entry stat failure is its own
+        // unconfirmed state, not the end of the directory walk.
+        std::error_code stat_ec;
+        const bool is_file = entry.is_regular_file(stat_ec);
+        if (stat_ec) {
+            remove_failed = true;
+            continue;
+        }
+        if (!is_file) continue;
         // Only our own manifest files: never delete unrelated data that happens
         // to live in the pending-manifest directory.
         if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
@@ -308,6 +324,10 @@ void CasVfs::clear_pending_manifests() {
             remove_failed = true;
         }
     }
+
+    // An incomplete walk leaves pending files that may not be unlinked at all,
+    // which is just as unsafe as a failed unlink.
+    if (ec) remove_failed = true;
 
     // A failed or unconfirmed unlink can resurrect a pending manifest after a
     // crash and point it at chunks GC has already reclaimed, so both outcomes
