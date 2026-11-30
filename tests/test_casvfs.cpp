@@ -334,6 +334,30 @@ void test_end_to_end_lifecycle() {
           "extract_to_file failed");
     check(read_file(ext_path) == event_v2, "Extracted file content mismatch");
 
+    // Concurrent exports to one destination must not share a staging file, and
+    // the published result must be the fully verified payload.
+    {
+        const fs::path race_path = tmp_root / "extracted_race.ab";
+        std::atomic<int> extract_failures{0};
+        std::vector<std::thread> extractors;
+        for (int i = 0; i < 6; ++i) {
+            extractors.emplace_back([&] {
+                for (int k = 0; k < 4; ++k) {
+                    if (casvfs_extract_to_file(eng, "event/boss_201.ab", race_path.string().c_str()) != CASVFS_OK) {
+                        ++extract_failures;
+                    }
+                }
+            });
+        }
+        for (auto& t : extractors) t.join();
+        check(extract_failures.load() == 0, "Concurrent extract_to_file to one destination failed");
+        check(read_file(race_path) == event_v2, "Concurrent extract_to_file published a torn file");
+        for (const auto& entry : fs::directory_iterator(tmp_root)) {
+            check(entry.path().filename().string().find(".tmp") == std::string::npos,
+                  "Concurrent extract_to_file leaked a staging file");
+        }
+    }
+
     // Corrupt/delete local_index.bin and verify 44B frame header scan rebuild
     casvfs_destroy(eng);
     fs::remove(tmp_root / "client_store/local_index.bin");

@@ -395,15 +395,20 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     std::error_code ec;
     auto parent = fs::path(dest_path).parent_path();
     if (!parent.empty()) {
-        fs::create_directories(parent, ec);
-        if (ec) return false;
+        // Persist the new destination directory the same way the store does.
+        if (!VolumeStore::create_directories_durable(parent.string())) return false;
     }
 
-    const std::string tmp_path = dest_path + ".tmp";
+    // Per-writer staging name: concurrent exports to the same destination must
+    // not interleave into one shared file.
+    const std::string tmp_path = VolumeStore::staging_path_for(dest_path);
     Blake3Hasher file_hasher;
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) return false;
+        if (!ofs) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
 
         constexpr size_t kBufSize = 256 * 1024;
         std::vector<uint8_t> buf(kBufSize);
@@ -440,12 +445,9 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
         return false;
     }
 
-    fs::rename(tmp_path, dest_path, ec);
-    if (ec) {
-        fs::remove(tmp_path, ec);
-        return false;
-    }
-    return true;
+    // fsync the payload, then replace atomically with the store's transient-
+    // contention retry, and finally persist the parent directory entry.
+    return VolumeStore::atomic_replace_file(tmp_path, dest_path);
 }
 
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
