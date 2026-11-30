@@ -261,6 +261,46 @@ inline std::string redact(const std::string& value) {
     return value.substr(0, 8) + "..." + value.substr(value.size() - 4);
 }
 
+// A secret written as env:NAME / file:PATH only says where the real value comes
+// from, so it can be shown as-is; a literal secret is redacted.
+inline std::string redact_secret_segment(const std::string& segment) {
+    if (segment.rfind("env:", 0) == 0 || segment.rfind("file:", 0) == 0) return segment;
+    return redact(segment);
+}
+
+// Left-hand side of a --dump-config trace line. Options that carry a secret print
+// the indirection as written or the secret redacted, so the trace can be pasted
+// into a log without leaking a salt or an envelope key.
+inline std::string display_value(const std::string& key, const std::string& raw) {
+    if (key == "salt") return redact_secret_segment(raw);
+    if (key == "key") {
+        const auto sep = raw.find(':');
+        if (sep == std::string::npos) return raw;
+        return raw.substr(0, sep + 1) + redact_secret_segment(raw.substr(sep + 1));
+    }
+    if (key == "domain-rule") {
+        // <path_prefix>:<key_id>:<salt>
+        const auto first = raw.find(':');
+        if (first == std::string::npos) return raw;
+        const auto second = raw.find(':', first + 1);
+        if (second == std::string::npos) return raw;
+        return raw.substr(0, second + 1) + redact_secret_segment(raw.substr(second + 1));
+    }
+    return raw;
+}
+
+// Returns the index just past the ':' that ends the n-th field, or npos.
+inline size_t skip_fields(const std::string& value, size_t count) {
+    size_t pos = std::string::npos;
+    size_t from = 0;
+    for (size_t i = 0; i < count; ++i) {
+        pos = value.find(':', from);
+        if (pos == std::string::npos) return std::string::npos;
+        from = pos + 1;
+    }
+    return from;
+}
+
 inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
                        std::string& rendered, std::string& err) {
     const OptionSpec* spec = find_option(entry.key);
@@ -300,6 +340,22 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
             }
             value = value.substr(0, sep + 1) + secret;
             rendered = "--key " + value.substr(0, sep + 1) + redact(secret);
+        } else if (entry.key == "domain-rule") {
+            // <path_prefix>:<key_id>:<64hex|env:NAME|file:path>. The salt gets the
+            // same indirection support as --key, so it never has to be committed.
+            const size_t secret_at = skip_fields(value, 2);
+            if (secret_at == std::string::npos || secret_at >= value.size()) {
+                err = entry.source + ":" + std::to_string(entry.line) +
+                      ": domain-rule needs <prefix>:<key_id>:<64hex|env:NAME|file:path>";
+                return false;
+            }
+            std::string secret;
+            if (!resolve_secret(value.substr(secret_at), secret, err)) {
+                err = entry.source + ":" + std::to_string(entry.line) + ": " + err;
+                return false;
+            }
+            value = value.substr(0, secret_at) + secret;
+            rendered = "--domain-rule " + value.substr(0, secret_at) + redact(secret);
         } else {
             rendered = "--" + entry.key + " " + value;
         }
@@ -387,7 +443,8 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
             // shared, but --dump-config still shows the reason.
             trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
                             (entry.section.empty() ? "global" : entry.section) + "] " +
-                            entry.key + " = " + entry.value + "   (skipped: not accepted by '" +
+                            entry.key + " = " + detail::display_value(entry.key, entry.value) +
+                            "   (skipped: not accepted by '" +
                             command + "')");
             continue;
         }
@@ -397,7 +454,8 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
         for (auto& token : tokens) out.push_back(std::move(token));
         trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
                         (entry.section.empty() ? "global" : entry.section) + "] " +
-                        entry.key + " = " + entry.value + "   -> " + rendered);
+                        entry.key + " = " + detail::display_value(entry.key, entry.value) +
+                        "   -> " + rendered);
     }
 
     for (auto& token : rest) out.push_back(std::move(token));

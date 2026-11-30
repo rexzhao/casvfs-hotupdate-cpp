@@ -217,6 +217,43 @@ int main() {
         }
     }
 
+    // 5c. A literal secret written straight into the config is redacted on both
+    //     sides of the trace, and domain-rule takes the same env:/file: indirection
+    //     as key (its third field is a domain salt, not a plain path prefix).
+    {
+        const std::string literal = hex64('d');
+        const fs::path conf = root / "literal.conf";
+        write_file(conf, "[pack]\nsalt = " + literal + "\nkey = 0:" + literal +
+                             "\ndomain-rule = event/:7:" + literal + "\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("literal-secret expansion failed: ") + err).c_str());
+        check(trace.size() == 3, "trace should describe all three entries");
+        for (const auto& line : trace) {
+            check(line.find(literal) == std::string::npos,
+                  ("trace leaked a literal secret: " + line).c_str());
+        }
+        // Redaction is display-only: the parsers still see the real hex.
+        check(last_token_value(out, "--salt") == literal,
+              "the resolved salt must still reach the pack parser");
+        check(last_token_value(out, "--domain-rule") == "event/:7:" + literal,
+              "domain-rule salt should resolve to the literal hex");
+
+        // The same field resolves env: indirection without ever printing the value.
+        const fs::path env_conf = root / "domain-env.conf";
+        write_file(env_conf, "[pack]\ndomain-rule = boss/:3:env:CASVFS_KEY_EVENT\n");
+        std::vector<std::string> env_out, env_trace;
+        std::string env_err;
+        check(expand_args({"casvfs_cli", "pack", "--config", env_conf.string()},
+                          env_out, env_trace, env_err),
+              (std::string("domain-rule env: expansion failed: ") + env_err).c_str());
+        check(last_token_value(env_out, "--domain-rule") == "boss/:3:" + hex64('c'),
+              "domain-rule should resolve env: to hex");
+        check(!env_trace.empty() && env_trace[0].find(hex64('c')) == std::string::npos,
+              "domain-rule trace must not print the resolved salt");
+    }
+
     // 5b. Legacy pack key 'out' is ignored in favour of 'delta-out'.
     {
         const fs::path conf = root / "legacy-out.conf";
