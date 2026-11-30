@@ -424,6 +424,9 @@ int cmd_sync(int argc, char** argv) {
     // chunks (registered as a pending manifest so GC protects them), and the host
     // calls `activate` when it is ready. --activate restores the one-shot form.
     bool activate_now = false;
+    // Set by an explicit --activate, so the summary can tell a switch the operator
+    // asked for from one this run added on its own for a first install.
+    bool explicit_activate = false;
     // Set by the historical --pending spelling to suppress the first-install
     // activation below.
     bool force_pending = false;
@@ -454,6 +457,7 @@ int cmd_sync(int argc, char** argv) {
             keys.emplace_back(kid, k);
         } else if (a == "--activate") {
             activate_now = true;
+            explicit_activate = true;
         } else if (a == "--pending") {
             // Historical spelling: pending is the default now, but an explicit
             // --pending still means "do not switch even on a first install".
@@ -477,6 +481,14 @@ int cmd_sync(int argc, char** argv) {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
         }
+    }
+
+    // Opposite outcomes: --activate switches now, --pending explicitly asks not to
+    // (it suppresses the first-install activation). Silently preferring one would
+    // make a typo'd CI line look like it did what the author meant.
+    if (activate_now && force_pending) {
+        std::cerr << "--activate and --pending ask for opposite outcomes; pass only one\n";
+        return 1;
     }
 
     if (store_dir.empty() || cdn_dir.empty() || manifest_path.empty()) {
@@ -586,7 +598,7 @@ int cmd_sync(int argc, char** argv) {
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  "
               << (activate_now
-                      ? (first_install && !force_pending ? "activated (first install)" : "activated")
+                      ? (first_install && !explicit_activate ? "activated (first install)" : "activated")
                       : "pending (pre-download; run activate to switch)") << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.list_files().size() << "\n";

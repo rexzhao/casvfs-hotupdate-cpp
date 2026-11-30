@@ -283,7 +283,10 @@ inline std::string display_value(const std::string& key, const std::string& raw)
     if (key == "salt") return redact_secret_segment(raw);
     if (key == "key") {
         const auto sep = raw.find(':');
-        if (sep == std::string::npos) return raw;
+        // A key without the <id>: prefix is malformed, but it is still written in
+        // a config file as "key = <64 hex>", and the skipped-entry line is printed
+        // without ever going through validation. Redact it like any other secret.
+        if (sep == std::string::npos) return redact_secret_segment(raw);
         return raw.substr(0, sep + 1) + redact_secret_segment(raw.substr(sep + 1));
     }
     if (key == "domain-rule") {

@@ -273,6 +273,27 @@ int main() {
               "domain-rule trace must not print the resolved salt");
     }
 
+    // 5d. A secret is redacted even when the entry is skipped for this command and
+    //     never validated. A malformed "key = <64 hex>" (no id: prefix) must not
+    //     print the secret on the skipped line either.
+    {
+        const std::string literal = hex64('f');
+        const fs::path conf = root / "skipped-secret.conf";
+        write_file(conf, "key = " + literal + "\nkey = 5:" + literal + "\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "gc", "--store", "s", "--config", conf.string()},
+                          out, trace, err),
+              (std::string("skipped-secret expansion failed: ") + err).c_str());
+        check(trace.size() == 2, "trace should describe both skipped keys");
+        for (const auto& line : trace) {
+            check(line.find("skipped") != std::string::npos,
+                  ("key is not a gc option and should be skipped: " + line).c_str());
+            check(line.find(literal) == std::string::npos,
+                  ("skipped entry leaked a secret: " + line).c_str());
+        }
+    }
+
     // 5b. Legacy pack key 'out' is ignored in favour of 'delta-out'.
     {
         const fs::path conf = root / "legacy-out.conf";
