@@ -693,6 +693,52 @@ void test_reads_during_gc_compaction() {
     std::cout << "[PASS] test_reads_during_gc_compaction (reads=" << reads.load() << ")\n";
 }
 
+void test_concurrent_keyring_saves() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_keyring_saves";
+    fs::remove_all(root);
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "Concurrent keyring save setup failed");
+        // key_id N is always stored with all bytes set to N so reloads can verify
+        // that no save interleaved another writer's partial keyring.
+        constexpr int kThreads = 6;
+        constexpr uint32_t kKeysPerThread = 20;
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t] {
+                for (uint32_t i = 0; i < kKeysPerThread; ++i) {
+                    const uint32_t key_id = static_cast<uint32_t>(t) * kKeysPerThread + i + 1;
+                    Key32 k{};
+                    k.fill(static_cast<uint8_t>(key_id));
+                    vfs.add_key(key_id, k);
+                    if (!vfs.save_keyring()) failures.fetch_add(1);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        check(failures.load() == 0, "Concurrent save_keyring reported failure");
+    }
+    // A torn or truncated keyring.bin would fail to parse; a mis-ordered write
+    // would leave entries whose key bytes do not match their id.
+    const auto bytes = read_file((root / "keyring.bin").string());
+    Keyring reloaded;
+    check(reloaded.deserialize(bytes.data(), bytes.size()), "Concurrent keyring saves published a torn file");
+    check(!reloaded.list_key_ids().empty(), "Concurrent keyring saves lost every key");
+    for (uint32_t key_id : reloaded.list_key_ids()) {
+        Key32 k{};
+        check(reloaded.get_key(key_id, k), "Reloaded keyring entry unreadable");
+        for (uint8_t b : k) check(b == static_cast<uint8_t>(key_id), "Reloaded keyring entry is corrupt");
+    }
+    // The staging directory must not accumulate per-writer temp files.
+    for (const auto& entry : fs::directory_iterator(root)) {
+        check(entry.path().filename().string().find(".tmp") == std::string::npos,
+              "save_keyring leaked a staging file");
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_concurrent_keyring_saves\n";
+}
+
 #if defined(_WIN32)
 void test_windows_atomic_replace_contention() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_replace_contention";
@@ -722,7 +768,11 @@ void test_windows_atomic_replace_contention() {
     const bool blocked = VolumeStore::atomic_write_file(target, old_data.data(), old_data.size());
     CloseHandle(handle);
     check(!blocked && read_file(target) == new_data, "Failed replacement damaged the destination");
-    check(!fs::exists(target + ".tmp"), "Failed replacement left its temporary file");
+    // No staging file of any name may survive a failed replacement.
+    for (const auto& entry : fs::directory_iterator(root)) {
+        check(entry.path().filename().string().find(".tmp") == std::string::npos,
+              "Failed replacement left its temporary file");
+    }
     fs::remove_all(root);
     std::cout << "[PASS] test_windows_atomic_replace_contention\n";
 }
@@ -740,6 +790,7 @@ int main() {
     test_restart_recovers_tail_with_valid_index();
     test_gc_preserves_open_file_snapshots();
     test_reads_during_gc_compaction();
+    test_concurrent_keyring_saves();
 #if defined(_WIN32)
     test_windows_atomic_replace_contention();
 #endif

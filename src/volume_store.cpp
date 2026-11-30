@@ -1,6 +1,7 @@
 #include "casvfs/volume_store.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -156,6 +157,21 @@ bool atomic_rename_path(const std::string& tmp_path, const std::string& dst_path
 #endif
 }
 
+std::string make_staging_path(const std::string& dst_path) {
+    // Process id + monotonic counter: unique across threads of this process and
+    // across processes/servers sharing one storage directory.
+    static std::atomic<uint64_t> sequence{0};
+#if defined(_WIN32)
+    const unsigned long process_id = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+    const unsigned long process_id = static_cast<unsigned long>(::getpid());
+#endif
+    std::ostringstream oss;
+    oss << dst_path << ".tmp." << process_id << '-'
+        << sequence.fetch_add(1, std::memory_order_relaxed);
+    return oss.str();
+}
+
 bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
     // Expected: vol_XXXX.dat (4+ digits)
     if (name.size() < 9) return false;
@@ -243,11 +259,17 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
 }
 
 bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data, size_t len) {
-    const std::string tmp = path + ".tmp";
+    // Never share one staging name between writers: two concurrent saves of the
+    // same destination would truncate each other's partial output and both
+    // attempt the same rename, publishing a torn file or a spurious failure.
+    const std::string tmp = make_staging_path(path);
     std::error_code ec;
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) return false;
+        if (!ofs) {
+            fs::remove(tmp, ec);
+            return false;
+        }
         if (len > 0) {
             ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
             if (!ofs) {
@@ -263,16 +285,30 @@ bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data
             return false;
         }
     }
-    if (!fsync_file_path(tmp)) {
-        fs::remove(tmp, ec);
+    return atomic_replace_file(tmp, path);
+}
+
+std::string VolumeStore::staging_path_for(const std::string& dst_path) {
+    return make_staging_path(dst_path);
+}
+
+bool VolumeStore::atomic_replace_file(const std::string& staging_path,
+                                      const std::string& dst_path) {
+    std::error_code ec;
+    if (!fsync_file_path(staging_path)) {
+        fs::remove(staging_path, ec);
         return false;
     }
-    if (!atomic_rename_path(tmp, path)) {
-        fs::remove(tmp, ec);
+    if (!atomic_rename_path(staging_path, dst_path)) {
+        fs::remove(staging_path, ec);
         return false;
     }
     // The file fsync above does not make the renamed directory entry durable.
-    return fsync_directory_path(fs::path(path).parent_path());
+    return fsync_directory_path(fs::path(dst_path).parent_path());
+}
+
+bool VolumeStore::fsync_directory(const std::string& dir_path) {
+    return fsync_directory_path(fs::path(dir_path));
 }
 
 std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {

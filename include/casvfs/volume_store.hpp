@@ -69,6 +69,21 @@ public:
     // durable; callers must not delete data protected by the previous snapshot.
     static bool atomic_write_file(const std::string& path, const uint8_t* data, size_t len);
 
+    // Unique staging path next to `dst_path`. Concurrent writers of the same
+    // destination must never share one "<dst>.tmp": interleaved truncation would
+    // publish a torn file and make the loser's rename fail.
+    static std::string staging_path_for(const std::string& dst_path);
+
+    // Publish an already-written staging file durably: fsync(staging) -> atomic
+    // rename -> fsync parent. The staging file is removed on failure. A false
+    // return after the rename means only the directory entry is unconfirmed.
+    static bool atomic_replace_file(const std::string& staging_path,
+                                    const std::string& dst_path);
+
+    // Persist a directory entry mutation (file create/unlink) of `dir_path`.
+    // No-op on Windows, where replacement is MOVEFILE_WRITE_THROUGH.
+    static bool fsync_directory(const std::string& dir_path);
+
     std::string volume_path(uint32_t vol_id) const;
     std::string index_path() const;
     const std::string& root_dir() const noexcept { return cfg_.root_dir; }

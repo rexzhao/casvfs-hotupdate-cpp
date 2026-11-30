@@ -103,8 +103,17 @@ void CasVfs::add_key(uint32_t key_id, const Key32& key) {
 }
 
 bool CasVfs::save_keyring() const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    const auto bytes = keyring_.serialize();
+    // Serialize keyring publications with every other durable commit: otherwise
+    // two concurrent saves could both write keyring.bin and a slower one could
+    // republish an older snapshot over a newer one.
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    std::vector<uint8_t> bytes;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        bytes = keyring_.serialize();
+    }
+    // state_mu_ is released before the write so read-only callers (open/read_at/
+    // list_files) are never blocked by the file fsync + rename below.
     return VolumeStore::atomic_write_file(cfg_.storage_dir + "/keyring.bin",
                                           bytes.data(), bytes.size());
 }

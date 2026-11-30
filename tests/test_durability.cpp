@@ -47,6 +47,14 @@ size_t event_index(const std::string& operation, const fs::path& path, size_t be
     return 0;
 }
 
+size_t event_index_prefix(const std::string& operation, const std::string& prefix, size_t begin = 0) {
+    for (size_t i = begin; i < events.size(); ++i) {
+        if (events[i].operation == operation && events[i].path.rfind(prefix, 0) == 0) return i;
+    }
+    check(false, "Required durability syscall was not issued");
+    return 0;
+}
+
 VolumeStore::PendingChunk chunk(size_t size, uint8_t byte) {
     VolumeStore::PendingChunk c{};
     c.ciphertext.assign(size, byte);
@@ -96,7 +104,11 @@ int main() {
 
     events.clear();
     check(VolumeStore::atomic_write_file(target.string(), data, sizeof(data)), "Atomic write failed");
-    const auto file_sync = event_index("file-sync", target.string() + ".tmp");
+    const std::string staging = VolumeStore::staging_path_for(target.string());
+    check(staging.rfind(target.string() + ".tmp.", 0) == 0,
+          "Staging path is not unique per writer");
+    // The write must fsync its own unique staging file, not a shared "<dst>.tmp".
+    const auto file_sync = event_index_prefix("file-sync", target.string() + ".tmp.");
     const auto rename = event_index("rename", target, file_sync + 1);
     event_index("dir-sync", root, rename + 1);
 
