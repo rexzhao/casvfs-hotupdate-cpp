@@ -76,6 +76,8 @@ python3 scripts/build_all.py --target linux --use-zstd
 
 ## 端到端测试命令行工具（`casvfs_cli`）使用示例
 
+> 完整命令参考、参数默认值、MSVC 构建产物位置与常见坑见 **[docs/casvfs_cli.md](docs/casvfs_cli.md)**。
+
 `casvfs_cli` 支持不依赖 HTTP 服务器，直接读取本地 CDN 块包文件完成打包、生成增量下载列表、模拟 Range 下载落盘、预发布解锁、导出明文文件与分卷 GC 的全链路测试：
 
 ```bash

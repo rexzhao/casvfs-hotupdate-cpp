@@ -1,0 +1,430 @@
+# casvfs_cli 使用手册
+
+`casvfs_cli` 是 casvfs 的**端到端测试与运维命令行工具**：不依赖 HTTP 服务器，直读本地 CDN 块包文件即可完成
+「打包 → 算差量 → 模拟 Range 下载 → 预发布 → 切版秒开 → 导出校验 → 分卷 GC」的全链路验证。
+
+与 `casvfs_ingest` 的关系：`casvfs_ingest` 只保留生产侧需要的 `pack / inspect / diff-dedup / genkey`，
+`casvfs_cli` 在此基础上多了**客户端侧**的 `plan / sync / ls / dump / add-key / activate / gc / rebuild-index`。
+两者共用同一套 `src/ingest.cpp` 与 `src/vfs.cpp` 实现，行为一致。
+
+---
+
+## 1. 构建与产物
+
+### MSVC（Windows，推荐）
+
+在 VS 的 "x64 Native Tools Command Prompt" 中，或先 `call vcvars64.bat`：
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+cd /d <repo>
+cmake -S . -B build/msvc -A x64 -DCASVFS_USE_ZSTD=OFF
+cmake --build build/msvc --config Release --parallel
+```
+
+或使用 CMake Preset：
+
+```bat
+cmake --preset windows-msvc-x64
+cmake --build --preset windows-msvc-x64
+```
+
+| 产物 | 位置 | 说明 |
+| :--- | :--- | :--- |
+| `casvfs_cli.exe` | `build/msvc/Release/` | 全流程测试 / 运维 CLI |
+| `casvfs_ingest.exe` | 同上 | 生产侧离线打包 CLI |
+| `casvfs_tests.exe` | 同上 | 单元 + 端到端测试（`ctest`） |
+| `casvfs.dll` / `casvfs.lib` | 同上 | 动态库 + 导入库 |
+| `casvfs_static.lib` | 同上 | 静态库；两个 CLI 都链它，exe 不依赖 dll，可单独拷走 |
+
+### Linux / macOS
+
+```bash
+./scripts/build_linux.sh          # 或：make all
+./scripts/build_macos.sh
+# 产物：build/<platform>/casvfs_cli
+```
+
+Windows 上也可直接用 `scripts\build_windows.bat`（要求 `python` 与 `cmake` 已在 PATH，且会额外把产物和头文件复制到 `dist\windows-x64\`）。
+
+> MSVC 注意点：`CMAKE_BUILD_TYPE` 在 Visual Studio 生成器下无效，必须用 `cmake --build ... --config Release`；
+> 源码中的中文/路径依赖 `/utf-8`（`CMakeLists.txt` 已为两个库加上，自行用 `cl` 手编时别漏）。
+
+---
+
+## 2. 通用约定
+
+| 约定 | 说明 |
+| :--- | :--- |
+| **没有 `--help`** | 不带子命令或传未知子命令会打印用法并返回 `1` |
+| **退出码** | `0` 成功 / `1` 失败（参数错误、I/O 错误、校验失败、文件锁定），可放心用于 CI |
+| **输出流** | 正常结果写 stdout，错误写 stderr；`dump --out -` 时二进制明文也只走 stdout |
+| **路径** | `/` 与 `\` 均可；相对路径按当前工作目录解析 |
+| **可重复参数** | `--key`、`--rule`、`--domain-rule`、`--prev-manifest` 均可多次出现 |
+| **密钥格式** | `<key_id>:<64 位 hex>`，`key_id` 为 `uint32`；`key_id=0` 约定为公共信封 |
+
+### 密钥模型速览
+
+- `--salt <64hex>`：全局盐 `GlobalSalt`，`K = BLAKE3_Keyed(GlobalSalt, P)`，同一版本内所有块用同一把派生密钥做 ChaCha20-Poly1305（全 0 Nonce，确定性）。
+- `--key <id>:<hex>`：信封密钥。清单里每个信封（一组文件条目）独立加密，`aad` 形如 `v201:key20101`，**版本绑定**，跨版本重放解不开。
+- `--rule <prefix>:<key_id>`：把虚拟路径前缀匹配到某个信封密钥，**最长前缀胜出**，空前缀为兜底。
+- `--domain-rule <prefix>:<key_id>:<64hex>`：同上，但额外混入 DomainSalt 做域隔离。
+- `genkey <seed>`：`BLAKE3(seed)` 派生 32 字节密钥，**确定性**——生产上即"固定种子字符串对应固定密钥"，测试可直接硬编码。
+
+### 默认参数
+
+| 参数 | 默认值 | 出处 |
+| :--- | :--- | :--- |
+| FastCDC `--min / --avg / --max` | 32 KB / 128 KB / 512 KB | `FastCdcConfig` |
+| `plan --max-gap` | 64 KB（两块间空隙 ≤ 该值则合并成一个 Range） | `SyncPlanOptions::max_gap_bytes` |
+| `plan --max-range` | 4 MB（单个 Range 请求上限） | `SyncPlanOptions::max_range_bytes` |
+| `sync --max-vol` | 256 MB | `kDefaultMaxVolumeSize` |
+| `gc --threshold` | 0.35（死块占比超过才压缩） | `CasVfs::run_gc` |
+| `gc --max-volumes` | 3（单次最多压缩的卷数） | `CasVfs::run_gc` |
+
+> `pack` 与 `diff-dedup` 的 `--min/--avg/--max` 必须一致，否则复用率计算没有可比性。
+
+---
+
+## 3. 命令参考
+
+### 3.1 `pack` — 打包输入目录
+
+```
+casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<64hex>...
+               [--salt-id N] [--pack-id N] [--rule <prefix>:<key_id>]...
+               [--domain-rule <prefix>:<key_id>:<64hex>]...
+               [--prev-manifest <path>]... [--min N] [--avg N] [--max N] [--level N]
+```
+
+| 参数 | 必填 | 说明 |
+| :--- | :--- | :--- |
+| `--in` | ✔ | 输入资源目录（递归遍历，路径即虚拟路径） |
+| `--out` | ✔ | 输出目录，产出 `manifest_v%04u.bin` 与 `cdn_pack_v%04u.bin` |
+| `--version` | ✔ | 版本号，同时写入信封 `aad`（`v201:key0`） |
+| `--salt` | ✔ | 64 位 hex 全局盐 |
+| `--key` | ✔ | 信封密钥，至少一个 |
+| `--salt-id` | | 盐 ID，写入清单头（默认 0） |
+| `--pack-id` | | CDN 包编号，默认等于 `--version` |
+| `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
+| `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
+| `--prev-manifest` | | 上一版清单，用于跨版本块去重（多次传入可链式复用） |
+| `--min/--avg/--max` | | FastCDC 切块参数 |
+| `--level` | | 压缩级别（内置 LZ77 使用） |
+
+输出样例：
+
+```
+Pack succeeded (codec=builtin-lz77)
+  Manifest:        ./cdn_out/manifest_v0100.bin
+  CDN Pack:        ./cdn_out/cdn_pack_v0100.bin
+  Files:           4
+  Raw Bytes:       470009
+  Total Chunks:    5
+  Reused Chunks:   0
+  New Chunks:      5
+  Raw Fallbacks:   5
+  CDN Pack Bytes:  470089
+```
+
+`Raw Fallbacks` 表示压缩后体积 ≥ 原体积而回退 Raw 的块数（随机/已压缩数据很常见，属正常行为）。
+CDN 包比原始数据大的那点差额就是每块 44 字节帧头 + 元数据开销。
+
+### 3.2 `plan` — 生成差量下载计划
+
+```
+casvfs_cli plan --store <dir> --manifest <path> [--max-gap N] [--max-range N] [--verbose] [--json]
+```
+
+只读语义，但**会在 `--store` 不存在时初始化它**（`vfs.init()` 的副作用）。纯只读场景请用 `inspect` / `diff-dedup`。
+
+```
+Download Plan (target v201, local v100)
+  Local Store:          ./client_store (5 chunks indexed)
+  Manifest Chunks:      8
+  Already Cached:       3
+  Missing Chunks:       5 (210089 B)
+  Merged HTTP Ranges:   1 (total 210089 B including gaps)
+  [0] cdn_pack_v0201.bin  bytes=0-210088 (210089 B, 5 chunks)
+```
+
+- `--verbose`：逐块打印 `chunk=BLAKE3 off=<远端偏移> len=<压缩后长度>`。
+- `--json`：输出机器可读计划（`target_version / local_version / missing_chunks / missing_bytes / merged_ranges / range_transfer_bytes / ranges[]`），供客户端或 CI 直接消费。
+- `range_transfer_bytes` 是**含空隙**的实际传输量，`missing_bytes` 是纯块负载量，二者差值即合并策略的代价。
+
+### 3.3 `sync` — 模拟 Range 下载并提交
+
+```
+casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
+             [--key <id>:<64hex>]... [--pending] [--no-activate]
+             [--max-gap N] [--max-range N] [--max-vol N]
+```
+
+按 plan 生成的 Range 切片，从 `<cdn>/cdn_pack_vXXXX.bin` 直接读区间（等价 HTTP Range GET），校验后三段式提交。
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--key` | 追加到本地 keyring 并**持久化**（`keyring.bin`） |
+| `--pending` | 登记为预下载清单（写 `pending_manifests/`），**不激活**，GC 会自动保护这批块 |
+| `--no-activate` | 只落块不激活，也不登记 pending |
+| `--max-vol` | 落盘分卷大小上限，用于验证多卷/GC 场景 |
+
+输出样例：
+
+```
+Sync succeeded (manifest v201)
+  Ranges Fetched:        1 (210089 B read from local CDN)
+  Chunks Committed:      5 (210089 B ciphertext)
+  Total Indexed Chunks:  10
+  Mode:                  pending (pre-download)
+  Active Version:        v100
+  Unlocked Files:        4
+```
+
+任意块的 `BLAKE3(ciphertext)` 与清单不符 → 整体提交失败并返回 `1`（不会留下半成品）。
+
+### 3.4 `ls` — 列出已解锁文件
+
+```
+casvfs_cli ls --store <dir> [--key <id>:<64hex>]...
+```
+
+```
+Store: ./client_store (active v201, indexed chunks=10, unlocked files=4)
+  ab/scene_01.ab  (300000 B, 2 chunks, blake3=28d370afefada128...)
+  config.json  (9 B, 1 chunks, blake3=24030c539ac27bac...)
+```
+
+只列出**密钥可解**的文件；索引里块齐了但信封锁着就不显示。
+
+### 3.5 `dump` — 导出明文并校验
+
+```
+casvfs_cli dump --store <dir> --file <virtual_path> --out <dest|-> [--key ...]...
+```
+
+- `--out <path>`：原子重命名落盘，成功后打印整文件 BLAKE3。
+- `--out -`：明文流式写 stdout（128 KB 分块），适合管道；期间同样做整文件 BLAKE3 校验。
+
+```
+Dumped "ab/scene_01.ab" -> ./dumped_scene_01.ab (300000 B, 2 chunks, BLAKE3=28d370af... OK)
+```
+
+失败（路径不存在 / 信封锁定 / 读取出错 / 哈希不符）→ `1`。
+
+### 3.6 `add-key` — 下发信封密钥
+
+```
+casvfs_cli add-key --store <dir> --key <id>:<64hex> [--key ...]
+```
+
+```
+Added 1 key(s) to ./client_store (unlocked files now: 5)
+```
+
+这是"开服后才下发 32B 活动密钥、零下载秒开"的关键一步：`activate` 只切版本，能否读到文件取决于 keyring。
+
+### 3.7 `activate` — 仅切换版本
+
+```
+casvfs_cli activate --store <dir> --manifest <path>
+```
+
+```
+Activated manifest v201 (unlocked files: 4)
+```
+
+**不需要任何密钥**，不下载任何字节。切换时会把旧清单写入 `rollback_manifest.bin` 以支持无损回迁。
+
+### 3.8 `gc` — Mark-Sweep-Compact 回收
+
+```
+casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] [--clear-pending]
+```
+
+```
+GC completed:
+  Volumes Scanned:   1
+  Volumes Deleted:   0
+  Volumes Compacted: 1
+  Bytes Relocated:   560489
+  Bytes Reclaimed:   680618
+  Indexed Chunks:    8
+```
+
+存活集合 = `current_manifest` + `rollback_manifest` + 所有 `pending_manifests` 引用的块。
+死块占比 100% 的卷直接删盘；超过 `--threshold` 的卷搬迁存活块（单次最多 `--max-volumes` 个）。
+`--clear-pending` 先清空预下载清单再回收。
+
+### 3.9 `rebuild-index` — 重建内存索引
+
+```
+casvfs_cli rebuild-index --store <dir>
+```
+
+```
+Rebuilt local_index.bin (10 chunks recovered)
+```
+
+扫描所有 `vol_XXXX.dat` 的 44 字节定长帧头恢复索引；用于 `local_index.bin` 丢失/损坏，
+或损坏尾帧被截断后的自愈验证。
+
+### 3.10 `inspect` — 查看清单 / 解信封
+
+```
+casvfs_cli inspect --manifest <path> [--key <id>:<64hex>]...
+```
+
+```
+Manifest v201 (salt_id=1)
+  download_plan entries: 8
+  envelopes:             2
+  Envelope key_id=0 aad="v201:key0" cipher_bytes=766 [UNLOCKED: 4 files]
+    - ab/scene_01.ab (300000 B, 2 chunks)
+    ...
+  Envelope key_id=20101 aad="v201:key20101" cipher_bytes=259 [UNLOCKED: 1 files]
+    - event/boss_201.ab (60000 B, 2 chunks)
+```
+
+不需要 store，用于排查"为什么某个文件是锁的"：看 `aad` 的版本绑定和 `[LOCKED]` / `[DECRYPT FAILED]` 标记。
+
+### 3.11 `diff-dedup` — 纯算复用率
+
+```
+casvfs_cli diff-dedup --old <dir> --new <dir> [--min N] [--avg N] [--max N]
+```
+
+```
+FastCDC Reuse Analysis:
+  Old Chunks:       5
+  New Chunks:       8
+  Shared Chunks:    3
+  Chunk Reuse Rate: 37.5%
+  Byte Reuse Rate:  62.499%
+```
+
+不落盘、不需要密钥，用于评估改资源配置后的真实增量收益。
+
+### 3.12 `genkey` — 派生 32B 密钥
+
+```bash
+casvfs_cli genkey "ProdGlobalSalt_v1"
+# → 5eb9889e254a90032c2f1e91e2e295dcb8b54a9b39edde1fb239d1c2d9c477af
+```
+
+BLAKE3(seed)，同 seed 恒定输出。
+
+---
+
+## 4. 端到端实战脚本
+
+以下脚本在 MSVC 构建的 `casvfs_cli.exe` 上完整验证过（bash；Windows cmd 下把 `$CLI` 换成完整 exe 路径、`$VAR` 换成实际 hex 即可）。
+
+```bash
+CLI=./build/msvc/Release/casvfs_cli.exe
+SALT=$($CLI genkey "ProdGlobalSalt_v1")
+PUB=$($CLI genkey "PublicEnvelopeKey_0")
+EVT=$($CLI genkey "ReleaseKey_20101")
+
+# ① 打包 v100
+$CLI pack --in ./assets_v100 --out ./cdn_out --version 100 --salt "$SALT" --key "0:$PUB"
+
+# ② 算差量（可加 --json 给客户端用）
+$CLI plan --store ./client_store --manifest ./cdn_out/manifest_v0100.bin
+
+# ③ 下载 + 激活
+$CLI sync --store ./client_store --cdn ./cdn_out \
+  --manifest ./cdn_out/manifest_v0100.bin --key "0:$PUB"
+
+# ④ 查看 / 导出
+$CLI ls --store ./client_store
+$CLI dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene_01.ab
+
+# ⑤ 打包 v201：复用 v100 历史块，event/ 放进 20101 预发布信封
+$CLI pack --in ./assets_v201 --out ./cdn_out --version 201 --salt "$SALT" \
+  --key "0:$PUB" --key "20101:$EVT" --rule "event/:20101" \
+  --prev-manifest ./cdn_out/manifest_v0100.bin
+$CLI inspect --manifest ./cdn_out/manifest_v0201.bin --key "0:$PUB" --key "20101:$EVT"
+
+# ⑥ 预下载（不激活，GC 自动保护这批块）
+$CLI plan --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
+$CLI sync --store ./client_store --cdn ./cdn_out \
+  --manifest ./cdn_out/manifest_v0201.bin --pending
+$CLI gc   --store ./client_store
+
+# ⑦ 开服切换 + 下发活动密钥（零下载秒开）
+$CLI activate --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
+$CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 锁定，返回 1
+$CLI add-key  --store ./client_store --key "20101:$EVT"
+$CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 解锁成功
+
+# ⑧ 分卷 / 索引自愈 / 真回收
+$CLI sync --store ./client_store2 --cdn ./cdn_out \
+  --manifest ./cdn_out/manifest_v0201.bin --max-vol 250000
+rm -f client_store/local_index.bin && $CLI rebuild-index --store ./client_store
+$CLI gc --store ./client_store --threshold 0.1
+```
+
+---
+
+## 5. 客户端 store 目录布局
+
+```
+client_store/
+├── local_index.bin          内存索引快照（magic "CIDX" v1，可 rebuild-index 重建）
+├── vol_0001.dat             只追加分卷，上限 max_volume_size（默认 256MB）
+├── vol_0002.dat             ...
+├── current_manifest.bin     当前生效清单（GC 存活根）
+├── rollback_manifest.bin    上一版清单（支持无损回迁，同时是 GC 存活根）
+├── pending_manifests/       预下载清单（GC 存活根；pending 模式下写入）
+└── keyring.bin              已下发的信封密钥
+```
+
+每块帧头固定 44 字节：`Magic 4B | ChunkID 32B | CompLen 4B | CRC32 4B`。
+
+---
+
+## 6. 设计约束与常见坑
+
+1. **`sync` 不带 `--key` → `Unlocked Files: 0`**
+   块下全了、版本也切了，但 keyring 里没有密钥，`ls`/`dump` 全是空的。密钥只能来自 `--key`（临时传并持久化）或 `add-key`。
+   例：新 store `sync v201` 同时带 `key 0` 和 `key 20101` → 5 个文件全解锁；只带 `key 0` → 只有 3 个（`event/` 两个锁着）。
+
+2. **`activate` 不需要密钥**
+   它只切版本、写 rollback，是否可见取决于 keyring。
+
+3. **GC 刚 activate 完回收不掉是设计如此**
+   存活集合包含 `rollback_manifest`（上一版），所以旧块仍被保护。要真正回收：再激活一个版本（rollback 前移）
+   **且** 死块占比超过 `--threshold`。实测：死块占比 17.6% 时默认阈值 `0.35` 下 `Bytes Reclaimed: 0`，加 `--threshold 0.1` 才压缩生效。
+
+4. **`--rule` 是字符串前缀匹配，不是目录匹配**
+   `event/` 能覆盖 `event/` 下所有文件；写 `event/boss_2` 会同时匹配 `event/boss_201.ab` 和 `event/boss_202.ab`。最长前缀胜出，空前缀为兜底。
+
+5. **`pack` 与 `diff-dedup` 的切块参数必须一致**
+   否则同一份数据会切出不同块，复用率结论无效。
+
+6. **`plan` 会初始化不存在的 `--store`**
+   它是唯一有写副作用的"只读"命令；纯排查请用 `inspect` / `diff-dedup`。
+
+7. **默认零依赖 LZ77，数据压不动就回退 Raw**
+   想用 Zstd 需 `-DCASVFS_USE_ZSTD=ON` 并保证能找到 `zstd.h` / `zstd.lib`；`pack` 首行会打印 `codec=` 与 `Active codec`，确认实际生效的编解码器。
+
+8. **`tests/test_durability.cpp` 只在 Linux 构建**
+   它靠 `-Wl,--wrap=fsync` 注入故障，MSVC 下不会编；Windows 的原子替换竞争由 `casvfs_tests` 中的 `test_windows_atomic_replace_contention` 覆盖。
+
+---
+
+## 7. 排错速查
+
+| 现象 | 原因 / 处理 |
+| :--- | :--- |
+| `Missing required arguments (--in, --out, --salt, --key)` | `pack` 缺参数 |
+| `Failed to load manifest: <path>` | 清单路径错 / 文件被截断 |
+| `Invalid --salt (expected 64 hex)` | 盐不是 64 位 hex |
+| `Failed to open local CDN pack: <path>` | `--cdn` 目录里没有对应的 `cdn_pack_vXXXX.bin` |
+| `Short read from CDN pack ... at range a-b` | CDN 包被截断，或 `--manifest` 与包不配套 |
+| `Failed to verify/commit downloaded chunks` | 块 `BLAKE3` / `CRC32` 不符：密钥或清单不匹配、包被篡改 |
+| `Virtual file not found (or envelope locked)` | 路径拼错，或信封未解锁（用 `inspect` 看 `[LOCKED]`） |
+| `Integrity check failed for <vpath>` | 导出后整文件 `BLAKE3` 与清单不符（`dump --out -` 路径） |
+| `Failed to persist keyring.bin` | 目录不可写 / 沙箱权限限制 |
+| GC `Bytes Reclaimed: 0` | 见「常见坑」第 3 条：rollback 保护或死块占比未达阈值 |
