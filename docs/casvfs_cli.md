@@ -60,8 +60,68 @@ Windows 上也可直接用 `scripts\build_windows.bat`（要求 `python` 与 `cm
 | **退出码** | `0` 成功 / `1` 失败（参数错误、I/O 错误、校验失败、文件锁定），可放心用于 CI |
 | **输出流** | 正常结果写 stdout，错误写 stderr；`dump --out -` 时二进制明文也只走 stdout |
 | **路径** | `/` 与 `\` 均可；相对路径按当前工作目录解析 |
-| **可重复参数** | `--key`、`--rule`、`--domain-rule`、`--prev-manifest` 均可多次出现 |
+| **可重复参数** | `--key`、`--rule`、`--domain-rule`、`--prev-manifest`、`--config` 均可多次出现 |
 | **密钥格式** | `<key_id>:<64 位 hex>`，`key_id` 为 `uint32`；`key_id=0` 约定为公共信封 |
+
+### 配置文件（`--config`）
+
+所有命令都接受 `--config <file>`，把一个版本的打包/同步参数固定在文件里，避免几十行命令行和引号地狱。
+
+**位置原则：配置文件属于构建/发布输入，放在工具侧（如 `deploy/casvfs/`），不要放进被打包的资源目录。**
+
+```ini
+# deploy/casvfs/common.conf —— 一条内容线共用，salt 只在这里出现一次
+salt    = env:CASVFS_SALT          # 也可写 file:./secrets/salt_v2.key 或 64 位 hex
+salt-id = 2
+key     = 0:env:CASVFS_KEY_PUB
+key     = 20101:env:CASVFS_KEY_EVENT
+min = 32768
+avg = 131072
+max = 524288
+
+# deploy/casvfs/v0201.conf —— 一个版本一个文件
+include = common.conf
+
+[pack]
+in            = ../../assets_v201
+out           = ../../cdn
+version       = 201
+pack-mode     = both
+rule          = event/:20101
+prev-manifest = ../../cdn          # 传目录：自动收录所有旧版本并补齐到最早基线
+
+[sync]
+store    = ../../client_store
+cdn      = ../../cdn
+manifest = ../../cdn/manifest_v0201.bin
+```
+
+| 规则 | 说明 |
+| :--- | :--- |
+| 语法 | `key = value`；`#` / `;` 整行注释；`[section]` 分节，无节或 `[global]` 对所有命令生效 |
+| 键名 | 就是命令行参数去掉 `--`（`pack-mode`、`prev-manifest`、`max-gap`…） |
+| 优先级 | **内置默认 < 配置文件 < 命令行**；标量后者覆盖前者，列表（`key`/`rule`/`prev-manifest`）合并 |
+| 分节 | 只应用当前命令的节；其它节直接跳过（因此一个文件可同时服务 `pack` 和 `sync`） |
+| 嵌套 | `include = other.conf`，路径相对当前文件，深度上限 8，重复 include 去重 |
+| 密钥间接引用 | `salt = env:NAME` / `file:PATH`；`key = <id>:env:NAME` / `<id>:file:PATH`。**不要把真实密钥写进提交到仓库的 conf** |
+| 布尔参数 | `pending`、`verbose`、`allow-salt-change` 等无值参数写 `= 1/true/yes/on`（`0/false/no/off` 表示不带该参数） |
+| 错误处理 | 未知键名、缺值、`[` 不闭合、环境变量缺失、密钥文件读不到 → **报错并给出行号**，不会静默忽略 |
+
+排查利器 `--dump-config`：打印生效链路（文件:行号 → 解析出的参数），密钥会被**脱敏**，可安全贴到 issue/日志：
+
+```
+$ casvfs_cli pack --config deploy/casvfs/v0201.conf --dump-config
+Effective configuration for 'pack' (lowest -> highest precedence):
+  built-in defaults < config entries < command line
+  deploy/casvfs/common.conf:1  [global] salt = env:CASVFS_SALT   -> --salt 382b2bd5...2d14
+  deploy/casvfs/common.conf:3  [global] key = 0:env:CASVFS_KEY_PUB   -> --key 0:693add2d...2f85
+  deploy/casvfs/v0201.conf:3  [pack] in = ../../assets_v201   -> --in ../../assets_v201
+  ...
+```
+
+注意 `--dump-config` 会把配置展开后打印**然后退出**（不执行命令），适合在 CI 里断言打包口径。
+
+可直接抄的模板在 `tests/cli_fixtures/`（`common.conf` + `v0201.conf`）。
 
 ### 密钥模型速览
 
@@ -87,6 +147,8 @@ Windows 上也可直接用 `scripts\build_windows.bat`（要求 `python` 与 `cm
 ---
 
 ## 3. 命令参考
+
+> 下文均用显式参数描述；任一命令都可改写为 `--config <file>`（见 §2「配置文件」）。
 
 ### 3.1 `pack` — 打包输入目录
 
@@ -353,13 +415,39 @@ BLAKE3(seed)，同 seed 恒定输出。
 
 以下脚本在 MSVC 构建的 `casvfs_cli.exe` 上完整验证过（bash；Windows cmd 下把 `$CLI` 换成完整 exe 路径、`$VAR` 换成实际 hex 即可）。
 
+先准备一份配置（等价于下面所有显式参数；`--config` 与显式参数可混用，显式参数优先）：
+
+```ini
+# deploy/casvfs/common.conf
+salt    = env:CASVFS_SALT
+salt-id = 1
+key     = 0:env:CASVFS_KEY_PUB
+key     = 20101:env:CASVFS_KEY_EVENT
+
+# deploy/casvfs/v0100.conf
+include = common.conf
+[pack]
+in = ../../assets_v100
+out = ../../cdn_out
+version = 100
+
+# deploy/casvfs/v0201.conf
+include = common.conf
+[pack]
+in = ../../assets_v201
+out = ../../cdn_out
+version = 201
+rule = event/:20101
+prev-manifest = ../../cdn_out
+```
+
 ```bash
 CLI=./build/msvc/Release/casvfs_cli.exe
 SALT=$($CLI genkey "ProdGlobalSalt_v1")
 PUB=$($CLI genkey "PublicEnvelopeKey_0")
 EVT=$($CLI genkey "ReleaseKey_20101")
 
-# ① 打包 v100
+# ① 打包 v100（也可：export CASVFS_SALT/CASVFS_KEY_PUB/CASVFS_KEY_EVENT && $CLI pack --config deploy/casvfs/v0100.conf）
 $CLI pack --in ./assets_v100 --out ./cdn_out --version 100 --salt "$SALT" --key "0:$PUB"
 
 # ② 算差量（可加 --json 给客户端用）

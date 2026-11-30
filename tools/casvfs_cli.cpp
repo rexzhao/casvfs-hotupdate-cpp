@@ -3,6 +3,7 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/vfs.hpp"
+#include "cli_config.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -117,6 +118,11 @@ void print_usage(const char* prog) {
         << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
         << "  diff-dedup    Measure FastCDC chunk & byte reuse ratio between two builds\n"
         << "  genkey        Derive a deterministic 32-byte hex key via BLAKE3\n\n"
+        << "Global options (any command):\n"
+        << "  --config <file>  Load options from a config file (repeatable; 'include = x' nests)\n"
+        << "                   Line format: 'key = value', sections '[pack]' '[sync]' ...,\n"
+        << "                   '#' comments. 'salt'/'key' accept file:<path> or env:<NAME>.\n"
+        << "                   Command line overrides the file. --dump-config shows the result.\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 100 --salt <64hex> --key 0:<64hex>\n"
         << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 201 --salt <64hex> --key 0:<64hex> --prev-manifest ./cdn\n"
@@ -126,7 +132,8 @@ void print_usage(const char* prog) {
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
-        << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n";
+        << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
+        << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
 
 int cmd_pack(int argc, char** argv) {
@@ -873,6 +880,38 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 1;
     }
+
+    // --config <file> is expanded into the equivalent options before dispatch so
+    // every command (and its existing parser) supports it without changes. The
+    // command line always comes last, so an explicit flag overrides the file.
+    std::vector<std::string> expanded_storage;
+    std::vector<std::string> trace;
+    std::string config_err;
+    bool dump_config = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string(argv[i]) == "--dump-config") dump_config = true;
+    }
+    if (!cli_cfg::expand(argc, argv, expanded_storage, trace, config_err)) {
+        std::cerr << "Config error: " << config_err << "\n";
+        return 1;
+    }
+    if (dump_config) {
+        std::cout << "Effective configuration for '" << argv[1] << "' (lowest -> highest precedence):\n"
+                  << "  built-in defaults < config entries < command line\n";
+        if (trace.empty()) {
+            std::cout << "  (no config entries applied)\n";
+        }
+        for (const auto& line : trace) std::cout << "  " << line << "\n";
+        return 0;
+    }
+
+    std::vector<char*> expanded_argv;
+    expanded_argv.reserve(expanded_storage.size() + 1);
+    for (auto& s : expanded_storage) expanded_argv.push_back(const_cast<char*>(s.c_str()));
+    expanded_argv.push_back(nullptr);
+    argc = static_cast<int>(expanded_storage.size());
+    argv = expanded_argv.data();
+
     std::string cmd = argv[1];
     if (cmd == "pack")          return cmd_pack(argc, argv);
     if (cmd == "plan")          return cmd_plan(argc, argv);

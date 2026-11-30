@@ -1,0 +1,216 @@
+// Tests for tests/cli_fixtures/*.conf parsing and precedence.
+//
+// The CLI itself is an executable, so the option-table logic is exercised here
+// through the same header the CLI uses (tools/cli_config.hpp). Only the libc++
+// std::filesystem behaviour of this platform is involved, which keeps the suite
+// portable across the Windows and Linux CI jobs.
+#include "../tools/cli_config.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#include <direct.h>
+#define CASVFS_SETENV(name, value) _putenv_s(name, value)
+#else
+#include <cstdlib>
+#define CASVFS_SETENV(name, value) setenv(name, value, 1)
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+using cli_cfg::expand;
+
+void check(bool ok, const char* message) {
+    if (!ok) {
+        std::cerr << "[FAIL] " << message << '\n';
+        std::exit(1);
+    }
+}
+
+std::string find_token_value(const std::vector<std::string>& args, const std::string& flag) {
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == flag) return args[i + 1];
+    }
+    return {};
+}
+
+// The command parsers take the last occurrence of a scalar option, so this is the
+// value that actually wins.
+std::string last_token_value(const std::vector<std::string>& args, const std::string& flag) {
+    std::string value;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == flag) value = args[i + 1];
+    }
+    return value;
+}
+
+size_t count_token(const std::vector<std::string>& args, const std::string& flag) {
+    size_t n = 0;
+    for (const auto& a : args) {
+        if (a == flag) ++n;
+    }
+    return n;
+}
+
+bool has_token(const std::vector<std::string>& args, const std::string& flag) {
+    for (const auto& a : args) {
+        if (a == flag) return true;
+    }
+    return false;
+}
+
+// Runs expand() over a given argument list (argv[0] is ignored).
+bool expand_args(const std::vector<std::string>& argv_in, std::vector<std::string>& out,
+                 std::vector<std::string>& trace, std::string& err) {
+    std::vector<std::string> copy = argv_in;
+    std::vector<char*> argv;
+    argv.reserve(copy.size() + 1);
+    for (auto& s : copy) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+    return expand(static_cast<int>(copy.size()), argv.data(), out, trace, err);
+}
+
+std::string hex64(char c) { return std::string(64, c); }
+
+void write_file(const fs::path& p, const std::string& text) {
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs << text;
+}
+
+} // namespace
+
+int main() {
+    const fs::path root = fs::temp_directory_path() /
+        ("casvfs_cli_config_" + std::to_string(std::rand()));
+    fs::create_directories(root);
+    CASVFS_SETENV("CASVFS_SALT", hex64('a').c_str());
+    CASVFS_SETENV("CASVFS_KEY_PUB", hex64('b').c_str());
+    CASVFS_SETENV("CASVFS_KEY_EVENT", hex64('c').c_str());
+
+    // 1. The shipped fixtures expand into a complete pack invocation, and the
+    //    env:/file: indirection is resolved before the parser sees it.
+    {
+        const fs::path conf = fs::path("tests/cli_fixtures/v0201.conf");
+        check(fs::exists(conf), "fixture tests/cli_fixtures/v0201.conf is missing");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("fixture expansion failed: ") + err).c_str());
+        check(out[0] == "casvfs_cli" && out[1] == "pack", "argv[0]/command must be preserved");
+        check(find_token_value(out, "--salt") == hex64('a'), "salt was not resolved from env:");
+        check(find_token_value(out, "--salt-id") == "2", "salt-id from include was lost");
+        check(find_token_value(out, "--version") == "201", "version from [pack] was lost");
+        check(find_token_value(out, "--pack-mode") == "both", "pack-mode was lost");
+        check(find_token_value(out, "--rule") == "event/:20101", "rule was lost");
+        check(count_token(out, "--key") == 2, "both envelope keys should be present");
+        // The [sync] section must not leak into `pack`.
+        check(!has_token(out, "--store") && !has_token(out, "--cdn"),
+              "pack received options from the [sync] section");
+    }
+
+    // 2. Command line wins over the file; list options merge instead of replacing.
+    {
+        const fs::path conf = root / "override.conf";
+        write_file(conf, "[pack]\nversion = 5\nkey = 0:" + hex64('1') + "\nrule = a/:1\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string(),
+                           "--version", "9", "--rule", "b/:2"}, out, trace, err),
+              (std::string("override expansion failed: ") + err).c_str());
+        check(last_token_value(out, "--version") == "9", "command line must override the config");
+        check(count_token(out, "--rule") == 2, "list options must merge");
+        // Config values must come before the user's own arguments.
+        size_t config_version = 0, cli_version = 0, seen_version = 0;
+        for (size_t i = 0; i + 1 < out.size(); ++i) {
+            if (out[i] != "--version") continue;
+            if (seen_version++ == 0) config_version = i; else cli_version = i;
+        }
+        check(seen_version == 2, "both the config and the command line value should be kept");
+        check(config_version < cli_version, "config-derived options must precede command line ones");
+    }
+
+    // 3. The same file can drive a different command; sections filter it.
+    {
+        const fs::path conf = root / "sections.conf";
+        write_file(conf, "store = ./client_store\n[sync]\nmanifest = m.bin\ncdn = cdn\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "ls", "--config", conf.string()}, out, trace, err),
+              (std::string("ls expansion failed: ") + err).c_str());
+        check(find_token_value(out, "--store") == "./client_store", "global section was not applied");
+        check(!has_token(out, "--manifest"), "[sync] section leaked into ls");
+    }
+
+    // 4. Malformed input fails loudly with the file and line.
+    {
+        struct Case { const char* body; const char* expect; };
+        const Case cases[] = {
+            {"[pack\nversion = 1\n",                        "malformed section header"},
+            {"version\n",                                   "expected 'key = value'"},
+            {"bogus-option = 1\n",                          "unknown option"},
+            {"[pack]\nversion =\n",                         "needs a value"},
+            {"[plan]\nverbose = maybe\n",                   "takes no value"},
+            {"[pack]\nkey = 0:env:CASVFS_DEFINITELY_UNSET_X\n", "environment variable"},
+            {"[pack]\nsalt = file:./does-not-exist\n",      "cannot read secret file"},
+        };
+        for (const auto& c : cases) {
+            const fs::path conf = root / "bad.conf";
+            write_file(conf, c.body);
+            std::vector<std::string> out, trace;
+            std::string err;
+            // A command whose parser accepts the tested option keeps the error
+            // path identical for every case.
+            const char* cmd = std::strstr(c.body, "[plan]") != nullptr ? "plan" : "pack";
+            check(!expand_args({"casvfs_cli", cmd, "--config", conf.string()}, out, trace, err),
+                  "malformed config was accepted");
+            check(err.find(conf.string()) != std::string::npos,
+                  "config errors must name the offending file");
+            check(err.find(c.expect) != std::string::npos,
+                  (std::string("unexpected error for case: ") + c.expect + " -> " + err).c_str());
+        }
+    }
+
+    // 5. Secrets are redacted in the trace so --dump-config output is safe to paste.
+    {
+        const fs::path conf = root / "trace.conf";
+        write_file(conf, "[pack]\nsalt = env:CASVFS_SALT\nkey = 0:env:CASVFS_KEY_PUB\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              "trace expansion failed");
+        check(trace.size() == 2, "trace should describe both entries");
+        for (const auto& line : trace) {
+            check(line.find(hex64('a')) == std::string::npos &&
+                  line.find(hex64('b')) == std::string::npos,
+                  ("trace leaked key material: " + line).c_str());
+            check(line.find("...") != std::string::npos,
+                  ("trace should show a redacted value: " + line).c_str());
+            check(line.find("trace.conf:2") != std::string::npos ||
+                  line.find("trace.conf:3") != std::string::npos,
+                  ("trace should carry file:line provenance: " + line).c_str());
+        }
+    }
+
+    // 6. No --config on the command line is a pure pass-through.
+    {
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "gc", "--store", "s", "--threshold", "0.1"},
+                          out, trace, err),
+              "pass-through failed");
+        check(out.size() == 6 && trace.empty(), "pass-through must not rewrite arguments");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] cli config expansion (env:/file:, include, sections, precedence, errors)\n";
+    return 0;
+}

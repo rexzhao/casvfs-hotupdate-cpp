@@ -1,0 +1,381 @@
+#pragma once
+// Configuration-file support for the casvfs CLI.
+//
+// The config file is a build/deploy input, not an asset: it lives next to the
+// tooling (one file per release), never inside the resource directory that is
+// being packed. It is purely a way to spell out command-line options, so the
+// command line always wins and every entry is validated against the option table
+// below before it is turned into a token.
+//
+//   # comment
+//   store = ./client_store        # global section: every command
+//   [pack]
+//   version = 201
+//   salt    = file:./secrets/salt_v2.key
+//   key     = 0:env:CASVFS_KEY_PUB
+//   rule    = event/:20101
+//
+// Header-only so the CLI tools and the test suite share one parser.
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace cli_cfg {
+
+struct OptionSpec {
+    const char* name;      // without the leading "--"
+    bool        takes_value;
+};
+
+inline const std::vector<OptionSpec>& all_options() {
+    static const std::vector<OptionSpec> options = {
+        {"in", true},              {"out", true},             {"store", true},
+        {"cdn", true},             {"manifest", true},        {"file", true},
+        {"old", true},             {"new", true},             {"version", true},
+        {"salt", true},            {"salt-id", true},         {"pack-id", true},
+        {"pack-mode", true},       {"full-pack-id", true},    {"key", true},
+        {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
+        {"min", true},             {"avg", true},             {"max", true},
+        {"level", true},           {"max-gap", true},         {"max-range", true},
+        {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
+        {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
+        {"clear-pending", false},  {"verbose", false},        {"json", false},
+    };
+    return options;
+}
+
+// Options each command's parser actually accepts. Must stay in sync with the
+// hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
+inline const std::vector<std::string>* flags_for(const std::string& command) {
+    static const std::vector<std::string> pack = {
+        "in", "out", "version", "salt", "salt-id", "pack-id", "pack-mode",
+        "full-pack-id", "allow-salt-change", "key", "rule", "domain-rule",
+        "prev-manifest", "min", "avg", "max", "level",
+    };
+    static const std::vector<std::string> plan = {
+        "store", "manifest", "max-gap", "max-range", "verbose", "json",
+    };
+    static const std::vector<std::string> sync = {
+        "store", "cdn", "manifest", "key", "pending", "no-activate",
+        "max-gap", "max-range", "max-vol",
+    };
+    static const std::vector<std::string> dump = {"store", "file", "out", "key"};
+    static const std::vector<std::string> ls = {"store", "key"};
+    static const std::vector<std::string> add_key = {"store", "key"};
+    static const std::vector<std::string> activate = {"store", "manifest"};
+    static const std::vector<std::string> gc = {
+        "store", "threshold", "max-volumes", "clear-pending",
+    };
+    static const std::vector<std::string> rebuild = {"store"};
+    static const std::vector<std::string> inspect = {"manifest", "key"};
+    static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
+
+    if (command == "pack")          return &pack;
+    if (command == "plan")          return &plan;
+    if (command == "sync")          return &sync;
+    if (command == "dump")          return &dump;
+    if (command == "ls")            return &ls;
+    if (command == "add-key")       return &add_key;
+    if (command == "activate")      return &activate;
+    if (command == "gc")            return &gc;
+    if (command == "rebuild-index") return &rebuild;
+    if (command == "inspect")       return &inspect;
+    if (command == "diff-dedup")    return &diff;
+    return nullptr;
+}
+
+inline const OptionSpec* find_option(const std::string& name) {
+    const auto& options = all_options();
+    for (const auto& o : options) {
+        if (name == o.name) return &o;
+    }
+    return nullptr;
+}
+
+struct Entry {
+    std::string section; // empty or "global" = every command
+    std::string key;
+    std::string value;
+    std::string source;  // file the line came from
+    size_t      line = 0;
+};
+
+namespace detail {
+
+inline std::string trim(const std::string& s) {
+    size_t begin = 0, end = s.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(s[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    return s.substr(begin, end - begin);
+}
+
+inline std::string read_whole_file(const std::string& path, bool& ok) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) { ok = false; return {}; }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    ok = true;
+    return oss.str();
+}
+
+inline bool parse_lines(const std::string& text, const std::string& source,
+                        std::vector<Entry>& out, std::string& err);
+
+inline bool load_with_includes(const std::string& path, std::vector<Entry>& out,
+                               std::set<std::string>& visited, int depth,
+                               std::string& err) {
+    if (depth > 8) {
+        err = "config include depth exceeded at " + path;
+        return false;
+    }
+    std::error_code ec;
+    const std::string absolute = std::filesystem::absolute(path, ec).lexically_normal().string();
+    if (!visited.insert(absolute).second) return true; // already loaded
+    bool ok = false;
+    const std::string text = read_whole_file(absolute, ok);
+    if (!ok) {
+        err = "cannot read config file: " + path;
+        return false;
+    }
+    std::vector<Entry> entries;
+    if (!parse_lines(text, absolute, entries, err)) return false;
+
+    const std::string base_dir = std::filesystem::path(absolute).parent_path().string();
+    for (auto& e : entries) {
+        if (e.key != "include") {
+            out.push_back(std::move(e));
+            continue;
+        }
+        std::string include_path = e.value;
+        if (!include_path.empty() && !std::filesystem::path(include_path).is_absolute()) {
+            include_path = (std::filesystem::path(base_dir) / include_path).string();
+        }
+        if (!load_with_includes(include_path, out, visited, depth + 1, err)) return false;
+    }
+    return true;
+}
+
+inline bool parse_lines(const std::string& text, const std::string& source,
+                        std::vector<Entry>& out, std::string& err) {
+    std::istringstream stream(text);
+    std::string section;
+    std::string raw;
+    size_t line_no = 0;
+    while (std::getline(stream, raw)) {
+        ++line_no;
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        const std::string line = trim(raw);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+
+        if (line.front() == '[') {
+            if (line.back() != ']') {
+                err = source + ":" + std::to_string(line_no) + ": malformed section header";
+                return false;
+            }
+            section = trim(line.substr(1, line.size() - 2));
+            if (section == "global") section.clear();
+            continue;
+        }
+
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) {
+            err = source + ":" + std::to_string(line_no) + ": expected 'key = value'";
+            return false;
+        }
+        Entry entry;
+        entry.section = section;
+        entry.key     = trim(line.substr(0, eq));
+        entry.value   = trim(line.substr(eq + 1));
+        entry.source  = source;
+        entry.line    = line_no;
+        if (entry.key.empty()) {
+            err = source + ":" + std::to_string(line_no) + ": empty key";
+            return false;
+        }
+        out.push_back(std::move(entry));
+    }
+    return true;
+}
+
+// "env:NAME" / "file:path" indirection keeps real key material out of the config
+// file that is committed next to the release definition.
+// `raw` and `out` may alias, so every use of `raw` happens before the assignment.
+inline bool resolve_secret(const std::string& raw, std::string& out, std::string& err) {
+    if (raw.rfind("env:", 0) == 0) {
+        const std::string name = raw.substr(4);
+        const char* value = std::getenv(name.c_str());
+        if (value == nullptr || *value == '\0') {
+            err = "environment variable is empty or unset: " + name;
+            return false;
+        }
+        out = trim(value);
+        return true;
+    }
+    if (raw.rfind("file:", 0) == 0) {
+        const std::string path = raw.substr(5);
+        bool ok = false;
+        const std::string contents = trim(read_whole_file(path, ok));
+        if (!ok) {
+            err = "cannot read secret file: " + path;
+            return false;
+        }
+        if (contents.empty()) {
+            err = "secret file is empty: " + path;
+            return false;
+        }
+        out = contents;
+        return true;
+    }
+    out = raw;
+    return true;
+}
+
+inline std::string redact(const std::string& value) {
+    if (value.size() <= 8) return "****";
+    return value.substr(0, 8) + "..." + value.substr(value.size() - 4);
+}
+
+inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
+                       std::string& rendered, std::string& err) {
+    const OptionSpec* spec = find_option(entry.key);
+    if (spec == nullptr) {
+        err = entry.source + ":" + std::to_string(entry.line) +
+              ": unknown option '" + entry.key + "'";
+        return false;
+    }
+
+    std::string value = entry.value;
+    if (spec->takes_value) {
+        if (value.empty()) {
+            err = entry.source + ":" + std::to_string(entry.line) +
+                  ": option '" + entry.key + "' needs a value";
+            return false;
+        }
+        // Secret indirection is resolved here so the tools only ever see hex.
+        if (entry.key == "salt") {
+            std::string resolved;
+            if (!resolve_secret(value, resolved, err)) {
+                err = entry.source + ":" + std::to_string(entry.line) + ": " + err;
+                return false;
+            }
+            value = std::move(resolved);
+            rendered = "--salt " + redact(value);
+        } else if (entry.key == "key") {
+            const auto sep = value.find(':');
+            if (sep == std::string::npos) {
+                err = entry.source + ":" + std::to_string(entry.line) +
+                      ": key needs <id>:<64hex|env:NAME|file:path>";
+                return false;
+            }
+            std::string secret;
+            if (!resolve_secret(value.substr(sep + 1), secret, err)) {
+                err = entry.source + ":" + std::to_string(entry.line) + ": " + err;
+                return false;
+            }
+            value = value.substr(0, sep + 1) + secret;
+            rendered = "--key " + value.substr(0, sep + 1) + redact(secret);
+        } else {
+            rendered = "--" + entry.key + " " + value;
+        }
+        tokens.push_back("--" + entry.key);
+        tokens.push_back(std::move(value));
+        return true;
+    }
+
+    // Value-less flags: only trivially parseable truthy values are accepted.
+    std::string flag = entry.value;
+    std::transform(flag.begin(), flag.end(), flag.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (flag.empty() || flag == "1" || flag == "true" || flag == "yes" || flag == "on") {
+        tokens.push_back("--" + entry.key);
+        rendered = "--" + entry.key;
+        return true;
+    }
+    if (flag == "0" || flag == "false" || flag == "no" || flag == "off") {
+        rendered = "(disabled by " + entry.source + ")";
+        return true;
+    }
+    err = entry.source + ":" + std::to_string(entry.line) +
+          ": option '" + entry.key + "' takes no value";
+    return false;
+}
+
+} // namespace detail
+
+// Expands every --config argument into the equivalent command-line tokens.
+//
+// `argv` is the raw process argv (argv[1] is the command). Config-derived tokens
+// are inserted after the command and before the user's own arguments, so the
+// command line always overrides the file (later scalar wins, list options merge).
+// `trace` receives one human-readable line per applied entry for --dump-config.
+inline bool expand(int argc, char** argv, std::vector<std::string>& out,
+                   std::vector<std::string>& trace, std::string& err) {
+    out.clear();
+    trace.clear();
+    if (argc < 2) {
+        for (int i = 0; i < argc; ++i) out.emplace_back(argv[i]);
+        return true;
+    }
+    const std::string command = argv[1];
+
+    std::vector<Entry> entries;
+    std::vector<std::string> rest; // user arguments, minus --config pairs
+    std::set<std::string> visited;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--config") {
+            if (i + 1 >= argc) {
+                err = "missing value for --config";
+                return false;
+            }
+            const std::string path = argv[++i];
+            if (!detail::load_with_includes(path, entries, visited, 0, err)) return false;
+            continue;
+        }
+        rest.push_back(arg);
+    }
+
+    const std::vector<std::string>* supported = flags_for(command);
+    out.emplace_back(argv[0]);
+    out.emplace_back(command);
+
+    for (const auto& entry : entries) {
+        // Typos are rejected for every section, including sections that belong to
+        // another command: a misspelled option must never be silently ignored.
+        if (find_option(entry.key) == nullptr) {
+            err = entry.source + ":" + std::to_string(entry.line) +
+                  ": unknown option '" + entry.key + "'";
+            return false;
+        }
+        if (!entry.section.empty() && entry.section != command) continue;
+        if (supported != nullptr &&
+            std::find(supported->begin(), supported->end(), entry.key) == supported->end()) {
+            // Not accepted by this command: silently skipped so one file can be
+            // shared, but --dump-config still shows the reason.
+            trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
+                            (entry.section.empty() ? "global" : entry.section) + "] " +
+                            entry.key + " = " + entry.value + "   (skipped: not accepted by '" +
+                            command + "')");
+            continue;
+        }
+        std::vector<std::string> tokens;
+        std::string rendered;
+        if (!detail::tokens_for(entry, tokens, rendered, err)) return false;
+        for (auto& token : tokens) out.push_back(std::move(token));
+        trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
+                        (entry.section.empty() ? "global" : entry.section) + "] " +
+                        entry.key + " = " + entry.value + "   -> " + rendered);
+    }
+
+    for (auto& token : rest) out.push_back(std::move(token));
+    return true;
+}
+
+} // namespace cli_cfg

@@ -115,6 +115,15 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     target_link_libraries(casvfs_tests PRIVATE casvfs_static)
     add_test(NAME casvfs_unit_and_e2e COMMAND casvfs_tests)
 
+    # CLI config/option-table tests (header-only tools/cli_config.hpp).
+    add_executable(casvfs_cli_config_tests tests/test_cli_config.cpp)
+    target_include_directories(casvfs_cli_config_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(casvfs_cli_config_tests PRIVATE casvfs_static)
+    add_test(NAME casvfs_cli_config COMMAND casvfs_cli_config_tests)
+    # The fixtures are resolved relative to the source tree.
+    set_tests_properties(casvfs_cli_config PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
     # Fault-inject POSIX durability syscalls without test hooks in the library.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(casvfs_durability_tests tests/test_durability.cpp)
