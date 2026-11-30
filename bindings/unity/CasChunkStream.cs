@@ -62,6 +62,19 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_add_key(IntPtr engine, uint keyId, byte[] key32);
 
+        // persistKeyring == 0 keeps the key in memory only: it never reaches
+        // keyring.bin and dies with the engine, so the host must supply it again
+        // after a restart. Useful for a release key delivered by a server response.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_add_key_ex(
+            IntPtr engine, uint keyId, byte[] key32, int persistKeyring);
+
+        // Drops the key from memory and from keyring.bin (the file is deleted once
+        // no keys remain). Files behind that envelope disappear again; removing an
+        // unknown key returns CASVFS_OK, so cleanup paths can be idempotent.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_remove_key(IntPtr engine, uint keyId);
+
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_activate_manifest_bytes(
             IntPtr engine, byte[] manifestBytes, UIntPtr manifestLen, int persistAtomic);
