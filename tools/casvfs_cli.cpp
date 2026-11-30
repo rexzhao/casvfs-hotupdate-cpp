@@ -1,0 +1,838 @@
+#include "casvfs/codec.hpp"
+#include "casvfs/crypto.hpp"
+#include "casvfs/ingest.hpp"
+#include "casvfs/manifest.hpp"
+#include "casvfs/vfs.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+bool parse_u32(const std::string& s, uint32_t& out) {
+    if (s.empty() || s[0] == '-') return false;
+    try {
+        size_t idx = 0;
+        unsigned long v = std::stoul(s, &idx, 10);
+        if (idx != s.size() || v > std::numeric_limits<uint32_t>::max()) return false;
+        out = static_cast<uint32_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_u64(const std::string& s, uint64_t& out) {
+    if (s.empty() || s[0] == '-') return false;
+    try {
+        size_t idx = 0;
+        unsigned long long v = std::stoull(s, &idx, 10);
+        if (idx != s.size()) return false;
+        out = static_cast<uint64_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_int(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    try {
+        size_t idx = 0;
+        int v = std::stoi(s, &idx, 10);
+        if (idx != s.size()) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_double(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    try {
+        size_t idx = 0;
+        double v = std::stod(s, &idx);
+        if (idx != s.size()) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_key) {
+    auto sep = arg.find(':');
+    if (sep == std::string::npos) return false;
+    if (!parse_u32(arg.substr(0, sep), out_id)) return false;
+    return casvfs::from_hex(arg.substr(sep + 1), out_key);
+}
+
+std::string cdn_pack_path(const std::string& cdn_dir, uint32_t pack_id) {
+    std::ostringstream oss;
+    oss << cdn_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
+    return oss.str();
+}
+
+void print_usage(const char* prog) {
+    std::cout
+        << "casvfs_cli - FastCDC + CAS Game Hot-Update End-to-End Test & Ops CLI\n"
+        << "Active codec: " << casvfs::active_codec_name() << "\n\n"
+        << "Commands:\n"
+        << "  pack          Package an input directory into CDN pack + version manifest\n"
+        << "  plan          Compare local CAS store against a manifest and print download plan\n"
+        << "  sync          Download missing chunks from local CDN pack files (simulated HTTP Range) & commit\n"
+        << "  dump          Extract/dump a virtual file from local CAS store (with BLAKE3 verification)\n"
+        << "  ls            List unlocked virtual files in the local CAS store\n"
+        << "  add-key       Add an envelope key (id:64hex) to local store keyring\n"
+        << "  activate      Activate a manifest on the local CAS store\n"
+        << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
+        << "  rebuild-index Rebuild local_index.bin by scanning vol_XXXX.dat 44B frame headers\n"
+        << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
+        << "  diff-dedup    Measure FastCDC chunk & byte reuse ratio between two builds\n"
+        << "  genkey        Derive a deterministic 32-byte hex key via BLAKE3\n\n"
+        << "Examples:\n"
+        << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 100 --salt <64hex> --key 0:<64hex>\n"
+        << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
+        << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
+        << "  " << prog << " ls   --store ./client_store\n"
+        << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
+        << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n";
+}
+
+int cmd_pack(int argc, char** argv) {
+    casvfs::IngestOptions opts{};
+    bool has_salt = false;
+    bool has_pack_id = false;
+    std::vector<std::string> prev_manifest_paths;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need_val = [&]() -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << a << "\n";
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (a == "--in") {
+            const char* v = need_val(); if (!v) return 1;
+            opts.input_dir = v;
+        } else if (a == "--out") {
+            const char* v = need_val(); if (!v) return 1;
+            opts.output_dir = v;
+        } else if (a == "--version") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.version)) { std::cerr << "Invalid --version: " << v << "\n"; return 1; }
+        } else if (a == "--salt-id") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.salt_id)) { std::cerr << "Invalid --salt-id: " << v << "\n"; return 1; }
+        } else if (a == "--pack-id") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.pack_id)) { std::cerr << "Invalid --pack-id: " << v << "\n"; return 1; }
+            has_pack_id = true;
+        } else if (a == "--salt") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!casvfs::from_hex(v, opts.global_salt)) { std::cerr << "Invalid --salt (expected 64 hex)\n"; return 1; }
+            has_salt = true;
+        } else if (a == "--key") {
+            const char* v = need_val(); if (!v) return 1;
+            uint32_t kid = 0; casvfs::Key32 k{};
+            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
+            opts.envelope_keys[kid] = k;
+        } else if (a == "--rule") {
+            const char* v = need_val(); if (!v) return 1;
+            std::string s = v;
+            auto sep = s.rfind(':');
+            if (sep == std::string::npos) { std::cerr << "Invalid --rule (expected prefix:key_id)\n"; return 1; }
+            casvfs::EnvelopeRule r{};
+            r.path_prefix = s.substr(0, sep);
+            if (!parse_u32(s.substr(sep + 1), r.key_id)) { std::cerr << "Invalid key_id in --rule\n"; return 1; }
+            opts.rules.push_back(std::move(r));
+        } else if (a == "--domain-rule") {
+            const char* v = need_val(); if (!v) return 1;
+            std::string s = v;
+            auto p2 = s.rfind(':');
+            auto p1 = (p2 != std::string::npos && p2 > 0) ? s.rfind(':', p2 - 1) : std::string::npos;
+            if (p1 == std::string::npos || p2 == std::string::npos) {
+                std::cerr << "Invalid --domain-rule (expected prefix:key_id:64hex_salt)\n";
+                return 1;
+            }
+            casvfs::EnvelopeRule r{};
+            r.path_prefix = s.substr(0, p1);
+            if (!parse_u32(s.substr(p1 + 1, p2 - p1 - 1), r.key_id)) { std::cerr << "Invalid key_id in --domain-rule\n"; return 1; }
+            r.use_domain_salt = true;
+            if (!casvfs::from_hex(s.substr(p2 + 1), r.domain_salt)) { std::cerr << "Invalid domain salt hex\n"; return 1; }
+            opts.rules.push_back(std::move(r));
+        } else if (a == "--prev-manifest") {
+            const char* v = need_val(); if (!v) return 1;
+            prev_manifest_paths.emplace_back(v);
+        } else if (a == "--min") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.cdc_config.min_size)) { std::cerr << "Invalid --min\n"; return 1; }
+        } else if (a == "--avg") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.cdc_config.avg_size)) { std::cerr << "Invalid --avg\n"; return 1; }
+        } else if (a == "--max") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.cdc_config.max_size)) { std::cerr << "Invalid --max\n"; return 1; }
+        } else if (a == "--level") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_int(v, opts.compression_level)) { std::cerr << "Invalid --level\n"; return 1; }
+        } else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (opts.input_dir.empty() || opts.output_dir.empty() || !has_salt || opts.envelope_keys.empty()) {
+        std::cerr << "Missing required arguments (--in, --out, --salt, --key)\n";
+        return 1;
+    }
+    if (!has_pack_id) opts.pack_id = opts.version;
+
+    for (const auto& p : prev_manifest_paths) {
+        casvfs::Manifest pm{};
+        if (!casvfs::load_manifest_file(p, pm)) {
+            std::cerr << "Failed to load previous manifest: " << p << "\n";
+            return 1;
+        }
+        opts.previous_manifests.push_back(std::move(pm));
+    }
+
+    casvfs::IngestReport rep{};
+    std::string err;
+    if (!casvfs::run_ingest(opts, rep, err)) {
+        std::cerr << "Pack failed: " << err << "\n";
+        return 1;
+    }
+
+    std::cout << "Pack succeeded (codec=" << casvfs::active_codec_name() << ")\n"
+              << "  Manifest:        " << rep.manifest_path << "\n"
+              << "  CDN Pack:        " << rep.cdn_pack_path << "\n"
+              << "  Files:           " << rep.total_files << "\n"
+              << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
+              << "  Total Chunks:    " << rep.total_chunks << "\n"
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n"
+              << "  New Chunks:      " << rep.new_unique_chunks << "\n"
+              << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
+              << "  CDN Pack Bytes:  " << rep.new_pack_bytes << "\n";
+    return 0;
+}
+
+int cmd_plan(int argc, char** argv) {
+    std::string store_dir;
+    std::string manifest_path;
+    casvfs::SyncPlanOptions opts{};
+    bool verbose = false;
+    bool json_out = false;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need_val = [&]() -> const char* {
+            if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
+            return argv[++i];
+        };
+        if (a == "--store") {
+            const char* v = need_val(); if (!v) return 1;
+            store_dir = v;
+        } else if (a == "--manifest") {
+            const char* v = need_val(); if (!v) return 1;
+            manifest_path = v;
+        } else if (a == "--max-gap") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u64(v, opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
+        } else if (a == "--max-range") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u64(v, opts.max_range_bytes)) { std::cerr << "Invalid --max-range\n"; return 1; }
+        } else if (a == "--verbose" || a == "-v") {
+            verbose = true;
+        } else if (a == "--json") {
+            json_out = true;
+        } else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (store_dir.empty() || manifest_path.empty()) {
+        std::cerr << "Usage: casvfs_cli plan --store <dir> --manifest <path> [--max-gap N] [--max-range N] [--verbose] [--json]\n";
+        return 1;
+    }
+
+    casvfs::Manifest target{};
+    if (!casvfs::load_manifest_file(manifest_path, target)) {
+        std::cerr << "Failed to load manifest: " << manifest_path << "\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+
+    const auto missing = vfs.compute_missing_chunks(target);
+    const auto ranges  = vfs.build_range_sync_plan(target, opts);
+
+    uint64_t missing_bytes = 0;
+    for (const auto& c : missing) missing_bytes += c.comp_len;
+    uint64_t range_bytes = 0;
+    for (const auto& r : ranges) range_bytes += (r.end_offset - r.start_offset + 1);
+
+    if (json_out) {
+        std::cout << "{\n"
+                  << "  \"target_version\": " << target.version << ",\n"
+                  << "  \"local_version\": " << vfs.current_version() << ",\n"
+                  << "  \"local_indexed_chunks\": " << vfs.indexed_chunk_count() << ",\n"
+                  << "  \"total_manifest_chunks\": " << target.download_plan.size() << ",\n"
+                  << "  \"missing_chunks\": " << missing.size() << ",\n"
+                  << "  \"missing_bytes\": " << missing_bytes << ",\n"
+                  << "  \"merged_ranges\": " << ranges.size() << ",\n"
+                  << "  \"range_transfer_bytes\": " << range_bytes << ",\n"
+                  << "  \"ranges\": [\n";
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const auto& r = ranges[i];
+            std::cout << "    {\"pack_id\": " << r.remote_pack_id
+                      << ", \"start_offset\": " << r.start_offset
+                      << ", \"end_offset\": " << r.end_offset
+                      << ", \"length\": " << (r.end_offset - r.start_offset + 1)
+                      << ", \"chunk_count\": " << r.chunks.size() << "}"
+                      << (i + 1 < ranges.size() ? "," : "") << "\n";
+        }
+        std::cout << "  ]\n}\n";
+        return 0;
+    }
+
+    std::cout << "Download Plan (target v" << target.version
+              << ", local v" << vfs.current_version() << ")\n"
+              << "  Local Store:          " << store_dir << " (" << vfs.indexed_chunk_count() << " chunks indexed)\n"
+              << "  Manifest Chunks:      " << target.download_plan.size() << "\n"
+              << "  Already Cached:       " << (target.download_plan.size() - missing.size()) << "\n"
+              << "  Missing Chunks:       " << missing.size() << " (" << missing_bytes << " B)\n"
+              << "  Merged HTTP Ranges:   " << ranges.size() << " (total " << range_bytes << " B including gaps)\n";
+
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const auto& r = ranges[i];
+        std::cout << "  [" << i << "] cdn_pack_v" << std::setw(4) << std::setfill('0') << r.remote_pack_id
+                  << ".bin  bytes=" << r.start_offset << "-" << r.end_offset
+                  << " (" << (r.end_offset - r.start_offset + 1) << " B, "
+                  << r.chunks.size() << " chunks)\n";
+        if (verbose) {
+            for (const auto& c : r.chunks) {
+                std::cout << "        chunk=" << casvfs::to_hex(c.chunk_id)
+                          << " off=" << c.remote_offset << " len=" << c.comp_len << "\n";
+            }
+        }
+    }
+    return 0;
+}
+
+int cmd_sync(int argc, char** argv) {
+    std::string store_dir;
+    std::string cdn_dir;
+    std::string manifest_path;
+    casvfs::SyncPlanOptions plan_opts{};
+    uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
+    bool as_pending = false;
+    bool no_activate = false;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need_val = [&]() -> const char* {
+            if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
+            return argv[++i];
+        };
+        if (a == "--store") {
+            const char* v = need_val(); if (!v) return 1;
+            store_dir = v;
+        } else if (a == "--cdn") {
+            const char* v = need_val(); if (!v) return 1;
+            cdn_dir = v;
+        } else if (a == "--manifest") {
+            const char* v = need_val(); if (!v) return 1;
+            manifest_path = v;
+        } else if (a == "--key") {
+            const char* v = need_val(); if (!v) return 1;
+            uint32_t kid = 0; casvfs::Key32 k{};
+            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
+            keys.emplace_back(kid, k);
+        } else if (a == "--pending") {
+            as_pending = true;
+            no_activate = true;
+        } else if (a == "--no-activate") {
+            no_activate = true;
+        } else if (a == "--max-gap") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u64(v, plan_opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
+        } else if (a == "--max-range") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u64(v, plan_opts.max_range_bytes)) { std::cerr << "Invalid --max-range\n"; return 1; }
+        } else if (a == "--max-vol") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u64(v, max_volume_size)) { std::cerr << "Invalid --max-vol\n"; return 1; }
+        } else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (store_dir.empty() || cdn_dir.empty() || manifest_path.empty()) {
+        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> --manifest <path> [--key id:64hex...] [--pending] [--no-activate] [--max-vol N]\n";
+        return 1;
+    }
+
+    casvfs::Manifest target{};
+    if (!casvfs::load_manifest_file(manifest_path, target)) {
+        std::cerr << "Failed to load manifest: " << manifest_path << "\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir     = store_dir;
+    cfg.max_volume_size = max_volume_size;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+
+    for (const auto& kv : keys) {
+        vfs.add_key(kv.first, kv.second);
+    }
+    if (!keys.empty() && !vfs.save_keyring()) {
+        std::cerr << "Failed to save keyring\n";
+        return 1;
+    }
+
+    if (as_pending && !vfs.register_pending_manifest(target)) {
+        std::cerr << "Failed to register pending manifest\n";
+        return 1;
+    }
+
+    const auto ranges = vfs.build_range_sync_plan(target, plan_opts);
+    std::vector<casvfs::VolumeStore::PendingChunk> downloaded;
+    uint64_t bytes_fetched_from_cdn = 0;
+    uint64_t chunk_payload_bytes = 0;
+
+    // Simulate HTTP Range GET by reading exact [start_offset, end_offset] slices from local cdn_pack_vXXXX.bin
+    for (const auto& r : ranges) {
+        const std::string ppath = cdn_pack_path(cdn_dir, r.remote_pack_id);
+        std::ifstream pfs(ppath, std::ios::binary);
+        if (!pfs) {
+            std::cerr << "Failed to open local CDN pack: " << ppath << "\n";
+            return 1;
+        }
+        const uint64_t span_len = r.end_offset - r.start_offset + 1;
+        std::vector<uint8_t> range_buf(static_cast<size_t>(span_len));
+        pfs.seekg(static_cast<std::streamoff>(r.start_offset), std::ios::beg);
+        pfs.read(reinterpret_cast<char*>(range_buf.data()), static_cast<std::streamsize>(span_len));
+        if (pfs.gcount() != static_cast<std::streamsize>(span_len)) {
+            std::cerr << "Short read from CDN pack " << ppath
+                      << " at range " << r.start_offset << "-" << r.end_offset << "\n";
+            return 1;
+        }
+        bytes_fetched_from_cdn += span_len;
+
+        for (const auto& c : r.chunks) {
+            const uint64_t rel_off = c.remote_offset - r.start_offset;
+            if (rel_off + c.comp_len > range_buf.size()) {
+                std::cerr << "Chunk slice out of range buffer bounds\n";
+                return 1;
+            }
+            casvfs::VolumeStore::PendingChunk pc{};
+            pc.chunk_id = c.chunk_id;
+            pc.ciphertext.assign(range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off),
+                                 range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off + c.comp_len));
+            chunk_payload_bytes += pc.ciphertext.size();
+            downloaded.push_back(std::move(pc));
+        }
+    }
+
+    const casvfs::Manifest* to_activate = no_activate ? nullptr : &target;
+    if (!vfs.commit_downloaded_chunks(downloaded, to_activate, true)) {
+        std::cerr << "Failed to verify/commit downloaded chunks (hash mismatch or I/O error)\n";
+        return 1;
+    }
+
+    std::cout << "Sync succeeded (manifest v" << target.version << ")\n"
+              << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
+              << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
+              << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
+              << "  Mode:                  " << (as_pending ? "pending (pre-download)" : (no_activate ? "chunks-only" : "activated")) << "\n"
+              << "  Active Version:        v" << vfs.current_version() << "\n"
+              << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
+    return 0;
+}
+
+int cmd_dump(int argc, char** argv) {
+    std::string store_dir;
+    std::string vpath;
+    std::string out_path;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need_val = [&]() -> const char* {
+            if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
+            return argv[++i];
+        };
+        if (a == "--store") {
+            const char* v = need_val(); if (!v) return 1;
+            store_dir = v;
+        } else if (a == "--file") {
+            const char* v = need_val(); if (!v) return 1;
+            vpath = v;
+        } else if (a == "--out") {
+            const char* v = need_val(); if (!v) return 1;
+            out_path = v;
+        } else if (a == "--key") {
+            const char* v = need_val(); if (!v) return 1;
+            uint32_t kid = 0; casvfs::Key32 k{};
+            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            keys.emplace_back(kid, k);
+        } else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+
+    if (store_dir.empty() || vpath.empty() || out_path.empty()) {
+        std::cerr << "Usage: casvfs_cli dump --store <dir> --file <virtual_path> --out <dest_path|-> [--key id:64hex...]\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    for (const auto& kv : keys) {
+        vfs.add_key(kv.first, kv.second);
+    }
+
+    auto h = vfs.open(vpath);
+    if (!h) {
+        std::cerr << "Virtual file not found (or envelope locked): " << vpath << "\n";
+        return 1;
+    }
+
+    if (out_path == "-") {
+        constexpr size_t kBuf = 128 * 1024;
+        std::vector<uint8_t> buf(kBuf);
+        casvfs::Blake3Hasher hasher;
+        uint64_t pos = 0;
+        const uint64_t total = h->entry->raw_size;
+        while (pos < total) {
+            int64_t n = vfs.read_at(*h, pos, buf.data(), kBuf);
+            if (n < 0) {
+                std::cerr << "Read error at offset " << pos << "\n";
+                return 1;
+            }
+            if (n == 0) break;
+            hasher.update(buf.data(), static_cast<size_t>(n));
+            std::cout.write(reinterpret_cast<const char*>(buf.data()), n);
+            pos += static_cast<uint64_t>(n);
+        }
+        if (pos != total || hasher.finalize() != h->entry->file_hash) {
+            std::cerr << "Integrity check failed for " << vpath << "\n";
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!vfs.extract_to_file(vpath, out_path)) {
+        std::cerr << "Failed to dump file (read/decrypt/integrity/IO error): " << vpath << "\n";
+        return 1;
+    }
+
+    std::cout << "Dumped \"" << vpath << "\" -> " << out_path
+              << " (" << h->entry->raw_size << " B, " << h->entry->chunks.size()
+              << " chunks, BLAKE3=" << casvfs::to_hex(h->entry->file_hash) << " OK)\n";
+    return 0;
+}
+
+int cmd_ls(int argc, char** argv) {
+    std::string store_dir;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--key" && i + 1 < argc) {
+            uint32_t kid = 0; casvfs::Key32 k{};
+            if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            keys.emplace_back(kid, k);
+        }
+    }
+    if (store_dir.empty()) {
+        std::cerr << "Usage: casvfs_cli ls --store <dir> [--key id:64hex...]\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+
+    const auto files = vfs.list_files();
+    std::cout << "Store: " << store_dir << " (active v" << vfs.current_version()
+              << ", indexed chunks=" << vfs.indexed_chunk_count()
+              << ", unlocked files=" << files.size() << ")\n";
+    for (const auto& f : files) {
+        auto h = vfs.open(f);
+        if (!h) continue;
+        std::cout << "  " << f << "  (" << h->entry->raw_size << " B, "
+                  << h->entry->chunks.size() << " chunks, blake3="
+                  << casvfs::to_hex(h->entry->file_hash).substr(0, 16) << "...)\n";
+    }
+    return 0;
+}
+
+int cmd_add_key(int argc, char** argv) {
+    std::string store_dir;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--key" && i + 1 < argc) {
+            uint32_t kid = 0; casvfs::Key32 k{};
+            if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            keys.emplace_back(kid, k);
+        }
+    }
+    if (store_dir.empty() || keys.empty()) {
+        std::cerr << "Usage: casvfs_cli add-key --store <dir> --key <id:64hex> [--key ...]\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+    if (!vfs.save_keyring()) {
+        std::cerr << "Failed to persist keyring.bin\n";
+        return 1;
+    }
+    std::cout << "Added " << keys.size() << " key(s) to " << store_dir
+              << " (unlocked files now: " << vfs.list_files().size() << ")\n";
+    return 0;
+}
+
+int cmd_activate(int argc, char** argv) {
+    std::string store_dir;
+    std::string manifest_path;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
+    }
+    if (store_dir.empty() || manifest_path.empty()) {
+        std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path>\n";
+        return 1;
+    }
+
+    casvfs::Manifest m{};
+    if (!casvfs::load_manifest_file(manifest_path, m)) {
+        std::cerr << "Failed to load manifest: " << manifest_path << "\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init() || !vfs.activate_manifest(m, true)) {
+        std::cerr << "Failed to activate manifest\n";
+        return 1;
+    }
+    std::cout << "Activated manifest v" << m.version
+              << " (unlocked files: " << vfs.list_files().size() << ")\n";
+    return 0;
+}
+
+int cmd_gc(int argc, char** argv) {
+    std::string store_dir;
+    double threshold = 0.35;
+    uint32_t max_vols = 3;
+    bool clear_pending = false;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--threshold" && i + 1 < argc) {
+            if (!parse_double(argv[++i], threshold)) { std::cerr << "Invalid --threshold\n"; return 1; }
+        } else if (a == "--max-volumes" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], max_vols)) { std::cerr << "Invalid --max-volumes\n"; return 1; }
+        } else if (a == "--clear-pending") {
+            clear_pending = true;
+        }
+    }
+    if (store_dir.empty()) {
+        std::cerr << "Usage: casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] [--clear-pending]\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    if (clear_pending) vfs.clear_pending_manifests();
+
+    const auto s = vfs.run_gc(threshold, max_vols);
+    std::cout << "GC completed:\n"
+              << "  Volumes Scanned:   " << s.volumes_scanned << "\n"
+              << "  Volumes Deleted:   " << s.volumes_deleted << "\n"
+              << "  Volumes Compacted: " << s.volumes_compacted << "\n"
+              << "  Bytes Relocated:   " << s.bytes_relocated << "\n"
+              << "  Bytes Reclaimed:   " << s.bytes_reclaimed << "\n"
+              << "  Indexed Chunks:    " << vfs.indexed_chunk_count() << "\n";
+    return 0;
+}
+
+int cmd_rebuild_index(int argc, char** argv) {
+    std::string store_dir;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string(argv[i]) == "--store" && i + 1 < argc) store_dir = argv[++i];
+    }
+    if (store_dir.empty()) {
+        std::cerr << "Usage: casvfs_cli rebuild-index --store <dir>\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init() || !vfs.rebuild_index()) {
+        std::cerr << "Failed to rebuild index in: " << store_dir << "\n";
+        return 1;
+    }
+    std::cout << "Rebuilt local_index.bin (" << vfs.indexed_chunk_count() << " chunks recovered)\n";
+    return 0;
+}
+
+int cmd_inspect(int argc, char** argv) {
+    std::string mpath;
+    casvfs::Keyring kr;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--manifest" && i + 1 < argc) mpath = argv[++i];
+        else if (a == "--key" && i + 1 < argc) {
+            uint32_t kid = 0; casvfs::Key32 k{};
+            if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            kr.set_key(kid, k);
+        }
+    }
+    casvfs::Manifest m{};
+    if (mpath.empty() || !casvfs::load_manifest_file(mpath, m)) {
+        std::cerr << "Failed to load manifest: " << mpath << "\n";
+        return 1;
+    }
+    std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id << ")\n"
+              << "  download_plan entries: " << m.download_plan.size() << "\n"
+              << "  envelopes:             " << m.envelopes.size() << "\n";
+    for (const auto& env : m.envelopes) {
+        std::cout << "  Envelope key_id=" << env.key_id
+                  << " aad=\"" << env.aad << "\""
+                  << " cipher_bytes=" << env.cipher_blob.size();
+        casvfs::Key32 k{};
+        if (kr.get_key(env.key_id, k)) {
+            std::vector<casvfs::FileEntry> entries;
+            if (casvfs::open_envelope(env, k, entries)) {
+                std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
+                for (const auto& fe : entries) {
+                    std::cout << "    - " << fe.virtual_path
+                              << " (" << fe.raw_size << " B, "
+                              << fe.chunks.size() << " chunks)\n";
+                }
+            } else {
+                std::cout << " [DECRYPT FAILED]\n";
+            }
+        } else {
+            std::cout << " [LOCKED]\n";
+        }
+    }
+    return 0;
+}
+
+int cmd_diff_dedup(int argc, char** argv) {
+    std::string old_p, new_p;
+    casvfs::FastCdcConfig cfg{};
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--old" && i + 1 < argc) old_p = argv[++i];
+        else if (a == "--new" && i + 1 < argc) new_p = argv[++i];
+        else if (a == "--min" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], cfg.min_size)) { std::cerr << "Invalid --min\n"; return 1; }
+        } else if (a == "--avg" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], cfg.avg_size)) { std::cerr << "Invalid --avg\n"; return 1; }
+        } else if (a == "--max" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], cfg.max_size)) { std::cerr << "Invalid --max\n"; return 1; }
+        }
+    }
+    casvfs::DedupComparison cmp{};
+    if (old_p.empty() || new_p.empty() || !casvfs::compare_fastcdc_reuse(old_p, new_p, cfg, cmp)) {
+        std::cerr << "Failed to compare paths\n";
+        return 1;
+    }
+    std::cout << "FastCDC Reuse Analysis:\n"
+              << "  Old Chunks:       " << cmp.old_chunks << "\n"
+              << "  New Chunks:       " << cmp.new_chunks << "\n"
+              << "  Shared Chunks:    " << cmp.shared_chunks << "\n"
+              << "  Chunk Reuse Rate: " << (cmp.chunk_reuse_ratio * 100.0) << "%\n"
+              << "  Byte Reuse Rate:  " << (cmp.byte_reuse_ratio * 100.0) << "%\n";
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage(argv[0]);
+        return 1;
+    }
+    std::string cmd = argv[1];
+    if (cmd == "pack")          return cmd_pack(argc, argv);
+    if (cmd == "plan")          return cmd_plan(argc, argv);
+    if (cmd == "sync")          return cmd_sync(argc, argv);
+    if (cmd == "dump")          return cmd_dump(argc, argv);
+    if (cmd == "ls")            return cmd_ls(argc, argv);
+    if (cmd == "add-key")       return cmd_add_key(argc, argv);
+    if (cmd == "activate")      return cmd_activate(argc, argv);
+    if (cmd == "gc")            return cmd_gc(argc, argv);
+    if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
+    if (cmd == "inspect")       return cmd_inspect(argc, argv);
+    if (cmd == "diff-dedup")    return cmd_diff_dedup(argc, argv);
+    if (cmd == "genkey" && argc >= 3) {
+        const auto h = casvfs::blake3_hash(
+            reinterpret_cast<const uint8_t*>(argv[2]), std::strlen(argv[2]));
+        std::cout << casvfs::to_hex(h) << "\n";
+        return 0;
+    }
+    print_usage(argv[0]);
+    return 1;
+}

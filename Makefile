@@ -10,12 +10,13 @@ LIB_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 
 SHARED_LIB := $(BUILD_DIR)/libcasvfs.so
 STATIC_LIB := $(BUILD_DIR)/libcasvfs.a
-CLI_BIN    := $(BUILD_DIR)/casvfs_ingest
+INGEST_BIN := $(BUILD_DIR)/casvfs_ingest
+CLI_BIN    := $(BUILD_DIR)/casvfs_cli
 TEST_BIN   := $(BUILD_DIR)/casvfs_tests
 
 .PHONY: all test clean
 
-all: $(SHARED_LIB) $(STATIC_LIB) $(CLI_BIN) $(TEST_BIN)
+all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(TEST_BIN)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -29,7 +30,10 @@ $(SHARED_LIB): $(LIB_OBJS)
 $(STATIC_LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 
-$(CLI_BIN): tools/casvfs_ingest.cpp $(STATIC_LIB)
+$(INGEST_BIN): tools/casvfs_ingest.cpp $(STATIC_LIB)
+	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+
+$(CLI_BIN): tools/casvfs_cli.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)

@@ -45,13 +45,13 @@ def build_linux(args):
             f"-DCASVFS_USE_ZSTD={zstd_flag}",
         ])
         run(["cmake", "--build", str(build_dir), "--parallel"])
-        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_ingest"]:
+        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_ingest", "casvfs_cli"]:
             src = build_dir / f
             if src.exists():
                 shutil.copy2(src, dist_dir / f)
     else:
         run(["make", "all"])
-        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_ingest"]:
+        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_ingest", "casvfs_cli"]:
             src = ROOT / "build" / "make" / f
             if src.exists():
                 shutil.copy2(src, dist_dir / f)
@@ -126,7 +126,7 @@ def build_windows(args):
         run(["cmake", "--build", str(build_dir), "--parallel"])
         rel = build_dir
 
-    for name in ["casvfs.dll", "libcasvfs.dll", "casvfs.lib", "libcasvfs.dll.a", "casvfs_ingest.exe"]:
+    for name in ["casvfs.dll", "libcasvfs.dll", "casvfs.lib", "libcasvfs.dll.a", "casvfs_ingest.exe", "casvfs_cli.exe"]:
         p = rel / name
         if p.exists():
             shutil.copy2(p, dist_dir / p.name)
@@ -146,7 +146,7 @@ def build_macos(args):
         f"-DCASVFS_USE_ZSTD={zstd_flag}",
     ])
     run(["cmake", "--build", str(build_dir), "--parallel"])
-    for f in ["libcasvfs.dylib", "libcasvfs.a", "casvfs_ingest"]:
+    for f in ["libcasvfs.dylib", "libcasvfs.a", "casvfs_ingest", "casvfs_cli"]:
         src = build_dir / f
         if src.exists():
             shutil.copy2(src, dist_dir / f)

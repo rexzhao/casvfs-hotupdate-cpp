@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Build options
 option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
 option(CASVFS_BUILD_STATIC "Build static library (.a / .lib)" ON)
-option(CASVFS_BUILD_TOOLS  "Build offline casvfs_ingest CLI tool" ON)
+option(CASVFS_BUILD_TOOLS  "Build offline casvfs_ingest and casvfs_cli tools" ON)
 option(CASVFS_BUILD_TESTS  "Build unit and end-to-end tests" ON)
 option(CASVFS_USE_ZSTD     "Link system libzstd instead of built-in LZ77 fallback" OFF)
 
@@ -99,10 +99,13 @@ if(CASVFS_BUILD_STATIC)
     endif()
 endif()
 
-# Offline Ingest CLI Tool (PC / CI)
+# CLI Tools (PC / CI)
 if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     add_executable(casvfs_ingest tools/casvfs_ingest.cpp)
     target_link_libraries(casvfs_ingest PRIVATE casvfs_static)
+
+    add_executable(casvfs_cli tools/casvfs_cli.cpp)
+    target_link_libraries(casvfs_cli PRIVATE casvfs_static)
 endif()
 
 # Tests
@@ -127,4 +130,7 @@ if(TARGET casvfs_static)
 endif()
 if(TARGET casvfs_ingest)
     install(TARGETS casvfs_ingest RUNTIME DESTINATION bin)
+endif()
+if(TARGET casvfs_cli)
+    install(TARGETS casvfs_cli RUNTIME DESTINATION bin)
 endif()
