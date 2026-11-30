@@ -594,6 +594,74 @@ void test_release_output_directories_can_differ() {
     std::cout << "[PASS] test_release_output_directories_can_differ\n";
 }
 
+void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_chain_tip";
+    fs::remove_all(root);
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ChainTipSalt"), 11);
+    std::mt19937 rng(4242);
+
+    // Three versions in one output directory; v3 only re-routes envelopes (same
+    // content as v2), so packing it must reuse every chunk of v2 instead of
+    // re-emitting the v2-only chunks.
+    std::vector<uint8_t> shared(256 * 1024);
+    for (auto& b : shared) b = static_cast<uint8_t>(rng() & 0xFF);
+    std::vector<uint8_t> only_v2 = shared;
+    only_v2.resize(shared.size() + 48 * 1024, 0x33);
+
+    const std::string out = (root / "cdn").string();
+    IngestOptions opts{};
+    opts.output_dir   = out;
+    opts.global_salt  = salt;
+    opts.salt_id      = 5;
+    opts.envelope_keys[0] = Key32{};
+    opts.pack_mode    = PackMode::Delta;
+    std::string err;
+
+    write_file(root / "v1/a.bin", shared);
+    IngestOptions v1 = opts;
+    v1.input_dir = (root / "v1").string();
+    v1.version   = 10;
+    v1.pack_id   = 10;
+    IngestReport r1{};
+    check(run_ingest(v1, r1, err), ("chain tip v1 failed: " + err).c_str());
+
+    write_file(root / "v2/a.bin", only_v2);
+    IngestOptions v2 = v1;
+    v2.input_dir = (root / "v2").string();
+    v2.version   = 20;
+    v2.pack_id   = 20;
+    check(load_previous_manifest_chain(out, v2.previous_manifests, err),
+          ("chain tip discovery failed: " + err).c_str());
+    IngestReport r2{};
+    check(run_ingest(v2, r2, err), ("chain tip v2 failed: " + err).c_str());
+    check(r2.new_unique_chunks > 0, "v2 should publish its own new chunks");
+
+    IngestOptions v3 = v1;
+    v3.input_dir = (root / "v2").string(); // identical content to v2
+    v3.version   = 30;
+    v3.pack_id   = 30;
+    check(load_previous_manifest_chain(out, v3.previous_manifests, err),
+          ("chain tip discovery failed: " + err).c_str());
+    check(v3.previous_manifests.size() == 2, "directory scan must load every version");
+    IngestReport r3{};
+    check(run_ingest(v3, r3, err), ("chain tip v3 failed: " + err).c_str());
+    check(r3.new_unique_chunks == 0,
+          ("identical content must reuse every chunk, emitted " +
+           std::to_string(r3.new_unique_chunks)).c_str());
+    check(fs::file_size((root / "cdn/cdn_pack_v0030.bin").string()) == 0,
+          "a no-op version should publish an empty delta pack");
+
+    // A single manifest file argument must follow its release index backwards.
+    std::vector<Manifest> chain;
+    check(load_previous_manifest_chain((root / "cdn/manifest_v0020.bin").string(), chain, err),
+          ("file chain discovery failed: " + err).c_str());
+    check(chain.size() == 2 && chain.front().version == 10 && chain.back().version == 20,
+          "single-file discovery must include the base version from the release index");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_prev_chain_reuses_the_newest_manifest_in_a_directory\n";
+}
+
 void test_security_and_crash_hardening() {
     const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_hardening";
     fs::remove_all(tmp_root);
@@ -1146,6 +1214,7 @@ int main() {
     test_end_to_end_lifecycle();
     test_release_full_and_delta_outputs();
     test_release_output_directories_can_differ();
+    test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();

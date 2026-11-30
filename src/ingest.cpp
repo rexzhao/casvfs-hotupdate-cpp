@@ -201,6 +201,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
     for (const auto& pm : opts.previous_manifests) {
+        // Re-packing a version must not reuse from the artifact it is about to
+        // overwrite: those entries point into the pack file this run truncates,
+        // which would publish a manifest referencing bytes that no longer exist.
+        if (pm.version == opts.version) continue;
         // salt_id 0 means "unspecified" (manifests built by hand or by tooling).
         // A real mismatch means no chunk_id can ever match: the delta pack would
         // silently become a full baseline, so require an explicit opt-in.
@@ -419,6 +423,23 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
 
     if (want_delta) {
+        // Every entry that claims to live in this run's delta pack must fit inside
+        // it. A stale or self-referential previous manifest (e.g. re-packing the
+        // same version) would otherwise publish offsets into a pack that was just
+        // truncated.
+        for (const auto& dp : delta_manifest.download_plan) {
+            if (dp.remote_pack_id != opts.pack_id) continue;
+            if (static_cast<uint64_t>(dp.remote_offset) + dp.comp_len > delta_cursor) {
+                out_error = "Delta manifest references bytes outside its own pack: chunk at " +
+                            std::to_string(dp.remote_offset) + "+" +
+                            std::to_string(dp.comp_len) + " but the pack holds " +
+                            std::to_string(delta_cursor) + " bytes";
+                return false;
+            }
+        }
+    }
+
+    if (want_delta) {
         const std::string man_path = manifest_file_path(opts.output_dir, opts.version, false);
         if (!save_manifest_file(man_path, delta_manifest)) {
             out_error = "Failed to write manifest: " + man_path;
@@ -469,7 +490,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     std::error_code ec;
     std::map<uint32_t, std::string> manifests; // version -> manifest path
     std::map<uint32_t, bool> manifest_is_full;
-    std::vector<std::string> indexes;
 
     if (fs::is_directory(path_or_dir, ec)) {
         for (const auto& entry : fs::directory_iterator(path_or_dir, ec)) {
@@ -488,43 +508,23 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                     manifests[version] = entry.path().string();
                     manifest_is_full[version] = full;
                 }
-            } else if (name.rfind("release_v", 0) == 0 && name.size() > 5 &&
-                       name.compare(name.size() - 5, 5, ".json") == 0) {
-                indexes.push_back(entry.path().string());
             }
         }
         if (manifests.empty()) {
             out_error = "No manifest_v*.bin found in " + path_or_dir;
             return false;
         }
-        std::sort(indexes.begin(), indexes.end());
-
-        // Transitively pull in the versions an earlier delta was built against, so
-        // "the earliest base version" really is in the closure.
-        bool grew = true;
-        std::vector<uint32_t> wanted;
-        for (size_t guard = 0; grew && guard < 64; ++guard) {
-            grew = false;
-            for (const auto& idx : indexes) {
-                std::vector<uint32_t> bases;
-                if (!read_index_base_versions(idx, bases)) continue;
-                for (uint32_t v : bases) {
-                    if (std::find(wanted.begin(), wanted.end(), v) != wanted.end()) continue;
-                    wanted.push_back(v);
-                    grew = true;
-                }
-            }
-        }
+        // Every manifest in the directory is a valid reuse base, including the
+        // newest one. Filtering by the release indexes' base_versions would drop
+        // the current tip (it is nobody's base yet), which silently turns the next
+        // delta into a full re-pack.
         for (const auto& kv : manifests) {
-            const std::string& p = kv.second;
             Manifest m{};
-            if (!load_manifest_file(p, m)) {
-                out_error = "Failed to load previous manifest: " + p;
+            if (!load_manifest_file(kv.second, m)) {
+                out_error = "Failed to load previous manifest: " + kv.second;
                 return false;
             }
-            const bool in_closure = wanted.empty() ||
-                std::find(wanted.begin(), wanted.end(), m.version) != wanted.end();
-            if (in_closure) push_unique_manifest(out_chain, std::move(m));
+            push_unique_manifest(out_chain, std::move(m));
         }
     } else {
         Manifest m{};
@@ -532,7 +532,39 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             out_error = "Failed to load previous manifest: " + path_or_dir;
             return false;
         }
+        // Follow this manifest's own release index back through base_versions so a
+        // single file argument still brings the whole ancestor chain.
+        const std::string dir = fs::path(path_or_dir).parent_path().string();
+        std::vector<uint32_t> pending;
+        std::vector<uint32_t> visited{m.version};
         push_unique_manifest(out_chain, std::move(m));
+
+        std::vector<uint32_t> bases;
+        std::ostringstream idx_name;
+        idx_name << dir << "/release_v" << std::setw(4) << std::setfill('0') << visited.front()
+                 << ".json";
+        if (read_index_base_versions(idx_name.str(), bases)) {
+            for (uint32_t v : bases) pending.push_back(v);
+        }
+        while (!pending.empty()) {
+            const uint32_t version = pending.back();
+            pending.pop_back();
+            if (std::find(visited.begin(), visited.end(), version) != visited.end()) continue;
+            visited.push_back(version);
+            std::ostringstream man_name;
+            man_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
+                     << ".bin";
+            Manifest ancestor{};
+            if (!load_manifest_file(man_name.str(), ancestor)) continue;
+            std::ostringstream anc_idx;
+            anc_idx << dir << "/release_v" << std::setw(4) << std::setfill('0') << version
+                    << ".json";
+            std::vector<uint32_t> ancestor_bases;
+            if (read_index_base_versions(anc_idx.str(), ancestor_bases)) {
+                for (uint32_t v : ancestor_bases) pending.push_back(v);
+            }
+            push_unique_manifest(out_chain, std::move(ancestor));
+        }
     }
 
     std::sort(out_chain.begin(), out_chain.end(),
