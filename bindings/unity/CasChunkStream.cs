@@ -180,11 +180,20 @@ namespace CasVfs.Unity
             set => Seek(value, SeekOrigin.Begin);
         }
 
-        public override int Read(byte[] buffer, int offset, int count)
+        // Kept separate so native-pointer bounds can be tested without loading a plugin.
+        internal static void ValidateReadArguments(byte[] buffer, int offset, int count)
         {
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
-            if (offset < 0 || count < 0 || offset + count > buffer.Length)
+            // Validate offset first so subtraction cannot underflow. Adding offset
+            // and count can overflow and pass an out-of-array pointer to native code.
+            if (offset < 0 || count < 0 ||
+                offset > buffer.Length || count > buffer.Length - offset)
                 throw new ArgumentOutOfRangeException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateReadArguments(buffer, offset, count);
 
             lock (_syncRoot)
             {
