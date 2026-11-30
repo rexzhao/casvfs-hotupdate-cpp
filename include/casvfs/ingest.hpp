@@ -25,6 +25,11 @@ enum class PackMode {
     Both  = 2, // publish both: new installs use full, updates use delta
 };
 
+// Incremental versions give the full pack its own id space so "same id, different
+// bytes" can never exist across the CDN. Baseline versions (delta == full) keep
+// sharing the id, so their manifests stay byte identical.
+constexpr uint32_t kIncrementalFullPackIdBase = 1000000u;
+
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
@@ -36,8 +41,9 @@ struct IngestOptions {
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
     uint32_t    pack_id    = 1;
-    // 0 => same as pack_id. The full and delta pack files may only share an id
-    // when they live in different directories (see full_output_dir).
+    // 0 => same as pack_id for baseline versions; incremental versions default to
+    // kIncrementalFullPackIdBase + pack_id. Sharing an id always requires separate
+    // directories (see full_output_dir).
     uint32_t    full_pack_id = 0;
     PackMode    pack_mode  = PackMode::Both;
     Key32       global_salt{};

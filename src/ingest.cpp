@@ -244,8 +244,21 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Full and delta share one pack_id by default: the only thing that ever
     // distinguished them was the file name, and identical content should hash
     // identically. Two pack files with the same id may therefore only coexist in
-    // different directories.
-    const uint32_t full_pack_id = opts.full_pack_id == 0 ? opts.pack_id : opts.full_pack_id;
+    // different directories, and only while they carry the same bytes -- i.e. when
+    // the delta plan references nothing from history. A version with a previous
+    // manifest still has reusable chunks (since the tip is now excluded from
+    // reuse), so its delta pack is a strict subset of the full pack and the ids
+    // must differ.
+    uint32_t full_pack_id = opts.full_pack_id == 0 ? opts.pack_id : opts.full_pack_id;
+    if (want_full && want_delta && full_pack_id == opts.pack_id && !known_chunks.empty()) {
+        if (opts.full_pack_id == 0) {
+            full_pack_id = kIncrementalFullPackIdBase + opts.pack_id;
+        } else {
+            out_error = "incremental versions need distinct full/delta pack ids "
+                        "(drop --full-pack-id, or pass a different value)";
+            return false;
+        }
+    }
     if (want_full && want_delta && full_pack_id == opts.pack_id) {
         std::error_code dir_ec;
         auto normalized = [&](const std::string& dir) {

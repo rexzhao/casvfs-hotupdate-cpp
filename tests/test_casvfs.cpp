@@ -448,6 +448,10 @@ void test_release_full_and_delta_outputs() {
           "Full pack should default into <delta-out>/full");
     check(fs::file_size(r1.cdn_pack_path) == fs::file_size(r1.full_pack_path),
           "Baseline versions publish identical delta and full payloads");
+    // A baseline shares the id; an incremental version must not, otherwise the
+    // delta pack (a strict subset) and the full pack would collide on one name.
+    check(r1.full_pack_path.find("cdn_pack_v0001.bin") != std::string::npos,
+          "Baseline full pack should share the delta pack id");
     check(r1.full_pack_bytes >= r1.new_pack_bytes, "Full pack should not be smaller than the first delta pack");
 
     Manifest full1{};
@@ -477,6 +481,8 @@ void test_release_full_and_delta_outputs() {
     const bool v2_ok = run_ingest(v2, r2, err);
     check(v2_ok, ("Pack v2 failed: " + err).c_str());
     check(r2.new_pack_bytes < r2.full_pack_bytes, "Delta pack should be smaller than the full pack");
+    check(r2.full_pack_path.find("cdn_pack_v1000002.bin") != std::string::npos,
+          "Incremental full pack must get its own id space");
 
     Manifest delta2{}, full2{};
     check(load_manifest_file(r2.manifest_path, delta2), "Load delta v2 failed");
