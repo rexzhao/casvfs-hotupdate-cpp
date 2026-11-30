@@ -179,6 +179,22 @@ int main() {
         }
     }
 
+    // 4b. Trailing comments are stripped, but '#' inside a value is preserved.
+    {
+        const fs::path conf = root / "comments.conf";
+        write_file(conf, "[pack]\nout = ./cdn   # trailing note\nin = ./assets ; another style\nversion = 4#notacomment\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("comment stripping failed: ") + err).c_str());
+        check(find_token_value(out, "--out") == "./cdn",
+              ("inline '#' comment was not stripped: " + find_token_value(out, "--out")).c_str());
+        check(find_token_value(out, "--in") == "./assets",
+              "inline ';' comment was not stripped");
+        check(find_token_value(out, "--version") == "4#notacomment",
+              "'#' without leading whitespace must stay part of the value");
+    }
+
     // 5. Secrets are redacted in the trace so --dump-config output is safe to paste.
     {
         const fs::path conf = root / "trace.conf";

@@ -192,7 +192,19 @@ inline bool parse_lines(const std::string& text, const std::string& source,
         Entry entry;
         entry.section = section;
         entry.key     = trim(line.substr(0, eq));
-        entry.value   = trim(line.substr(eq + 1));
+        std::string value = line.substr(eq + 1);
+        // Inline comment: '#' or ';' preceded by whitespace, so a value can still
+        // contain those characters (e.g. a path with '#' in it). Without this,
+        // "out = ./cdn  # note" would silently become a directory named after the
+        // comment.
+        for (size_t i = 1; i < value.size(); ++i) {
+            const char c = value[i];
+            if ((c == '#' || c == ';') && std::isspace(static_cast<unsigned char>(value[i - 1]))) {
+                value.resize(i);
+                break;
+            }
+        }
+        entry.value   = trim(value);
         entry.source  = source;
         entry.line    = line_no;
         if (entry.key.empty()) {
