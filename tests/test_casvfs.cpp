@@ -1180,7 +1180,80 @@ void test_remove_key_relocks_and_deletes_keyring() {
     std::cout << "[PASS] test_remove_key_relocks_and_deletes_keyring\n";
 }
 
+// Two-phase update: sync lands chunks under a pending manifest and must not change
+// what the client currently serves; activation is a separate, explicit step.
+void test_pending_download_does_not_switch_version() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_two_phase";
+    fs::remove_all(root);
+
+    auto make_version = [&](uint32_t version, uint8_t fill) {
+        const std::vector<uint8_t> payload(48 * 1024, fill);
+        const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TwoPhaseSalt"), 12);
+        const auto mle = mle_encrypt_chunk(salt, payload.data(), payload.size());
+        FileEntry fe{};
+        fe.virtual_path = "ab/scene.ab";
+        fe.raw_size = payload.size();
+        fe.file_hash = blake3_hash(payload.data(), payload.size());
+        ChunkRef ref{};
+        ref.chunk_id   = mle.chunk_id;
+        ref.enc_key    = mle.enc_key;
+        ref.raw_len    = static_cast<uint32_t>(payload.size());
+        ref.comp_len   = static_cast<uint32_t>(mle.ciphertext.size());
+        fe.chunks.push_back(ref);
+        struct Version {
+            Manifest manifest;
+            VolumeStore::PendingChunk chunk;
+            std::vector<uint8_t> plaintext;
+        } out{};
+        out.manifest.version = version;
+        out.manifest.download_plan.push_back({ref.chunk_id, version, 0, ref.comp_len});
+        out.manifest.envelopes.push_back(seal_envelope(
+            0, "v" + std::to_string(version) + ":key0", Key32{}, {fe}));
+        out.chunk.chunk_id = ref.chunk_id;
+        out.chunk.ciphertext = mle.ciphertext;
+        out.plaintext = payload;
+        return out;
+    };
+
+    const auto v1 = make_version(1, 0x11);
+    const auto v2 = make_version(2, 0x22);
+
+    CasVfs vfs({root.string(), 4096, 0});
+    check(vfs.init(), "two-phase setup failed");
+    vfs.add_key(0, Key32{});
+    check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "two-phase v1 commit failed");
+
+    // Chunks-only commit with a pending manifest: version stays, old content stays.
+    check(vfs.register_pending_manifest(v2.manifest), "two-phase pending registration failed");
+    check(vfs.commit_downloaded_chunks({v2.chunk}), "two-phase v2 download failed");
+    check(vfs.current_version() == 1, "downloading v2 must not switch the active version");
+    auto handle = vfs.open("ab/scene.ab");
+    check(handle != nullptr, "active file disappeared after a pending download");
+    std::vector<uint8_t> got(v1.plaintext.size());
+    check(vfs.read_at(*handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+          got == v1.plaintext, "pending download disturbed the active version's content");
+
+    // GC must keep the pre-downloaded chunks (pending manifests pin them).
+    vfs.run_gc(0.0, 3);
+    check(vfs.store().has_chunk(v2.chunk.chunk_id), "GC collected pre-downloaded chunks");
+
+    // The explicit switch is what changes the served content.
+    check(vfs.activate_manifest(v2.manifest), "two-phase activation failed");
+    check(vfs.current_version() == 2, "activation did not switch the version");
+    auto h2 = vfs.open("ab/scene.ab");
+    check(h2 != nullptr, "activated file missing");
+    std::vector<uint8_t> got2(v2.plaintext.size());
+    check(vfs.read_at(*h2, 0, got2.data(), got2.size()) == static_cast<int64_t>(got2.size()) &&
+          got2 == v2.plaintext, "activation did not serve the new content");
+    check(!fs::exists(root / "pending_manifests" / "pending_v0002.bin"),
+          "activation should consume the pending manifest");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_pending_download_does_not_switch_version\n";
+}
+
 void test_add_key_and_save() {
+
     const fs::path root = fs::temp_directory_path() / "casvfs_test_add_key_and_save";
     fs::remove_all(root);
     const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("EventKey_0"), 9);
@@ -1376,6 +1449,7 @@ int main() {
     test_concurrent_keyring_saves();
     test_add_key_and_save();
     test_remove_key_relocks_and_deletes_keyring();
+    test_pending_download_does_not_switch_version();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
     test_corrupt_keyring_is_rejected();

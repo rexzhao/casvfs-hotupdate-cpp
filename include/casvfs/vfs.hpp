@@ -72,6 +72,9 @@ public:
 
     // Registers a pending (pre-downloaded, not yet unlocked) manifest so GC protects its chunks.
     bool register_pending_manifest(const Manifest& manifest);
+    // Filesystem location of a pending manifest, so hosts can activate by version
+    // instead of guessing "<store>/pending_manifests/pending_vNNNN.bin".
+    static std::string pending_manifest_file(const std::string& storage_dir, uint32_t version);
     // Drops every pending manifest and durably unlinks its pending_vNNNN.bin file.
     // A failed directory sync marks manifest persistence uncertain (GC pauses)
     // because an unconfirmed unlink could resurrect a manifest after a crash.

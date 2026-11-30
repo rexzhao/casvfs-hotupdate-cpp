@@ -420,8 +420,10 @@ int cmd_sync(int argc, char** argv) {
     std::string manifest_path;
     casvfs::SyncPlanOptions plan_opts{};
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
-    bool as_pending = false;
-    bool no_activate = false;
+    // Downloading and switching are separate steps by default: sync only lands
+    // chunks (registered as a pending manifest so GC protects them), and the host
+    // calls `activate` when it is ready. --activate restores the one-shot form.
+    bool activate_now = false;
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
     // exercised against a local pack file.
     uint32_t delay_ms = 0;
@@ -447,11 +449,10 @@ int cmd_sync(int argc, char** argv) {
             uint32_t kid = 0; casvfs::Key32 k{};
             if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
             keys.emplace_back(kid, k);
+        } else if (a == "--activate") {
+            activate_now = true;
         } else if (a == "--pending") {
-            as_pending = true;
-            no_activate = true;
-        } else if (a == "--no-activate") {
-            no_activate = true;
+            // Historical spelling; pending is now the default.
         } else if (a == "--max-gap") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u64(v, plan_opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
@@ -501,7 +502,7 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
-    if (as_pending && !vfs.register_pending_manifest(target)) {
+    if (!activate_now && !vfs.register_pending_manifest(target)) {
         std::cerr << "Failed to register pending manifest\n";
         return 1;
     }
@@ -551,7 +552,7 @@ int cmd_sync(int argc, char** argv) {
         }
     }
 
-    const casvfs::Manifest* to_activate = no_activate ? nullptr : &target;
+    const casvfs::Manifest* to_activate = activate_now ? &target : nullptr;
     if (!vfs.commit_downloaded_chunks(downloaded, to_activate, true)) {
         std::cerr << "Failed to verify/commit downloaded chunks (hash mismatch or I/O error)\n";
         return 1;
@@ -564,7 +565,8 @@ int cmd_sync(int argc, char** argv) {
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
-              << "  Mode:                  " << (as_pending ? "pending (pre-download)" : (no_activate ? "chunks-only" : "activated")) << "\n"
+              << "  Mode:                  "
+              << (activate_now ? "activated" : "pending (pre-download; run activate to switch)") << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
     if (delay_ms > 0) {
@@ -792,19 +794,50 @@ int cmd_remove_key(int argc, char** argv) {
 int cmd_activate(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
+    uint32_t from_version = 0;
+    bool has_version = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
         else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
+        else if (a == "--version" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], from_version)) {
+                std::cerr << "Invalid --version\n";
+                return 1;
+            }
+            has_version = true;
+        }
     }
-    if (store_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path>\n";
+    if (store_dir.empty() || (manifest_path.empty() == !has_version)) {
+        std::cerr << "Usage: casvfs_cli activate --store <dir> "
+                     "(--version <manifest_version> | --manifest <path>)\n"
+                     "  --version reads the manifest sync registered under "
+                     "<store>/pending_manifests/.\n";
         return 1;
+    }
+    // --version is the two-phase flow: sync pre-downloaded and registered a pending
+    // manifest, so the host does not need to keep the file path around.
+    if (!manifest_path.empty() && has_version) {
+        std::cerr << "Pass either --version or --manifest, not both\n";
+        return 1;
+    }
+    if (has_version) {
+        manifest_path = casvfs::CasVfs::pending_manifest_file(store_dir, from_version);
+        std::error_code ec;
+        if (!fs::exists(manifest_path, ec)) {
+            std::cerr << "No pending manifest for v" << from_version << " (expected "
+                      << manifest_path << "); run sync first\n";
+            return 1;
+        }
     }
 
     casvfs::Manifest m{};
     if (!casvfs::load_manifest_file(manifest_path, m)) {
         std::cerr << "Failed to load manifest: " << manifest_path << "\n";
+        return 1;
+    }
+    if (has_version && m.version != from_version) {
+        std::cerr << "Pending manifest holds v" << m.version << ", not v" << from_version << "\n";
         return 1;
     }
 

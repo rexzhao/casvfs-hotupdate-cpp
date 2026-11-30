@@ -356,6 +356,10 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
     return true;
 }
 
+std::string CasVfs::pending_manifest_file(const std::string& storage_dir, uint32_t version) {
+    return pending_manifest_path(storage_dir, version);
+}
+
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     std::unique_lock<std::shared_mutex> lock(state_mu_);

@@ -282,7 +282,7 @@ Download Plan (target v201, local v100)
 
 ```
 casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
-             [--key <id>:<64hex>]... [--pending] [--no-activate]
+             [--key <id>:<64hex>]... [--activate]
              [--max-gap N] [--max-range N] [--max-vol N] [--delay ms]
 ```
 
@@ -291,10 +291,22 @@ casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
 | 参数 | 说明 |
 | :--- | :--- |
 | `--key` | 追加到本地 keyring 并**持久化**（`keyring.bin`） |
-| `--pending` | 登记为预下载清单（写 `pending_manifests/`），**不激活**，GC 会自动保护这批块 |
-| `--no-activate` | 只落块不激活，也不登记 pending |
+| `--activate` | 下完立刻切换版本（旧的一步式行为）。**不加时只下载不切换** |
 | `--max-vol` | 落盘分卷大小上限，用于验证多卷/GC 场景 |
 | `--delay` | **人为延迟**：每个 Range 前 sleep N 毫秒（0..600000）。用于模拟弱网、放大中断窗口做崩溃/续传测试 |
+
+**两阶段默认**：`sync` 只负责把块落到本地并登记 pending 清单，**不切换版本**——
+这样「版本已经切过去、key 还没发下来」这种所有 gated 文件突然消失的状态就不会出现。
+切换由显式的 `activate` 完成：
+
+```bash
+sync     --store ./s --cdn ./cdn/history --manifest m_v261204.bin --key 0:$PUB   # 只下块
+add-key  --store ./s --key 20101:<hex>                                          # 先把 key 备好
+activate --store ./s --version 261204                                           # 再切版本
+```
+
+需要一步到位时加 `--activate`。预下载期间 GC 会通过 pending 清单保护这些块，
+重启后也能继续；`gc --clear-pending` 可显式丢弃。
 
 `--delay` 用途示例：
 
@@ -302,7 +314,7 @@ casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
 # 28 个 Range x 300ms ≈ 慢 8.4s，便于中途 Ctrl+C / kill 观察状态
 casvfs_cli sync --store ./s --cdn ./cdn --manifest m.bin --delay 300
 # 先在 3 秒内被打断，验证 pending 清单已落盘、当前版本未受影响
-casvfs_cli sync --store ./s --cdn ./cdn --manifest m.bin --pending --delay 1000
+casvfs_cli sync --store ./s --cdn ./cdn --manifest m.bin --delay 1000   # 默认就不切版本
 ```
 
 注意 `--delay` 是**每个 Range 一次**的固定延迟（不是每块），所以它对“请求数”敏感；配合 `--max-range` 调小可以人为制造大量请求。
@@ -314,9 +326,9 @@ Sync succeeded (manifest v201)
   Ranges Fetched:        1 (210089 B read from local CDN)
   Chunks Committed:      5 (210089 B ciphertext)
   Total Indexed Chunks:  10
-  Mode:                  pending (pre-download)
-  Active Version:        v100
-  Unlocked Files:        4
+  Mode:                  pending (pre-download; run activate to switch)
+  Active Version:        v261119          # 仍是旧版本
+  Unlocked Files:        33527
   Simulated Latency:     300 ms/range x 1 (transfer took 402 ms)   # 仅在 --delay > 0 时出现
 ```
 
@@ -389,8 +401,12 @@ Removed 1 key(s) from ./client_store (unlocked files now: 4)
 ### 3.7 `activate` — 仅切换版本
 
 ```
-casvfs_cli activate --store <dir> --manifest <path>
+casvfs_cli activate --store <dir> (--version <N> | --manifest <path>)
 ```
+
+`--version N` 接续 `sync` 的两阶段流程：直接读 `sync` 登记的
+`<store>/pending_manifests/pending_vN.bin`，不需要手工拼内部路径；激活成功后该
+pending 文件会被自动消费掉。
 
 ```
 Activated manifest v201 (unlocked files: 4)
@@ -540,14 +556,14 @@ $CLI sync --store ./client_new --cdn ./cdn_out \
   --manifest ./cdn_out/manifest_v0201.full.bin --key "0:$PUB"
 $CLI plan --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
 $CLI sync --store ./client_store --cdn ./cdn_out \
-  --manifest ./cdn_out/manifest_v0201.bin --pending
-$CLI gc   --store ./client_store
+  --manifest ./cdn_out/manifest_v0201.bin          # 只下载，不切版本
+$CLI gc   --store ./client_store                    # pending 清单保护这批块
 
 # ⑦ 开服切换 + 下发活动密钥（零下载秒开）
-$CLI activate --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
-$CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 锁定，返回 1
-$CLI add-key  --store ./client_store --key "20101:$EVT"
-$CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 解锁成功
+$CLI add-key  --store ./client_store --key "20101:$EVT"   # 先给 key
+$CLI activate --store ./client_store --version 201        # 再切版本
+$CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 已解锁
+$CLI activate --store ./client_store --manifest ./cdn_out/manifest_v0201.bin  # 也可用路径
 
 # ⑦b 活动结束（新版本已把内容落回公共信封）：回收临时密钥
 $CLI remove-key --store ./client_store --key-id 20101
@@ -580,30 +596,35 @@ client_store/
 
 ## 6. 设计约束与常见坑
 
-1. **`sync` 不带 `--key` → `Unlocked Files: 0`**
-   块下全了、版本也切了，但 keyring 里没有密钥，`ls`/`dump` 全是空的。密钥只能来自 `--key`（临时传并持久化）或 `add-key`。
-   例：新 store `sync v201` 同时带 `key 0` 和 `key 20101` → 5 个文件全解锁；只带 `key 0` → 只有 3 个（`event/` 两个锁着）。
+1. **`sync` 默认不切版本，`activate` 才切**
+   下载完只登记 pending 清单；要立即生效就加 `--activate`，否则手动 `activate --version N`。
+   预下载的块在 pending 期间受 GC 保护，重启不丢。
 
-2. **`activate` 不需要密钥**
+2. **切了版本却没有 key → 那些文件“消失”，而不是“读旧版本”**
+   `sync` 不带 `--key`（也没 `add-key`）时，该信封里的文件根本不会进入文件表：`open()` 返回 null、
+   `ls` 不列、`dump` 报 `not found (or envelope locked)`。块仍在本地（rollback 保护），
+   想拿旧内容只能 `activate` 回退版本。**正确顺序是：先 `add-key`，再 `activate`。**
+
+3. **`activate` 本身不需要密钥**
    它只切版本、写 rollback，是否可见取决于 keyring。
 
-3. **GC 刚 activate 完回收不掉是设计如此**
+4. **GC 刚 activate 完回收不掉是设计如此**
    存活集合包含 `rollback_manifest`（上一版），所以旧块仍被保护。要真正回收：再激活一个版本（rollback 前移）
    **且** 死块占比超过 `--threshold`。实测：死块占比 17.6% 时默认阈值 `0.35` 下 `Bytes Reclaimed: 0`，加 `--threshold 0.1` 才压缩生效。
 
-4. **`--rule` 是字符串前缀匹配，不是目录匹配**
+5. **`--rule` 是字符串前缀匹配，不是目录匹配**
    `event/` 能覆盖 `event/` 下所有文件；写 `event/boss_2` 会同时匹配 `event/boss_201.ab` 和 `event/boss_202.ab`。最长前缀胜出，空前缀为兜底。
 
-5. **`pack` 与 `diff-dedup` 的切块参数必须一致**
+6. **`pack` 与 `diff-dedup` 的切块参数必须一致**
    否则同一份数据会切出不同块，复用率结论无效。
 
-6. **`plan` 会初始化不存在的 `--store`**
+7. **`plan` 会初始化不存在的 `--store`**
    它是唯一有写副作用的"只读"命令；纯排查请用 `inspect` / `diff-dedup`。
 
-7. **默认零依赖 LZ77，数据压不动就回退 Raw**
+8. **默认零依赖 LZ77，数据压不动就回退 Raw**
    想用 Zstd 需 `-DCASVFS_USE_ZSTD=ON` 并保证能找到 `zstd.h` / `zstd.lib`；`pack` 首行会打印 `codec=` 与 `Active codec`，确认实际生效的编解码器。
 
-8. **`tests/test_durability.cpp` 只在 Linux 构建**
+9. **`tests/test_durability.cpp` 只在 Linux 构建**
    它靠 `-Wl,--wrap=fsync` 注入故障，MSVC 下不会编；Windows 的原子替换竞争由 `casvfs_tests` 中的 `test_windows_atomic_replace_contention` 覆盖。
 
 ---
