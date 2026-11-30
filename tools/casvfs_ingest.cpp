@@ -5,10 +5,37 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace {
+
+bool parse_u32(const std::string& s, uint32_t& out) {
+    if (s.empty() || s[0] == '-') return false;
+    try {
+        size_t idx = 0;
+        unsigned long v = std::stoul(s, &idx, 10);
+        if (idx != s.size() || v > std::numeric_limits<uint32_t>::max()) return false;
+        out = static_cast<uint32_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_int(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    try {
+        size_t idx = 0;
+        int v = std::stoi(s, &idx, 10);
+        if (idx != s.size()) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 void print_usage(const char* prog) {
     std::cout
@@ -39,11 +66,7 @@ void print_usage(const char* prog) {
 bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_key) {
     auto sep = arg.find(':');
     if (sep == std::string::npos) return false;
-    try {
-        out_id = static_cast<uint32_t>(std::stoul(arg.substr(0, sep)));
-    } catch (...) {
-        return false;
-    }
+    if (!parse_u32(arg.substr(0, sep), out_id)) return false;
     return casvfs::from_hex(arg.substr(sep + 1), out_key);
 }
 
@@ -70,13 +93,22 @@ int cmd_pack(int argc, char** argv) {
             opts.output_dir = v;
         } else if (a == "--version") {
             const char* v = need_val(); if (!v) return 1;
-            opts.version = static_cast<uint32_t>(std::stoul(v));
+            if (!parse_u32(v, opts.version)) {
+                std::cerr << "Invalid --version: " << v << "\n";
+                return 1;
+            }
         } else if (a == "--salt-id") {
             const char* v = need_val(); if (!v) return 1;
-            opts.salt_id = static_cast<uint32_t>(std::stoul(v));
+            if (!parse_u32(v, opts.salt_id)) {
+                std::cerr << "Invalid --salt-id: " << v << "\n";
+                return 1;
+            }
         } else if (a == "--pack-id") {
             const char* v = need_val(); if (!v) return 1;
-            opts.pack_id = static_cast<uint32_t>(std::stoul(v));
+            if (!parse_u32(v, opts.pack_id)) {
+                std::cerr << "Invalid --pack-id: " << v << "\n";
+                return 1;
+            }
             has_pack_id = true;
         } else if (a == "--salt") {
             const char* v = need_val(); if (!v) return 1;
@@ -103,20 +135,26 @@ int cmd_pack(int argc, char** argv) {
             }
             casvfs::EnvelopeRule r{};
             r.path_prefix = s.substr(0, sep);
-            r.key_id      = static_cast<uint32_t>(std::stoul(s.substr(sep + 1)));
+            if (!parse_u32(s.substr(sep + 1), r.key_id)) {
+                std::cerr << "Invalid key_id in --rule: " << v << "\n";
+                return 1;
+            }
             opts.rules.push_back(std::move(r));
         } else if (a == "--domain-rule") {
             const char* v = need_val(); if (!v) return 1;
             std::string s = v;
             auto p2 = s.rfind(':');
-            auto p1 = (p2 != std::string::npos) ? s.rfind(':', p2 - 1) : std::string::npos;
+            auto p1 = (p2 != std::string::npos && p2 > 0) ? s.rfind(':', p2 - 1) : std::string::npos;
             if (p1 == std::string::npos || p2 == std::string::npos) {
                 std::cerr << "Invalid --domain-rule (expected prefix:key_id:64hex_salt)\n";
                 return 1;
             }
             casvfs::EnvelopeRule r{};
-            r.path_prefix     = s.substr(0, p1);
-            r.key_id          = static_cast<uint32_t>(std::stoul(s.substr(p1 + 1, p2 - p1 - 1)));
+            r.path_prefix = s.substr(0, p1);
+            if (!parse_u32(s.substr(p1 + 1, p2 - p1 - 1), r.key_id)) {
+                std::cerr << "Invalid key_id in --domain-rule: " << v << "\n";
+                return 1;
+            }
             r.use_domain_salt = true;
             if (!casvfs::from_hex(s.substr(p2 + 1), r.domain_salt)) {
                 std::cerr << "Invalid domain salt hex\n";
@@ -128,16 +166,28 @@ int cmd_pack(int argc, char** argv) {
             prev_manifest_paths.emplace_back(v);
         } else if (a == "--min") {
             const char* v = need_val(); if (!v) return 1;
-            opts.cdc_config.min_size = static_cast<uint32_t>(std::stoul(v));
+            if (!parse_u32(v, opts.cdc_config.min_size)) {
+                std::cerr << "Invalid --min: " << v << "\n";
+                return 1;
+            }
         } else if (a == "--avg") {
             const char* v = need_val(); if (!v) return 1;
-            opts.cdc_config.avg_size = static_cast<uint32_t>(std::stoul(v));
+            if (!parse_u32(v, opts.cdc_config.avg_size)) {
+                std::cerr << "Invalid --avg: " << v << "\n";
+                return 1;
+            }
         } else if (a == "--max") {
             const char* v = need_val(); if (!v) return 1;
-            opts.cdc_config.max_size = static_cast<uint32_t>(std::stoul(v));
+            if (!parse_u32(v, opts.cdc_config.max_size)) {
+                std::cerr << "Invalid --max: " << v << "\n";
+                return 1;
+            }
         } else if (a == "--level") {
             const char* v = need_val(); if (!v) return 1;
-            opts.compression_level = std::stoi(v);
+            if (!parse_int(v, opts.compression_level)) {
+                std::cerr << "Invalid --level: " << v << "\n";
+                return 1;
+            }
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -234,9 +284,13 @@ int cmd_diff_dedup(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--old" && i + 1 < argc) old_p = argv[++i];
         else if (a == "--new" && i + 1 < argc) new_p = argv[++i];
-        else if (a == "--min" && i + 1 < argc) cfg.min_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (a == "--avg" && i + 1 < argc) cfg.avg_size = static_cast<uint32_t>(std::stoul(argv[++i]));
-        else if (a == "--max" && i + 1 < argc) cfg.max_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--min" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], cfg.min_size)) { std::cerr << "Invalid --min\n"; return 1; }
+        } else if (a == "--avg" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], cfg.avg_size)) { std::cerr << "Invalid --avg\n"; return 1; }
+        } else if (a == "--max" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], cfg.max_size)) { std::cerr << "Invalid --max\n"; return 1; }
+        }
     }
     casvfs::DedupComparison cmp{};
     if (old_p.empty() || new_p.empty() || !casvfs::compare_fastcdc_reuse(old_p, new_p, cfg, cmp)) {

@@ -111,18 +111,21 @@ bool lz77_decompress(const uint8_t* src, size_t src_len,
             while (true) {
                 if (ip >= src_len) return false;
                 uint8_t b = src[ip++];
+                if (b > (expected_raw_len - out.size()) || lit_len > (expected_raw_len - out.size()) - b) {
+                    return false;
+                }
                 lit_len += b;
                 if (b != 255) break;
             }
         }
-        if (ip + lit_len > src_len) return false;
-        if (out.size() + lit_len > expected_raw_len) return false;
+        if (lit_len > src_len - ip) return false;
+        if (lit_len > expected_raw_len - out.size()) return false;
         out.insert(out.end(), src + ip, src + ip + lit_len);
         ip += lit_len;
 
         if (ip == src_len) break; // Final literal sequence ends the block
 
-        if (ip + 2 > src_len) return false;
+        if (2 > src_len - ip) return false;
         const uint16_t dist = static_cast<uint16_t>(src[ip]) |
                               (static_cast<uint16_t>(src[ip + 1]) << 8);
         ip += 2;
@@ -133,11 +136,14 @@ bool lz77_decompress(const uint8_t* src, size_t src_len,
             while (true) {
                 if (ip >= src_len) return false;
                 uint8_t b = src[ip++];
+                if (b > (expected_raw_len - out.size()) || match_len > (expected_raw_len - out.size()) - b) {
+                    return false;
+                }
                 match_len += b;
                 if (b != 255) break;
             }
         }
-        if (out.size() + match_len > expected_raw_len) return false;
+        if (match_len > expected_raw_len - out.size()) return false;
         const size_t copy_start = out.size() - dist;
         for (size_t i = 0; i < match_len; ++i) {
             out.push_back(out[copy_start + i]);

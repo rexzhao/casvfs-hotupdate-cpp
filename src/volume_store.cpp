@@ -14,6 +14,7 @@
   #endif
   #include <windows.h>
 #else
+  #include <cerrno>
   #include <fcntl.h>
   #include <sys/stat.h>
   #include <unistd.h>
@@ -81,7 +82,12 @@ bool pread_exact(const std::string& path, uint64_t offset, uint8_t* dst, size_t 
     size_t done = 0;
     while (done < len) {
         ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(offset + done));
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
             ::close(fd);
             return false;
         }
@@ -165,17 +171,34 @@ uint64_t VolumeStore::get_file_size_bytes(const std::string& path) const {
 
 bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data, size_t len) {
     const std::string tmp = path + ".tmp";
+    std::error_code ec;
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
         if (len > 0) {
             ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-            if (!ofs) return false;
+            if (!ofs) {
+                ofs.close();
+                fs::remove(tmp, ec);
+                return false;
+            }
         }
         ofs.flush();
+        if (!ofs) {
+            ofs.close();
+            fs::remove(tmp, ec);
+            return false;
+        }
     }
-    if (!fsync_file_path(tmp)) return false;
-    return atomic_rename_path(tmp, path);
+    if (!fsync_file_path(tmp)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    if (!atomic_rename_path(tmp, path)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }
 
 std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
@@ -235,6 +258,7 @@ bool VolumeStore::load_index_file() {
         return false;
     }
     // Each entry: 32B ChunkID + 4B VolID + 8B Offset + 4B CompLen = 48 bytes
+    if (static_cast<size_t>(count) > (buf.size() - 16) / 48) return false;
     const size_t expected_size = 12 + static_cast<size_t>(count) * 48 + 4;
     if (buf.size() != expected_size) return false;
 
@@ -316,7 +340,7 @@ bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
     }
     if (active_vol_size_ > 0 && active_vol_size_ + incoming_frame_bytes > cfg_.max_volume_size) {
         // Rotate to a new volume file
-        fsync_volume_locked(active_vol_id_);
+        if (!fsync_volume_locked(active_vol_id_)) return false;
         ++active_vol_id_;
         active_vol_size_ = 0;
     }
@@ -336,15 +360,22 @@ bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cip
     put_le32(hdr + 40, payload_crc);
 
     const std::string vpath = volume_path(active_vol_id_);
-    std::ofstream ofs(vpath, std::ios::binary | std::ios::app);
-    if (!ofs) return false;
     const uint64_t offset = active_vol_size_;
-    ofs.write(reinterpret_cast<const char*>(hdr), kVolumeFrameHeaderSize);
-    if (comp_len > 0) {
-        ofs.write(reinterpret_cast<const char*>(cipher), static_cast<std::streamsize>(comp_len));
+    {
+        std::ofstream ofs(vpath, std::ios::binary | std::ios::app);
+        if (!ofs) return false;
+        ofs.write(reinterpret_cast<const char*>(hdr), kVolumeFrameHeaderSize);
+        if (comp_len > 0) {
+            ofs.write(reinterpret_cast<const char*>(cipher), static_cast<std::streamsize>(comp_len));
+        }
+        ofs.flush();
+        if (!ofs) {
+            ofs.close();
+            std::error_code ec;
+            fs::resize_file(vpath, offset, ec);
+            return false;
+        }
     }
-    if (!ofs) return false;
-    ofs.flush();
 
     active_vol_size_ += frame_bytes;
     out_rec.vol_id   = active_vol_id_;
@@ -377,13 +408,14 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
 
     std::unique_lock<std::shared_mutex> lock(mu_);
     std::unordered_set<uint32_t> touched_vols;
+    std::unordered_set<Hash32, Hash32Hash> batch_seen;
     std::vector<std::pair<Hash32, IndexRecord>> new_entries;
     new_entries.reserve(chunks.size());
 
     // Phase 1: Append verified ciphertext chunks to active volume(s)
     for (const auto& c : chunks) {
-        if (index_.find(c.chunk_id) != index_.end()) {
-            continue; // Already present locally
+        if (index_.find(c.chunk_id) != index_.end() || !batch_seen.insert(c.chunk_id).second) {
+            continue; // Already present locally or duplicated within batch
         }
         IndexRecord rec{};
         if (!append_frame_locked(c.chunk_id, c.ciphertext.data(),
@@ -411,43 +443,61 @@ bool VolumeStore::rebuild_index_from_volumes() {
     const auto vols = list_volume_ids_locked();
     for (uint32_t vid : vols) {
         const std::string vpath = volume_path(vid);
-        std::ifstream ifs(vpath, std::ios::binary);
-        if (!ifs) continue;
-
+        const uint64_t fsize = get_file_size_bytes(vpath);
         uint64_t offset = 0;
-        while (true) {
-            uint8_t hdr[kVolumeFrameHeaderSize];
-            ifs.read(reinterpret_cast<char*>(hdr), kVolumeFrameHeaderSize);
-            if (ifs.gcount() != static_cast<std::streamsize>(kVolumeFrameHeaderSize)) {
-                break; // Clean EOF or truncated tail frame after crash
-            }
-            const uint32_t magic = get_le32(hdr + 0);
-            if (magic != kVolumeMagic) {
-                break;
-            }
-            Hash32 cid{};
-            std::memcpy(cid.data(), hdr + 4, 32);
-            const uint32_t comp_len   = get_le32(hdr + 36);
-            const uint32_t stored_crc = get_le32(hdr + 40);
+        {
+            std::ifstream ifs(vpath, std::ios::binary);
+            if (!ifs) continue;
 
-            std::vector<uint8_t> payload(comp_len);
-            if (comp_len > 0) {
-                ifs.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(comp_len));
-                if (ifs.gcount() != static_cast<std::streamsize>(comp_len)) {
+            while (true) {
+                uint8_t hdr[kVolumeFrameHeaderSize];
+                ifs.read(reinterpret_cast<char*>(hdr), kVolumeFrameHeaderSize);
+                if (ifs.gcount() != static_cast<std::streamsize>(kVolumeFrameHeaderSize)) {
+                    break; // Clean EOF or truncated tail frame after crash
+                }
+                const uint32_t magic = get_le32(hdr + 0);
+                if (magic != kVolumeMagic) {
+                    break;
+                }
+                Hash32 cid{};
+                std::memcpy(cid.data(), hdr + 4, 32);
+                const uint32_t comp_len   = get_le32(hdr + 36);
+                const uint32_t stored_crc = get_le32(hdr + 40);
+
+                if (comp_len > fsize - offset - kVolumeFrameHeaderSize) {
                     break; // Truncated payload
                 }
+
+                std::vector<uint8_t> payload(comp_len);
+                if (comp_len > 0) {
+                    ifs.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(comp_len));
+                    if (ifs.gcount() != static_cast<std::streamsize>(comp_len)) {
+                        break; // Truncated payload
+                    }
+                }
+                if (crc32(payload.data(), payload.size()) != stored_crc) {
+                    break; // Corrupt tail
+                }
+                IndexRecord rec{vid, offset, comp_len};
+                index_[cid] = rec;
+                offset += kVolumeFrameHeaderSize + comp_len;
             }
-            if (crc32(payload.data(), payload.size()) != stored_crc) {
-                break; // Corrupt tail
+        }
+        // Truncate corrupt/partial tail so subsequent appends remain scannable after future crashes
+        if (offset < fsize) {
+            std::error_code ec;
+            fs::resize_file(vpath, offset, ec);
+            if (!ec) {
+                fsync_file_path(vpath);
             }
-            IndexRecord rec{vid, offset, comp_len};
-            index_[cid] = rec;
-            offset += kVolumeFrameHeaderSize + comp_len;
         }
     }
     if (!vols.empty()) {
         active_vol_id_   = vols.back();
         active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
+    } else {
+        active_vol_id_   = 0;
+        active_vol_size_ = 0;
     }
     return save_index_file_locked();
 }
@@ -473,13 +523,17 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         by_vol[kv.second.vol_id].push_back(VolChunk{kv.first, kv.second, alive});
     }
 
+    struct DeadVol {
+        uint32_t vid;
+        uint64_t vol_file_size;
+    };
     struct Candidate {
         uint32_t vid;
         double   dead_ratio;
         uint64_t vol_file_size;
     };
+    std::vector<DeadVol> dead_vols;
     std::vector<Candidate> compact_candidates;
-    bool index_dirty = false;
 
     for (uint32_t vid : vols) {
         const std::string vpath = volume_path(vid);
@@ -497,25 +551,43 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
             ? 1.0
             : (live_bytes >= fsize ? 0.0 : static_cast<double>(fsize - live_bytes) / static_cast<double>(fsize));
 
-        // 1. Completely dead volume (DeadRatio == 100%): delete physically at ~zero I/O
+        // 1. Completely dead volume (DeadRatio == 100%)
         if (live_bytes == 0) {
-            for (const auto& e : entries) {
-                index_.erase(e.chunk_id);
-            }
-            std::error_code ec;
-            fs::remove(vpath, ec);
-            if (vid == active_vol_id_) {
-                active_vol_size_ = 0;
-            }
-            stats.volumes_deleted++;
-            stats.bytes_reclaimed += fsize;
-            index_dirty = true;
+            dead_vols.push_back(DeadVol{vid, fsize});
             continue;
         }
 
         // 2. High-fragmentation volume (DeadRatio > threshold): candidate for compaction
         if (dead_ratio > compaction_dead_ratio_threshold) {
             compact_candidates.push_back(Candidate{vid, dead_ratio, fsize});
+        }
+    }
+
+    // Crash-safe deletion of 100% dead volumes: persist updated index BEFORE removing files
+    if (!dead_vols.empty()) {
+        std::vector<std::pair<Hash32, IndexRecord>> backup;
+        for (const auto& dv : dead_vols) {
+            for (const auto& e : by_vol[dv.vid]) {
+                backup.emplace_back(e.chunk_id, e.rec);
+                index_.erase(e.chunk_id);
+            }
+        }
+        if (save_index_file_locked()) {
+            for (const auto& dv : dead_vols) {
+                std::error_code ec;
+                fs::remove(volume_path(dv.vid), ec);
+                if (!ec) {
+                    if (dv.vid == active_vol_id_) {
+                        active_vol_size_ = 0;
+                    }
+                    stats.volumes_deleted++;
+                    stats.bytes_reclaimed += dv.vol_file_size;
+                }
+            }
+        } else {
+            for (const auto& kv : backup) {
+                index_[kv.first] = kv.second;
+            }
         }
     }
 
@@ -538,6 +610,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         const auto& entries = by_vol[cand.vid];
         std::vector<std::pair<Hash32, IndexRecord>> relocated;
         std::unordered_set<uint32_t> touched_vols;
+        uint64_t cand_relocated_bytes = 0;
         bool ok = true;
 
         for (const auto& e : entries) {
@@ -555,13 +628,18 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
             }
             touched_vols.insert(new_rec.vol_id);
             relocated.emplace_back(e.chunk_id, new_rec);
-            stats.bytes_relocated += kVolumeFrameHeaderSize + cipher.size();
+            cand_relocated_bytes += kVolumeFrameHeaderSize + cipher.size();
         }
         if (!ok) continue;
 
+        bool fsync_ok = true;
         for (uint32_t tv : touched_vols) {
-            fsync_volume_locked(tv);
+            if (!fsync_volume_locked(tv)) {
+                fsync_ok = false;
+                break;
+            }
         }
+        if (!fsync_ok) continue;
 
         // Atomically update index: remove dead entries from old volume, point live entries to new locations
         for (const auto& e : entries) {
@@ -570,20 +648,23 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         for (const auto& r : relocated) {
             index_[r.first] = r.second;
         }
-        save_index_file_locked();
+        if (!save_index_file_locked()) {
+            // Roll back in-memory index and keep old volume intact
+            for (const auto& e : entries) {
+                index_[e.chunk_id] = e.rec;
+            }
+            continue;
+        }
 
-        // Physically remove old volume
+        // Physically remove old volume only after index commit succeeded
         std::error_code ec;
         fs::remove(volume_path(cand.vid), ec);
         stats.volumes_compacted++;
+        stats.bytes_relocated += cand_relocated_bytes;
         stats.bytes_reclaimed += cand.vol_file_size;
-        index_dirty = false;
         ++compacted;
     }
 
-    if (index_dirty) {
-        save_index_file_locked();
-    }
     return stats;
 }
 

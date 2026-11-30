@@ -119,6 +119,9 @@ bool FastCdcChunker::chunk_file(
         if (!eof && valid < cfg_.max_size) {
             ifs.read(reinterpret_cast<char*>(buf.data() + valid),
                      static_cast<std::streamsize>(window_cap - valid));
+            if (ifs.bad()) {
+                return false;
+            }
             const std::streamsize got = ifs.gcount();
             if (got > 0) {
                 valid += static_cast<size_t>(got);

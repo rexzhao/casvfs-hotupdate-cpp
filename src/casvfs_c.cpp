@@ -1,5 +1,6 @@
 #include "casvfs/casvfs_c.h"
 #include "casvfs/codec.hpp"
+#include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
@@ -61,8 +62,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
         casvfs::Key32 k{};
         std::memcpy(k.data(), key32, 32);
         engine->impl->add_key(key_id, k);
-        engine->impl->save_keyring();
-        return CASVFS_OK;
+        return engine->impl->save_keyring() ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -117,7 +117,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
         if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
             return CASVFS_ERR_CORRUPT;
         }
-        return engine->impl->register_pending_manifest(m) ? CASVFS_OK : CASVFS_ERR_INTERNAL;
+        return engine->impl->register_pending_manifest(m) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -186,6 +186,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
             casvfs::VolumeStore::PendingChunk pc{};
             std::memcpy(pc.chunk_id.data(), chunks[i].chunk_id, 32);
             pc.ciphertext.assign(chunks[i].ciphertext, chunks[i].ciphertext + chunks[i].comp_len);
+            // Verify BLAKE3(C) == ChunkID up front so crypto errors are distinguished from I/O errors
+            if (casvfs::blake3_hash(pc.ciphertext.data(), pc.ciphertext.size()) != pc.chunk_id) {
+                return CASVFS_ERR_CRYPTO;
+            }
             batch.push_back(std::move(pc));
         }
 
@@ -198,8 +202,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
             m_ptr = &m;
         }
 
-        return engine->impl->commit_downloaded_chunks(batch, m_ptr, true)
-            ? CASVFS_OK : CASVFS_ERR_CRYPTO;
+        return engine->impl->commit_downloaded_chunks(batch, m_ptr, false)
+            ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

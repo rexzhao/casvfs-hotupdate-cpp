@@ -89,5 +89,13 @@
         "CASVFS_BUILD_TESTS": "OFF"
       }
     }
+  ],
+  "buildPresets": [
+    { "name": "linux-release", "configurePreset": "linux-release" },
+    { "name": "windows-msvc-x64", "configurePreset": "windows-msvc-x64", "configuration": "Release" },
+    { "name": "macos-universal", "configurePreset": "macos-universal" },
+    { "name": "android-arm64", "configurePreset": "android-arm64" },
+    { "name": "android-armv7", "configurePreset": "android-armv7" },
+    { "name": "ios-arm64", "configurePreset": "ios-arm64" }
   ]
 }

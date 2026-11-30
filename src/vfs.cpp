@@ -5,10 +5,31 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
 namespace casvfs {
+
+namespace {
+
+std::string pending_manifest_dir(const std::string& storage_dir) {
+    return storage_dir + "/pending_manifests";
+}
+
+std::string pending_manifest_path(const std::string& storage_dir, uint32_t version) {
+    std::ostringstream oss;
+    oss << pending_manifest_dir(storage_dir) << "/pending_v"
+        << std::setw(4) << std::setfill('0') << version << ".bin";
+    return oss.str();
+}
+
+std::string expected_envelope_aad(uint32_t manifest_version, uint32_t key_id) {
+    return "v" + std::to_string(manifest_version) + ":key" + std::to_string(key_id);
+}
+
+} // namespace
 
 CasVfs::CasVfs(const VfsConfig& cfg)
     : cfg_(cfg),
@@ -46,6 +67,30 @@ bool CasVfs::init() {
         has_current_manifest_ = true;
         rebuild_file_table_locked();
     }
+
+    // Load rollback_manifest.bin if present (for GC joint mark protection)
+    const std::string rb_path = cfg_.storage_dir + "/rollback_manifest.bin";
+    Manifest rb{};
+    if (load_manifest_file(rb_path, rb)) {
+        rollback_manifest_     = std::move(rb);
+        has_rollback_manifest_ = true;
+    }
+
+    // Load persisted pending manifests so GC protects pre-downloaded chunks across restarts
+    pending_manifests_.clear();
+    const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
+    std::error_code ec;
+    if (fs::exists(pdir, ec) && fs::is_directory(pdir, ec)) {
+        for (const auto& entry : fs::directory_iterator(pdir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (entry.path().extension() != ".bin") continue;
+            Manifest pm{};
+            if (load_manifest_file(entry.path().string(), pm)) {
+                pending_manifests_.push_back(std::move(pm));
+            }
+        }
+    }
+
     return true;
 }
 
@@ -68,6 +113,10 @@ void CasVfs::rebuild_file_table_locked() {
     file_table_.clear();
     if (!has_current_manifest_) return;
     for (const auto& env : current_manifest_.envelopes) {
+        // Verify version-bound AAD to prevent cross-version envelope replay/splicing
+        if (env.aad != expected_envelope_aad(current_manifest_.version, env.key_id)) {
+            continue;
+        }
         Key32 k{};
         if (!keyring_.get_key(env.key_id, k)) {
             continue; // Envelope locked until release key is added
@@ -84,26 +133,54 @@ void CasVfs::rebuild_file_table_locked() {
 }
 
 bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
     if (persist_atomic) {
+        if (has_current_manifest_ && current_manifest_.version != manifest.version) {
+            const auto rb_bytes = serialize_manifest(current_manifest_);
+            VolumeStore::atomic_write_file(cfg_.storage_dir + "/rollback_manifest.bin",
+                                           rb_bytes.data(), rb_bytes.size());
+        }
         const auto bytes = serialize_manifest(manifest);
         if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/current_manifest.bin",
                                             bytes.data(), bytes.size())) {
             return false;
         }
     }
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
+
     if (has_current_manifest_ && current_manifest_.version != manifest.version) {
         rollback_manifest_     = current_manifest_;
         has_rollback_manifest_ = true;
     }
     current_manifest_     = manifest;
     has_current_manifest_ = true;
+
+    // Remove activated version from pending manifests if present
+    auto it = std::remove_if(pending_manifests_.begin(), pending_manifests_.end(),
+                             [&](const Manifest& pm) { return pm.version == manifest.version; });
+    if (it != pending_manifests_.end()) {
+        pending_manifests_.erase(it, pending_manifests_.end());
+        if (persist_atomic) {
+            std::error_code ec;
+            fs::remove(pending_manifest_path(cfg_.storage_dir, manifest.version), ec);
+        }
+    }
+
     rebuild_file_table_locked();
     return true;
 }
 
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
+    std::error_code ec;
+    fs::create_directories(pending_manifest_dir(cfg_.storage_dir), ec);
+    if (ec) return false;
+
+    const auto bytes = serialize_manifest(manifest);
+    if (!VolumeStore::atomic_write_file(pending_manifest_path(cfg_.storage_dir, manifest.version),
+                                        bytes.data(), bytes.size())) {
+        return false;
+    }
+
     for (auto& pm : pending_manifests_) {
         if (pm.version == manifest.version) {
             pm = manifest;
@@ -117,6 +194,15 @@ bool CasVfs::register_pending_manifest(const Manifest& manifest) {
 void CasVfs::clear_pending_manifests() {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     pending_manifests_.clear();
+    std::error_code ec;
+    const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
+    if (fs::exists(pdir, ec)) {
+        for (const auto& entry : fs::directory_iterator(pdir, ec)) {
+            if (entry.is_regular_file(ec)) {
+                fs::remove(entry.path(), ec);
+            }
+        }
+    }
 }
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& target_manifest) const {
@@ -216,7 +302,7 @@ std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const C
     }
 
     std::vector<uint8_t> cipher;
-    if (!store_.read_chunk_ciphertext(ref.chunk_id, cipher)) {
+    if (!store_.read_chunk_ciphertext(ref.chunk_id, cipher) || cipher.size() != ref.comp_len) {
         return nullptr;
     }
 
@@ -287,22 +373,54 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     auto parent = fs::path(dest_path).parent_path();
     if (!parent.empty()) {
         fs::create_directories(parent, ec);
+        if (ec) return false;
     }
 
-    std::ofstream ofs(dest_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-
-    constexpr size_t kBufSize = 256 * 1024;
-    std::vector<uint8_t> buf(kBufSize);
-    uint64_t pos = 0;
-    const uint64_t total = h->entry->raw_size;
-    while (pos < total) {
-        int64_t n = read_at(*h, pos, buf.data(), kBufSize);
-        if (n < 0) return false;
-        if (n == 0) break;
-        ofs.write(reinterpret_cast<const char*>(buf.data()), n);
+    const std::string tmp_path = dest_path + ".tmp";
+    Blake3Hasher file_hasher;
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
-        pos += static_cast<uint64_t>(n);
+
+        constexpr size_t kBufSize = 256 * 1024;
+        std::vector<uint8_t> buf(kBufSize);
+        uint64_t pos = 0;
+        const uint64_t total = h->entry->raw_size;
+        while (pos < total) {
+            int64_t n = read_at(*h, pos, buf.data(), kBufSize);
+            if (n < 0) {
+                ofs.close();
+                fs::remove(tmp_path, ec);
+                return false;
+            }
+            if (n == 0) break;
+            file_hasher.update(buf.data(), static_cast<size_t>(n));
+            ofs.write(reinterpret_cast<const char*>(buf.data()), n);
+            if (!ofs) {
+                ofs.close();
+                fs::remove(tmp_path, ec);
+                return false;
+            }
+            pos += static_cast<uint64_t>(n);
+        }
+        ofs.flush();
+        if (!ofs || pos != total) {
+            ofs.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+    }
+
+    // Verify whole-file plaintext BLAKE3 hash before exposing materialized file
+    if (file_hasher.finalize() != h->entry->file_hash) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+
+    fs::rename(tmp_path, dest_path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+        return false;
     }
     return true;
 }

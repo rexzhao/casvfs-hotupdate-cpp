@@ -7,9 +7,15 @@ namespace casvfs {
 
 namespace {
 
-constexpr uint32_t kManifestMagic = 0x464E4D43u; // "CMNF"
+constexpr uint32_t kManifestMagic  = 0x464E4D43u; // "CMNF"
 constexpr uint32_t kManifestFmtVer = 1u;
-constexpr uint32_t kKeyringMagic  = 0x47524B43u; // "CKRG"
+constexpr uint32_t kKeyringMagic   = 0x47524B43u; // "CKRG"
+
+constexpr size_t kKeyringEntryBytes       = 4 + 32;
+constexpr size_t kDownloadPlanEntryBytes  = 32 + 4 + 8 + 4;
+constexpr size_t kMinEnvelopeEntryBytes   = 4 + 4 + 4;
+constexpr size_t kMinFileEntryBytes       = 4 + 8 + 32 + 4;
+constexpr size_t kChunkRefBytes           = 32 + 32 + 8 + 4 + 4 + 1;
 
 class BinWriter {
 public:
@@ -41,13 +47,15 @@ class BinReader {
 public:
     BinReader(const uint8_t* p, size_t n) : p_(p), n_(n) {}
 
+    size_t remaining() const noexcept { return n_ - pos_; }
+
     bool read_u8(uint8_t& v) {
-        if (pos_ + 1 > n_) return false;
+        if (1 > remaining()) return false;
         v = p_[pos_++];
         return true;
     }
     bool read_u32(uint32_t& v) {
-        if (pos_ + 4 > n_) return false;
+        if (4 > remaining()) return false;
         v = static_cast<uint32_t>(p_[pos_]) |
             (static_cast<uint32_t>(p_[pos_ + 1]) << 8) |
             (static_cast<uint32_t>(p_[pos_ + 2]) << 16) |
@@ -62,14 +70,14 @@ public:
         return true;
     }
     bool read_bytes(uint8_t* dst, size_t n) {
-        if (pos_ + n > n_) return false;
+        if (n > remaining()) return false;
         if (n > 0) std::memcpy(dst, p_ + pos_, n);
         pos_ += n;
         return true;
     }
     bool read_string(std::string& s) {
         uint32_t len = 0;
-        if (!read_u32(len) || pos_ + len > n_) return false;
+        if (!read_u32(len) || static_cast<size_t>(len) > remaining()) return false;
         s.assign(reinterpret_cast<const char*>(p_ + pos_), len);
         pos_ += len;
         return true;
@@ -125,10 +133,14 @@ std::vector<uint8_t> Keyring::serialize() const {
 }
 
 bool Keyring::deserialize(const uint8_t* data, size_t len) {
+    if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t magic = 0, count = 0;
     if (!r.read_u32(magic) || magic != kKeyringMagic || !r.read_u32(count)) return false;
+    if (static_cast<size_t>(count) > r.remaining() / kKeyringEntryBytes) return false;
+
     std::unordered_map<uint32_t, Key32> tmp;
+    tmp.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t kid = 0;
         Key32 k{};
@@ -164,9 +176,12 @@ std::vector<uint8_t> serialize_file_entries(const std::vector<FileEntry>& entrie
 }
 
 bool deserialize_file_entries(const uint8_t* data, size_t len, std::vector<FileEntry>& out) {
+    if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t fcount = 0;
     if (!r.read_u32(fcount)) return false;
+    if (static_cast<size_t>(fcount) > r.remaining() / kMinFileEntryBytes) return false;
+
     std::vector<FileEntry> tmp;
     tmp.reserve(fcount);
     for (uint32_t i = 0; i < fcount; ++i) {
@@ -178,6 +193,7 @@ bool deserialize_file_entries(const uint8_t* data, size_t len, std::vector<FileE
             !r.read_u32(ccount)) {
             return false;
         }
+        if (static_cast<size_t>(ccount) > r.remaining() / kChunkRefBytes) return false;
         fe.chunks.resize(ccount);
         for (uint32_t j = 0; j < ccount; ++j) {
             auto& c = fe.chunks[j];
@@ -271,6 +287,7 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
 }
 
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
+    if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t magic = 0, fmt = 0;
     if (!r.read_u32(magic) || magic != kManifestMagic ||
@@ -281,6 +298,9 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     Manifest m{};
     uint32_t dp_count = 0, env_count = 0;
     if (!r.read_u32(m.version) || !r.read_u32(m.salt_id) || !r.read_u32(dp_count)) {
+        return false;
+    }
+    if (static_cast<size_t>(dp_count) > r.remaining() / kDownloadPlanEntryBytes) {
         return false;
     }
     m.download_plan.resize(dp_count);
@@ -295,6 +315,9 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     }
 
     if (!r.read_u32(env_count)) return false;
+    if (static_cast<size_t>(env_count) > r.remaining() / kMinEnvelopeEntryBytes) {
+        return false;
+    }
     m.envelopes.resize(env_count);
     for (uint32_t i = 0; i < env_count; ++i) {
         auto& env = m.envelopes[i];
@@ -302,6 +325,7 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         if (!r.read_u32(env.key_id) || !r.read_string(env.aad) || !r.read_u32(blob_len)) {
             return false;
         }
+        if (static_cast<size_t>(blob_len) > r.remaining()) return false;
         env.cipher_blob.resize(blob_len);
         if (!r.read_bytes(env.cipher_blob.data(), blob_len)) return false;
     }
@@ -317,6 +341,7 @@ bool save_manifest_file(const std::string& path, const Manifest& manifest) {
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(bytes.data()),
               static_cast<std::streamsize>(bytes.size()));
+    ofs.flush();
     return static_cast<bool>(ofs);
 }
 

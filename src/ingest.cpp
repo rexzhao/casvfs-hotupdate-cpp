@@ -167,6 +167,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         env_groups[key_id].push_back(std::move(fe));
         out_report.total_files++;
     }
+    pack_ofs.flush();
+    if (!pack_ofs) {
+        out_error = "Failed to flush CDN pack: " + pack_path;
+        return false;
+    }
     pack_ofs.close();
 
     // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>")

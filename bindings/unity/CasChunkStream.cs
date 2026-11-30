@@ -18,6 +18,24 @@ namespace CasVfs.Unity
         public ulong BytesRelocated;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CasVfsRangeRequest
+    {
+        public uint RemotePackId;
+        public ulong StartOffset;
+        public ulong EndOffset;
+        public uint ChunkCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CasVfsChunkInput
+    {
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+        public byte[] ChunkId;
+        public IntPtr Ciphertext;
+        public uint CompLen;
+    }
+
     public static class NativeMethods
     {
 #if UNITY_IOS && !UNITY_EDITOR
@@ -25,6 +43,12 @@ namespace CasVfs.Unity
 #else
         private const string LibName = "casvfs";
 #endif
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr casvfs_version();
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr casvfs_codec_name();
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_create(
@@ -43,8 +67,36 @@ namespace CasVfs.Unity
             IntPtr engine, byte[] manifestBytes, UIntPtr manifestLen, int persistAtomic);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_activate_manifest_file(
+            IntPtr engine,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string manifestPath,
+            int persistAtomic);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_register_pending_manifest_bytes(
             IntPtr engine, byte[] manifestBytes, UIntPtr manifestLen);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void casvfs_clear_pending_manifests(IntPtr engine);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_ranges(
+            IntPtr engine,
+            byte[] manifestBytes,
+            UIntPtr manifestLen,
+            ulong maxGapBytes,
+            ulong maxRangeBytes,
+            [Out] CasVfsRangeRequest[] outRequests,
+            UIntPtr maxRequests,
+            out UIntPtr outTotalRequests);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_commit_chunks(
+            IntPtr engine,
+            [In] CasVfsChunkInput[] chunks,
+            UIntPtr chunkCount,
+            byte[] optionalManifestBytes,
+            UIntPtr optionalManifestLen);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_open(
@@ -70,6 +122,9 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_run_gc(
             IntPtr engine, double compactionThreshold, uint maxVolumes, out CasVfsGcStats stats);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_rebuild_index(IntPtr engine);
     }
 
     /// <summary>
@@ -82,6 +137,7 @@ namespace CasVfs.Unity
     /// </summary>
     public sealed class CasChunkStream : Stream
     {
+        private readonly object _syncRoot = new object();
         private readonly IntPtr _engine;
         private IntPtr _file;
         private readonly long _length;
@@ -101,6 +157,11 @@ namespace CasVfs.Unity
             _position = 0;
         }
 
+        ~CasChunkStream()
+        {
+            Dispose(false);
+        }
+
         public override bool CanRead => !_disposed;
         public override bool CanSeek => !_disposed;
         public override bool CanWrite => false;
@@ -108,55 +169,68 @@ namespace CasVfs.Unity
 
         public override long Position
         {
-            get => _position;
+            get
+            {
+                lock (_syncRoot)
+                {
+                    if (_disposed) throw new ObjectDisposedException(nameof(CasChunkStream));
+                    return _position;
+                }
+            }
             set => Seek(value, SeekOrigin.Begin);
         }
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(CasChunkStream));
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
             if (offset < 0 || count < 0 || offset + count > buffer.Length)
                 throw new ArgumentOutOfRangeException();
 
-            if (count == 0 || _position >= _length)
+            lock (_syncRoot)
             {
-                return 0; // Graceful EOF without throwing EndOfStreamException
-            }
-
-            GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-            try
-            {
-                IntPtr dstPtr = IntPtr.Add(pin.AddrOfPinnedObject(), offset);
-                long read = NativeMethods.casvfs_read_at(
-                    _engine, _file, (ulong)_position, dstPtr, (UIntPtr)count);
-                if (read < 0)
+                if (_disposed) throw new ObjectDisposedException(nameof(CasChunkStream));
+                if (count == 0 || _position >= _length)
                 {
-                    throw new IOException($"casvfs_read_at failed with error code {read}");
+                    return 0; // Graceful EOF without throwing EndOfStreamException
                 }
-                _position += read;
-                return (int)read;
-            }
-            finally
-            {
-                pin.Free();
+
+                GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+                try
+                {
+                    IntPtr dstPtr = IntPtr.Add(pin.AddrOfPinnedObject(), offset);
+                    long read = NativeMethods.casvfs_read_at(
+                        _engine, _file, (ulong)_position, dstPtr, (UIntPtr)count);
+                    if (read < 0)
+                    {
+                        throw new IOException($"casvfs_read_at failed with error code {read}");
+                    }
+                    _position += read;
+                    return (int)read;
+                }
+                finally
+                {
+                    pin.Free();
+                }
             }
         }
 
         public override long Seek(long offset, SeekOrigin origin)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(CasChunkStream));
-            long next;
-            switch (origin)
+            lock (_syncRoot)
             {
-                case SeekOrigin.Begin:   next = offset; break;
-                case SeekOrigin.Current: next = _position + offset; break;
-                case SeekOrigin.End:     next = _length + offset; break;
-                default: throw new ArgumentOutOfRangeException(nameof(origin));
+                if (_disposed) throw new ObjectDisposedException(nameof(CasChunkStream));
+                long next;
+                switch (origin)
+                {
+                    case SeekOrigin.Begin:   next = offset; break;
+                    case SeekOrigin.Current: next = _position + offset; break;
+                    case SeekOrigin.End:     next = _length + offset; break;
+                    default: throw new ArgumentOutOfRangeException(nameof(origin));
+                }
+                if (next < 0) throw new IOException("Cannot seek before beginning of stream.");
+                _position = next;
+                return _position;
             }
-            if (next < 0) throw new IOException("Cannot seek before beginning of stream.");
-            _position = next;
-            return _position;
         }
 
         public override void Flush() { }
@@ -165,14 +239,21 @@ namespace CasVfs.Unity
 
         protected override void Dispose(bool disposing)
         {
-            if (!_disposed)
+            lock (_syncRoot)
             {
-                if (_file != IntPtr.Zero)
+                if (!_disposed)
                 {
-                    NativeMethods.casvfs_close(_file);
-                    _file = IntPtr.Zero;
+                    if (_file != IntPtr.Zero)
+                    {
+                        NativeMethods.casvfs_close(_file);
+                        _file = IntPtr.Zero;
+                    }
+                    _disposed = true;
                 }
-                _disposed = true;
+            }
+            if (disposing)
+            {
+                GC.SuppressFinalize(this);
             }
             base.Dispose(disposing);
         }

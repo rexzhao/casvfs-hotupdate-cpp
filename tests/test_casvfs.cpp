@@ -153,7 +153,7 @@ void test_fastcdc_and_codec() {
 }
 
 // 3. End-to-end: Ingest v1 -> Client Sync -> C ABI Multi-thread Read -> Pre-download v2 (Locked Envelope)
-//    -> GC Joint Mark Protection -> Unlock v2 -> Migrate v3 -> GC Compaction -> Index Rebuild
+//    -> Restart & GC Joint Mark Protection -> Unlock v2 -> Migrate v3 -> GC Compaction -> Index Rebuild
 void test_end_to_end_lifecycle() {
     const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_e2e";
     fs::remove_all(tmp_root);
@@ -292,7 +292,12 @@ void test_end_to_end_lifecycle() {
           "register pending manifest failed");
     sync_manifest_to_vfs(eng, rep2.manifest_path, false);
 
-    // Run GC while v2 is pending: pre-downloaded chunks MUST be protected!
+    // Simulate process restart BEFORE GC: persisted pending manifest MUST still protect pre-downloaded chunks!
+    casvfs_destroy(eng);
+    eng = casvfs_create(client_dir.c_str(), 128 * 1024, 4 * 1024 * 1024);
+    check(eng != nullptr, "Re-create engine before pending GC failed");
+
+    // Run GC while v2 is pending (after restart): pre-downloaded chunks MUST be protected!
     casvfs_gc_stats_t gc1{};
     check(casvfs_run_gc(eng, 0.35, 3, &gc1) == CASVFS_OK, "GC during pending failed");
 
@@ -314,7 +319,7 @@ void test_end_to_end_lifecycle() {
         casvfs_close(ef);
     }
 
-    // Test exception helper: extract_to_file (e.g., VideoPlayer)
+    // Test exception helper: extract_to_file (e.g., VideoPlayer) with whole-file BLAKE3 verification
     const fs::path ext_path = tmp_root / "extracted_boss.ab";
     check(casvfs_extract_to_file(eng, "event/boss_201.ab", ext_path.string().c_str()) == CASVFS_OK,
           "extract_to_file failed");
@@ -335,7 +340,7 @@ void test_end_to_end_lifecycle() {
         casvfs_close(ef);
     }
 
-    // Clear pending + activate v2 again (drops rollback of v1), then run GC to reclaim dead v1 chunks
+    // Clear pending + activate v2 again, then run GC to reclaim dead v1 chunks
     casvfs_clear_pending_manifests(eng);
     check(casvfs_activate_manifest_bytes(eng, m2_bytes.data(), m2_bytes.size(), 1) == CASVFS_OK,
           "re-activate v2 failed");
@@ -355,7 +360,94 @@ void test_end_to_end_lifecycle() {
 
     casvfs_destroy(eng);
     fs::remove_all(tmp_root);
-    std::cout << "[PASS] test_end_to_end_lifecycle (Ingest + Sync + C ABI + Envelope Unlock + Rebuild + GC)\n";
+    std::cout << "[PASS] test_end_to_end_lifecycle (Ingest + Sync + C ABI + Pending Restart GC + Envelope Unlock + Rebuild + GC)\n";
+}
+
+// 4. Regression tests for security, crash-safety, and deserialization hardening
+void test_security_and_crash_hardening() {
+    const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_hardening";
+    fs::remove_all(tmp_root);
+    fs::create_directories(tmp_root);
+
+    // 4a. Malformed manifest with huge dp_count (0xFFFFFFFF) must fail cleanly without OOM
+    {
+        std::vector<uint8_t> bad_manifest = {
+            0x43, 0x4D, 0x4E, 0x46, // "CMNF"
+            0x01, 0x00, 0x00, 0x00, // fmt ver 1
+            0x01, 0x00, 0x00, 0x00, // version 1
+            0x01, 0x00, 0x00, 0x00, // salt_id 1
+            0xFF, 0xFF, 0xFF, 0xFF  // dp_count = 4294967295
+        };
+        Manifest m{};
+        check(!deserialize_manifest(bad_manifest.data(), bad_manifest.size(), m),
+              "Malformed huge dp_count manifest should be rejected");
+    }
+
+    // 4b. Cross-version AAD envelope replay attack must be rejected
+    {
+        const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ReplayTestKey0"), 14);
+        FileEntry fe{};
+        fe.virtual_path = "cfg/old.json";
+        fe.raw_size = 0;
+        fe.file_hash = blake3_hash(nullptr, 0);
+
+        // Seal envelope legitimately for version 100
+        ManifestEnvelope old_env = seal_envelope(0, "v100:key0", key0, {fe});
+
+        // Attacker splices v100 envelope into a v200 manifest
+        Manifest forged_v200{};
+        forged_v200.version = 200;
+        forged_v200.salt_id = 1;
+        forged_v200.envelopes.push_back(old_env);
+
+        CasVfs vfs(VfsConfig{(tmp_root / "replay_store").string(), 128 * 1024, 1024 * 1024});
+        check(vfs.init(), "Replay test VFS init failed");
+        vfs.add_key(0, key0);
+        check(vfs.activate_manifest(forged_v200, false), "Activate forged manifest failed");
+        check(!vfs.file_exists("cfg/old.json"),
+              "Cross-version replayed envelope with mismatched AAD MUST be rejected");
+    }
+
+    // 4c. Corrupt/truncated volume tail recovery + subsequent append remains scannable
+    {
+        VolumeStore store(VolumeStoreConfig{(tmp_root / "tail_store").string(), 1024 * 1024});
+        check(store.init(), "Tail test VolumeStore init failed");
+
+        const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TailSalt"), 8);
+        const std::vector<uint8_t> d1(1024, 0x11);
+        const std::vector<uint8_t> d2(1024, 0x22);
+        auto c1 = mle_encrypt_chunk(salt, d1.data(), d1.size());
+        auto c2 = mle_encrypt_chunk(salt, d2.data(), d2.size());
+
+        // Also test batch deduplication (pass c1 twice in one batch)
+        check(store.append_and_commit_chunks({
+            VolumeStore::PendingChunk{c1.chunk_id, c1.ciphertext},
+            VolumeStore::PendingChunk{c1.chunk_id, c1.ciphertext}
+        }), "Batch dedup commit failed");
+        check(store.chunk_count() == 1, "Duplicate chunk in same batch should be deduplicated");
+
+        // Append garbage bytes to vol_0001.dat to simulate crash mid-write
+        {
+            std::ofstream ofs(store.volume_path(1), std::ios::binary | std::ios::app);
+            const uint8_t garbage[19] = {0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4};
+            ofs.write(reinterpret_cast<const char*>(garbage), sizeof(garbage));
+        }
+
+        // Rebuild index must recover c1 AND truncate the corrupt tail
+        check(store.rebuild_index_from_volumes(), "Rebuild after corrupt tail failed");
+        check(store.has_chunk(c1.chunk_id), "c1 missing after corrupt tail rebuild");
+
+        // Append c2 after recovery, then rebuild again: c2 MUST be visible!
+        check(store.append_and_commit_chunks({
+            VolumeStore::PendingChunk{c2.chunk_id, c2.ciphertext}
+        }), "Append c2 after tail truncation failed");
+        check(store.rebuild_index_from_volumes(), "Second rebuild failed");
+        check(store.has_chunk(c1.chunk_id) && store.has_chunk(c2.chunk_id),
+              "c2 lost behind corrupt tail on second rebuild");
+    }
+
+    fs::remove_all(tmp_root);
+    std::cout << "[PASS] test_security_and_crash_hardening (OOM DoS + AAD Replay + Corrupt Tail Truncation + Batch Dedup)\n";
 }
 
 } // namespace
@@ -364,6 +456,7 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
+    test_security_and_crash_hardening();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }
