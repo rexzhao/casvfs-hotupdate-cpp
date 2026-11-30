@@ -433,13 +433,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
 
     // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>"). Both
-    // outputs carry identical envelopes: they differ only in download_plan/pack.
+    // outputs carry identical envelopes: they differ only in download_plan/pack, so
+    // one seal serves both instead of running the AEAD twice over the same entries.
     for (const auto& kv : env_groups) {
         const uint32_t kid = kv.first;
         const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
         const Key32& env_key = opts.envelope_keys.at(kid);
-        delta_manifest.envelopes.push_back(seal_envelope(kid, aad, env_key, kv.second));
-        full_manifest.envelopes.push_back(seal_envelope(kid, aad, env_key, kv.second));
+        ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second);
+        delta_manifest.envelopes.push_back(sealed);
+        full_manifest.envelopes.push_back(std::move(sealed));
     }
 
     if (want_full) {
@@ -588,7 +590,15 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             man_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
                      << ".bin";
             Manifest ancestor{};
-            if (!load_manifest_file(man_name.str(), ancestor)) continue;
+            // Match the directory scan: a version published only as a full kit is
+            // still a valid reuse base, so fall back to its full manifest instead
+            // of dropping the ancestor and shrinking the reuse window.
+            if (!load_manifest_file(man_name.str(), ancestor)) {
+                std::ostringstream full_name;
+                full_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
+                          << ".full.bin";
+                if (!load_manifest_file(full_name.str(), ancestor)) continue;
+            }
             std::ostringstream anc_idx;
             anc_idx << dir << "/release_v" << std::setw(4) << std::setfill('0') << version
                     << ".json";

@@ -738,6 +738,51 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     check(chain.size() == 2 && chain.front().version == 10 && chain.back().version == 20,
           "single-file discovery must include the base version from the release index");
 
+    // A base published only as a full kit still has to be reachable from a single
+    // file argument: the directory scan falls back to manifest_vNNNN.full.bin, so
+    // the index walk must too, otherwise the ancestor is silently dropped and the
+    // next delta re-publishes chunks it could have reused.
+    {
+        const fs::path full_only_dir = root / "full_only";
+        IngestOptions base = v1;
+        base.input_dir = (root / "v2").string();
+        base.output_dir = full_only_dir.string();
+        base.version = 40;
+        base.pack_id = 40;
+        base.full_pack_id = 40;
+        base.pack_mode = PackMode::Full;
+        base.previous_manifests.clear();
+        IngestReport rb{};
+        check(run_ingest(base, rb, err), ("full-only base failed: " + err).c_str());
+        check(!fs::exists(full_only_dir / "manifest_v0040.bin") &&
+              fs::exists(full_only_dir / "manifest_v0040.full.bin"),
+              "full-only pack should publish only the full manifest");
+
+        IngestOptions next = base;
+        next.version = 50;
+        next.pack_id = 50;
+        // An incremental Both pack must not reuse the delta id for its full kit;
+        // 0 lets the ingest pick the incremental id base automatically.
+        next.full_pack_id = 0;
+        next.pack_mode = PackMode::Both;
+        next.previous_manifests.clear();
+        check(load_previous_manifest_chain(full_only_dir.string(), next.previous_manifests, err),
+              ("full-only chain discovery failed: " + err).c_str());
+        IngestReport rn{};
+        check(run_ingest(next, rn, err), ("pack after a full-only base failed: " + err).c_str());
+
+        std::vector<Manifest> file_chain;
+        check(load_previous_manifest_chain((full_only_dir / "manifest_v0050.bin").string(),
+                                           file_chain, err),
+              ("full-only file chain discovery failed: " + err).c_str());
+        bool saw_full_only_base = false;
+        for (const auto& m : file_chain) {
+            if (m.version == 40) saw_full_only_base = true;
+        }
+        check(saw_full_only_base,
+              "single-file discovery dropped a base published only as a full kit");
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] test_prev_chain_reuses_the_newest_manifest_in_a_directory\n";
 }
