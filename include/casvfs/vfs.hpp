@@ -45,7 +45,12 @@ public:
     bool init();
 
     // Keyring management (key_id=0 is public base key; others are pre-release/event keys)
+    // add_key() only updates memory; call save_keyring() to publish it.
     void add_key(uint32_t key_id, const Key32& key);
+    // Adds a key and publishes keyring.bin in one step: the file is written
+    // first and memory is only updated once the durable write succeeded, so a
+    // failed save never leaves the in-memory keyring ahead of the disk.
+    bool add_key_and_save(uint32_t key_id, const Key32& key);
     bool save_keyring() const;
 
     // Mounts a manifest as the active version (atomically switches current_manifest.bin)

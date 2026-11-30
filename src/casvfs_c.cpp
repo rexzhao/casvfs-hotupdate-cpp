@@ -61,8 +61,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     try {
         casvfs::Key32 k{};
         std::memcpy(k.data(), key32, 32);
-        engine->impl->add_key(key_id, k);
-        return engine->impl->save_keyring() ? CASVFS_OK : CASVFS_ERR_IO;
+        // Write-then-publish: on CASVFS_ERR_IO the key is live neither in
+        // keyring.bin nor in memory, so callers can retry without diverging.
+        return engine->impl->add_key_and_save(key_id, k) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

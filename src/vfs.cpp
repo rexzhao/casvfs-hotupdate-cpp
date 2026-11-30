@@ -138,6 +138,37 @@ bool CasVfs::save_keyring() const {
                                           bytes.data(), bytes.size());
 }
 
+bool CasVfs::add_key_and_save(uint32_t key_id, const Key32& key) {
+    std::lock_guard<std::mutex> io_lock(keyring_io_mu_);
+    // Publish a copy of the post-add keyring first: the directory entry is
+    // fsynced here, and only a durable file may be mirrored in memory. A failed
+    // write therefore leaves both the disk and the memory keyring unchanged,
+    // so a retry does not pile up unlocked state.
+    std::vector<uint8_t> bytes;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        auto next = keyring_;
+        next.set_key(key_id, key);
+        bytes = next.serialize();
+    }
+    if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/keyring.bin",
+                                        bytes.data(), bytes.size())) {
+        return false;
+    }
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    if (keyring_.has_key(key_id)) {
+        Key32 existing{};
+        if (keyring_.get_key(key_id, existing) && existing == key) {
+            return true; // Same key already live (e.g. a concurrent add won)
+        }
+    }
+    keyring_.set_key(key_id, key);
+    if (has_current_manifest_) {
+        rebuild_file_table_locked();
+    }
+    return true;
+}
+
 void CasVfs::rebuild_file_table_locked() {
     // Called on every unlock/version switch (caller holds state_mu_ exclusively),
     // so drop snapshots that no longer have a live handle here rather than
@@ -250,24 +281,40 @@ bool CasVfs::register_pending_manifest(const Manifest& manifest) {
 
 void CasVfs::clear_pending_manifests() {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-    pending_manifests_.clear();
+    {
+        // Only the in-memory drop needs state_mu_; update_mu_ already excludes
+        // GC, registration and activation. The directory walk, the unlinks and
+        // the directory fsync below run without it so concurrent open() /
+        // list_files() are never blocked by pending-file cleanup.
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        pending_manifests_.clear();
+    }
+
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
     if (!fs::exists(pdir, ec)) return;
 
     bool removed_any = false;
+    bool remove_failed = false;
     for (const auto& entry : fs::directory_iterator(pdir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         // Only our own manifest files: never delete unrelated data that happens
         // to live in the pending-manifest directory.
         if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
-        if (fs::remove(entry.path(), ec) && !ec) removed_any = true;
+        std::error_code rm_ec;
+        if (fs::remove(entry.path(), rm_ec) && !rm_ec) {
+            removed_any = true;
+        } else if (rm_ec) {
+            remove_failed = true;
+        }
     }
 
-    // Unconfirmed unlinks can resurrect a pending manifest after a crash and
-    // point it at chunks GC has already reclaimed, so persist the directory.
-    if (removed_any && !VolumeStore::fsync_directory(pdir)) {
+    // A failed or unconfirmed unlink can resurrect a pending manifest after a
+    // crash and point it at chunks GC has already reclaimed, so both outcomes
+    // mark persistence uncertain (same policy as activate_manifest_locked).
+    if (remove_failed) {
+        manifest_persistence_uncertain_ = true;
+    } else if (removed_any && !VolumeStore::fsync_directory(pdir)) {
         manifest_persistence_uncertain_ = true;
     }
 }

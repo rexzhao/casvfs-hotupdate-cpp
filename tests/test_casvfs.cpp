@@ -763,6 +763,68 @@ void test_concurrent_keyring_saves() {
     std::cout << "[PASS] test_concurrent_keyring_saves\n";
 }
 
+void test_add_key_and_save() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_add_key_and_save";
+    fs::remove_all(root);
+    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("EventKey_0"), 9);
+    Manifest manifest{};
+    manifest.version = 1;
+    std::vector<FileEntry> entries(1);
+    entries[0].virtual_path = "asset/event.ab";
+    manifest.envelopes.push_back(seal_envelope(9, "v1:key9", event_key, entries));
+
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "add_key_and_save setup failed");
+        check(vfs.activate_manifest(manifest), "add_key_and_save activation failed");
+        check(vfs.list_files().empty(), "Locked envelope was visible before its key arrived");
+
+        // Block keyring.bin publishing: renaming a file onto a non-empty
+        // directory must fail without touching the live keyring.
+        const fs::path blocker = root / "keyring.bin";
+        write_file(blocker / "keep.txt", {'x'});
+        check(!vfs.add_key_and_save(9, event_key), "Failed keyring publish was reported as success");
+        check(vfs.list_files().empty(), "Failed keyring publish kept the key live in memory");
+        fs::remove_all(blocker);
+
+        // A retry from that unchanged state must succeed and unlock the envelope.
+        check(vfs.add_key_and_save(9, event_key), "Retried add_key_and_save failed");
+        check(vfs.list_files().size() == 1, "add_key_and_save did not unlock the envelope");
+    }
+    // The published keyring must survive a reopen (disk/memory did not diverge).
+    {
+        CasVfs reopened({root.string(), 4096, 0});
+        check(reopened.init(), "Reopen after add_key_and_save failed");
+        check(reopened.list_files().size() == 1, "add_key_and_save did not persist the keyring");
+    }
+    fs::remove_all(root);
+
+    // The C ABI must report the same all-or-nothing contract.
+    const fs::path abi_root = fs::temp_directory_path() / "casvfs_test_add_key_abi";
+    fs::remove_all(abi_root);
+    casvfs_engine_t* engine = casvfs_create(abi_root.string().c_str(), 4096, 0);
+    check(engine != nullptr, "C ABI engine creation failed");
+    const auto manifest_bytes = serialize_manifest(manifest);
+    check(casvfs_activate_manifest_bytes(engine, manifest_bytes.data(), manifest_bytes.size(), 1) == CASVFS_OK,
+          "C ABI manifest activation failed");
+    check(casvfs_open(engine, "asset/event.ab") == nullptr,
+          "Locked envelope opened before its key arrived");
+    uint8_t raw[32];
+    std::memcpy(raw, event_key.data(), sizeof(raw));
+    write_file(abi_root / "keyring.bin" / "keep.txt", {'x'});
+    check(casvfs_add_key(engine, 9, raw) == CASVFS_ERR_IO, "Failed C ABI keyring publish reported success");
+    check(casvfs_open(engine, "asset/event.ab") == nullptr,
+          "Failed C ABI publish kept the key live in memory");
+    fs::remove_all(abi_root / "keyring.bin");
+    check(casvfs_add_key(engine, 9, raw) == CASVFS_OK, "Retried C ABI add_key failed");
+    casvfs_file_t* file = casvfs_open(engine, "asset/event.ab");
+    check(file != nullptr, "Retried C ABI add_key did not unlock the envelope");
+    casvfs_close(file);
+    casvfs_destroy(engine);
+    fs::remove_all(abi_root);
+    std::cout << "[PASS] test_add_key_and_save\n";
+}
+
 void test_clear_pending_manifests_scope() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_pending_clear";
     fs::remove_all(root);
@@ -892,6 +954,7 @@ int main() {
     test_gc_preserves_open_file_snapshots();
     test_reads_during_gc_compaction();
     test_concurrent_keyring_saves();
+    test_add_key_and_save();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
     test_corrupt_keyring_is_rejected();

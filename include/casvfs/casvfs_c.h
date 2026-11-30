@@ -54,7 +54,9 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
 
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
 
-/* Keyring management (32-byte envelope key) */
+/* Keyring management (32-byte envelope key).
+ * Adds the key and persists keyring.bin atomically: CASVFS_OK means the key is
+ * durable and live, CASVFS_ERR_IO means neither changed (safe to retry). */
 CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     casvfs_engine_t* engine,
     uint32_t key_id,
