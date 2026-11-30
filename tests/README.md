@@ -28,6 +28,9 @@ though the replacement may already be visible. After a failed current/pending
 manifest replacement, VFS GC conservatively skips collection until the engine is
 reopened and disk metadata is reloaded. These syscall tests are not a substitute for real power-loss testing on each supported filesystem/device.
 
+`make test` builds and runs both suites on Linux (the `--wrap` linker options are
+gated on `uname -s`); on other platforms it runs `casvfs_tests` only.
+
 Managed read-bounds tests (no Unity/native plugin needed):
 
 ```sh
