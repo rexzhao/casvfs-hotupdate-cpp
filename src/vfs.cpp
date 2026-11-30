@@ -1,0 +1,343 @@
+#include "casvfs/vfs.hpp"
+#include "casvfs/codec.hpp"
+#include "casvfs/crypto.hpp"
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+namespace fs = std::filesystem;
+
+namespace casvfs {
+
+CasVfs::CasVfs(const VfsConfig& cfg)
+    : cfg_(cfg),
+      store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size}),
+      cache_(cfg.lru_cache_bytes) {}
+
+CasVfs::~CasVfs() = default;
+
+bool CasVfs::init() {
+    if (!store_.init()) return false;
+
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+
+    // Load keyring if present
+    const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
+    {
+        std::ifstream ifs(kr_path, std::ios::binary | std::ios::ate);
+        if (ifs) {
+            auto sz = ifs.tellg();
+            if (sz > 0) {
+                ifs.seekg(0, std::ios::beg);
+                std::vector<uint8_t> buf(static_cast<size_t>(sz));
+                if (ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
+                    keyring_.deserialize(buf.data(), buf.size());
+                }
+            }
+        }
+    }
+
+    // Load current_manifest.bin if present
+    const std::string cm_path = cfg_.storage_dir + "/current_manifest.bin";
+    Manifest m{};
+    if (load_manifest_file(cm_path, m)) {
+        current_manifest_     = std::move(m);
+        has_current_manifest_ = true;
+        rebuild_file_table_locked();
+    }
+    return true;
+}
+
+void CasVfs::add_key(uint32_t key_id, const Key32& key) {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    keyring_.set_key(key_id, key);
+    if (has_current_manifest_) {
+        rebuild_file_table_locked();
+    }
+}
+
+bool CasVfs::save_keyring() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const auto bytes = keyring_.serialize();
+    return VolumeStore::atomic_write_file(cfg_.storage_dir + "/keyring.bin",
+                                          bytes.data(), bytes.size());
+}
+
+void CasVfs::rebuild_file_table_locked() {
+    file_table_.clear();
+    if (!has_current_manifest_) return;
+    for (const auto& env : current_manifest_.envelopes) {
+        Key32 k{};
+        if (!keyring_.get_key(env.key_id, k)) {
+            continue; // Envelope locked until release key is added
+        }
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, k, entries)) {
+            continue;
+        }
+        for (auto& fe : entries) {
+            std::string path = fe.virtual_path;
+            file_table_[std::move(path)] = std::make_shared<const FileEntry>(std::move(fe));
+        }
+    }
+}
+
+bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
+    if (persist_atomic) {
+        const auto bytes = serialize_manifest(manifest);
+        if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/current_manifest.bin",
+                                            bytes.data(), bytes.size())) {
+            return false;
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    if (has_current_manifest_ && current_manifest_.version != manifest.version) {
+        rollback_manifest_     = current_manifest_;
+        has_rollback_manifest_ = true;
+    }
+    current_manifest_     = manifest;
+    has_current_manifest_ = true;
+    rebuild_file_table_locked();
+    return true;
+}
+
+bool CasVfs::register_pending_manifest(const Manifest& manifest) {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    for (auto& pm : pending_manifests_) {
+        if (pm.version == manifest.version) {
+            pm = manifest;
+            return true;
+        }
+    }
+    pending_manifests_.push_back(manifest);
+    return true;
+}
+
+void CasVfs::clear_pending_manifests() {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    pending_manifests_.clear();
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& target_manifest) const {
+    std::vector<DownloadPlanEntry> missing;
+    std::unordered_set<Hash32, Hash32Hash> seen;
+    for (const auto& dp : target_manifest.download_plan) {
+        if (seen.find(dp.chunk_id) != seen.end()) continue;
+        seen.insert(dp.chunk_id);
+        if (!store_.has_chunk(dp.chunk_id)) {
+            missing.push_back(dp);
+        }
+    }
+    return missing;
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
+    const Manifest& target_manifest,
+    const SyncPlanOptions& opts) const {
+    auto missing = compute_missing_chunks(target_manifest);
+    if (missing.empty()) return {};
+
+    std::sort(missing.begin(), missing.end(),
+              [](const DownloadPlanEntry& a, const DownloadPlanEntry& b) {
+                  if (a.remote_pack_id != b.remote_pack_id) {
+                      return a.remote_pack_id < b.remote_pack_id;
+                  }
+                  return a.remote_offset < b.remote_offset;
+              });
+
+    std::vector<MergedRangeRequest> ranges;
+    for (const auto& c : missing) {
+        if (c.comp_len == 0) continue;
+        const uint64_t c_start = c.remote_offset;
+        const uint64_t c_end   = c.remote_offset + c.comp_len - 1;
+
+        if (!ranges.empty() && ranges.back().remote_pack_id == c.remote_pack_id) {
+            auto& cur = ranges.back();
+            const uint64_t gap = (c_start > cur.end_offset + 1) ? (c_start - (cur.end_offset + 1)) : 0;
+            const uint64_t merged_end = std::max(cur.end_offset, c_end);
+            const uint64_t merged_len = merged_end - cur.start_offset + 1;
+            if (gap <= opts.max_gap_bytes && merged_len <= opts.max_range_bytes) {
+                cur.end_offset = merged_end;
+                cur.chunks.push_back(c);
+                continue;
+            }
+        }
+        MergedRangeRequest req{};
+        req.remote_pack_id = c.remote_pack_id;
+        req.start_offset   = c_start;
+        req.end_offset     = c_end;
+        req.chunks.push_back(c);
+        ranges.push_back(std::move(req));
+    }
+    return ranges;
+}
+
+bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
+                                      const Manifest* manifest_to_activate,
+                                      bool verify_hash) {
+    // Phase 1 & 2: append chunks + fsync + persist index
+    if (!store_.append_and_commit_chunks(chunks, verify_hash)) {
+        return false;
+    }
+    // Phase 3: atomic rename of current_manifest.bin (when activating)
+    if (manifest_to_activate != nullptr) {
+        return activate_manifest(*manifest_to_activate, true);
+    }
+    return true;
+}
+
+std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    auto it = file_table_.find(virtual_path);
+    if (it == file_table_.end()) return nullptr;
+    auto h = std::make_shared<VirtualFileHandle>();
+    h->entry = it->second;
+    return h;
+}
+
+bool CasVfs::file_exists(const std::string& virtual_path) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return file_table_.find(virtual_path) != file_table_.end();
+}
+
+std::vector<std::string> CasVfs::list_files() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    std::vector<std::string> out;
+    out.reserve(file_table_.size());
+    for (const auto& kv : file_table_) out.push_back(kv.first);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const ChunkRef& ref) const {
+    if (auto cached = cache_.get(ref.chunk_id)) {
+        return cached;
+    }
+
+    std::vector<uint8_t> cipher;
+    if (!store_.read_chunk_ciphertext(ref.chunk_id, cipher)) {
+        return nullptr;
+    }
+
+    std::vector<uint8_t> payload;
+    if (!mle_decrypt_chunk(ref.enc_key, cipher.data(), cipher.size(), payload)) {
+        return nullptr;
+    }
+
+    auto raw = std::make_shared<std::vector<uint8_t>>();
+    if (!smart_decompress(payload.data(), payload.size(), ref.flags, ref.raw_len, *raw)) {
+        return nullptr;
+    }
+
+    cache_.put(ref.chunk_id, raw);
+    return raw;
+}
+
+int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst, size_t len) const {
+    if (!handle.entry || (!dst && len > 0)) return -1;
+    const FileEntry& fe = *handle.entry;
+
+    // Unity 2019 requirement: graceful EOF truncation (never error on out-of-bounds read)
+    if (pos >= fe.raw_size || len == 0) {
+        return 0;
+    }
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(len, fe.raw_size - pos));
+    if (fe.chunks.empty()) return 0;
+
+    // Binary search for the first chunk containing `pos`
+    auto it = std::upper_bound(
+        fe.chunks.begin(), fe.chunks.end(), pos,
+        [](uint64_t target, const ChunkRef& c) { return target < c.raw_offset; });
+    if (it != fe.chunks.begin()) {
+        --it;
+    }
+
+    uint8_t* out_ptr = static_cast<uint8_t*>(dst);
+    size_t remaining = to_read;
+    uint64_t cur_pos = pos;
+
+    while (remaining > 0 && it != fe.chunks.end()) {
+        const ChunkRef& c = *it;
+        if (cur_pos < c.raw_offset || cur_pos >= c.raw_offset + c.raw_len) {
+            return -1;
+        }
+        auto plain = load_plaintext_chunk(c);
+        if (!plain || plain->size() != c.raw_len) {
+            return -1;
+        }
+        const size_t in_chunk_off = static_cast<size_t>(cur_pos - c.raw_offset);
+        const size_t copy_n = std::min<size_t>(remaining, c.raw_len - in_chunk_off);
+        std::memcpy(out_ptr, plain->data() + in_chunk_off, copy_n);
+
+        out_ptr   += copy_n;
+        cur_pos   += copy_n;
+        remaining -= copy_n;
+        ++it;
+    }
+
+    return static_cast<int64_t>(to_read - remaining);
+}
+
+bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string& dest_path) const {
+    auto h = open(virtual_path);
+    if (!h) return false;
+
+    std::error_code ec;
+    auto parent = fs::path(dest_path).parent_path();
+    if (!parent.empty()) {
+        fs::create_directories(parent, ec);
+    }
+
+    std::ofstream ofs(dest_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+
+    constexpr size_t kBufSize = 256 * 1024;
+    std::vector<uint8_t> buf(kBufSize);
+    uint64_t pos = 0;
+    const uint64_t total = h->entry->raw_size;
+    while (pos < total) {
+        int64_t n = read_at(*h, pos, buf.data(), kBufSize);
+        if (n < 0) return false;
+        if (n == 0) break;
+        ofs.write(reinterpret_cast<const char*>(buf.data()), n);
+        if (!ofs) return false;
+        pos += static_cast<uint64_t>(n);
+    }
+    return true;
+}
+
+GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
+    // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
+    // AND all pending manifests' download_plan to prevent deleting pre-downloaded chunks.
+    std::unordered_set<Hash32, Hash32Hash> live_set;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        auto mark_manifest = [&](const Manifest& m) {
+            for (const auto& dp : m.download_plan) {
+                live_set.insert(dp.chunk_id);
+            }
+        };
+        if (has_current_manifest_)  mark_manifest(current_manifest_);
+        if (has_rollback_manifest_) mark_manifest(rollback_manifest_);
+        for (const auto& pm : pending_manifests_) {
+            mark_manifest(pm);
+        }
+    }
+    return store_.run_gc(live_set, compaction_threshold, max_volumes);
+}
+
+bool CasVfs::rebuild_index() {
+    return store_.rebuild_index_from_volumes();
+}
+
+size_t CasVfs::indexed_chunk_count() const {
+    return store_.chunk_count();
+}
+
+uint32_t CasVfs::current_version() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return has_current_manifest_ ? current_manifest_.version : 0;
+}
+
+} // namespace casvfs

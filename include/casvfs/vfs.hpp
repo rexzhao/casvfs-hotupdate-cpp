@@ -1,0 +1,107 @@
+#pragma once
+
+#include "casvfs/lru_cache.hpp"
+#include "casvfs/manifest.hpp"
+#include "casvfs/types.hpp"
+#include "casvfs/volume_store.hpp"
+#include <cstdint>
+#include <memory>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace casvfs {
+
+struct VfsConfig {
+    std::string storage_dir;
+    uint64_t    max_volume_size = kDefaultMaxVolumeSize; // 256MB
+    size_t      lru_cache_bytes = 32u * 1024u * 1024u;   // 32MB plaintext cache
+};
+
+struct SyncPlanOptions {
+    uint64_t max_gap_bytes   = 64ULL * 1024ULL;        // Merge adjacent ranges if hole <= 64KB
+    uint64_t max_range_bytes = 4ULL * 1024ULL * 1024ULL; // Cap single HTTP Range request at 4MB
+};
+
+// Opaque virtual file handle (immutable snapshot of a FileEntry)
+struct VirtualFileHandle {
+    std::shared_ptr<const FileEntry> entry;
+};
+
+class CasVfs {
+public:
+    explicit CasVfs(const VfsConfig& cfg);
+    ~CasVfs();
+
+    CasVfs(const CasVfs&) = delete;
+    CasVfs& operator=(const CasVfs&) = delete;
+
+    // Initializes VolumeStore and loads current_manifest.bin / keyring.bin if present
+    bool init();
+
+    // Keyring management (key_id=0 is public base key; others are pre-release/event keys)
+    void add_key(uint32_t key_id, const Key32& key);
+    bool save_keyring() const;
+
+    // Mounts a manifest as the active version (atomically switches current_manifest.bin)
+    // Decrypts all envelopes whose key_id is currently present in Keyring.
+    bool activate_manifest(const Manifest& manifest, bool persist_atomic = true);
+
+    // Registers a pending (pre-downloaded, not yet unlocked) manifest so GC protects its chunks.
+    bool register_pending_manifest(const Manifest& manifest);
+    void clear_pending_manifests();
+
+    // Computes missing chunks and merges them into HTTP Range requests
+    std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const Manifest& target_manifest,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+
+    // 3-phase crash-safe commit:
+    // 1. Append verified ciphertext chunks to volume + fsync
+    // 2. Commit local index
+    // 3. Optionally atomically switch current_manifest (set activate=false for pre-download)
+    bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
+                                  const Manifest* manifest_to_activate = nullptr,
+                                  bool verify_hash = true);
+
+    // Runtime VFS read API (thread-safe, suitable for Unity background loading threads)
+    std::shared_ptr<VirtualFileHandle> open(const std::string& virtual_path) const;
+    // Graceful EOF truncation: returns 0 at/past EOF, clamps to raw_size - pos, <0 on error
+    int64_t read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst, size_t len) const;
+    bool file_exists(const std::string& virtual_path) const;
+    std::vector<std::string> list_files() const;
+
+    // Exception helper for VideoPlayer / SQLite native plugins requiring a physical file path
+    bool extract_to_file(const std::string& virtual_path, const std::string& dest_path) const;
+
+    // Mark-Sweep-Compact GC protecting current_manifest (+ optional rollback) AND all pending manifests
+    GcStats run_gc(double compaction_threshold = 0.35, uint32_t max_volumes = 3);
+
+    // Maintenance & diagnostics
+    bool rebuild_index();
+    size_t indexed_chunk_count() const;
+    uint32_t current_version() const;
+    VolumeStore& store() noexcept { return store_; }
+    const ChunkLruCache& cache() const noexcept { return cache_; }
+
+private:
+    void rebuild_file_table_locked();
+    std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref) const;
+
+    VfsConfig cfg_;
+    VolumeStore store_;
+    mutable ChunkLruCache cache_;
+
+    mutable std::shared_mutex state_mu_;
+    Keyring keyring_;
+    Manifest current_manifest_;
+    bool has_current_manifest_ = false;
+    Manifest rollback_manifest_;
+    bool has_rollback_manifest_ = false;
+    std::vector<Manifest> pending_manifests_;
+    std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
+};
+
+} // namespace casvfs

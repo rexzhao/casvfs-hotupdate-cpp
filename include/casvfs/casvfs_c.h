@@ -1,0 +1,137 @@
+#ifndef CASVFS_C_H
+#define CASVFS_C_H
+
+#include "casvfs/export.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct casvfs_engine casvfs_engine_t;
+typedef struct casvfs_file   casvfs_file_t;
+
+typedef struct casvfs_gc_stats {
+    uint32_t volumes_scanned;
+    uint32_t volumes_deleted;
+    uint32_t volumes_compacted;
+    uint64_t bytes_reclaimed;
+    uint64_t bytes_relocated;
+} casvfs_gc_stats_t;
+
+typedef struct casvfs_range_request {
+    uint32_t remote_pack_id;
+    uint64_t start_offset;
+    uint64_t end_offset;
+    uint32_t chunk_count;
+} casvfs_range_request_t;
+
+typedef struct casvfs_chunk_input {
+    uint8_t        chunk_id[32];
+    const uint8_t* ciphertext;
+    uint32_t       comp_len;
+} casvfs_chunk_input_t;
+
+/* Error codes */
+#define CASVFS_OK               0
+#define CASVFS_ERR_INVALID_ARG -1
+#define CASVFS_ERR_IO          -2
+#define CASVFS_ERR_NOT_FOUND   -3
+#define CASVFS_ERR_CRYPTO      -4
+#define CASVFS_ERR_CORRUPT     -5
+#define CASVFS_ERR_INTERNAL    -6
+
+/* Library version & active codec info */
+CASVFS_API const char* CASVFS_CALL casvfs_version(void);
+CASVFS_API const char* CASVFS_CALL casvfs_codec_name(void);
+
+/* Engine lifecycle */
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
+    const char* storage_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes);
+
+CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
+
+/* Keyring management (32-byte envelope key) */
+CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
+    casvfs_engine_t* engine,
+    uint32_t key_id,
+    const uint8_t key32[32]);
+
+/* Manifest management */
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* manifest_bytes,
+    size_t manifest_len,
+    int32_t persist_atomic);
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_file(
+    casvfs_engine_t* engine,
+    const char* manifest_path,
+    int32_t persist_atomic);
+
+CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* manifest_bytes,
+    size_t manifest_len);
+
+CASVFS_API void CASVFS_CALL casvfs_clear_pending_manifests(casvfs_engine_t* engine);
+
+/* Sync planning & 3-phase crash-safe chunk commit */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
+    casvfs_engine_t* engine,
+    const uint8_t* manifest_bytes,
+    size_t manifest_len,
+    uint64_t max_gap_bytes,
+    uint64_t max_range_bytes,
+    casvfs_range_request_t* out_requests,
+    size_t max_requests,
+    size_t* out_total_requests);
+
+CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
+    casvfs_engine_t* engine,
+    const casvfs_chunk_input_t* chunks,
+    size_t chunk_count,
+    const uint8_t* optional_manifest_bytes,
+    size_t optional_manifest_len);
+
+/* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
+    casvfs_engine_t* engine,
+    const char* virtual_path);
+
+CASVFS_API uint64_t CASVFS_CALL casvfs_file_size(const casvfs_file_t* file);
+
+/* Returns bytes read (>=0; 0 at/past EOF with graceful truncation), or negative error code */
+CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
+    casvfs_engine_t* engine,
+    const casvfs_file_t* file,
+    uint64_t pos,
+    void* dst,
+    size_t len);
+
+CASVFS_API void CASVFS_CALL casvfs_close(casvfs_file_t* file);
+
+/* Exception helper: materialize physical temp file (e.g., VideoPlayer, SQLite) */
+CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    const char* dest_path);
+
+/* Mark-Sweep-Compact Volume GC */
+CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
+    casvfs_engine_t* engine,
+    double compaction_threshold,
+    uint32_t max_volumes,
+    casvfs_gc_stats_t* out_stats);
+
+/* Index recovery from vol_XXXX.dat 44B frame headers */
+CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CASVFS_C_H */

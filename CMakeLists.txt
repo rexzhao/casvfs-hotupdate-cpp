@@ -1,0 +1,130 @@
+cmake_minimum_required(VERSION 3.16)
+project(casvfs VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Build options
+option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
+option(CASVFS_BUILD_STATIC "Build static library (.a / .lib)" ON)
+option(CASVFS_BUILD_TOOLS  "Build offline casvfs_ingest CLI tool" ON)
+option(CASVFS_BUILD_TESTS  "Build unit and end-to-end tests" ON)
+option(CASVFS_USE_ZSTD     "Link system libzstd instead of built-in LZ77 fallback" OFF)
+
+# Hide internal symbols by default on POSIX/Android/iOS/macOS so only CASVFS_API C ABI is exported
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(CASVFS_SOURCES
+    src/crypto.cpp
+    src/fastcdc.cpp
+    src/codec.cpp
+    src/manifest.cpp
+    src/volume_store.cpp
+    src/vfs.cpp
+    src/ingest.cpp
+    src/casvfs_c.cpp
+)
+
+find_package(Threads REQUIRED)
+
+set(CASVFS_EXTRA_LIBS Threads::Threads)
+set(CASVFS_EXTRA_DEFS "")
+
+if(CASVFS_USE_ZSTD)
+    find_package(zstd QUIET)
+    if(TARGET zstd::libzstd_static)
+        list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_static)
+    elseif(TARGET zstd::libzstd_shared)
+        list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_shared)
+    else()
+        find_library(ZSTD_LIB NAMES zstd libzstd REQUIRED)
+        find_path(ZSTD_INC NAMES zstd.h REQUIRED)
+        list(APPEND CASVFS_EXTRA_LIBS ${ZSTD_LIB})
+        include_directories(${ZSTD_INC})
+    endif()
+    list(APPEND CASVFS_EXTRA_DEFS CASVFS_USE_ZSTD=1)
+endif()
+
+# Shared library (.so on Linux/Android, .dll on Windows, .dylib on macOS)
+if(CASVFS_BUILD_SHARED AND NOT IOS)
+    add_library(casvfs_shared SHARED ${CASVFS_SOURCES})
+    set_target_properties(casvfs_shared PROPERTIES
+        OUTPUT_NAME "casvfs"
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 1
+    )
+    target_include_directories(casvfs_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    target_compile_definitions(casvfs_shared PRIVATE CASVFS_EXPORTS ${CASVFS_EXTRA_DEFS})
+    target_link_libraries(casvfs_shared PRIVATE ${CASVFS_EXTRA_LIBS})
+    if(MSVC)
+        target_compile_options(casvfs_shared PRIVATE /W4 /O2 /utf-8)
+    else()
+        target_compile_options(casvfs_shared PRIVATE -Wall -Wextra -O2)
+    endif()
+    if(ANDROID)
+        target_link_libraries(casvfs_shared PRIVATE log)
+        # Ensure 16KB page-size alignment for Android 15+ devices
+        target_link_options(casvfs_shared PRIVATE -Wl,-z,max-page-size=16384)
+    endif()
+endif()
+
+# Static library (.a on Linux/Android/iOS/macOS, .lib on Windows)
+if(CASVFS_BUILD_STATIC)
+    add_library(casvfs_static STATIC ${CASVFS_SOURCES})
+    if(CASVFS_BUILD_SHARED AND NOT IOS AND NOT WIN32)
+        set_target_properties(casvfs_static PROPERTIES OUTPUT_NAME "casvfs")
+    elseif(WIN32)
+        set_target_properties(casvfs_static PROPERTIES OUTPUT_NAME "casvfs_static")
+    else()
+        set_target_properties(casvfs_static PROPERTIES OUTPUT_NAME "casvfs")
+    endif()
+    target_include_directories(casvfs_static
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC PRIVATE ${CASVFS_EXTRA_DEFS})
+    target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
+    if(MSVC)
+        target_compile_options(casvfs_static PRIVATE /W4 /O2 /utf-8)
+    else()
+        target_compile_options(casvfs_static PRIVATE -Wall -Wextra -O2)
+    endif()
+endif()
+
+# Offline Ingest CLI Tool (PC / CI)
+if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
+    add_executable(casvfs_ingest tools/casvfs_ingest.cpp)
+    target_link_libraries(casvfs_ingest PRIVATE casvfs_static)
+endif()
+
+# Tests
+if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
+    enable_testing()
+    add_executable(casvfs_tests tests/test_casvfs.cpp)
+    target_link_libraries(casvfs_tests PRIVATE casvfs_static)
+    add_test(NAME casvfs_unit_and_e2e COMMAND casvfs_tests)
+endif()
+
+# Install rules
+install(DIRECTORY include/casvfs DESTINATION include)
+if(TARGET casvfs_shared)
+    install(TARGETS casvfs_shared
+        RUNTIME DESTINATION bin
+        LIBRARY DESTINATION lib
+        ARCHIVE DESTINATION lib
+    )
+endif()
+if(TARGET casvfs_static)
+    install(TARGETS casvfs_static ARCHIVE DESTINATION lib)
+endif()
+if(TARGET casvfs_ingest)
+    install(TARGETS casvfs_ingest RUNTIME DESTINATION bin)
+endif()

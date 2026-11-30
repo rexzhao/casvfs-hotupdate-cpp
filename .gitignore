@@ -1,0 +1,12 @@
+build/
+dist/
+*.o
+*.obj
+*.so
+*.dll
+*.dylib
+*.a
+*.lib
+*.exe
+.DS_Store
+Thumbs.db

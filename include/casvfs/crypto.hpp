@@ -1,0 +1,80 @@
+#pragma once
+
+#include "casvfs/types.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace casvfs {
+
+// Standard IEEE 802.3 CRC32
+uint32_t crc32(const uint8_t* data, size_t len, uint32_t init = 0) noexcept;
+
+// BLAKE3 cryptographic hash (official spec: standard & keyed_hash modes)
+class Blake3Hasher {
+public:
+    Blake3Hasher();
+    explicit Blake3Hasher(const Key32& key);
+
+    void update(const uint8_t* data, size_t len);
+    Hash32 finalize() const;
+
+private:
+    struct ChunkState {
+        uint32_t cv[8];
+        uint64_t chunk_counter;
+        uint8_t  buf[64];
+        uint8_t  buf_len;
+        uint8_t  blocks_compressed;
+        uint8_t  flags;
+    };
+
+    ChunkState chunk_;
+    uint32_t   key_words_[8];
+    uint32_t   cv_stack_[54][8];
+    uint8_t    cv_stack_len_;
+    uint8_t    flags_;
+
+    void init_with_key(const uint32_t key_words[8], uint8_t flags);
+    void push_stack(const uint32_t cv[8]);
+    void pop_stack(uint32_t out[8]);
+    void add_chunk_cv(uint32_t new_cv[8], uint64_t total_chunks);
+};
+
+Hash32 blake3_hash(const uint8_t* data, size_t len);
+Hash32 blake3_keyed_hash(const Key32& key, const uint8_t* data, size_t len);
+
+// RFC 8439 ChaCha20-Poly1305 AEAD
+constexpr size_t kAeadNonceSize = 12;
+constexpr size_t kAeadTagSize   = 16;
+
+// Encrypts plaintext -> ciphertext || 16-byte Poly1305 tag
+std::vector<uint8_t> chacha20_poly1305_encrypt(
+    const Key32& key,
+    const uint8_t nonce[kAeadNonceSize],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* plaintext, size_t plaintext_len);
+
+// Decrypts ciphertext || 16-byte tag -> plaintext; returns false on authentication failure
+bool chacha20_poly1305_decrypt(
+    const Key32& key,
+    const uint8_t nonce[kAeadNonceSize],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* ciphertext_with_tag, size_t total_len,
+    std::vector<uint8_t>& out_plaintext);
+
+// Salted MLE helpers:
+// K = BLAKE3_Keyed(salt, payload)
+// C = ChaCha20-Poly1305(K, nonce=0, aad="", P)
+// ChunkID = BLAKE3(C)
+struct MleEncryptedChunk {
+    Hash32               chunk_id{};
+    Key32                enc_key{};
+    std::vector<uint8_t> ciphertext;
+};
+
+MleEncryptedChunk mle_encrypt_chunk(const Key32& salt, const uint8_t* payload, size_t payload_len);
+bool mle_decrypt_chunk(const Key32& enc_key, const uint8_t* ciphertext, size_t ciphertext_len,
+                       std::vector<uint8_t>& out_payload);
+
+} // namespace casvfs

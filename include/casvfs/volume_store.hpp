@@ -1,0 +1,84 @@
+#pragma once
+
+#include "casvfs/types.hpp"
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace casvfs {
+
+struct VolumeStoreConfig {
+    std::string root_dir;
+    uint64_t    max_volume_size = kDefaultMaxVolumeSize; // Default 256MB
+};
+
+// Append-only chunk volume container (vol_XXXX.dat) + in-memory HashMap index + persistence & scan rebuild.
+class VolumeStore {
+public:
+    explicit VolumeStore(const VolumeStoreConfig& cfg);
+    ~VolumeStore();
+
+    VolumeStore(const VolumeStore&) = delete;
+    VolumeStore& operator=(const VolumeStore&) = delete;
+
+    // Initializes directory, loads index snapshot (or rebuilds from vol_XXXX.dat if corrupt/missing)
+    bool init();
+
+    // Thread-safe lookup
+    bool has_chunk(const Hash32& chunk_id) const;
+    bool lookup(const Hash32& chunk_id, IndexRecord& out) const;
+    size_t chunk_count() const;
+
+    // Thread-safe pread of raw ciphertext payload from volume container
+    bool read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const;
+    bool read_chunk_by_record(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
+
+    // Phase 1 & 2 of 3-phase crash-safe commit:
+    // Verifies BLAKE3(cipher) == chunk_id, appends to active volume (rolling over at max_volume_size),
+    // fsyncs volume, updates in-memory index, and atomically persists index snapshot.
+    struct PendingChunk {
+        Hash32               chunk_id{};
+        std::vector<uint8_t> ciphertext;
+    };
+    bool append_and_commit_chunks(const std::vector<PendingChunk>& chunks,
+                                  bool verify_hash = true);
+
+    // Rebuild index from scratch by scanning all vol_XXXX.dat 44-byte frame headers + CRC32
+    bool rebuild_index_from_volumes();
+
+    // Mark-Sweep-Compact GC:
+    // live_set must be the union of current_manifest (+ optional rollback) AND all pending manifests' download_plan.
+    GcStats run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_set,
+                   double compaction_dead_ratio_threshold = 0.35,
+                   uint32_t max_volumes_to_compact = 3);
+
+    // Atomic file write helper (write temp -> fsync -> atomic rename)
+    static bool atomic_write_file(const std::string& path, const uint8_t* data, size_t len);
+
+    std::string volume_path(uint32_t vol_id) const;
+    std::string index_path() const;
+    const std::string& root_dir() const noexcept { return cfg_.root_dir; }
+
+private:
+    bool load_index_file();
+    bool save_index_file_locked();
+    bool ensure_active_volume_locked(uint64_t incoming_frame_bytes);
+    bool append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher, uint32_t comp_len,
+                             IndexRecord& out_rec);
+    bool fsync_volume_locked(uint32_t vol_id);
+    std::vector<uint32_t> list_volume_ids_locked() const;
+    uint64_t get_file_size_bytes(const std::string& path) const;
+
+    VolumeStoreConfig cfg_;
+    mutable std::shared_mutex mu_;
+    std::unordered_map<Hash32, IndexRecord, Hash32Hash> index_;
+    uint32_t active_vol_id_   = 0;
+    uint64_t active_vol_size_ = 0;
+};
+
+} // namespace casvfs

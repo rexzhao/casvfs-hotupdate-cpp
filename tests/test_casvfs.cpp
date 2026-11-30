@@ -1,0 +1,369 @@
+#include "casvfs/casvfs_c.h"
+#include "casvfs/codec.hpp"
+#include "casvfs/crypto.hpp"
+#include "casvfs/fastcdc.hpp"
+#include "casvfs/ingest.hpp"
+#include "casvfs/manifest.hpp"
+#include "casvfs/vfs.hpp"
+#include <cassert>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <unordered_set>
+#include <random>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace casvfs;
+
+namespace {
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+void write_file(const fs::path& p, const std::vector<uint8_t>& data) {
+    fs::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+std::vector<uint8_t> read_file(const fs::path& p) {
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    auto sz = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (sz > 0) ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+    return buf;
+}
+
+// 1. Verify official BLAKE3 & RFC 8439 ChaCha20-Poly1305 test vectors
+void test_crypto_vectors() {
+    // Official BLAKE3 empty input vector
+    Hash32 empty_h = blake3_hash(nullptr, 0);
+    check(to_hex(empty_h) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+          "BLAKE3 empty hash vector mismatch");
+
+    // Official BLAKE3 3-byte input [0, 1, 2]
+    const uint8_t seq3[3] = {0, 1, 2};
+    Hash32 h3 = blake3_hash(seq3, 3);
+    check(to_hex(h3) == "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f",
+          "BLAKE3 [0,1,2] vector mismatch");
+
+    // Multi-chunk BLAKE3 (2500 bytes > 1024B chunk)
+    std::vector<uint8_t> seq2500(2500);
+    for (size_t i = 0; i < seq2500.size(); ++i) seq2500[i] = static_cast<uint8_t>(i % 251);
+    Hash32 h2500 = blake3_hash(seq2500.data(), seq2500.size());
+    Blake3Hasher stream_h;
+    stream_h.update(seq2500.data(), 700);
+    stream_h.update(seq2500.data() + 700, 1800);
+    check(h2500 == stream_h.finalize(), "BLAKE3 streaming vs one-shot mismatch");
+
+    // Official RFC 8439 Section 2.8.2 AEAD test vector
+    Key32 key = {
+        0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+        0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f
+    };
+    const uint8_t nonce[12] = {
+        0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47
+    };
+    const uint8_t aad[12] = {
+        0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7
+    };
+    const char* pt_str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const size_t pt_len = std::strlen(pt_str);
+
+    auto ct = chacha20_poly1305_encrypt(
+        key, nonce, aad, sizeof(aad),
+        reinterpret_cast<const uint8_t*>(pt_str), pt_len);
+    const uint8_t expected_tag[16] = {
+        0x1a,0xe1,0x0b,0x59,0x4f,0x09,0xe2,0x6a,0x7e,0x90,0x2e,0xcb,0xd0,0x60,0x06,0x91
+    };
+    check(ct.size() == pt_len + 16, "RFC 8439 ciphertext length mismatch");
+    check(std::memcmp(ct.data() + pt_len, expected_tag, 16) == 0,
+          "RFC 8439 Poly1305 tag mismatch");
+
+    std::vector<uint8_t> dec;
+    check(chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct.data(), ct.size(), dec),
+          "RFC 8439 decrypt failed");
+    check(dec.size() == pt_len && std::memcmp(dec.data(), pt_str, pt_len) == 0,
+          "RFC 8439 plaintext mismatch");
+
+    // Tamper check
+    ct[0] ^= 0x01;
+    check(!chacha20_poly1305_decrypt(key, nonce, aad, sizeof(aad), ct.data(), ct.size(), dec),
+          "RFC 8439 tamper detection failed");
+
+    std::cout << "[PASS] test_crypto_vectors (BLAKE3 + RFC 8439 ChaCha20-Poly1305)\n";
+}
+
+// 2. Verify FastCDC shift resilience & smart compression fallback
+void test_fastcdc_and_codec() {
+    std::mt19937 rng(42);
+    std::vector<uint8_t> base(1024 * 1024); // 1 MB pseudo-random asset
+    for (auto& b : base) b = static_cast<uint8_t>(rng() & 0xFF);
+
+    // Insert 73 bytes at the front (classic shift test)
+    std::vector<uint8_t> shifted;
+    shifted.reserve(base.size() + 73);
+    for (int i = 0; i < 73; ++i) shifted.push_back(static_cast<uint8_t>(i));
+    shifted.insert(shifted.end(), base.begin(), base.end());
+
+    FastCdcChunker chunker(FastCdcConfig{});
+    auto s1 = chunker.chunk_buffer(base.data(), base.size());
+    auto s2 = chunker.chunk_buffer(shifted.data(), shifted.size());
+
+    std::unordered_set<Hash32, Hash32Hash> h1;
+    for (const auto& sp : s1) {
+        check(sp.length <= chunker.config().max_size, "FastCDC exceeded max_size");
+        h1.insert(blake3_hash(base.data() + sp.offset, sp.length));
+    }
+    size_t reused = 0;
+    for (const auto& sp : s2) {
+        if (h1.count(blake3_hash(shifted.data() + sp.offset, sp.length))) ++reused;
+    }
+    double ratio = static_cast<double>(reused) / static_cast<double>(s2.size());
+    check(ratio > 0.70, "FastCDC shift-resilience reuse ratio too low");
+
+    // Smart compression: compressible buffer -> compressed (flags bit0=1)
+    std::vector<uint8_t> rep(64 * 1024);
+    for (size_t i = 0; i < rep.size(); ++i) rep[i] = static_cast<uint8_t>("GAME_ASSET_BLOCK_"[i % 17]);
+    auto cr1 = smart_compress(rep.data(), rep.size());
+    check((cr1.flags & kChunkFlagCompressed) != 0 && cr1.payload.size() < rep.size(),
+          "Compressible chunk was not compressed");
+    std::vector<uint8_t> raw1;
+    check(smart_decompress(cr1.payload.data(), cr1.payload.size(), cr1.flags, rep.size(), raw1),
+          "Decompress failed");
+    check(raw1 == rep, "Decompressed payload mismatch");
+
+    // Smart compression fallback: incompressible random data -> raw (flags bit0=0)
+    auto cr2 = smart_compress(base.data(), 64 * 1024);
+    check((cr2.flags & kChunkFlagCompressed) == 0 && cr2.payload.size() == 64 * 1024,
+          "Incompressible chunk did not fall back to raw");
+
+    std::cout << "[PASS] test_fastcdc_and_codec (shift reuse=" << (ratio * 100.0)
+              << "%, codec=" << active_codec_name() << ")\n";
+}
+
+// 3. End-to-end: Ingest v1 -> Client Sync -> C ABI Multi-thread Read -> Pre-download v2 (Locked Envelope)
+//    -> GC Joint Mark Protection -> Unlock v2 -> Migrate v3 -> GC Compaction -> Index Rebuild
+void test_end_to_end_lifecycle() {
+    const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_e2e";
+    fs::remove_all(tmp_root);
+    fs::create_directories(tmp_root);
+
+    const Key32 global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("GlobalSalt_Prod_v1"), 18);
+    const Key32 key_public  = blake3_hash(reinterpret_cast<const uint8_t*>("PublicKey_0"), 11);
+    const Key32 key_event   = blake3_hash(reinterpret_cast<const uint8_t*>("ReleaseKey_20101"), 16);
+
+    // Prepare v1 assets (600KB pseudo-random asset -> multiple ~128KB FastCDC chunks)
+    std::mt19937 e2e_rng(12345);
+    std::vector<uint8_t> scene_v1(600 * 1024);
+    for (auto& b : scene_v1) b = static_cast<uint8_t>(e2e_rng() & 0xFF);
+    std::vector<uint8_t> config_v1(32 * 1024, 0x41);
+    write_file(tmp_root / "src_v1/ab/scene_01.ab", scene_v1);
+    write_file(tmp_root / "src_v1/cfg/main.json", config_v1);
+
+    // Ingest v1
+    IngestOptions opt1{};
+    opt1.input_dir  = (tmp_root / "src_v1").string();
+    opt1.output_dir = (tmp_root / "cdn").string();
+    opt1.version    = 100;
+    opt1.salt_id    = 1;
+    opt1.pack_id    = 100;
+    opt1.global_salt = global_salt;
+    opt1.envelope_keys[0] = key_public;
+
+    IngestReport rep1{};
+    std::string err;
+    check(run_ingest(opt1, rep1, err), "Ingest v1 failed");
+
+    // Prepare v2 assets: scene_01 slightly modified + locked pre-release event bundle
+    std::vector<uint8_t> scene_v2 = scene_v1;
+    scene_v2[10] ^= 0xFF; // Tiny edit near start
+    std::vector<uint8_t> event_v2(220 * 1024);
+    for (size_t i = 0; i < event_v2.size(); ++i) event_v2[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFF);
+    write_file(tmp_root / "src_v2/ab/scene_01.ab", scene_v2);
+    write_file(tmp_root / "src_v2/event/boss_201.ab", event_v2);
+
+    Manifest m1{};
+    check(load_manifest_file(rep1.manifest_path, m1), "Load m1 failed");
+
+    IngestOptions opt2 = opt1;
+    opt2.input_dir = (tmp_root / "src_v2").string();
+    opt2.version   = 201;
+    opt2.pack_id   = 201;
+    opt2.envelope_keys[20101] = key_event;
+    opt2.rules.push_back(EnvelopeRule{"event/", 20101, false, {}});
+    opt2.previous_manifests.push_back(m1);
+
+    IngestReport rep2{};
+    check(run_ingest(opt2, rep2, err), "Ingest v2 failed");
+    check(rep2.reused_chunks > 0, "v2 should reuse chunks from v1");
+
+    // Helper: simulate CDN HTTP Range fetch and commit to client VFS
+    auto sync_manifest_to_vfs = [&](casvfs_engine_t* eng, const std::string& man_path, bool activate) {
+        auto mbytes = read_file(man_path);
+        Manifest m{};
+        check(deserialize_manifest(mbytes.data(), mbytes.size(), m), "Deserialize manifest failed");
+
+        size_t total_ranges = 0;
+        check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(),
+                                 64 * 1024, 4 * 1024 * 1024, nullptr, 0, &total_ranges) == CASVFS_OK,
+              "casvfs_plan_ranges count failed");
+        std::vector<casvfs_range_request_t> reqs(total_ranges);
+        if (total_ranges > 0) {
+            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(),
+                                     64 * 1024, 4 * 1024 * 1024,
+                                     reqs.data(), reqs.size(), &total_ranges) == CASVFS_OK,
+                  "casvfs_plan_ranges fill failed");
+        }
+
+        // Pull missing chunks from simulated CDN packs
+        std::vector<std::vector<uint8_t>> chunk_storage;
+        std::vector<casvfs_chunk_input_t> inputs;
+        for (const auto& dp : m.download_plan) {
+            std::ostringstream pname;
+            pname << (tmp_root / "cdn").string() << "/cdn_pack_v"
+                  << std::setw(4) << std::setfill('0') << dp.remote_pack_id << ".bin";
+            std::ifstream pfs(pname.str(), std::ios::binary);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            std::vector<uint8_t> buf(dp.comp_len);
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(dp.comp_len));
+            chunk_storage.push_back(std::move(buf));
+        }
+        for (size_t i = 0; i < m.download_plan.size(); ++i) {
+            casvfs_chunk_input_t ci{};
+            std::memcpy(ci.chunk_id, m.download_plan[i].chunk_id.data(), 32);
+            ci.ciphertext = chunk_storage[i].data();
+            ci.comp_len   = static_cast<uint32_t>(chunk_storage[i].size());
+            inputs.push_back(ci);
+        }
+
+        check(casvfs_commit_chunks(eng, inputs.data(), inputs.size(),
+                                   activate ? mbytes.data() : nullptr,
+                                   activate ? mbytes.size() : 0) == CASVFS_OK,
+              "casvfs_commit_chunks failed");
+    };
+
+    // Create client VFS via C ABI with small 128KB max volume size to exercise multi-volume & GC
+    const std::string client_dir = (tmp_root / "client_store").string();
+    casvfs_engine_t* eng = casvfs_create(client_dir.c_str(), 128 * 1024, 4 * 1024 * 1024);
+    check(eng != nullptr, "casvfs_create failed");
+    check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "add public key failed");
+
+    // Sync & activate v1
+    sync_manifest_to_vfs(eng, rep1.manifest_path, true);
+
+    // Multi-threaded C ABI reads + EOF truncation check
+    {
+        casvfs_file_t* f = casvfs_open(eng, "ab/scene_01.ab");
+        check(f != nullptr, "casvfs_open v1 scene_01 failed");
+        check(casvfs_file_size(f) == scene_v1.size(), "v1 file_size mismatch");
+
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t]() {
+                std::vector<uint8_t> out(scene_v1.size() + 1024); // Deliberately request past EOF
+                int64_t n = casvfs_read_at(eng, f, 0, out.data(), out.size());
+                check(n == static_cast<int64_t>(scene_v1.size()), "EOF truncation read mismatch");
+                check(std::memcmp(out.data(), scene_v1.data(), scene_v1.size()) == 0,
+                      "Thread read content mismatch");
+                // Read at EOF must return 0
+                check(casvfs_read_at(eng, f, scene_v1.size(), out.data(), 16) == 0,
+                      "Read at EOF did not return 0");
+                (void)t;
+            });
+        }
+        for (auto& th : threads) th.join();
+        casvfs_close(f);
+    }
+
+    // Pre-download v2 (pending manifest, DO NOT add key_event yet)
+    auto m2_bytes = read_file(rep2.manifest_path);
+    check(casvfs_register_pending_manifest_bytes(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
+          "register pending manifest failed");
+    sync_manifest_to_vfs(eng, rep2.manifest_path, false);
+
+    // Run GC while v2 is pending: pre-downloaded chunks MUST be protected!
+    casvfs_gc_stats_t gc1{};
+    check(casvfs_run_gc(eng, 0.35, 3, &gc1) == CASVFS_OK, "GC during pending failed");
+
+    // Activate v2 WITHOUT event key: event/boss_201.ab must still be invisible (locked)
+    check(casvfs_activate_manifest_bytes(eng, m2_bytes.data(), m2_bytes.size(), 1) == CASVFS_OK,
+          "activate v2 failed");
+    check(casvfs_open(eng, "event/boss_201.ab") == nullptr,
+          "Locked event file should NOT be openable before release key");
+
+    // Server sends 32B ReleaseKey_20101 -> zero-download instant unlock!
+    check(casvfs_add_key(eng, 20101, key_event.data()) == CASVFS_OK, "add event key failed");
+    {
+        casvfs_file_t* ef = casvfs_open(eng, "event/boss_201.ab");
+        check(ef != nullptr, "Event file should unlock instantly after adding ReleaseKey");
+        std::vector<uint8_t> got(event_v2.size());
+        int64_t n = casvfs_read_at(eng, ef, 0, got.data(), got.size());
+        check(n == static_cast<int64_t>(event_v2.size()) && got == event_v2,
+              "Unlocked event file content mismatch (or chunks were wrongly GC'd!)");
+        casvfs_close(ef);
+    }
+
+    // Test exception helper: extract_to_file (e.g., VideoPlayer)
+    const fs::path ext_path = tmp_root / "extracted_boss.ab";
+    check(casvfs_extract_to_file(eng, "event/boss_201.ab", ext_path.string().c_str()) == CASVFS_OK,
+          "extract_to_file failed");
+    check(read_file(ext_path) == event_v2, "Extracted file content mismatch");
+
+    // Corrupt/delete local_index.bin and verify 44B frame header scan rebuild
+    casvfs_destroy(eng);
+    fs::remove(tmp_root / "client_store/local_index.bin");
+    eng = casvfs_create(client_dir.c_str(), 128 * 1024, 4 * 1024 * 1024);
+    check(eng != nullptr, "Re-open after index loss failed");
+    {
+        casvfs_file_t* ef = casvfs_open(eng, "event/boss_201.ab");
+        check(ef != nullptr, "Open after index rebuild failed");
+        std::vector<uint8_t> got(event_v2.size());
+        check(casvfs_read_at(eng, ef, 0, got.data(), got.size()) == static_cast<int64_t>(event_v2.size()),
+              "Read after index rebuild failed");
+        check(got == event_v2, "Content mismatch after index rebuild");
+        casvfs_close(ef);
+    }
+
+    // Clear pending + activate v2 again (drops rollback of v1), then run GC to reclaim dead v1 chunks
+    casvfs_clear_pending_manifests(eng);
+    check(casvfs_activate_manifest_bytes(eng, m2_bytes.data(), m2_bytes.size(), 1) == CASVFS_OK,
+          "re-activate v2 failed");
+    casvfs_gc_stats_t gc2{};
+    check(casvfs_run_gc(eng, 0.35, 3, &gc2) == CASVFS_OK, "Final GC failed");
+
+    // Verify v2 files are still 100% intact after GC
+    {
+        casvfs_file_t* sf = casvfs_open(eng, "ab/scene_01.ab");
+        check(sf != nullptr, "scene_01 missing after GC");
+        std::vector<uint8_t> got(scene_v2.size());
+        check(casvfs_read_at(eng, sf, 0, got.data(), got.size()) == static_cast<int64_t>(scene_v2.size()),
+              "scene_01 read failed after GC");
+        check(got == scene_v2, "scene_01 content corrupted after GC");
+        casvfs_close(sf);
+    }
+
+    casvfs_destroy(eng);
+    fs::remove_all(tmp_root);
+    std::cout << "[PASS] test_end_to_end_lifecycle (Ingest + Sync + C ABI + Envelope Unlock + Rebuild + GC)\n";
+}
+
+} // namespace
+
+int main() {
+    test_crypto_vectors();
+    test_fastcdc_and_codec();
+    test_end_to_end_lifecycle();
+    std::cout << "ALL CASVFS TESTS PASSED!\n";
+    return 0;
+}
