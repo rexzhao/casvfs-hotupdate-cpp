@@ -127,7 +127,8 @@ void print_usage(const char* prog) {
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 100 --salt <64hex> --key 0:<64hex>\n"
         << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 201 --salt <64hex> --key 0:<64hex> --prev-manifest ./cdn\n"
         << "       (--pack-mode delta|full|both, default both: manifest_v0201.bin for updates,\n"
-        << "        manifest_v0201.full.bin for fresh installs, release_v0201.json to route them)\n"
+        << "        manifest_v0201.full.bin for fresh installs, release_v0201.json to route them;\n"
+        << "        --full-out <dir> keeps the full pair on a separate CDN path)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
@@ -157,6 +158,9 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             opts.output_dir = v;
+        } else if (a == "--full-out") {
+            const char* v = need_val(); if (!v) return 1;
+            opts.full_output_dir = v;
         } else if (a == "--version") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.version)) { std::cerr << "Invalid --version: " << v << "\n"; return 1; }

@@ -154,7 +154,7 @@ Effective configuration for 'pack' (lowest -> highest precedence):
 
 ```
 casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<64hex>...
-               [--salt-id N] [--pack-id N] [--rule <prefix>:<key_id>]...
+               [--salt-id N] [--pack-id N] [--full-out <dir>] [--rule <prefix>:<key_id>]...
                [--domain-rule <prefix>:<key_id>:<64hex>]...
                [--prev-manifest <path|dir>]... [--pack-mode delta|full|both]
                [--full-pack-id N] [--allow-salt-change]
@@ -172,6 +172,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--pack-id` | | CDN 包编号，默认等于 `--version` |
 | `--pack-mode` | | `delta` / `full` / `both`，**默认 `both`**（见下节） |
 | `--full-pack-id` | | full 包编号，默认 `1000000 + --pack-id`（两套包不能同名） |
+| `--full-out` | | full 清单/包的输出目录，默认同 `--out`。可指向另一个 CDN 路径/桶（见下节） |
 | `--allow-salt-change` | | 允许 `--prev-manifest` 的 `salt_id` 与本次不一致（默认直接报错） |
 | `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
@@ -189,7 +190,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `cdn_pack_v0201.bin` | delta 包：只有本版新块 | 同上 |
 | `manifest_v0201.full.bin` | full 清单：本版**全部**块 | 全新安装 / delta 基座缺失时的回退 |
 | `cdn_pack_v1000201.bin` | full 包：自包含，一版一文件 | 同上 |
-| `release_v0201.json` | 发布索引：`full` / `delta` 的文件名、字节数、`base_versions` | 宿主决定下载哪份的**唯一依据** |
+| `release_v0201.json` | 发布索引：`full` / `delta` 的文件名、目录、字节数、`base_versions` | 宿主决定下载哪份的**唯一依据** |
 
 关键性质：
 
@@ -198,6 +199,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 - **salt 必须稳定**：salt 变 → `enc_key`/`chunk_id` 全变 → 复用归零。`--prev-manifest` 的 `salt_id` 与本次不符时默认报错，确需轮换加 `--allow-salt-change`。
 - **历史 pack 的保留窗口**只由 delta 客户端决定：全量走 full 的客户端不再需要老 pack，因此可以"保留最近 N 版 delta 基座，更早的 pack 退役"。
 - 发布顺序：**先传 pack → 再传两份 manifest → 最后传 `release_v*.json`**（索引即上线开关）。
+- **full 与 delta 可以放不同目录**：`--full-out ../cdn_bulk` 时 full 清单/包进该目录，delta 与 `release_v*.json` 仍在 `--out`。索引里每一侧都有 `"dir"`（相对索引文件），宿主拼 URL 时用它。客户端侧无需改：解 full 清单时把 `--cdn` 指向 full 目录即可（full 清单只引用 full 包 id）。
 
 输出样例：
 
@@ -221,6 +223,32 @@ Pack succeeded (codec=builtin-lz77, mode=both)
 ```
 
 `Delta Pack Refs` 列出 delta 清单还依赖的历史 pack —— 这份列表就是判断"哪些 CDN 文件还不能删"的依据。
+
+发布索引样例（full 与 delta 同目录时 `"dir": "."`；用 `--full-out` 分开放时为 `"dir": "../cdn_bulk"`）：
+
+```json
+{
+  "version": 201,
+  "salt_id": 2,
+  "chunking": {"min": 32768, "avg": 131072, "max": 524288},
+  "full": {
+    "dir": "../cdn_bulk",
+    "manifest": "manifest_v0201.full.bin",
+    "pack_id": 1000201,
+    "pack": "cdn_pack_v1000201.bin",
+    "pack_bytes": 378928,
+    "chunks": 3
+  },
+  "delta": {
+    "dir": ".",
+    "manifest": "manifest_v0201.bin",
+    "pack_id": 201,
+    "pack": "cdn_pack_v0201.bin",
+    "pack_bytes": 240473,
+    "base_versions": [100]
+  }
+}
+```
 
 `Raw Fallbacks` 表示压缩后体积 ≥ 原体积而回退 Raw 的块数（随机/已压缩数据很常见，属正常行为）。
 CDN 包比原始数据大的那点差额就是每块 44 字节帧头 + 元数据开销。

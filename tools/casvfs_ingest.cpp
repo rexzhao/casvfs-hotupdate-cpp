@@ -53,6 +53,7 @@ void print_usage(const char* prog) {
         << "      --prev-manifest <path>   Previous manifest file or pack output directory (repeatable)\n"
         << "      --pack-mode <mode>       delta|full|both (default: both)\n"
         << "      --full-pack-id <u32>     Override the full pack id (default: 1000000 + --pack-id)\n"
+        << "      --full-out <dir>         Write the full manifest/pack here instead of --out\n"
         << "      --allow-salt-change      Permit --prev-manifest with a different salt_id\n"
         << "      --min <bytes>            FastCDC MinSize (default: 32768)\n"
         << "      --avg <bytes>            FastCDC AvgSize (default: 131072)\n"
@@ -94,6 +95,9 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             opts.output_dir = v;
+        } else if (a == "--full-out") {
+            const char* v = need_val(); if (!v) return 1;
+            opts.full_output_dir = v;
         } else if (a == "--version") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.version)) {

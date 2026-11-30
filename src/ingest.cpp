@@ -55,6 +55,17 @@ std::string release_index_path(const std::string& output_dir, uint32_t version) 
     return oss.str();
 }
 
+// Directory of `artifact` relative to the directory holding the release index, so a
+// host can resolve an artifact that lives on another CDN path or bucket. Generic
+// separators, "." when both live in the same directory.
+std::string index_relative_dir(const std::string& index_dir, const std::string& artifact) {
+    std::error_code ec;
+    auto rel = fs::relative(fs::path(artifact).parent_path(), fs::path(index_dir), ec);
+    if (ec) return fs::path(artifact).parent_path().generic_string();
+    std::string text = rel.generic_string();
+    return text.empty() ? "." : text;
+}
+
 std::string file_name_of(const std::string& path) {
     return fs::path(path).filename().generic_string();
 }
@@ -76,9 +87,12 @@ std::string json_escape(const std::string& in) {
 }
 
 // Release index: the authoritative "go live" switch that tells a host which
-// manifest to consume. New installs take `full`, updates take `delta`.
+// manifest to consume. New installs take `full`, updates take `delta`. Each side
+// also records its directory relative to the index, so full and delta artifacts
+// may live in different output directories / CDN paths.
 std::string build_release_index(const IngestOptions& opts,
                                 const IngestReport& report,
+                                const std::string& index_dir,
                                 uint32_t full_pack_id,
                                 bool want_full,
                                 bool want_delta) {
@@ -91,6 +105,7 @@ std::string build_release_index(const IngestOptions& opts,
        << ", \"max\": " << opts.cdc_config.max_size << "},\n";
     if (want_full) {
         js << "  \"full\": {\n"
+           << "    \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.full_manifest_path)) << "\",\n"
            << "    \"manifest\": \"" << json_escape(file_name_of(report.full_manifest_path)) << "\",\n"
            << "    \"pack_id\": " << full_pack_id << ",\n"
            << "    \"pack\": \"" << json_escape(file_name_of(report.full_pack_path)) << "\",\n"
@@ -102,6 +117,7 @@ std::string build_release_index(const IngestOptions& opts,
     }
     if (want_delta) {
         js << "  \"delta\": {\n"
+           << "    \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path)) << "\",\n"
            << "    \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
            << "    \"pack_id\": " << opts.pack_id << ",\n"
            << "    \"pack\": \"" << json_escape(file_name_of(report.cdn_pack_path)) << "\",\n"
@@ -173,6 +189,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "Failed to create output directory: " + opts.output_dir;
         return false;
     }
+    // Full artifacts may target a different CDN path/bucket than the delta set.
+    const std::string full_output_dir = opts.full_output_dir.empty() ? opts.output_dir
+                                                                    : opts.full_output_dir;
+    if (full_output_dir != opts.output_dir &&
+        !VolumeStore::create_directories_durable(full_output_dir)) {
+        out_error = "Failed to create full output directory: " + full_output_dir;
+        return false;
+    }
 
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
@@ -221,7 +245,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     const std::string delta_pack_path = want_delta ? pack_file_path(opts.output_dir, opts.pack_id)
                                                    : std::string{};
-    const std::string full_pack_path  = want_full  ? pack_file_path(opts.output_dir, full_pack_id)
+    const std::string full_pack_path  = want_full  ? pack_file_path(full_output_dir, full_pack_id)
                                                    : std::string{};
 
     std::ofstream delta_ofs;
@@ -404,7 +428,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_report.cdn_pack_path  = delta_pack_path;
     }
     if (want_full) {
-        const std::string full_man_path = manifest_file_path(opts.output_dir, opts.version, true);
+        const std::string full_man_path = manifest_file_path(full_output_dir, opts.version, true);
         if (!save_manifest_file(full_man_path, full_manifest)) {
             out_error = "Failed to write full manifest: " + full_man_path;
             return false;
@@ -413,10 +437,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_report.full_pack_path     = full_pack_path;
     }
 
-    // The release index is the atomic "go live" switch, so publish it last.
+    // The release index stays in --out (the release root) and records the relative
+    // directory of each side, so hosts can resolve full artifacts from elsewhere.
     const std::string idx_path = release_index_path(opts.output_dir, opts.version);
-    const std::string idx_body = build_release_index(opts, out_report, full_pack_id,
-                                                     want_full, want_delta);
+    const std::string idx_body = build_release_index(opts, out_report, opts.output_dir,
+                                                     full_pack_id, want_full, want_delta);
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {
@@ -442,7 +467,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error) {
     std::error_code ec;
-    std::vector<std::string> manifests;
+    std::map<uint32_t, std::string> manifests; // version -> manifest path
+    std::map<uint32_t, bool> manifest_is_full;
     std::vector<std::string> indexes;
 
     if (fs::is_directory(path_or_dir, ec)) {
@@ -453,9 +479,15 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             uint32_t version = 0;
             bool full = false;
             if (parse_manifest_filename(name, version, full)) {
-                // A full manifest describes the same version as its delta sibling;
-                // loading both would duplicate every chunk lookup entry.
-                if (!full) manifests.push_back(entry.path().string());
+                // Both manifests describe the same version; load only one to avoid
+                // duplicating every chunk lookup. Prefer the delta (its locations
+                // are the newest), but fall back to the full manifest so a
+                // directory holding only full artifacts is still a valid base.
+                auto it = manifests.find(version);
+                if (it == manifests.end() || (manifest_is_full[version] && !full)) {
+                    manifests[version] = entry.path().string();
+                    manifest_is_full[version] = full;
+                }
             } else if (name.rfind("release_v", 0) == 0 && name.size() > 5 &&
                        name.compare(name.size() - 5, 5, ".json") == 0) {
                 indexes.push_back(entry.path().string());
@@ -465,7 +497,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             out_error = "No manifest_v*.bin found in " + path_or_dir;
             return false;
         }
-        std::sort(manifests.begin(), manifests.end());
         std::sort(indexes.begin(), indexes.end());
 
         // Transitively pull in the versions an earlier delta was built against, so
@@ -484,7 +515,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 }
             }
         }
-        for (const auto& p : manifests) {
+        for (const auto& kv : manifests) {
+            const std::string& p = kv.second;
             Manifest m{};
             if (!load_manifest_file(p, m)) {
                 out_error = "Failed to load previous manifest: " + p;

@@ -521,6 +521,79 @@ void test_release_full_and_delta_outputs() {
     std::cout << "[PASS] test_release_full_and_delta_outputs\n";
 }
 
+void test_release_output_directories_can_differ() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_split_release_dirs";
+    fs::remove_all(root);
+    std::error_code ec;
+
+    const fs::path delta_dir = root / "cdn";
+    const fs::path full_dir  = root / "cdn_bulk";
+    write_file(root / "src/ab/scene.ab", std::vector<uint8_t>(64 * 1024, 0x5A));
+
+    IngestOptions opts{};
+    opts.input_dir       = (root / "src").string();
+    opts.output_dir      = delta_dir.string();
+    opts.full_output_dir = full_dir.string();
+    opts.version         = 11;
+    opts.pack_id         = 11;
+    opts.salt_id         = 1;
+    opts.global_salt     = blake3_hash(reinterpret_cast<const uint8_t*>("SplitSalt"), 9);
+    opts.envelope_keys[0] = Key32{};
+    opts.pack_mode       = PackMode::Both;
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("Split-directory pack failed: " + err).c_str());
+
+    // Delta stays in --out, full lands in --full-out, index stays at the release root.
+    check(fs::exists(delta_dir / "manifest_v0011.bin"), "delta manifest not in --out");
+    check(fs::exists(delta_dir / "cdn_pack_v0011.bin"), "delta pack not in --out");
+    check(fs::exists(full_dir / "manifest_v0011.full.bin"), "full manifest not in --full-out");
+    check(fs::exists(full_dir / "cdn_pack_v1000011.bin"), "full pack not in --full-out");
+    check(fs::exists(delta_dir / "release_v0011.json"), "release index left the release root");
+    check(!fs::exists(full_dir / "manifest_v0011.bin"), "delta artifacts leaked into --full-out");
+
+    // The index must record where each side lives, relative to itself.
+    const auto index_text = read_file(delta_dir / "release_v0011.json");
+    const std::string index(reinterpret_cast<const char*>(index_text.data()), index_text.size());
+    check(index.find("\"dir\": \".\"") != std::string::npos,
+          "delta section should resolve to the index directory");
+    check(index.find("\"dir\": \"../cdn_bulk\"") != std::string::npos,
+          "full section must point at the separate directory");
+
+    // A fresh install still works from the moved full pair.
+    const fs::path store_dir = root / "client";
+    Manifest full{};
+    check(load_manifest_file((full_dir / "manifest_v0011.full.bin").string(), full),
+          "load full manifest from split dir failed");
+    CasVfs client({store_dir.string(), 8 * 1024 * 1024, 0});
+    check(client.init(), "split-dir client init failed");
+    client.add_key(0, Key32{});
+    const auto pack_bytes = read_file(full_dir / "cdn_pack_v1000011.bin");
+    std::vector<VolumeStore::PendingChunk> chunks;
+    for (const auto& dp : full.download_plan) {
+        VolumeStore::PendingChunk pc{};
+        pc.chunk_id = dp.chunk_id;
+        pc.ciphertext.assign(pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                             pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
+        chunks.push_back(std::move(pc));
+    }
+    check(client.commit_downloaded_chunks(chunks, &full), "split-dir full install failed");
+    check(client.open("ab/scene.ab") != nullptr, "split-dir full install did not unlock files");
+
+    // Chain discovery must still work when only the delta directory is scanned.
+    IngestOptions v2 = opts;
+    v2.version = 12;
+    v2.pack_id = 12;
+    check(load_previous_manifest_chain(delta_dir.string(), v2.previous_manifests, err),
+          ("split-dir chain discovery failed: " + err).c_str());
+    check(v2.previous_manifests.size() == 1 && v2.previous_manifests[0].version == 11,
+          "split-dir chain discovery lost the base version");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_release_output_directories_can_differ\n";
+}
+
 void test_security_and_crash_hardening() {
     const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_hardening";
     fs::remove_all(tmp_root);
@@ -1072,6 +1145,7 @@ int main() {
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
     test_release_full_and_delta_outputs();
+    test_release_output_directories_can_differ();
     test_security_and_crash_hardening();
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();

@@ -32,6 +32,10 @@ constexpr uint32_t kFullPackIdBase = 1000000u;
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
+    // Where the self-contained full manifest/pack land. Empty => output_dir. A
+    // separate directory lets full downloads live on their own CDN path or bucket;
+    // the release index records the relative directory for each side.
+    std::string full_output_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
     uint32_t    pack_id    = 1;

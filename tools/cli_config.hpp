@@ -35,7 +35,8 @@ struct OptionSpec {
 
 inline const std::vector<OptionSpec>& all_options() {
     static const std::vector<OptionSpec> options = {
-        {"in", true},              {"out", true},             {"store", true},
+        {"in", true},              {"out", true},             {"full-out", true},
+        {"store", true},
         {"cdn", true},             {"manifest", true},        {"file", true},
         {"old", true},             {"new", true},             {"version", true},
         {"salt", true},            {"salt-id", true},         {"pack-id", true},
@@ -54,7 +55,7 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "version", "salt", "salt-id", "pack-id", "pack-mode",
+        "in", "out", "full-out", "version", "salt", "salt-id", "pack-id", "pack-mode",
         "full-pack-id", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "min", "avg", "max", "level",
     };
