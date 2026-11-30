@@ -73,8 +73,7 @@ Windows 上也可直接用 `scripts\build_windows.bat`（要求 `python` 与 `cm
 # deploy/casvfs/common.conf —— 一条内容线共用，salt 只在这里出现一次
 salt    = env:CASVFS_SALT          # 也可写 file:./secrets/salt_v2.key 或 64 位 hex
 salt-id = 2
-key     = 0:env:CASVFS_KEY_PUB
-key     = 20101:env:CASVFS_KEY_EVENT
+key     = 0:env:CASVFS_KEY_PUB     # 基础/公共信封密钥：整条内容线都用
 min = 32768
 avg = 131072
 max = 524288
@@ -87,6 +86,7 @@ in            = ../../assets_v201
 out           = ../../cdn
 version       = 201
 pack-mode     = both
+key           = 20101:env:CASVFS_KEY_EVENT   # 版本专属密钥：放这里，common 不用改
 rule          = event/:20101
 prev-manifest = ../../cdn          # 传目录：自动收录所有旧版本并补齐到最早基线
 
@@ -100,7 +100,8 @@ manifest = ../../cdn/manifest_v0201.bin
 | :--- | :--- |
 | 语法 | `key = value`；`#` / `;` 整行注释；`[section]` 分节，无节或 `[global]` 对所有命令生效 |
 | 键名 | 就是命令行参数去掉 `--`（`pack-mode`、`prev-manifest`、`max-gap`…） |
-| 优先级 | **内置默认 < 配置文件 < 命令行**；标量后者覆盖前者，列表（`key`/`rule`/`prev-manifest`）合并 |
+| 优先级 | **内置默认 < 配置文件 < 命令行**；标量后者覆盖前者，列表（`key`/`rule`/`prev-manifest`）合并，**同一 `key_id` 以最后出现的为准** |
+| 分层建议 | `common.conf` 只放**跨版本不变**的东西（`salt`/`salt-id`/公共 `key` 0/切块参数）；版本专属 `key`、`rule`、`prev-manifest`、`version` 写进 `vNNNN.conf` 的 `[pack]` 段，**加版本时不用改 common** |
 | 分节 | 只应用当前命令的节；其它节直接跳过（因此一个文件可同时服务 `pack` 和 `sync`） |
 | 嵌套 | `include = other.conf`，路径相对当前文件，深度上限 8，重复 include 去重 |
 | 密钥间接引用 | `salt = env:NAME` / `file:PATH`；`key = <id>:env:NAME` / `<id>:file:PATH`。**不要把真实密钥写进提交到仓库的 conf** |
@@ -446,11 +447,10 @@ BLAKE3(seed)，同 seed 恒定输出。
 先准备一份配置（等价于下面所有显式参数；`--config` 与显式参数可混用，显式参数优先）：
 
 ```ini
-# deploy/casvfs/common.conf
+# deploy/casvfs/common.conf —— 整条内容线共用，加新版本时不用改
 salt    = env:CASVFS_SALT
 salt-id = 1
 key     = 0:env:CASVFS_KEY_PUB
-key     = 20101:env:CASVFS_KEY_EVENT
 
 # deploy/casvfs/v0100.conf
 include = common.conf
@@ -459,12 +459,13 @@ in = ../../assets_v100
 out = ../../cdn_out
 version = 100
 
-# deploy/casvfs/v0201.conf
+# deploy/casvfs/v0201.conf —— 只写这一版特有的东西
 include = common.conf
 [pack]
 in = ../../assets_v201
 out = ../../cdn_out
 version = 201
+key = 20101:env:CASVFS_KEY_EVENT     # 活动密钥只属于这一版
 rule = event/:20101
 prev-manifest = ../../cdn_out
 ```
