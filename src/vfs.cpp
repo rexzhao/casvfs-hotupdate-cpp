@@ -73,6 +73,22 @@ PersistedKeyring persisted_snapshot(const Keyring& keyring,
     return out;
 }
 
+// The only place that turns a snapshot into keyring.bin. "No persisted keys" is
+// represented by the absence of the file, so an empty snapshot removes it (and
+// confirms the unlink with a directory fsync) instead of growing an empty file.
+// Every publisher must go through here: the three keyring entry points used to
+// carry their own copy of this logic and drifted apart, which is how a
+// session-scoped key ended up on disk.
+bool publish_keyring_file(const std::string& storage_dir, const PersistedKeyring& snapshot) {
+    const std::string kr_path = storage_dir + "/keyring.bin";
+    if (!snapshot.empty) {
+        return VolumeStore::atomic_write_file(kr_path, snapshot.bytes.data(), snapshot.bytes.size());
+    }
+    std::error_code ec;
+    if (!fs::remove(kr_path, ec) && ec) return false;
+    return VolumeStore::fsync_directory(storage_dir);
+}
+
 } // namespace
 
 CasVfs::CasVfs(const VfsConfig& cfg)
@@ -144,6 +160,9 @@ bool CasVfs::init() {
 
 void CasVfs::add_key(uint32_t key_id, const Key32& key) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
+    // Adding a key without the session qualifier makes it persistable, so drop
+    // any earlier session marking for this id.
+    session_keys_.erase(key_id);
     keyring_.set_key(key_id, key);
     if (has_current_manifest_) {
         rebuild_file_table_locked();
@@ -180,7 +199,6 @@ std::vector<uint32_t> CasVfs::key_ids() const {
 
 bool CasVfs::remove_key_and_save(uint32_t key_id) {
     std::lock_guard<std::mutex> io_lock(keyring_io_mu_);
-    const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
 
     // Publish the post-remove keyring first (same write-then-publish contract as
     // add_key_and_save): on failure memory still holds the key, so a retry is safe.
@@ -193,18 +211,7 @@ bool CasVfs::remove_key_and_save(uint32_t key_id) {
         next_session.erase(key_id);
         snapshot = persisted_snapshot(next, next_session);
     }
-    const bool empty = snapshot.empty;
-    const std::vector<uint8_t>& bytes = snapshot.bytes;
-
-    std::error_code ec;
-    if (empty) {
-        // "No keys on disk" is represented by the absence of the file, so a store
-        // that never persisted a keyring does not grow an empty one here.
-        if (!fs::remove(kr_path, ec) && ec) {
-            return false;
-        }
-        if (!VolumeStore::fsync_directory(cfg_.storage_dir)) return false;
-    } else if (!VolumeStore::atomic_write_file(kr_path, bytes.data(), bytes.size())) {
+    if (!publish_keyring_file(cfg_.storage_dir, snapshot)) {
         return false;
     }
 
@@ -238,25 +245,31 @@ bool CasVfs::save_keyring() const {
     return VolumeStore::atomic_write_file(kr_path, snapshot.bytes.data(), snapshot.bytes.size());
 }
 
-
 bool CasVfs::add_key_and_save(uint32_t key_id, const Key32& key) {
     std::lock_guard<std::mutex> io_lock(keyring_io_mu_);
     // Publish a copy of the post-add keyring first: the directory entry is
     // fsynced here, and only a durable file may be mirrored in memory. A failed
     // write therefore leaves both the disk and the memory keyring unchanged,
     // so a retry does not pile up unlocked state.
-    std::vector<uint8_t> bytes;
+    PersistedKeyring snapshot;
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         auto next = keyring_;
         next.set_key(key_id, key);
-        bytes = next.serialize();
+        // This call is an explicit request to persist key_id, so a stale
+        // session marking must not filter it back out of the published file.
+        auto next_session = session_keys_;
+        next_session.erase(key_id);
+        snapshot = persisted_snapshot(next, next_session);
     }
-    if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/keyring.bin",
-                                        bytes.data(), bytes.size())) {
+    if (!publish_keyring_file(cfg_.storage_dir, snapshot)) {
         return false;
     }
     std::unique_lock<std::shared_mutex> lock(state_mu_);
+    // Drop the session marking before the idempotent early return below:
+    // otherwise a key that was first added as session-scoped keeps poisoning
+    // later publications even though it is now on disk.
+    session_keys_.erase(key_id);
     if (keyring_.has_key(key_id)) {
         Key32 existing{};
         if (keyring_.get_key(key_id, existing) && existing == key) {

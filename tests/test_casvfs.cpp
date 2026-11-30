@@ -5,6 +5,7 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/vfs.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -1315,6 +1316,68 @@ void test_add_key_and_save() {
     std::cout << "[PASS] test_add_key_and_save\n";
 }
 
+void test_session_key_never_reaches_disk() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_session_key_disk";
+    fs::remove_all(root);
+    const Key32 session_key = blake3_hash(reinterpret_cast<const uint8_t*>("SessionKey_9"), 11);
+    const Key32 other_key   = blake3_hash(reinterpret_cast<const uint8_t*>("OtherKey_0"), 9);
+
+    auto persisted_ids = [](const fs::path& store) {
+        std::vector<uint32_t> ids;
+        const fs::path kr = store / "keyring.bin";
+        if (!fs::exists(kr)) return ids;
+        const auto bytes = read_file(kr);
+        Keyring parsed{};
+        if (!parsed.deserialize(bytes.data(), bytes.size())) return ids;
+        return parsed.list_key_ids();
+    };
+    auto has_id = [](const std::vector<uint32_t>& ids, uint32_t id) {
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    };
+
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "session-key setup failed");
+        vfs.add_key_session(9, session_key);
+        // Publishing any other key must not drag the session key along.
+        check(vfs.add_key_and_save(0, other_key), "session-key: add_key_and_save failed");
+        const auto ids = persisted_ids(root);
+        check(has_id(ids, 0), "session-key: the persisted key was not written");
+        check(!has_id(ids, 9), "session key leaked into keyring.bin via add_key_and_save");
+    }
+    // A reopen sees only what the disk actually holds.
+    {
+        CasVfs reopened({root.string(), 4096, 0});
+        check(reopened.init(), "session-key reopen failed");
+        const auto ids = reopened.key_ids();
+        check(has_id(ids, 0) && !has_id(ids, 9), "session key survived a restart");
+    }
+    fs::remove_all(root);
+
+    // The same must hold for a plain save_keyring() publication.
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "session-key save_keyring setup failed");
+        vfs.add_key(0, other_key);
+        vfs.add_key_session(9, session_key);
+        check(vfs.save_keyring(), "session-key save_keyring failed");
+        check(!has_id(persisted_ids(root), 9), "session key leaked into keyring.bin via save_keyring");
+    }
+    fs::remove_all(root);
+
+    // Adding the id without the session qualifier upgrades it to persistent.
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "session-key upgrade setup failed");
+        vfs.add_key_session(9, session_key);
+        vfs.add_key(9, session_key);
+        check(vfs.save_keyring(), "session-key upgrade save_keyring failed");
+        check(has_id(persisted_ids(root), 9), "upgraded key stayed filtered out of keyring.bin");
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_session_key_never_reaches_disk\n";
+}
+
 void test_clear_pending_manifests_scope() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_pending_clear";
     fs::remove_all(root);
@@ -1449,6 +1512,7 @@ int main() {
     test_concurrent_keyring_saves();
     test_add_key_and_save();
     test_remove_key_relocks_and_deletes_keyring();
+    test_session_key_never_reaches_disk();
     test_pending_download_does_not_switch_version();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
