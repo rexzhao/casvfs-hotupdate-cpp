@@ -158,7 +158,11 @@ int main() {
     // Lexical normalization: a trailing separator must not make the same level
     // get created/synced twice ("store/" -> parent "store").
     {
+        // Pre-create the parent so only "store/" is a new level: otherwise the
+        // parent is created by the same call and legitimately synced twice (as
+        // its own entry and as the new child's parent).
         const auto trail_root = root / "trailing";
+        fs::create_directory(trail_root);
         events.clear();
         check(VolumeStore::create_directories_durable((trail_root / "store").string() + "/"),
               "Trailing-slash directory creation failed");
