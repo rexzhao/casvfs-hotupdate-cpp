@@ -341,6 +341,11 @@ size_t VolumeStore::chunk_count() const {
 }
 
 bool VolumeStore::read_chunk_by_record(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return read_chunk_by_record_locked(rec, out_cipher);
+}
+
+bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
     const std::string vpath = volume_path(rec.vol_id);
     out_cipher.resize(rec.comp_len);
     const uint64_t payload_offset = rec.offset + kVolumeFrameHeaderSize;
@@ -348,14 +353,12 @@ bool VolumeStore::read_chunk_by_record(const IndexRecord& rec, std::vector<uint8
 }
 
 bool VolumeStore::read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const {
-    IndexRecord rec{};
-    {
-        std::shared_lock<std::shared_mutex> lock(mu_);
-        auto it = index_.find(chunk_id);
-        if (it == index_.end()) return false;
-        rec = it->second;
-    }
-    return read_chunk_by_record(rec, out_cipher);
+    // Keep the volume protected from compaction/deletion until pread finishes,
+    // not merely until the index record has been copied.
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    auto it = index_.find(chunk_id);
+    if (it == index_.end()) return false;
+    return read_chunk_by_record_locked(it->second, out_cipher);
 }
 
 bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
@@ -648,7 +651,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         for (const auto& e : entries) {
             if (!e.alive) continue;
             std::vector<uint8_t> cipher;
-            if (!read_chunk_by_record(e.rec, cipher)) {
+            if (!read_chunk_by_record_locked(e.rec, cipher)) {
                 ok = false;
                 break;
             }

@@ -37,6 +37,8 @@ public:
 
     // Thread-safe pread of raw ciphertext payload from volume container
     bool read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const;
+    // Low-level record read: caller must ensure rec has not been invalidated by
+    // GC since lookup. Prefer read_chunk_ciphertext for atomic lookup + read.
     bool read_chunk_by_record(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
 
     // Phase 1 & 2 of 3-phase crash-safe commit:
@@ -66,6 +68,8 @@ public:
     const std::string& root_dir() const noexcept { return cfg_.root_dir; }
 
 private:
+    // Requires mu_ (shared for readers, exclusive for GC).
+    bool read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
     bool load_index_file();
     bool index_matches_volumes_locked() const;
     bool save_index_file_locked();

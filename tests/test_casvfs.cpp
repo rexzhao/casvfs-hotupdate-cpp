@@ -652,6 +652,40 @@ void test_gc_preserves_open_file_snapshots() {
     std::cout << "[PASS] test_gc_preserves_open_file_snapshots\n";
 }
 
+void test_reads_during_gc_compaction() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_gc_reads";
+    fs::remove_all(root);
+    VolumeStore store({root.string(), 4096});
+    check(store.init(), "Concurrent read init failed");
+    const auto live = make_test_chunk(1000, 1);
+    check(store.append_and_commit_chunks({live}), "Concurrent read initial append failed");
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> reads{0}, errors{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            std::vector<uint8_t> got;
+            while (!stop.load()) {
+                if (!store.read_chunk_ciphertext(live.chunk_id, got) || got != live.ciphertext) ++errors;
+                ++reads;
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        });
+    }
+    while (reads.load() == 0) std::this_thread::yield();
+    unsigned compacted = 0;
+    for (uint8_t i = 2; i < 50; ++i) {
+        check(store.append_and_commit_chunks({make_test_chunk(1000, i)}), "Concurrent GC append failed");
+        compacted += store.run_gc({live.chunk_id}, 0.35, 3).volumes_compacted;
+    }
+    stop = true;
+    for (auto& reader : readers) reader.join();
+    check(compacted == 48, "Concurrent read test did not relocate/delete every old volume");
+    check(errors.load() == 0, "Read raced GC and accessed a deleted volume");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_reads_during_gc_compaction (reads=" << reads.load() << ")\n";
+}
+
 } // namespace
 
 int main() {
@@ -663,6 +697,7 @@ int main() {
     test_gc_concurrent_commits();
     test_restart_recovers_tail_with_valid_index();
     test_gc_preserves_open_file_snapshots();
+    test_reads_during_gc_compaction();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }
