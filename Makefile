@@ -24,12 +24,39 @@ DURABILITY_TEST_BIN := $(BUILD_DIR)/casvfs_durability_tests
 endif
 TEST_BINS := $(TEST_BIN) $(DURABILITY_TEST_BIN)
 
+# MinGW/MSYS g++ is a native Windows binary: it needs TEMP/TMP as a Windows path
+# and aborts with "Cannot create temporary file in C:\Windows\: Permission denied"
+# when they are unset or POSIX (e.g. /tmp). Build launchers often hand make a
+# stripped environment, so normalise TEMP/TMP here and put the scratch directory
+# inside the build tree, which is always writable.
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+BUILD_TMP_WIN := $(shell cygpath -w "$(CURDIR)/$(BUILD_DIR)/tmp" 2>/dev/null)
+ifeq (,$(BUILD_TMP_WIN))
+BUILD_TMP_WIN := $(shell printf '%s' "$(CURDIR)/$(BUILD_DIR)/tmp" | \
+	sed -E 's|^/([A-Za-z])/|\1:/|')
+endif
+ifeq (,$(shell printf '%s' "$(TEMP)" | grep -Eq '^[A-Za-z]:[\\/]' && echo usable))
+TEMP := $(BUILD_TMP_WIN)
+TMP  := $(BUILD_TMP_WIN)
+export TEMP TMP
+NEEDS_BUILD_TMP := $(BUILD_DIR)/tmp
+endif
+endif
+
+# The test binaries link the compiler's C++ runtime dynamically. If the shell was
+# started with a different MSYSTEM than the one the compiler belongs to (e.g.
+# MSYSTEM=MINGW64 while g++ lives in ucrt64), the loader picks up the wrong
+# libstdc++ and every run dies with exit code 127 before printing anything. Prepend
+# the compiler's own directory for the run, which is where its DLLs are.
+CXX_BINDIR := $(patsubst %/,%,$(dir $(shell command -v $(CXX) 2>/dev/null)))
+RUN_ENV = $(if $(CXX_BINDIR),PATH="$(CXX_BINDIR):$$PATH" ,)
+
 .PHONY: all test clean
 
 all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(TEST_BINS)
 
 $(BUILD_DIR):
-	@mkdir -p $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR) $(NEEDS_BUILD_TMP)
 
 $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -DCASVFS_EXPORTS -c $< -o $@
@@ -59,10 +86,10 @@ $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
 endif
 
 test: $(TEST_BINS) $(CLI_TEST_BIN)
-	./$(TEST_BIN)
-	./$(CLI_TEST_BIN)
+	$(RUN_ENV)./$(TEST_BIN)
+	$(RUN_ENV)./$(CLI_TEST_BIN)
 ifneq ($(DURABILITY_TEST_BIN),)
-	./$(DURABILITY_TEST_BIN)
+	$(RUN_ENV)./$(DURABILITY_TEST_BIN)
 endif
 
 clean:
