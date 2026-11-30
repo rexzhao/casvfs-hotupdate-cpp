@@ -424,6 +424,9 @@ int cmd_sync(int argc, char** argv) {
     // chunks (registered as a pending manifest so GC protects them), and the host
     // calls `activate` when it is ready. --activate restores the one-shot form.
     bool activate_now = false;
+    // Set by the historical --pending spelling to suppress the first-install
+    // activation below.
+    bool force_pending = false;
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
     // exercised against a local pack file.
     uint32_t delay_ms = 0;
@@ -452,7 +455,9 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--activate") {
             activate_now = true;
         } else if (a == "--pending") {
-            // Historical spelling; pending is now the default.
+            // Historical spelling: pending is the default now, but an explicit
+            // --pending still means "do not switch even on a first install".
+            force_pending = true;
         } else if (a == "--max-gap") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u64(v, plan_opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
@@ -475,7 +480,12 @@ int cmd_sync(int argc, char** argv) {
     }
 
     if (store_dir.empty() || cdn_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> --manifest <path> [--key id:64hex...] [--pending] [--no-activate] [--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n";
+        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> --manifest <path> "
+                     "[--key id:64hex...] [--activate] [--pending] "
+                     "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
+                     "  Without --activate the chunks land under a pending manifest and the\n"
+                     "  active version is left alone; a first install (no active version yet)\n"
+                     "  does switch, since there is nothing to protect.\n";
         return 1;
     }
 
@@ -500,6 +510,15 @@ int cmd_sync(int argc, char** argv) {
     if (!keys.empty() && !vfs.save_keyring()) {
         std::cerr << "Failed to save keyring\n";
         return 1;
+    }
+
+    // A store with no active version has nothing to protect, so a first install
+    // activates by default: leaving it on v0 would download every chunk and then
+    // serve an empty file table, which looks exactly like a broken install.
+    // An explicit --pending still opts out, and --activate still forces it.
+    const bool first_install = vfs.current_version() == 0;
+    if (first_install && !force_pending) {
+        activate_now = true;
     }
 
     if (!activate_now && !vfs.register_pending_manifest(target)) {
@@ -566,7 +585,9 @@ int cmd_sync(int argc, char** argv) {
               << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  "
-              << (activate_now ? "activated" : "pending (pre-download; run activate to switch)") << "\n"
+              << (activate_now
+                      ? (first_install && !force_pending ? "activated (first install)" : "activated")
+                      : "pending (pre-download; run activate to switch)") << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
     if (delay_ms > 0) {
@@ -825,8 +846,12 @@ int cmd_activate(int argc, char** argv) {
         manifest_path = casvfs::CasVfs::pending_manifest_file(store_dir, from_version);
         std::error_code ec;
         if (!fs::exists(manifest_path, ec)) {
+            // Activation consumes the pending file, so --version can only move to a
+            // pre-downloaded version. Going back to an older one needs its path.
             std::cerr << "No pending manifest for v" << from_version << " (expected "
-                      << manifest_path << "); run sync first\n";
+                      << manifest_path << "); run sync first.\n"
+                      << "  --version only reaches a pre-downloaded version. To switch to an\n"
+                      << "  older one, including a rollback, pass its file with --manifest.\n";
             return 1;
         }
     }
