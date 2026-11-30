@@ -46,6 +46,35 @@ bool is_pending_manifest_filename(const std::string& name) {
 
 } // namespace
 
+namespace {
+
+// Persisted keyring = in-memory keyring minus session-scoped keys.
+struct PersistedKeyring {
+    std::vector<uint8_t> bytes; // empty when no persisted keys remain
+    bool                 empty = true;
+};
+
+PersistedKeyring persisted_snapshot(const Keyring& keyring,
+                                    const std::unordered_set<uint32_t>& session_keys) {
+    PersistedKeyring out{};
+    Keyring persisted;
+    size_t kept = 0;
+    for (uint32_t id : keyring.list_key_ids()) {
+        if (session_keys.count(id) != 0) continue;
+        Key32 key{};
+        if (!keyring.get_key(id, key)) continue;
+        persisted.set_key(id, key);
+        ++kept;
+    }
+    if (kept > 0) {
+        out.bytes = persisted.serialize();
+        out.empty = false;
+    }
+    return out;
+}
+
+} // namespace
+
 CasVfs::CasVfs(const VfsConfig& cfg)
     : cfg_(cfg),
       store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size}),
@@ -121,22 +150,94 @@ void CasVfs::add_key(uint32_t key_id, const Key32& key) {
     }
 }
 
+void CasVfs::add_key_session(uint32_t key_id, const Key32& key) {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    session_keys_.insert(key_id);
+    keyring_.set_key(key_id, key);
+    if (has_current_manifest_) {
+        rebuild_file_table_locked();
+    }
+}
+
+void CasVfs::remove_key(uint32_t key_id) {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    keyring_.remove_key(key_id);
+    session_keys_.erase(key_id);
+    if (has_current_manifest_) {
+        // Files whose envelope can no longer be opened disappear from the table,
+        // exactly as if the key had never been added. Chunks unrelated to them
+        // (and any open snapshot) are unaffected.
+        rebuild_file_table_locked();
+    }
+}
+
+std::vector<uint32_t> CasVfs::key_ids() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    auto ids = keyring_.list_key_ids();
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+bool CasVfs::remove_key_and_save(uint32_t key_id) {
+    std::lock_guard<std::mutex> io_lock(keyring_io_mu_);
+    const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
+
+    // Publish the post-remove keyring first (same write-then-publish contract as
+    // add_key_and_save): on failure memory still holds the key, so a retry is safe.
+    PersistedKeyring snapshot;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        auto next = keyring_;
+        next.remove_key(key_id);
+        auto next_session = session_keys_;
+        next_session.erase(key_id);
+        snapshot = persisted_snapshot(next, next_session);
+    }
+    const bool empty = snapshot.empty;
+    const std::vector<uint8_t>& bytes = snapshot.bytes;
+
+    std::error_code ec;
+    if (empty) {
+        // "No keys on disk" is represented by the absence of the file, so a store
+        // that never persisted a keyring does not grow an empty one here.
+        if (!fs::remove(kr_path, ec) && ec) {
+            return false;
+        }
+        if (!VolumeStore::fsync_directory(cfg_.storage_dir)) return false;
+    } else if (!VolumeStore::atomic_write_file(kr_path, bytes.data(), bytes.size())) {
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    keyring_.remove_key(key_id);
+    session_keys_.erase(key_id);
+    if (has_current_manifest_) {
+        rebuild_file_table_locked();
+    }
+    return true;
+}
+
 bool CasVfs::save_keyring() const {
     // Serialize keyring publications against each other (not against GC or
     // manifest commits): otherwise two concurrent saves could both write
     // keyring.bin and a slower one could republish an older snapshot over a
     // newer one.
     std::lock_guard<std::mutex> io_lock(keyring_io_mu_);
-    std::vector<uint8_t> bytes;
+    PersistedKeyring snapshot;
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
-        bytes = keyring_.serialize();
+        snapshot = persisted_snapshot(keyring_, session_keys_);
     }
     // state_mu_ is released before the write so read-only callers (open/read_at/
     // list_files) are never blocked by the file fsync + rename below.
-    return VolumeStore::atomic_write_file(cfg_.storage_dir + "/keyring.bin",
-                                          bytes.data(), bytes.size());
+    const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
+    if (snapshot.empty) {
+        // Never grow an (empty) keyring.bin for a session-only keyring.
+        return !fs::exists(kr_path);
+    }
+    return VolumeStore::atomic_write_file(kr_path, snapshot.bytes.data(), snapshot.bytes.size());
 }
+
 
 bool CasVfs::add_key_and_save(uint32_t key_id, const Key32& key) {
     std::lock_guard<std::mutex> io_lock(keyring_io_mu_);

@@ -48,6 +48,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
+        {"key-id", true},
     };
     return options;
 }
@@ -70,6 +71,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key"};
     static const std::vector<std::string> add_key = {"store", "key"};
+    static const std::vector<std::string> remove_key = {"store", "key-id", "key"};
     static const std::vector<std::string> activate = {"store", "manifest"};
     static const std::vector<std::string> gc = {
         "store", "threshold", "max-volumes", "clear-pending",
@@ -84,6 +86,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "dump")          return &dump;
     if (command == "ls")            return &ls;
     if (command == "add-key")       return &add_key;
+    if (command == "remove-key")    return &remove_key;
     if (command == "activate")      return &activate;
     if (command == "gc")            return &gc;
     if (command == "rebuild-index") return &rebuild;

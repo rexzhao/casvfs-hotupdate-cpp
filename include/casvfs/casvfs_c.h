@@ -62,6 +62,24 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     uint32_t key_id,
     const uint8_t key32[32]);
 
+/* Same as casvfs_add_key, with an explicit persistence choice.
+ * persist_keyring == 0 keeps the key in memory only (session-scoped: nothing is
+ * written to keyring.bin, the key dies with the engine and the host must supply
+ * it again after a restart). Any non-zero value behaves like casvfs_add_key. */
+CASVFS_API int32_t CASVFS_CALL casvfs_add_key_ex(
+    casvfs_engine_t* engine,
+    uint32_t key_id,
+    const uint8_t key32[32],
+    int32_t persist_keyring);
+
+/* Drops a key from memory and from keyring.bin; the file is deleted once no keys
+ * remain. Files that were only reachable through that envelope become invisible
+ * again (their chunks are untouched). Removing an unknown key returns CASVFS_OK,
+ * so cleanup paths are idempotent. CASVFS_ERR_IO means nothing changed. */
+CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
+    casvfs_engine_t* engine,
+    uint32_t key_id);
+
 /* Manifest management */
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_bytes(
     casvfs_engine_t* engine,

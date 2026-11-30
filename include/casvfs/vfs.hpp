@@ -10,6 +10,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace casvfs {
@@ -45,13 +46,25 @@ public:
     bool init();
 
     // Keyring management (key_id=0 is public base key; others are pre-release/event keys)
-    // add_key() only updates memory; call save_keyring() to publish it.
+    // add_key()/remove_key() only update memory; call save_keyring() to publish.
     void add_key(uint32_t key_id, const Key32& key);
     // Adds a key and publishes keyring.bin in one step: the file is written
     // first and memory is only updated once the durable write succeeded, so a
     // failed save never leaves the in-memory keyring ahead of the disk.
     bool add_key_and_save(uint32_t key_id, const Key32& key);
+    // Adds a key that must never reach keyring.bin (session-scoped: supplied by
+    // the host per run, e.g. from a server response). Later save/persist calls
+    // keep it out of the file; removing it from memory drops it for good.
+    void add_key_session(uint32_t key_id, const Key32& key);
+    // Drops a key from memory only. Files locked by that envelope disappear from
+    // the file table immediately, as if the key had never been added.
+    void remove_key(uint32_t key_id);
+    // Drops a key and updates keyring.bin in one step. keyring.bin is deleted when
+    // no keys remain, so "no keys on disk" has a single representation.
+    bool remove_key_and_save(uint32_t key_id);
     bool save_keyring() const;
+    // Diagnostics: key ids currently held in memory (ascending).
+    std::vector<uint32_t> key_ids() const;
 
     // Mounts a manifest as the active version (atomically switches current_manifest.bin)
     // Decrypts all envelopes whose key_id is currently present in Keyring.
@@ -127,6 +140,8 @@ private:
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
+    // Key ids that must never be written to keyring.bin (add_key_session).
+    std::unordered_set<uint32_t> session_keys_; // guarded by state_mu_
     Manifest current_manifest_;
     bool has_current_manifest_ = false;
     Manifest rollback_manifest_;

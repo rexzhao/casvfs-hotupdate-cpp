@@ -432,7 +432,11 @@ void test_release_full_and_delta_outputs() {
     v1.version   = 1;
     IngestReport r1{};
     std::string err;
-    check(run_ingest(v1, r1, err), ("Pack v1 failed: " + err).c_str());
+    // Call first, then build the message: evaluation order is unspecified, so
+    // ("..." + err) may be built before run_ingest fills err (MSVC does exactly
+    // that and the real reason gets hidden behind an empty message).
+    const bool v1_ok = run_ingest(v1, r1, err);
+    check(v1_ok, ("Pack v1 failed: " + err).c_str());
 
     // Every output of the contract exists and the full pair is self-contained.
     check(!r1.manifest_path.empty() && !r1.cdn_pack_path.empty(), "Delta outputs missing");
@@ -454,13 +458,18 @@ void test_release_full_and_delta_outputs() {
     IngestOptions v2 = v1;
     v2.input_dir = (root / "src_v2").string();
     v2.version   = 2;
+    v2.pack_id   = 2; // distinct from v1: a shared pack_id would truncate v1's pack
     check(load_previous_manifest_chain(cdn, v2.previous_manifests, err),
           ("Manifest chain discovery failed: " + err).c_str());
     check(v2.previous_manifests.size() == 1 && v2.previous_manifests[0].version == 1,
           "Chain discovery did not resolve the earliest base version");
 
     IngestReport r2{};
-    check(run_ingest(v2, r2, err), ("Pack v2 failed: " + err).c_str());
+    // Call first, then build the message: argument evaluation order is unspecified,
+    // so ("..." + err) may be built before run_ingest fills err (MSVC does exactly
+    // that, hiding the real reason behind an empty message).
+    const bool v2_ok = run_ingest(v2, r2, err);
+    check(v2_ok, ("Pack v2 failed: " + err).c_str());
     check(r2.new_pack_bytes < r2.full_pack_bytes, "Delta pack should be smaller than the full pack");
 
     Manifest delta2{}, full2{};
@@ -623,7 +632,8 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     v1.version   = 10;
     v1.pack_id   = 10;
     IngestReport r1{};
-    check(run_ingest(v1, r1, err), ("chain tip v1 failed: " + err).c_str());
+    const bool ct_v1_ok = run_ingest(v1, r1, err);
+    check(ct_v1_ok, ("chain tip v1 failed: " + err).c_str());
 
     write_file(root / "v2/a.bin", only_v2);
     IngestOptions v2 = v1;
@@ -633,7 +643,8 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     check(load_previous_manifest_chain(out, v2.previous_manifests, err),
           ("chain tip discovery failed: " + err).c_str());
     IngestReport r2{};
-    check(run_ingest(v2, r2, err), ("chain tip v2 failed: " + err).c_str());
+    const bool ct_v2_ok = run_ingest(v2, r2, err);
+    check(ct_v2_ok, ("chain tip v2 failed: " + err).c_str());
     check(r2.new_unique_chunks > 0, "v2 should publish its own new chunks");
 
     IngestOptions v3 = v1;
@@ -644,7 +655,8 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
           ("chain tip discovery failed: " + err).c_str());
     check(v3.previous_manifests.size() == 2, "directory scan must load every version");
     IngestReport r3{};
-    check(run_ingest(v3, r3, err), ("chain tip v3 failed: " + err).c_str());
+    const bool ct_v3_ok = run_ingest(v3, r3, err);
+    check(ct_v3_ok, ("chain tip v3 failed: " + err).c_str());
     check(r3.new_unique_chunks == 0,
           ("identical content must reuse every chunk, emitted " +
            std::to_string(r3.new_unique_chunks)).c_str());
@@ -1028,6 +1040,105 @@ void test_concurrent_keyring_saves() {
     std::cout << "[PASS] test_concurrent_keyring_saves\n";
 }
 
+void test_remove_key_relocks_and_deletes_keyring() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_remove_key";
+    fs::remove_all(root);
+    const Key32 pub_key   = blake3_hash(reinterpret_cast<const uint8_t*>("RemovePub"), 9);
+    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("RemoveEvt"), 9);
+
+    std::vector<FileEntry> pub_entries(1), evt_entries(1);
+    pub_entries[0].virtual_path = "ab/scene.ab";
+    evt_entries[0].virtual_path = "event/boss.ab";
+    Manifest manifest{};
+    manifest.version = 3;
+    manifest.envelopes.push_back(seal_envelope(0, "v3:key0", pub_key, pub_entries));
+    manifest.envelopes.push_back(seal_envelope(7, "v3:key7", event_key, evt_entries));
+
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "remove_key setup failed");
+        check(vfs.add_key_and_save(0, pub_key) && vfs.add_key_and_save(7, event_key),
+              "remove_key add failed");
+        check(vfs.activate_manifest(manifest), "remove_key activation failed");
+        check(vfs.list_files().size() == 2, "remove_key setup did not unlock both envelopes");
+        check(vfs.key_ids() == std::vector<uint32_t>({0, 7}), "key_ids did not report both keys");
+
+        // Memory-only removal: the file vanishes immediately, the disk is untouched.
+        vfs.remove_key(7);
+        check(!vfs.file_exists("event/boss.ab") && vfs.file_exists("ab/scene.ab"),
+              "remove_key did not take effect in memory");
+        {
+            CasVfs probe({root.string(), 4096, 0});
+            check(probe.init(), "probe reopen failed");
+            check(probe.file_exists("event/boss.ab"), "remove_key unexpectedly persisted");
+        }
+
+        // Persisted removal of the last-but-one key: the file shrinks.
+        vfs.add_key(7, event_key);
+        check(vfs.remove_key_and_save(7), "remove_key_and_save failed");
+        check(vfs.key_ids() == std::vector<uint32_t>({0}), "remove_key_and_save kept the key in memory");
+        check(fs::exists(root / "keyring.bin"), "keyring.bin removed while a key remained");
+
+        // Removing an unknown id is a no-op that still reports success.
+        check(vfs.remove_key_and_save(99), "removing an unknown key reported failure");
+        check(vfs.key_ids() == std::vector<uint32_t>({0}), "unknown removal changed the keyring");
+    }
+    {
+        CasVfs reopened({root.string(), 4096, 0});
+        check(reopened.init(), "reopen after remove_key failed");
+        check(reopened.key_ids() == std::vector<uint32_t>({0}),
+              "remove_key_and_save did not persist the removal");
+        check(reopened.file_exists("ab/scene.ab") && !reopened.file_exists("event/boss.ab"),
+              "reopened store does not match the persisted keyring");
+
+        // Removing the last key deletes keyring.bin instead of leaving an empty one.
+        check(reopened.remove_key_and_save(0), "removing the last key failed");
+        check(reopened.key_ids().empty(), "last key still live in memory");
+        check(!fs::exists(root / "keyring.bin"), "empty keyring.bin should be deleted");
+        check(reopened.list_files().empty(), "files stayed visible without any key");
+    }
+    {
+        CasVfs fresh({root.string(), 4096, 0});
+        check(fresh.init(), "init after keyring deletion failed");
+        check(fresh.key_ids().empty(), "deleted keyring.bin was resurrected");
+    }
+
+    // C ABI: session-scoped keys stay in memory, casvfs_remove_key persists.
+    const fs::path abi_root = fs::temp_directory_path() / "casvfs_test_remove_key_abi";
+    fs::remove_all(abi_root);
+    casvfs_engine_t* engine = casvfs_create(abi_root.string().c_str(), 4096, 0);
+    check(engine != nullptr, "remove_key ABI engine creation failed");
+    const auto manifest_bytes = serialize_manifest(manifest);
+    check(casvfs_activate_manifest_bytes(engine, manifest_bytes.data(), manifest_bytes.size(), 1) == CASVFS_OK,
+          "remove_key ABI activation failed");
+    uint8_t pub_raw[32], evt_raw[32];
+    std::memcpy(pub_raw, pub_key.data(), 32);
+    std::memcpy(evt_raw, event_key.data(), 32);
+    check(casvfs_add_key_ex(engine, 0, pub_raw, 0) == CASVFS_OK, "session-scoped add failed");
+    check(casvfs_add_key(engine, 7, evt_raw) == CASVFS_OK, "persisting add failed");
+    check(casvfs_open(engine, "event/boss.ab") != nullptr, "session-scoped key did not unlock");
+    check(casvfs_remove_key(engine, 7) == CASVFS_OK, "C ABI remove_key failed");
+    check(casvfs_open(engine, "event/boss.ab") == nullptr, "C ABI remove_key kept the envelope open");
+    check(casvfs_open(engine, "ab/scene.ab") != nullptr, "C ABI remove_key damaged another envelope");
+    check(casvfs_remove_key(engine, 12345) == CASVFS_OK, "C ABI remove of an unknown key failed");
+    casvfs_destroy(engine);
+
+    // The session-scoped key must be gone after a reopen, the persisted one too
+    // (it was removed through the ABI).
+    {
+        casvfs_engine_t* again = casvfs_create(abi_root.string().c_str(), 4096, 0);
+        check(again != nullptr, "reopen after ABI remove failed");
+        check(casvfs_open(again, "ab/scene.ab") == nullptr &&
+              casvfs_open(again, "event/boss.ab") == nullptr,
+              "a key survived the restart although both were session/removed");
+        casvfs_destroy(again);
+    }
+
+    fs::remove_all(root);
+    fs::remove_all(abi_root);
+    std::cout << "[PASS] test_remove_key_relocks_and_deletes_keyring\n";
+}
+
 void test_add_key_and_save() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_add_key_and_save";
     fs::remove_all(root);
@@ -1223,6 +1334,7 @@ int main() {
     test_reads_during_gc_compaction();
     test_concurrent_keyring_saves();
     test_add_key_and_save();
+    test_remove_key_relocks_and_deletes_keyring();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
     test_corrupt_keyring_is_rejected();

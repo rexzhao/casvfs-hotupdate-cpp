@@ -69,6 +69,41 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     }
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_add_key_ex(
+    casvfs_engine_t* engine,
+    uint32_t key_id,
+    const uint8_t key32[32],
+    int32_t persist_keyring) {
+    if (!engine || !engine->impl || !key32) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::Key32 k{};
+        std::memcpy(k.data(), key32, 32);
+        if (persist_keyring == 0) {
+            // Session-scoped key: nothing is written (not even by a later
+            // save/persist call), so the key dies with the engine.
+            engine->impl->add_key_session(key_id, k);
+            return CASVFS_OK;
+        }
+        return engine->impl->add_key_and_save(key_id, k) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
+    casvfs_engine_t* engine,
+    uint32_t key_id) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        // Same write-then-publish contract: on CASVFS_ERR_IO the key is still live
+        // in memory and on disk, so callers can retry. Removing an unknown key is
+        // a no-op, which keeps cleanup code idempotent.
+        return engine->impl->remove_key_and_save(key_id) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_bytes(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,

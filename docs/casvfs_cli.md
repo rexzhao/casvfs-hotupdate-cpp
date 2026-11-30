@@ -361,6 +361,29 @@ Added 1 key(s) to ./client_store (unlocked files now: 5)
 
 这是"开服后才下发 32B 活动密钥、零下载秒开"的关键一步：`activate` 只切版本，能否读到文件取决于 keyring。
 
+### 3.6.1 `remove-key` — 回收信封密钥
+
+```
+casvfs_cli remove-key --store <dir> --key-id <u32> [--key-id ...]
+casvfs_cli remove-key --store <dir> --key <id>:<64hex>   # 直接粘贴 add-key 的参数（hex 被忽略）
+```
+
+```
+Removed 1 key(s) from ./client_store (unlocked files now: 4)
+  Remaining keys: 0
+```
+
+| 行为 | 说明 |
+| :--- | :--- |
+| 立即生效 | 受该信封保护的文件从文件表消失（`ls`/`dump` 立刻回到锁定态），块数据和已打开的句柄不受影响 |
+| 持久化 | 同步改写 `keyring.bin`；**删到一把不剩时直接删除该文件**，"没有密钥"只有一个表示 |
+| 幂等 | 删除不存在的 key_id 返回 `0`，适合写进清理脚本无脑重复执行 |
+| 失败语义 | `keyring.bin` 写失败 → 返回 `1`，内存与磁盘**都没变**（可重试） |
+
+典型用法：活动结束后让客户端丢掉那把临时密钥（`key_id=20101`），下次热更的版本若不需该 key，客户端就不再需要它。
+
+> 会话级密钥（不落盘）：C ABI 用 `casvfs_add_key_ex(engine, id, key, 0)` 添加，它**不会**被任何后续 `save`/`add_key` 写入 `keyring.bin`；进程退出即失效，重启后需宿主重新下发。
+
 ### 3.7 `activate` — 仅切换版本
 
 ```
@@ -523,6 +546,9 @@ $CLI activate --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
 $CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 锁定，返回 1
 $CLI add-key  --store ./client_store --key "20101:$EVT"
 $CLI dump     --store ./client_store --file event/boss_201.ab --out ./boss.ab   # 解锁成功
+
+# ⑦b 活动结束（新版本已把内容落回公共信封）：回收临时密钥
+$CLI remove-key --store ./client_store --key-id 20101
 
 # ⑧ 分卷 / 索引自愈 / 真回收
 $CLI sync --store ./client_store2 --cdn ./cdn_out \

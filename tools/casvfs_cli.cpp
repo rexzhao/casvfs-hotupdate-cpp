@@ -114,6 +114,7 @@ void print_usage(const char* prog) {
         << "  dump          Extract/dump a virtual file from local CAS store (with BLAKE3 verification)\n"
         << "  ls            List unlocked virtual files in the local CAS store\n"
         << "  add-key       Add an envelope key (id:64hex) to local store keyring\n"
+        << "  remove-key    Drop an envelope key (by key id) from the local keyring\n"
         << "  activate      Activate a manifest on the local CAS store\n"
         << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
         << "  rebuild-index Rebuild local_index.bin by scanning vol_XXXX.dat 44B frame headers\n"
@@ -734,6 +735,58 @@ int cmd_add_key(int argc, char** argv) {
     return 0;
 }
 
+int cmd_remove_key(int argc, char** argv) {
+    std::string store_dir;
+    std::vector<uint32_t> key_ids;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--key-id" && i + 1 < argc) {
+            uint32_t kid = 0;
+            if (!parse_u32(argv[++i], kid)) { std::cerr << "Invalid --key-id\n"; return 1; }
+            key_ids.push_back(kid);
+        } else if (a == "--key" && i + 1 < argc) {
+            // Convenience: accept id:hex so operators can paste the same argument
+            // they used for add-key. The hex part is ignored (and never printed).
+            const std::string v = argv[++i];
+            uint32_t kid = 0;
+            casvfs::Key32 ignored{};
+            if (!parse_key_arg(v, kid, ignored)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
+            key_ids.push_back(kid);
+        }
+    }
+    if (store_dir.empty() || key_ids.empty()) {
+        std::cerr << "Usage: casvfs_cli remove-key --store <dir> --key-id <u32> [--key-id ...]\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    for (uint32_t kid : key_ids) {
+        if (!vfs.remove_key_and_save(kid)) {
+            std::cerr << "Failed to persist keyring.bin after removing key_id=" << kid << "\n";
+            return 1;
+        }
+    }
+
+    const auto remaining = vfs.key_ids();
+    std::cout << "Removed " << key_ids.size() << " key(s) from " << store_dir
+              << " (unlocked files now: " << vfs.list_files().size() << ")\n"
+              << "  Remaining keys:";
+    if (remaining.empty()) {
+        std::cout << " none (keyring.bin deleted)";
+    } else {
+        for (uint32_t id : remaining) std::cout << ' ' << id;
+    }
+    std::cout << "\n";
+    return 0;
+}
+
 int cmd_activate(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
@@ -947,6 +1000,7 @@ int main(int argc, char** argv) {
     if (cmd == "dump")          return cmd_dump(argc, argv);
     if (cmd == "ls")            return cmd_ls(argc, argv);
     if (cmd == "add-key")       return cmd_add_key(argc, argv);
+    if (cmd == "remove-key")    return cmd_remove_key(argc, argv);
     if (cmd == "activate")      return cmd_activate(argc, argv);
     if (cmd == "gc")            return cmd_gc(argc, argv);
     if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
