@@ -450,6 +450,48 @@ void test_security_and_crash_hardening() {
     std::cout << "[PASS] test_security_and_crash_hardening (OOM DoS + AAD Replay + Corrupt Tail Truncation + Batch Dedup)\n";
 }
 
+VolumeStore::PendingChunk make_test_chunk(size_t size, uint8_t value) {
+    VolumeStore::PendingChunk chunk{};
+    chunk.ciphertext.assign(size, value);
+    chunk.chunk_id = blake3_hash(chunk.ciphertext.data(), chunk.ciphertext.size());
+    return chunk;
+}
+
+void test_gc_multiple_compaction_candidates() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_gc_candidates";
+    fs::remove_all(root);
+    const auto a = make_test_chunk(500, 1);
+    const auto dead_a = make_test_chunk(3300, 2);
+    const auto b = make_test_chunk(500, 3);
+    const auto dead_b = make_test_chunk(1000, 4);
+    {
+        VolumeStore store({root.string(), 4096});
+        check(store.init(), "GC candidates init failed");
+        // vol 1: 3888 bytes, 86% dead; active vol 2: 1588 bytes, 66% dead.
+        // Moving A into vol 2 would fit, but vol 2 is also a compaction candidate.
+        check(store.append_and_commit_chunks({a, dead_a, b, dead_b}), "GC candidates append failed");
+        const auto stats = store.run_gc({a.chunk_id, b.chunk_id}, 0.35, 3);
+        check(stats.volumes_compacted == 2, "Both fragmented volumes should be compacted");
+        for (const auto& chunk : {a, b}) {
+            std::vector<uint8_t> got;
+            check(store.read_chunk_ciphertext(chunk.chunk_id, got) && got == chunk.ciphertext,
+                  "GC deleted a chunk relocated into a later candidate");
+        }
+        check(store.chunk_count() == 2, "GC should remove dead chunks");
+    }
+    {
+        VolumeStore store({root.string(), 4096});
+        check(store.init(), "GC candidates restart failed");
+        for (const auto& chunk : {a, b}) {
+            std::vector<uint8_t> got;
+            check(store.read_chunk_ciphertext(chunk.chunk_id, got) && got == chunk.ciphertext,
+                  "Compacted chunk did not survive restart");
+        }
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_gc_multiple_compaction_candidates\n";
+}
+
 } // namespace
 
 int main() {
@@ -457,6 +499,7 @@ int main() {
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
     test_security_and_crash_hardening();
+    test_gc_multiple_compaction_candidates();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

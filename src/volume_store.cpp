@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -339,7 +340,8 @@ bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
         active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
     }
     if (active_vol_size_ > 0 && active_vol_size_ + incoming_frame_bytes > cfg_.max_volume_size) {
-        // Rotate to a new volume file
+        // Rotate to a new volume file; never wrap around and reuse an existing ID.
+        if (active_vol_id_ == std::numeric_limits<uint32_t>::max()) return false;
         if (!fsync_volume_locked(active_vol_id_)) return false;
         ++active_vol_id_;
         active_vol_size_ = 0;
@@ -597,15 +599,18 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                   return a.dead_ratio > b.dead_ratio;
               });
 
+    // Never relocate into a volume in the snapshot being swept. In particular,
+    // the active volume can itself be a later candidate whose snapshot does not
+    // contain chunks moved into it earlier in this pass.
+    if (!compact_candidates.empty() && max_volumes_to_compact > 0) {
+        if (active_vol_id_ == std::numeric_limits<uint32_t>::max()) return stats;
+        ++active_vol_id_;
+        active_vol_size_ = 0;
+    }
+
     uint32_t compacted = 0;
     for (const auto& cand : compact_candidates) {
         if (compacted >= max_volumes_to_compact) break;
-
-        // If candidate is the current active volume, rotate to a fresh volume first
-        if (cand.vid == active_vol_id_) {
-            ++active_vol_id_;
-            active_vol_size_ = 0;
-        }
 
         const auto& entries = by_vol[cand.vid];
         std::vector<std::pair<Hash32, IndexRecord>> relocated;
