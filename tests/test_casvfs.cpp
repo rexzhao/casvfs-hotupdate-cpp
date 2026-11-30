@@ -566,6 +566,53 @@ void test_gc_concurrent_commits() {
     std::cout << "[PASS] test_gc_concurrent_commits\n";
 }
 
+void test_restart_recovers_tail_with_valid_index() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_restart_tail";
+    fs::remove_all(root);
+    // Partial frame in the existing active volume, partial frame after rollover,
+    // and a complete frame written before the index commit.
+    for (int mode = 0; mode < 3; ++mode) {
+        const fs::path dir = root / std::to_string(mode);
+        const auto a = make_test_chunk(mode == 1 ? 4000 : 100, 1);
+        const auto b = make_test_chunk(100, 2);
+        const auto c = make_test_chunk(100, 3);
+        const uint32_t tail_volume = mode == 1 ? 2 : 1;
+        {
+            VolumeStore store({dir.string(), 4096});
+            check(store.init(), "Restart-tail setup init failed");
+            check(store.append_and_commit_chunks({a}), "Restart-tail first append failed");
+            const auto old_index = read_file(store.index_path());
+            check(store.append_and_commit_chunks({b}), "Restart-tail second append failed");
+            if (mode != 2) {
+                const auto path = store.volume_path(tail_volume);
+                fs::resize_file(path, fs::file_size(path) - 7);
+            }
+            // Restore the valid old index, as if the process died before phase 2.
+            write_file(store.index_path(), old_index);
+        }
+        {
+            VolumeStore store({dir.string(), 4096});
+            check(store.init(), "Restart with a valid old index failed");
+            check(store.has_chunk(a.chunk_id), "Committed chunk lost on restart");
+            check(store.has_chunk(b.chunk_id) == (mode == 2), "Unindexed frame recovery mismatch");
+            const uint64_t valid_end = mode == 1 ? 0 : kVolumeFrameHeaderSize + a.ciphertext.size();
+            if (mode != 2) {
+                check(fs::file_size(store.volume_path(tail_volume)) == valid_end,
+                      "Startup retained a partial frame behind a valid index");
+            }
+            check(store.append_and_commit_chunks({c}), "Append after restart recovery failed");
+            check(store.rebuild_index_from_volumes(), "Rebuild after recovered append failed");
+            for (const auto& chunk : {a, c}) {
+                std::vector<uint8_t> got;
+                check(store.read_chunk_ciphertext(chunk.chunk_id, got) && got == chunk.ciphertext,
+                      "Newly committed chunk was lost behind a partial frame");
+            }
+        }
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_restart_recovers_tail_with_valid_index\n";
+}
+
 } // namespace
 
 int main() {
@@ -575,6 +622,7 @@ int main() {
     test_security_and_crash_hardening();
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();
+    test_restart_recovers_tail_with_valid_index();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

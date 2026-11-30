@@ -223,8 +223,9 @@ bool VolumeStore::init() {
     fs::create_directories(cfg_.root_dir, ec);
     if (ec) return false;
 
-    if (!load_index_file()) {
-        // Fallback: rebuild index from vol_XXXX.dat 44-byte frame headers
+    if (!load_index_file() || !index_matches_volumes_locked()) {
+        // An intact old index can coexist with uncommitted/partial frames after
+        // a crash. Recover those tails before allowing another append.
         lock.unlock();
         if (!rebuild_index_from_volumes()) return false;
         lock.lock();
@@ -277,6 +278,29 @@ bool VolumeStore::load_index_file() {
         pos += 48;
     }
     return true;
+}
+
+bool VolumeStore::index_matches_volumes_locked() const {
+    // A cleanly committed append-only volume ends at an indexed frame boundary.
+    // Checking lengths keeps the normal startup path free of full payload scans.
+    std::unordered_map<uint32_t, uint64_t> indexed_ends;
+    for (const auto& kv : index_) {
+        const auto& rec = kv.second;
+        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(rec.comp_len);
+        if (rec.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) return false;
+        auto& end = indexed_ends[rec.vol_id];
+        end = std::max(end, rec.offset + frame_bytes);
+    }
+    for (uint32_t vid : list_volume_ids_locked()) {
+        std::error_code ec;
+        const auto size = fs::file_size(volume_path(vid), ec);
+        if (ec) return false;
+        auto it = indexed_ends.find(vid);
+        const uint64_t indexed_end = it == indexed_ends.end() ? 0 : it->second;
+        if (size != indexed_end) return false;
+        if (it != indexed_ends.end()) indexed_ends.erase(it);
+    }
+    return indexed_ends.empty(); // No index references to missing volumes.
 }
 
 bool VolumeStore::save_index_file_locked() {
@@ -445,15 +469,18 @@ bool VolumeStore::rebuild_index_from_volumes() {
     const auto vols = list_volume_ids_locked();
     for (uint32_t vid : vols) {
         const std::string vpath = volume_path(vid);
-        const uint64_t fsize = get_file_size_bytes(vpath);
+        std::error_code size_ec;
+        const uint64_t fsize = fs::file_size(vpath, size_ec);
+        if (size_ec) return false;
         uint64_t offset = 0;
         {
             std::ifstream ifs(vpath, std::ios::binary);
-            if (!ifs) continue;
+            if (!ifs) return false;
 
             while (true) {
                 uint8_t hdr[kVolumeFrameHeaderSize];
                 ifs.read(reinterpret_cast<char*>(hdr), kVolumeFrameHeaderSize);
+                if (ifs.bad()) return false; // I/O errors are not truncated tails.
                 if (ifs.gcount() != static_cast<std::streamsize>(kVolumeFrameHeaderSize)) {
                     break; // Clean EOF or truncated tail frame after crash
                 }
@@ -473,6 +500,7 @@ bool VolumeStore::rebuild_index_from_volumes() {
                 std::vector<uint8_t> payload(comp_len);
                 if (comp_len > 0) {
                     ifs.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(comp_len));
+                    if (ifs.bad()) return false;
                     if (ifs.gcount() != static_cast<std::streamsize>(comp_len)) {
                         break; // Truncated payload
                     }
@@ -489,9 +517,8 @@ bool VolumeStore::rebuild_index_from_volumes() {
         if (offset < fsize) {
             std::error_code ec;
             fs::resize_file(vpath, offset, ec);
-            if (!ec) {
-                fsync_file_path(vpath);
-            }
+            // Do not report recovery success and append behind an unrepaired tail.
+            if (ec || !fsync_file_path(vpath)) return false;
         }
     }
     if (!vols.empty()) {

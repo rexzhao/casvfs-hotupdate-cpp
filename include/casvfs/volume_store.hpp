@@ -26,7 +26,8 @@ public:
     VolumeStore(const VolumeStore&) = delete;
     VolumeStore& operator=(const VolumeStore&) = delete;
 
-    // Initializes directory, loads index snapshot (or rebuilds from vol_XXXX.dat if corrupt/missing)
+    // Initializes directory, validates index/volume lengths, and recovers unindexed
+    // frames or partial tails even when the previous index snapshot is intact.
     bool init();
 
     // Thread-safe lookup
@@ -66,6 +67,7 @@ public:
 
 private:
     bool load_index_file();
+    bool index_matches_volumes_locked() const;
     bool save_index_file_locked();
     bool ensure_active_volume_locked(uint64_t incoming_frame_bytes);
     bool append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher, uint32_t comp_len,
