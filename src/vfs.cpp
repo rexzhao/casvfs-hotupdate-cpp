@@ -237,12 +237,7 @@ bool CasVfs::save_keyring() const {
     }
     // state_mu_ is released before the write so read-only callers (open/read_at/
     // list_files) are never blocked by the file fsync + rename below.
-    const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
-    if (snapshot.empty) {
-        // Never grow an (empty) keyring.bin for a session-only keyring.
-        return !fs::exists(kr_path);
-    }
-    return VolumeStore::atomic_write_file(kr_path, snapshot.bytes.data(), snapshot.bytes.size());
+    return publish_keyring_file(cfg_.storage_dir, snapshot);
 }
 
 bool CasVfs::add_key_and_save(uint32_t key_id, const Key32& key) {

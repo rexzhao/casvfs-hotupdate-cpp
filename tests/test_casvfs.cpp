@@ -1375,6 +1375,22 @@ void test_session_key_never_reaches_disk() {
         check(has_id(persisted_ids(root), 9), "upgraded key stayed filtered out of keyring.bin");
     }
     fs::remove_all(root);
+
+    // Dropping the last persisted key and publishing the empty result must delete
+    // keyring.bin: "no keys on disk" has exactly one representation.
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "save_keyring empty setup failed");
+        check(vfs.add_key_and_save(0, other_key), "save_keyring empty: add failed");
+        check(fs::exists(root / "keyring.bin"), "save_keyring empty: keyring.bin missing");
+        vfs.remove_key(0); // memory only
+        check(vfs.save_keyring(), "save_keyring reported failure for an empty keyring");
+        check(!fs::exists(root / "keyring.bin"),
+              "save_keyring left keyring.bin behind after the last key was removed");
+        // Publishing an empty keyring twice must stay successful and idempotent.
+        check(vfs.save_keyring(), "save_keyring failed on an already empty store");
+    }
+    fs::remove_all(root);
     std::cout << "[PASS] test_session_key_never_reaches_disk\n";
 }
 
