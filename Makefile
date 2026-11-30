@@ -14,9 +14,17 @@ INGEST_BIN := $(BUILD_DIR)/casvfs_ingest
 CLI_BIN    := $(BUILD_DIR)/casvfs_cli
 TEST_BIN   := $(BUILD_DIR)/casvfs_tests
 
+# tests/test_durability.cpp links with GNU ld --wrap to fault-inject fsync/rename,
+# so it exists only on Linux (CMake gates it the same way).
+UNAME_S ?= $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Linux)
+DURABILITY_TEST_BIN := $(BUILD_DIR)/casvfs_durability_tests
+endif
+TEST_BINS := $(TEST_BIN) $(DURABILITY_TEST_BIN)
+
 .PHONY: all test clean
 
-all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(TEST_BIN)
+all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(TEST_BINS)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -39,8 +47,17 @@ $(CLI_BIN): tools/casvfs_cli.cpp $(STATIC_LIB)
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
-test: $(TEST_BIN)
+ifneq ($(DURABILITY_TEST_BIN),)
+$(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
+	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) \
+		-Wl,--wrap=fsync -Wl,--wrap=rename
+endif
+
+test: $(TEST_BINS)
 	./$(TEST_BIN)
+ifneq ($(DURABILITY_TEST_BIN),)
+	./$(DURABILITY_TEST_BIN)
+endif
 
 clean:
 	rm -rf $(BUILD_DIR)
