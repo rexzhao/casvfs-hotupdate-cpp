@@ -106,6 +106,9 @@ private:
     // Lock order: update_mu_ -> state_mu_ -> VolumeStore's mutex. This mutex
     // spans all commit phases and the complete GC mark/sweep transaction.
     std::mutex update_mu_;
+    // A manifest rename may succeed before its directory fsync fails. Until a
+    // fresh init reconciles disk state, do not GC using possibly stale metadata.
+    bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
     Manifest current_manifest_;

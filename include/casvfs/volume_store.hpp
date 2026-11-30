@@ -60,7 +60,12 @@ public:
                    double compaction_dead_ratio_threshold = 0.35,
                    uint32_t max_volumes_to_compact = 3);
 
-    // Atomic file write helper (write temp -> fsync -> atomic rename)
+    // Create the directory tree and persist its ancestor entries on POSIX.
+    static bool create_directories_durable(const std::string& path);
+
+    // Durable file replacement: write temp -> fsync -> rename -> fsync parent.
+    // A false return after rename means the visible replacement is not confirmed
+    // durable; callers must not delete data protected by the previous snapshot.
     static bool atomic_write_file(const std::string& path, const uint8_t* data, size_t len);
 
     std::string volume_path(uint32_t vol_id) const;

@@ -144,12 +144,15 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
     if (persist_atomic) {
         if (has_current_manifest_ && current_manifest_.version != manifest.version) {
             const auto rb_bytes = serialize_manifest(current_manifest_);
-            VolumeStore::atomic_write_file(cfg_.storage_dir + "/rollback_manifest.bin",
-                                           rb_bytes.data(), rb_bytes.size());
+            if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/rollback_manifest.bin",
+                                                rb_bytes.data(), rb_bytes.size())) {
+                return false;
+            }
         }
         const auto bytes = serialize_manifest(manifest);
         if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/current_manifest.bin",
                                             bytes.data(), bytes.size())) {
+            manifest_persistence_uncertain_ = true;
             return false;
         }
     }
@@ -179,13 +182,14 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     std::unique_lock<std::shared_mutex> lock(state_mu_);
-    std::error_code ec;
-    fs::create_directories(pending_manifest_dir(cfg_.storage_dir), ec);
-    if (ec) return false;
+    if (!VolumeStore::create_directories_durable(pending_manifest_dir(cfg_.storage_dir))) {
+        return false;
+    }
 
     const auto bytes = serialize_manifest(manifest);
     if (!VolumeStore::atomic_write_file(pending_manifest_path(cfg_.storage_dir, manifest.version),
                                         bytes.data(), bytes.size())) {
+        manifest_persistence_uncertain_ = true;
         return false;
     }
 
@@ -437,6 +441,7 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
 
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
+    if (manifest_persistence_uncertain_) return {};
     // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
     // AND pending manifests and open snapshots from any version.
     std::unordered_set<Hash32, Hash32Hash> live_set;

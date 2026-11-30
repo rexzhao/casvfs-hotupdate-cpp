@@ -1,0 +1,205 @@
+// Linux-only syscall-order and I/O-failure tests. Linked with --wrap=fsync/rename.
+#include "casvfs/crypto.hpp"
+#include "casvfs/vfs.hpp"
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace casvfs;
+
+namespace {
+struct Event {
+    std::string operation;
+    std::string path;
+};
+std::vector<Event> events;
+std::string fail_after_rename;
+bool fail_renamed_directory = false;
+int next_file_error = 0;
+int next_directory_error = 0;
+
+void check(bool ok, const char* message) {
+    if (!ok) {
+        std::cerr << "[FAIL] " << message << '\n';
+        std::exit(1);
+    }
+}
+
+std::string fd_path(int fd) {
+    char path[4096];
+    const std::string link = "/proc/self/fd/" + std::to_string(fd);
+    const auto n = ::readlink(link.c_str(), path, sizeof(path));
+    return n < 0 ? std::string{} : std::string(path, static_cast<size_t>(n));
+}
+
+size_t event_index(const std::string& operation, const fs::path& path, size_t begin = 0) {
+    for (size_t i = begin; i < events.size(); ++i) {
+        if (events[i].operation == operation && events[i].path == path.string()) return i;
+    }
+    check(false, "Required durability syscall was not issued");
+    return 0;
+}
+
+VolumeStore::PendingChunk chunk(size_t size, uint8_t byte) {
+    VolumeStore::PendingChunk c{};
+    c.ciphertext.assign(size, byte);
+    c.chunk_id = blake3_hash(c.ciphertext.data(), c.ciphertext.size());
+    return c;
+}
+} // namespace
+
+extern "C" int __real_fsync(int fd);
+extern "C" int __real_rename(const char* from, const char* to);
+
+extern "C" int __wrap_fsync(int fd) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) return -1;
+    const bool directory = S_ISDIR(st.st_mode);
+    events.push_back({directory ? "dir-sync" : "file-sync", fd_path(fd)});
+    int& next_error = directory ? next_directory_error : next_file_error;
+    if (directory && fail_renamed_directory) {
+        fail_renamed_directory = false;
+        errno = EIO;
+        return -1;
+    }
+    if (next_error != 0) {
+        const int error = next_error;
+        next_error = 0;
+        errno = error;
+        return -1;
+    }
+    return __real_fsync(fd);
+}
+
+extern "C" int __wrap_rename(const char* from, const char* to) {
+    const int rc = __real_rename(from, to);
+    if (rc == 0) {
+        events.push_back({"rename", to});
+        if (fail_after_rename == to) fail_renamed_directory = true;
+    }
+    return rc;
+}
+
+int main() {
+    const fs::path root = fs::temp_directory_path() /
+        ("casvfs_durability_" + std::to_string(::getpid()));
+    fs::create_directories(root);
+    const auto target = root / "atomic.bin";
+    const uint8_t data[] = {1, 2, 3};
+
+    events.clear();
+    check(VolumeStore::atomic_write_file(target.string(), data, sizeof(data)), "Atomic write failed");
+    const auto file_sync = event_index("file-sync", target.string() + ".tmp");
+    const auto rename = event_index("rename", target, file_sync + 1);
+    event_index("dir-sync", root, rename + 1);
+
+    // EINTR must retry both file and directory fsync, rather than fail the commit.
+    next_file_error = EINTR;
+    next_directory_error = EINTR;
+    check(VolumeStore::atomic_write_file(target.string(), data, sizeof(data)), "fsync EINTR was not retried");
+    fail_after_rename = target.string();
+    check(!VolumeStore::atomic_write_file(target.string(), data, sizeof(data)),
+          "Directory fsync failure was reported as a durable success");
+    fail_after_rename.clear();
+
+    const auto store_dir = root / "new" / "store";
+    VolumeStore store({store_dir.string(), 4096});
+    events.clear();
+    check(store.init(), "Durable directory creation failed");
+    event_index("dir-sync", store_dir);
+    event_index("dir-sync", store_dir.parent_path());
+    event_index("dir-sync", root);
+
+    const auto alive = chunk(500, 1);
+    const auto dead = chunk(3000, 2);
+    events.clear();
+    check(store.append_and_commit_chunks({alive, dead}), "Durable append failed");
+    const auto volume_sync = event_index("file-sync", store.volume_path(1));
+    const auto volume_entry_sync = event_index("dir-sync", store_dir, volume_sync + 1);
+    const auto index_rename = event_index("rename", store.index_path(), volume_entry_sync + 1);
+    event_index("dir-sync", store_dir, index_rename + 1);
+
+    // A successful rename followed by failed directory fsync is NOT a committed
+    // index: GC must keep the old volume and roll back its in-memory relocation.
+    fail_after_rename = store.index_path();
+    const auto failed_gc = store.run_gc({alive.chunk_id}, 0.35, 3);
+    fail_after_rename.clear();
+    check(failed_gc.volumes_compacted == 0 && fs::exists(store.volume_path(1)),
+          "GC deleted a volume before its replacement index was durable");
+    std::vector<uint8_t> got;
+    check(store.read_chunk_ciphertext(alive.chunk_id, got) && got == alive.ciphertext,
+          "Directory sync failure lost live data");
+    store.run_gc({alive.chunk_id}, 0.35, 3);
+    check(store.read_chunk_ciphertext(alive.chunk_id, got) && got == alive.ciphertext,
+          "GC retry after sync failure lost live data");
+
+    // A failed new-volume directory sync must stop before the index is published.
+    VolumeStore failed_append_store({(root / "failed_append").string(), 4096});
+    check(failed_append_store.init(), "Failed-append setup failed");
+    events.clear();
+    next_directory_error = EIO;
+    check(!failed_append_store.append_and_commit_chunks({alive}), "Append ignored directory sync failure");
+    check(!failed_append_store.has_chunk(alive.chunk_id), "Unsynced volume was published in index");
+    for (const auto& event : events) check(event.operation != "rename", "Index renamed before volume entry sync");
+
+    // Rollback-manifest errors must prevent the active version switch as well.
+    const auto vfs_dir = root / "vfs";
+    CasVfs vfs({vfs_dir.string(), 4096, 0});
+    check(vfs.init(), "Durability VFS init failed");
+    Manifest first{};
+    first.version = 1;
+    Manifest second{};
+    second.version = 2;
+    check(vfs.activate_manifest(first), "Initial activation failed");
+    fail_after_rename = (vfs_dir / "rollback_manifest.bin").string();
+    check(!vfs.activate_manifest(second), "Activation ignored rollback durability failure");
+    fail_after_rename.clear();
+    Manifest persisted{};
+    check(vfs.current_version() == 1 && load_manifest_file((vfs_dir / "current_manifest.bin").string(), persisted) &&
+          persisted.version == 1, "Failed rollback commit switched current version");
+
+    events.clear();
+    check(vfs.register_pending_manifest(second), "Durable pending registration failed");
+    const auto pending_dir = vfs_dir / "pending_manifests";
+    event_index("dir-sync", pending_dir);
+    event_index("dir-sync", vfs_dir);
+    const auto pending_rename = event_index("rename", pending_dir / "pending_v0002.bin");
+    event_index("dir-sync", pending_dir, pending_rename + 1);
+
+    // A failed current-manifest directory sync can leave the NEW version on
+    // disk while the old one remains in memory. GC must not erase that new data.
+    for (bool pending : {false, true}) {
+        const auto dir = root / (pending ? "uncertain_pending" : "uncertain_current");
+        {
+            CasVfs uncertain({dir.string(), 4096, 0});
+            check(uncertain.init() && uncertain.activate_manifest(first), "Uncertain-write setup failed");
+            Manifest next = second;
+            next.download_plan.push_back({alive.chunk_id, 2, 0, static_cast<uint32_t>(alive.ciphertext.size())});
+            if (pending) {
+                check(uncertain.commit_downloaded_chunks({alive}), "Pending test download failed");
+                fail_after_rename = (dir / "pending_manifests/pending_v0002.bin").string();
+                check(!uncertain.register_pending_manifest(next), "Pending sync failure not propagated");
+            } else {
+                fail_after_rename = (dir / "current_manifest.bin").string();
+                check(!uncertain.commit_downloaded_chunks({alive}, &next), "Current sync failure not propagated");
+            }
+            fail_after_rename.clear();
+            check(uncertain.run_gc().volumes_scanned == 0, "GC used uncertain manifest metadata");
+            check(uncertain.store().has_chunk(alive.chunk_id), "GC erased ambiguously published data");
+        }
+        CasVfs reopened({dir.string(), 4096, 0});
+        check(reopened.init(), "Reopen after uncertain manifest write failed");
+        check(reopened.run_gc().volumes_scanned != 0, "Reopened engine did not resume GC");
+        check(reopened.store().has_chunk(alive.chunk_id), "Reopened GC lost persisted manifest data");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] POSIX durability ordering, EINTR, directory-sync failures, rollback and pending persistence\n";
+}

@@ -114,6 +114,14 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     add_executable(casvfs_tests tests/test_casvfs.cpp)
     target_link_libraries(casvfs_tests PRIVATE casvfs_static)
     add_test(NAME casvfs_unit_and_e2e COMMAND casvfs_tests)
+
+    # Fault-inject POSIX durability syscalls without test hooks in the library.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(casvfs_durability_tests tests/test_durability.cpp)
+        target_link_libraries(casvfs_durability_tests PRIVATE casvfs_static)
+        target_link_options(casvfs_durability_tests PRIVATE -Wl,--wrap=fsync -Wl,--wrap=rename)
+        add_test(NAME casvfs_posix_durability COMMAND casvfs_durability_tests)
+    endif()
 endif()
 
 # Install rules

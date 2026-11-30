@@ -111,7 +111,23 @@ bool fsync_file_path(const std::string& path) {
 #else
     int fd = ::open(path.c_str(), O_RDWR);
     if (fd < 0) return false;
-    int rc = ::fsync(fd);
+    int rc;
+    do { rc = ::fsync(fd); } while (rc < 0 && errno == EINTR);
+    ::close(fd);
+    return rc == 0;
+#endif
+}
+
+bool fsync_directory_path(const fs::path& path) {
+#if defined(_WIN32)
+    (void)path; // File replacements use MOVEFILE_WRITE_THROUGH on Windows.
+    return true;
+#else
+    const fs::path dir = path.empty() ? fs::path(".") : path;
+    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+    int rc;
+    do { rc = ::fsync(fd); } while (rc < 0 && errno == EINTR);
     ::close(fd);
     return rc == 0;
 #endif
@@ -170,6 +186,25 @@ uint64_t VolumeStore::get_file_size_bytes(const std::string& path) const {
     return ec ? 0ull : static_cast<uint64_t>(sz);
 }
 
+bool VolumeStore::create_directories_durable(const std::string& path) {
+    std::error_code ec;
+    fs::path dir = fs::absolute(path, ec);
+    if (ec) return false;
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+#if !defined(_WIN32)
+    // fsync of a new directory alone does not persist its entry in its parent.
+    // Include ancestors, also on retries after a previous directory sync failed.
+    for (;;) {
+        if (!fsync_directory_path(dir)) return false;
+        const auto parent = dir.parent_path();
+        if (parent.empty() || parent == dir) break;
+        dir = parent;
+    }
+#endif
+    return true;
+}
+
 bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data, size_t len) {
     const std::string tmp = path + ".tmp";
     std::error_code ec;
@@ -199,7 +234,8 @@ bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data
         fs::remove(tmp, ec);
         return false;
     }
-    return true;
+    // The file fsync above does not make the renamed directory entry durable.
+    return fsync_directory_path(fs::path(path).parent_path());
 }
 
 std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
@@ -219,9 +255,7 @@ std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
 
 bool VolumeStore::init() {
     std::unique_lock<std::shared_mutex> lock(mu_);
-    std::error_code ec;
-    fs::create_directories(cfg_.root_dir, ec);
-    if (ec) return false;
+    if (!create_directories_durable(cfg_.root_dir)) return false;
 
     if (!load_index_file() || !index_matches_volumes_locked()) {
         // An intact old index can coexist with uncommitted/partial frames after
@@ -417,8 +451,12 @@ bool VolumeStore::fsync_volume_locked(uint32_t vol_id) {
     if (vol_id == 0) return true;
     const std::string vpath = volume_path(vol_id);
     std::error_code ec;
-    if (!fs::exists(vpath, ec)) return true;
-    return fsync_file_path(vpath);
+    const bool exists = fs::exists(vpath, ec);
+    if (ec) return false;
+    if (!exists) return true;
+    // Persist a newly created volume's directory entry BEFORE publishing an
+    // index that references it (also applies to rollover and GC destinations).
+    return fsync_file_path(vpath) && fsync_directory_path(fs::path(vpath).parent_path());
 }
 
 bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chunks,
