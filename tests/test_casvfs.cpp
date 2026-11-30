@@ -811,6 +811,35 @@ void test_snapshot_table_pruning() {
     std::cout << "[PASS] test_snapshot_table_pruning (snapshots=" << vfs.tracked_snapshot_count() << ")\n";
 }
 
+void test_corrupt_keyring_is_rejected() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_corrupt_keyring";
+    fs::remove_all(root);
+    {
+        CasVfs vfs({root.string(), 4096, 0});
+        check(vfs.init(), "Corrupt keyring setup failed");
+        Key32 k{};
+        k.fill(7);
+        vfs.add_key(1, k);
+        check(vfs.save_keyring(), "Corrupt keyring save failed");
+    }
+    // Silently accepting a damaged keyring degrades every envelope to "locked":
+    // list_files() would return nothing and look like an empty manifest.
+    const auto bytes = read_file(root / "keyring.bin");
+    check(bytes.size() > 4, "Saved keyring is too small");
+    write_file(root / "keyring.bin", std::vector<uint8_t>(bytes.begin(), bytes.end() - 4));
+    {
+        CasVfs truncated({root.string(), 4096, 0});
+        check(!truncated.init(), "Truncated keyring was silently accepted");
+    }
+    write_file(root / "keyring.bin", std::vector<uint8_t>{'j', 'u', 'n', 'k', 0, 0, 0, 0});
+    {
+        CasVfs garbage({root.string(), 4096, 0});
+        check(!garbage.init(), "Garbage keyring was silently accepted");
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_corrupt_keyring_is_rejected\n";
+}
+
 #if defined(_WIN32)
 void test_windows_atomic_replace_contention() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_replace_contention";
@@ -865,6 +894,7 @@ int main() {
     test_concurrent_keyring_saves();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
+    test_corrupt_keyring_is_rejected();
 #if defined(_WIN32)
     test_windows_atomic_replace_contention();
 #endif

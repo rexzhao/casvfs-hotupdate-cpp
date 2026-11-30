@@ -39,7 +39,9 @@ public:
     CasVfs(const CasVfs&) = delete;
     CasVfs& operator=(const CasVfs&) = delete;
 
-    // Initializes VolumeStore and loads current_manifest.bin / keyring.bin if present
+    // Initializes VolumeStore and loads current_manifest.bin / keyring.bin if present.
+    // Returns false on a corrupt/unreadable keyring rather than silently starting
+    // with no keys, which would present every envelope as locked.
     bool init();
 
     // Keyring management (key_id=0 is public base key; others are pre-release/event keys)

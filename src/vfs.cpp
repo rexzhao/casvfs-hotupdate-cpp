@@ -58,19 +58,23 @@ bool CasVfs::init() {
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
-    // Load keyring if present
+    // Load keyring if present. A keyring file that exists but cannot be parsed
+    // must fail init: silently continuing degrades every envelope to "locked",
+    // so list_files() returns nothing and callers cannot distinguish corruption
+    // from a genuinely empty manifest.
     const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
     {
         std::ifstream ifs(kr_path, std::ios::binary | std::ios::ate);
+        std::error_code ec;
         if (ifs) {
-            auto sz = ifs.tellg();
-            if (sz > 0) {
-                ifs.seekg(0, std::ios::beg);
-                std::vector<uint8_t> buf(static_cast<size_t>(sz));
-                if (ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
-                    keyring_.deserialize(buf.data(), buf.size());
-                }
-            }
+            const std::streamoff sz = ifs.tellg();
+            if (sz <= 0) return false; // serialize() always emits a magic header
+            ifs.seekg(0, std::ios::beg);
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+            if (!keyring_.deserialize(buf.data(), buf.size())) return false;
+        } else if (fs::exists(kr_path, ec) && !ec) {
+            return false; // Present but unreadable (permissions / locked)
         }
     }
 
