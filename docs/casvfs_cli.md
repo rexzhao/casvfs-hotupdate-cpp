@@ -292,6 +292,7 @@ casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
 | :--- | :--- |
 | `--key` | 追加到本地 keyring 并**持久化**（`keyring.bin`） |
 | `--activate` | 下完立刻切换版本（旧的一步式行为）。**不加时只下载不切换** |
+| `--pending` | 历史上用于"预下载"，现在已是默认；显式写上还能阻止首次安装的自动激活 |
 | `--max-vol` | 落盘分卷大小上限，用于验证多卷/GC 场景 |
 | `--delay` | **人为延迟**：每个 Range 前 sleep N 毫秒（0..600000）。用于模拟弱网、放大中断窗口做崩溃/续传测试 |
 
@@ -307,6 +308,14 @@ activate --store ./s --version 261204                                           
 
 需要一步到位时加 `--activate`。预下载期间 GC 会通过 pending 清单保护这些块，
 重启后也能继续；`gc --clear-pending` 可显式丢弃。
+
+**例外：全新安装会自动激活。** store 还没有任何生效版本时（`current_version()==0`），
+没有「旧版本」需要保护，`sync` 会直接切过去并打印 `Mode: activated (first install)`；
+否则新客户端会下完全部块却读到空文件表（`exit 0`，看起来像装坏了）。
+要装完后先不生效（例如还想先做完整性检查），显式加 `--pending`。
+
+> `sync --activate` 不登记 pending 清单：如果这次没有任何块要下载，它什么也不会落盘。
+> 默认路径（登记 pending）在这一点上更安全，崩在中间也能从 pending 清单恢复。
 
 `--delay` 用途示例：
 
@@ -407,6 +416,9 @@ casvfs_cli activate --store <dir> (--version <N> | --manifest <path>)
 `--version N` 接续 `sync` 的两阶段流程：直接读 `sync` 登记的
 `<store>/pending_manifests/pending_vN.bin`，不需要手工拼内部路径；激活成功后该
 pending 文件会被自动消费掉。
+
+> 因为清单在激活时就被消费了，`--version` 只能切到**预先下载过**的版本。
+> 回退（以及切到任何没有 pending 文件的旧版本）只能用 `--manifest <path>`。
 
 ```
 Activated manifest v201 (unlocked files: 4)
@@ -536,7 +548,7 @@ $CLI pack --in ./assets_v100 --out ./cdn_out --version 100 --salt "$SALT" --key 
 # ② 算差量（可加 --json 给客户端用）
 $CLI plan --store ./client_store --manifest ./cdn_out/manifest_v0100.bin
 
-# ③ 下载 + 激活
+# ③ 下载（全新 store 会自动激活；已有版本时只下块，见 ⑦）
 $CLI sync --store ./client_store --cdn ./cdn_out \
   --manifest ./cdn_out/manifest_v0100.bin --key "0:$PUB"
 
@@ -596,14 +608,16 @@ client_store/
 
 ## 6. 设计约束与常见坑
 
-1. **`sync` 默认不切版本，`activate` 才切**
+1. **`sync` 默认不切版本，`activate` 才切（首次安装除外）**
    下载完只登记 pending 清单；要立即生效就加 `--activate`，否则手动 `activate --version N`。
-   预下载的块在 pending 期间受 GC 保护，重启不丢。
+   预下载的块在 pending 期间受 GC 保护，重启不丢。唯一例外是 store 还没有生效版本
+   （全新安装）：此时没有旧版本要保护，`sync` 会直接激活，否则新客户端下完全部块也读不到文件。
 
 2. **切了版本却没有 key → 那些文件“消失”，而不是“读旧版本”**
    `sync` 不带 `--key`（也没 `add-key`）时，该信封里的文件根本不会进入文件表：`open()` 返回 null、
    `ls` 不列、`dump` 报 `not found (or envelope locked)`。块仍在本地（rollback 保护），
-   想拿旧内容只能 `activate` 回退版本。**正确顺序是：先 `add-key`，再 `activate`。**
+   想拿旧内容只能 `activate --manifest` 回退版本。**正确顺序是：先 `add-key`，再 `activate`。**
+   （哪个路径属于哪个信封，用 `inspect` 看每个信封的 `aad` 与文件列表。）
 
 3. **`activate` 本身不需要密钥**
    它只切版本、写 rollback，是否可见取决于 keyring。

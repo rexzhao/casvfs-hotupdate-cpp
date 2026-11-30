@@ -111,14 +111,15 @@ EVT_KEY=$(./build/make/casvfs_cli genkey "ReleaseKey_20101")
   --salt "$SALT" --key "0:$PUB_KEY" --key "20101:$EVT_KEY" \
   --rule "event/:20101" --prev-manifest ./cdn_out/manifest_v0100.bin
 
-# 7. 查看增量下载计划并执行预下载（--pending 不立即激活，GC 自动保护预下载块）
+# 7. 查看增量下载计划并执行预下载（默认只下块不切版本，GC 自动保护这批块）
 ./build/make/casvfs_cli plan --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
-./build/make/casvfs_cli sync --store ./client_store --cdn ./cdn_out --manifest ./cdn_out/manifest_v0201.bin --pending
+./build/make/casvfs_cli sync --store ./client_store --cdn ./cdn_out --manifest ./cdn_out/manifest_v0201.bin
 ./build/make/casvfs_cli gc   --store ./client_store
 
-# 8. 开服切换版本并下发 32B 活动密钥（零下载秒开），随后 dump 活动文件
-./build/make/casvfs_cli activate --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
+# 8. 开服下发 32B 活动密钥并切换版本（零下载秒开），随后 dump 活动文件
+#    顺序重要：key 先到位，切版本后 gated 文件才立即可见
 ./build/make/casvfs_cli add-key  --store ./client_store --key "20101:$EVT_KEY"
+./build/make/casvfs_cli activate --store ./client_store --version 201
 ./build/make/casvfs_cli dump     --store ./client_store --file event/boss_201.ab --out ./dumped_boss.ab
 ```
 

@@ -1325,7 +1325,6 @@ void test_pending_download_does_not_switch_version() {
 }
 
 void test_add_key_and_save() {
-
     const fs::path root = fs::temp_directory_path() / "casvfs_test_add_key_and_save";
     fs::remove_all(root);
     const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("EventKey_0"), 9);
