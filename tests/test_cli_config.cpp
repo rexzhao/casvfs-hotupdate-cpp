@@ -118,6 +118,25 @@ int main() {
               "pack received options from the [sync] section");
     }
 
+    // 1b. A relative file: secret is resolved next to the .conf that declared it,
+    //     the same way include = is, so the tool can be started from any cwd.
+    {
+        const fs::path dir = root / "deploy";
+        const fs::path key_file = dir / "secrets" / "salt.key";
+        write_file(key_file, hex64('e'));
+        const fs::path conf = dir / "v9.conf";
+        write_file(conf, "salt = file:./secrets/salt.key\n[pack]\nversion = 9\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        // The test's own cwd stays at the source root, which is not dir.
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("relative file: secret failed: ") + err).c_str());
+        check(last_token_value(out, "--salt") == hex64('e'),
+              "file: secret should resolve relative to the config file, not the cwd");
+        check(trace.size() == 2 && trace[0].find(hex64('e')) == std::string::npos,
+              "a file: secret must stay redacted in the trace");
+    }
+
     // 2. Command line wins over the file; list options merge instead of replacing.
     {
         const fs::path conf = root / "override.conf";

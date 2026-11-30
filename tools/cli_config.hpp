@@ -226,7 +226,11 @@ inline bool parse_lines(const std::string& text, const std::string& source,
 // "env:NAME" / "file:path" indirection keeps real key material out of the config
 // file that is committed next to the release definition.
 // `raw` and `out` may alias, so every use of `raw` happens before the assignment.
-inline bool resolve_secret(const std::string& raw, std::string& out, std::string& err) {
+// base_dir is the directory of the .conf file that declared the secret, so a
+// relative file: path means the same thing no matter which working directory the
+// tool is started from (include = already resolves this way).
+inline bool resolve_secret(const std::string& raw, const std::string& base_dir,
+                           std::string& out, std::string& err) {
     if (raw.rfind("env:", 0) == 0) {
         const std::string name = raw.substr(4);
         const char* value = std::getenv(name.c_str());
@@ -238,7 +242,11 @@ inline bool resolve_secret(const std::string& raw, std::string& out, std::string
         return true;
     }
     if (raw.rfind("file:", 0) == 0) {
-        const std::string path = raw.substr(5);
+        std::string path = raw.substr(5);
+        if (!path.empty() && !base_dir.empty() &&
+            !std::filesystem::path(path).is_absolute()) {
+            path = (std::filesystem::path(base_dir) / path).string();
+        }
         bool ok = false;
         const std::string contents = trim(read_whole_file(path, ok));
         if (!ok) {
@@ -311,6 +319,10 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
     }
 
     std::string value = entry.value;
+    // Secrets written as file:./... are relative to the file that declared them,
+    // not to the caller's working directory.
+    const std::string entry_base_dir =
+        std::filesystem::path(entry.source).parent_path().string();
     if (spec->takes_value) {
         if (value.empty()) {
             err = entry.source + ":" + std::to_string(entry.line) +
@@ -320,7 +332,7 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
         // Secret indirection is resolved here so the tools only ever see hex.
         if (entry.key == "salt") {
             std::string resolved;
-            if (!resolve_secret(value, resolved, err)) {
+            if (!resolve_secret(value, entry_base_dir, resolved, err)) {
                 err = entry.source + ":" + std::to_string(entry.line) + ": " + err;
                 return false;
             }
@@ -334,7 +346,7 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
                 return false;
             }
             std::string secret;
-            if (!resolve_secret(value.substr(sep + 1), secret, err)) {
+            if (!resolve_secret(value.substr(sep + 1), entry_base_dir, secret, err)) {
                 err = entry.source + ":" + std::to_string(entry.line) + ": " + err;
                 return false;
             }
@@ -350,7 +362,7 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
                 return false;
             }
             std::string secret;
-            if (!resolve_secret(value.substr(secret_at), secret, err)) {
+            if (!resolve_secret(value.substr(secret_at), entry_base_dir, secret, err)) {
                 err = entry.source + ":" + std::to_string(entry.line) + ": " + err;
                 return false;
             }
