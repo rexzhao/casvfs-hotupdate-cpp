@@ -25,7 +25,8 @@ struct SyncPlanOptions {
     uint64_t max_range_bytes = 4ULL * 1024ULL * 1024ULL; // Cap single HTTP Range request at 4MB
 };
 
-// Opaque virtual file handle (immutable snapshot of a FileEntry)
+// Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
+// Handles may be destroyed after the VFS, but reads require a live originating VFS.
 struct VirtualFileHandle {
     std::shared_ptr<const FileEntry> entry;
 };
@@ -79,7 +80,8 @@ public:
     // Exception helper for VideoPlayer / SQLite native plugins requiring a physical file path
     bool extract_to_file(const std::string& virtual_path, const std::string& dest_path) const;
 
-    // Mark-Sweep-Compact GC protecting current_manifest (+ optional rollback) AND all pending manifests
+    // Mark-Sweep-Compact GC protecting current/rollback/pending manifests and
+    // all still-referenced file snapshots, including handles from older versions.
     GcStats run_gc(double compaction_threshold = 0.35, uint32_t max_volumes = 3);
 
     // Maintenance & diagnostics
@@ -112,6 +114,9 @@ private:
     bool has_rollback_manifest_ = false;
     std::vector<Manifest> pending_manifests_;
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
+    // Weak references do not prolong handle lifetimes or require callbacks into
+    // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
+    std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;
 };
 
 } // namespace casvfs

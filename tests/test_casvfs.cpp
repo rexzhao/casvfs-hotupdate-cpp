@@ -613,6 +613,45 @@ void test_restart_recovers_tail_with_valid_index() {
     std::cout << "[PASS] test_restart_recovers_tail_with_valid_index\n";
 }
 
+void test_gc_preserves_open_file_snapshots() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_open_snapshots";
+    fs::remove_all(root);
+    CasVfs vfs({root.string(), 4096, 0}); // No cache to mask missing on-disk chunks.
+    check(vfs.init(), "Open snapshot init failed");
+    vfs.add_key(0, Key32{});
+    const auto a = make_test_version(1, 1);
+    const auto b = make_test_version(2, 2);
+    const auto c = make_test_version(3, 3);
+    check(vfs.commit_downloaded_chunks({a.chunk}, &a.manifest), "Snapshot v1 commit failed");
+    auto first = vfs.open("asset.bin");
+    check(first != nullptr, "Snapshot first open failed");
+    VirtualFileHandle copied = *first; // A copied FileEntry reference also pins the data.
+    first.reset();
+    vfs.add_key(0, Key32{}); // Rebuild the file table while the old snapshot is held.
+    auto second = vfs.open("asset.bin");
+    check(second != nullptr, "Snapshot second open failed");
+    check(vfs.commit_downloaded_chunks({b.chunk}, &b.manifest), "Snapshot v2 commit failed");
+    check(vfs.commit_downloaded_chunks({c.chunk}, &c.manifest), "Snapshot v3 commit failed");
+    auto read_a = [&](const VirtualFileHandle& handle) {
+        std::vector<uint8_t> got(a.plaintext.size());
+        check(vfs.read_at(handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == a.plaintext, "GC invalidated an open old-version snapshot");
+    };
+    vfs.run_gc(0.1, 3);
+    read_a(*second);
+    read_a(copied);
+    second.reset();
+    vfs.run_gc(0.1, 3);
+    read_a(copied);
+    copied.entry.reset(); // The last reference is gone: now the old chunk is collectible.
+    vfs.run_gc(0.1, 3);
+    check(!vfs.store().has_chunk(a.chunk.chunk_id), "Closed snapshots leaked GC pins");
+    check(vfs.store().has_chunk(b.chunk.chunk_id) && vfs.store().has_chunk(c.chunk.chunk_id),
+          "Snapshot GC lost current or rollback chunks");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_gc_preserves_open_file_snapshots\n";
+}
+
 } // namespace
 
 int main() {
@@ -623,6 +662,7 @@ int main() {
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();
     test_restart_recovers_tail_with_valid_index();
+    test_gc_preserves_open_file_snapshots();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

@@ -127,7 +127,9 @@ void CasVfs::rebuild_file_table_locked() {
         }
         for (auto& fe : entries) {
             std::string path = fe.virtual_path;
-            file_table_[std::move(path)] = std::make_shared<const FileEntry>(std::move(fe));
+            auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
+            file_snapshots_.emplace_back(snapshot);
+            file_table_[std::move(path)] = std::move(snapshot);
         }
     }
 }
@@ -436,10 +438,10 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
-    // AND all pending manifests' download_plan to prevent deleting pre-downloaded chunks.
+    // AND pending manifests and open snapshots from any version.
     std::unordered_set<Hash32, Hash32Hash> live_set;
     {
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
         auto mark_manifest = [&](const Manifest& m) {
             for (const auto& dp : m.download_plan) {
                 live_set.insert(dp.chunk_id);
@@ -450,6 +452,14 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
         for (const auto& pm : pending_manifests_) {
             mark_manifest(pm);
         }
+        auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
+            [&](const std::weak_ptr<const FileEntry>& weak) {
+                auto snapshot = weak.lock();
+                if (!snapshot) return true;
+                for (const auto& chunk : snapshot->chunks) live_set.insert(chunk.chunk_id);
+                return false;
+            });
+        file_snapshots_.erase(expired, file_snapshots_.end());
     }
     return store_.run_gc(live_set, compaction_threshold, max_volumes);
 }
