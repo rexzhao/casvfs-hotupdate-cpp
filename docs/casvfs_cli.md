@@ -281,7 +281,7 @@ Download Plan (target v201, local v100)
 ```
 casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
              [--key <id>:<64hex>]... [--pending] [--no-activate]
-             [--max-gap N] [--max-range N] [--max-vol N]
+             [--max-gap N] [--max-range N] [--max-vol N] [--delay ms]
 ```
 
 按 plan 生成的 Range 切片，从 `<cdn>/cdn_pack_vXXXX.bin` 直接读区间（等价 HTTP Range GET），校验后三段式提交。
@@ -292,6 +292,18 @@ casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
 | `--pending` | 登记为预下载清单（写 `pending_manifests/`），**不激活**，GC 会自动保护这批块 |
 | `--no-activate` | 只落块不激活，也不登记 pending |
 | `--max-vol` | 落盘分卷大小上限，用于验证多卷/GC 场景 |
+| `--delay` | **人为延迟**：每个 Range 前 sleep N 毫秒（0..600000）。用于模拟弱网、放大中断窗口做崩溃/续传测试 |
+
+`--delay` 用途示例：
+
+```bash
+# 28 个 Range x 300ms ≈ 慢 8.4s，便于中途 Ctrl+C / kill 观察状态
+casvfs_cli sync --store ./s --cdn ./cdn --manifest m.bin --delay 300
+# 先在 3 秒内被打断，验证 pending 清单已落盘、当前版本未受影响
+casvfs_cli sync --store ./s --cdn ./cdn --manifest m.bin --pending --delay 1000
+```
+
+注意 `--delay` 是**每个 Range 一次**的固定延迟（不是每块），所以它对“请求数”敏感；配合 `--max-range` 调小可以人为制造大量请求。
 
 输出样例：
 
@@ -303,6 +315,7 @@ Sync succeeded (manifest v201)
   Mode:                  pending (pre-download)
   Active Version:        v100
   Unlocked Files:        4
+  Simulated Latency:     300 ms/range x 1 (transfer took 402 ms)   # 仅在 --delay > 0 时出现
 ```
 
 任意块的 `BLAKE3(ciphertext)` 与清单不符 → 整体提交失败并返回 `1`（不会留下半成品）。

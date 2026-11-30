@@ -5,6 +5,7 @@
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -417,6 +419,9 @@ int cmd_sync(int argc, char** argv) {
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
     bool as_pending = false;
     bool no_activate = false;
+    // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
+    // exercised against a local pack file.
+    uint32_t delay_ms = 0;
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
 
     for (int i = 2; i < argc; ++i) {
@@ -453,6 +458,12 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--max-vol") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u64(v, max_volume_size)) { std::cerr << "Invalid --max-vol\n"; return 1; }
+        } else if (a == "--delay") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, delay_ms) || delay_ms > 600000u) {
+                std::cerr << "Invalid --delay (milliseconds per Range, 0..600000)\n";
+                return 1;
+            }
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -460,7 +471,7 @@ int cmd_sync(int argc, char** argv) {
     }
 
     if (store_dir.empty() || cdn_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> --manifest <path> [--key id:64hex...] [--pending] [--no-activate] [--max-vol N]\n";
+        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> --manifest <path> [--key id:64hex...] [--pending] [--no-activate] [--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n";
         return 1;
     }
 
@@ -498,7 +509,13 @@ int cmd_sync(int argc, char** argv) {
     uint64_t chunk_payload_bytes = 0;
 
     // Simulate HTTP Range GET by reading exact [start_offset, end_offset] slices from local cdn_pack_vXXXX.bin
+    const auto sync_started = std::chrono::steady_clock::now();
     for (const auto& r : ranges) {
+        // Artificial request latency: it widens the interrupt window for
+        // crash/resume testing and makes per-Range cost visible.
+        if (delay_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
         const std::string ppath = cdn_pack_path(cdn_dir, r.remote_pack_id);
         std::ifstream pfs(ppath, std::ios::binary);
         if (!pfs) {
@@ -537,6 +554,9 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - sync_started).count();
+
     std::cout << "Sync succeeded (manifest v" << target.version << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
@@ -544,6 +564,10 @@ int cmd_sync(int argc, char** argv) {
               << "  Mode:                  " << (as_pending ? "pending (pre-download)" : (no_activate ? "chunks-only" : "activated")) << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
+    if (delay_ms > 0) {
+        std::cout << "  Simulated Latency:     " << delay_ms << " ms/range x " << ranges.size()
+                  << " (transfer took " << elapsed_ms << " ms)\n";
+    }
     return 0;
 }
 
