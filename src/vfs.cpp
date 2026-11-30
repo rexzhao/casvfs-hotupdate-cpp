@@ -249,24 +249,40 @@ bool CasVfs::register_pending_manifest(const Manifest& manifest) {
 
 void CasVfs::clear_pending_manifests() {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-    pending_manifests_.clear();
+    {
+        // Only the in-memory drop needs state_mu_; update_mu_ already excludes
+        // GC, registration and activation. The directory walk, the unlinks and
+        // the directory fsync below run without it so concurrent open() /
+        // list_files() are never blocked by pending-file cleanup.
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        pending_manifests_.clear();
+    }
+
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
     if (!fs::exists(pdir, ec)) return;
 
     bool removed_any = false;
+    bool remove_failed = false;
     for (const auto& entry : fs::directory_iterator(pdir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         // Only our own manifest files: never delete unrelated data that happens
         // to live in the pending-manifest directory.
         if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
-        if (fs::remove(entry.path(), ec) && !ec) removed_any = true;
+        std::error_code rm_ec;
+        if (fs::remove(entry.path(), rm_ec) && !rm_ec) {
+            removed_any = true;
+        } else if (rm_ec) {
+            remove_failed = true;
+        }
     }
 
-    // Unconfirmed unlinks can resurrect a pending manifest after a crash and
-    // point it at chunks GC has already reclaimed, so persist the directory.
-    if (removed_any && !VolumeStore::fsync_directory(pdir)) {
+    // A failed or unconfirmed unlink can resurrect a pending manifest after a
+    // crash and point it at chunks GC has already reclaimed, so both outcomes
+    // mark persistence uncertain (same policy as activate_manifest_locked).
+    if (remove_failed) {
+        manifest_persistence_uncertain_ = true;
+    } else if (removed_any && !VolumeStore::fsync_directory(pdir)) {
         manifest_persistence_uncertain_ = true;
     }
 }
