@@ -110,9 +110,13 @@ private:
     VolumeStore store_;
     mutable ChunkLruCache cache_;
 
-    // Lock order: update_mu_ -> state_mu_ -> VolumeStore's mutex. This mutex
-    // spans all commit phases and the complete GC mark/sweep transaction.
+    // Lock order: update_mu_ -> keyring_io_mu_ -> state_mu_ -> VolumeStore's
+    // mutex. update_mu_ spans all commit phases and the complete GC
+    // mark/sweep transaction; keyring_io_mu_ only serializes keyring.bin
+    // publications and is never held together with update_mu_, so a long GC
+    // pass cannot block key delivery (and vice versa).
     mutable std::mutex update_mu_;
+    mutable std::mutex keyring_io_mu_;
     // A manifest rename may succeed before its directory fsync fails. Until a
     // fresh init reconciles disk state, do not GC using possibly stale metadata.
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
