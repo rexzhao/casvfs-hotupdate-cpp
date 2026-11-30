@@ -641,6 +641,32 @@ void test_release_output_directories_can_differ() {
     check(v2.previous_manifests.size() == 1 && v2.previous_manifests[0].version == 11,
           "split-dir chain discovery lost the base version");
 
+    // Re-packing v12 with a directory that already holds its own manifest must not
+    // list v12 as its own base: the reuse table skips that entry, and an index
+    // pointing at the artifact this run overwrites would break a delta client.
+    IngestOptions repack = opts;
+    repack.version = 12;
+    repack.pack_id = 12;
+    repack.previous_manifests.clear();
+    check(load_previous_manifest_chain(delta_dir.string(), repack.previous_manifests, err),
+          ("re-pack chain discovery failed: " + err).c_str());
+    check(run_ingest(repack, rep, err), ("first v12 pack failed: " + err).c_str());
+    check(load_previous_manifest_chain(delta_dir.string(), repack.previous_manifests, err),
+          ("re-pack chain refresh failed: " + err).c_str());
+    check(run_ingest(repack, rep, err), ("re-pack v12 failed: " + err).c_str());
+    const auto repack_index = read_file(delta_dir / "release_v0012.json");
+    const std::string repack_text(reinterpret_cast<const char*>(repack_index.data()),
+                                  repack_index.size());
+    const auto base_at = repack_text.find("\"base_versions\"");
+    check(base_at != std::string::npos, "re-pack index is missing base_versions");
+    const auto base_end = repack_text.find(']', base_at);
+    check(base_end != std::string::npos, "re-pack base_versions is unterminated");
+    const std::string base_list = repack_text.substr(base_at, base_end - base_at);
+    check(base_list.find("12") == std::string::npos,
+          ("re-pack listed itself as a base: " + base_list).c_str());
+    check(base_list.find("11") != std::string::npos,
+          ("re-pack dropped its real base: " + base_list).c_str());
+
     fs::remove_all(root);
     std::cout << "[PASS] test_release_output_directories_can_differ\n";
 }

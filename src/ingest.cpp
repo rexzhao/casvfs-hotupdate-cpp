@@ -123,9 +123,16 @@ std::string build_release_index(const IngestOptions& opts,
            << "    \"pack\": \"" << json_escape(file_name_of(report.cdn_pack_path)) << "\",\n"
            << "    \"pack_bytes\": " << report.new_pack_bytes << ",\n"
            << "    \"base_versions\": [";
-        for (size_t i = 0; i < opts.previous_manifests.size(); ++i) {
-            if (i) js << ", ";
-            js << opts.previous_manifests[i].version;
+        // A re-pack of the same version is skipped when building the reuse table
+        // (see the pm.version == opts.version guard above), so it must not appear
+        // here either: listing yourself as your own base publishes an index that
+        // points a client at the artifact it is about to replace.
+        bool first_base = true;
+        for (const auto& pm : opts.previous_manifests) {
+            if (pm.version == opts.version) continue;
+            if (!first_base) js << ", ";
+            first_base = false;
+            js << pm.version;
         }
         js << "]\n  }\n";
     }
