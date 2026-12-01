@@ -3115,6 +3115,56 @@ void test_cli_filtered_sync_end_to_end() {
     check(forced_status == 1, "an explicitly requested activation should fail here");
     check(out.find("cannot be activated yet") != std::string::npos,
           ("an refused explicit activation should say why: " + out).c_str());
+    // The default tag is usually the one whose chunks are missing, so it has to be named.
+    check(out.find("core") != std::string::npos,
+          ("the refusal should name the subscribed tag that is short of chunks: " + out).c_str());
+    // And the promise that the pending root was kept must be true.
+    check(out.find("The pending manifest is kept") != std::string::npos,
+          ("the refusal should record that the root was kept: " + out).c_str());
+    check(fs::exists(fs::path(forced) / "pending_manifests" / "pending_v0012.bin"),
+          "a refused explicit activation must actually keep the pending root it promised");
+
+    // 5b. The same on a store that already has an active version: the pending root must
+    //     still be registered, otherwise the downloaded chunks are orphans and the
+    //     message claims a root that does not exist.
+    {
+        // A second release whose core file changed, so the filtered file is unique to it
+        // and cannot be protected by the old version's manifest.
+        write_file(root / "src/ab/core.ab", std::vector<uint8_t>(48 * 1024, 0x77));
+        write_file(root / "src/ab/ch3.ab", std::vector<uint8_t>(48 * 1024, 0x78));
+        write_file(root / "files2.txt",
+                   std::vector<uint8_t>{'a','b','/','c','o','r','e','.','a','b','\n',
+                                        'a','b','/','c','h','3','.','a','b',' ','=',' ',
+                                        'c','h','a','p','t','e','r','_','3','\n'});
+        const std::string cdn2 = (root / "cdn2").string();
+        check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn2, "--version", "13",
+                            "--pack-mode", "delta", "--salt", salt_hex, "--key", "0:" + key_hex,
+                            "--file-list", (root / "files2.txt").string()}, &out) == 0,
+              ("cli pack v13 failed: " + out).c_str());
+        const std::string manifest2 = cdn2 + "/manifest_v0013.bin";
+
+        const std::string upgrade = (root / "store_upgrade").string();
+        check(run_cli(exe, {"sync", "--store", upgrade, "--cdn", cdn, "--manifest", manifest,
+                            "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+              ("upgrade base install failed: " + out).c_str());
+
+        const int upgrade_status = run_cli(exe, {"sync", "--store", upgrade, "--cdn", cdn2,
+                                                 "--manifest", manifest2, "--key", "0:" + key_hex,
+                                                 "--file", "ab/ch3.ab", "--activate"}, &out);
+        check(upgrade_status == 1, "the filtered upgrade should not activate yet");
+        check(fs::exists(fs::path(upgrade) / "pending_manifests" / "pending_v0013.bin"),
+              "a filtered upgrade that could not activate must keep its pending root");
+        // The downloaded chunk has to survive the next gc rather than become an orphan.
+        check(run_cli(exe, {"ls", "--store", upgrade}, &out) == 0, "upgrade ls failed");
+        const auto before = out.find("indexed chunks=");
+        check(before != std::string::npos, "ls did not report the chunk count");
+        check(run_cli(exe, {"gc", "--store", upgrade, "--threshold", "0"}, &out) == 0,
+              "upgrade gc failed");
+        check(run_cli(exe, {"ls", "--store", upgrade}, &out) == 0, "upgrade ls after gc failed");
+        check(out.find("indexed chunks=") != std::string::npos, "ls lost the chunk count");
+        check(out.find("indexed chunks=1") == std::string::npos,
+              ("gc reclaimed the chunk of a refused filtered upgrade: " + out).c_str());
+    }
 
     // 6. An old-format manifest is reported as a version mismatch, not as corruption.
     {
