@@ -622,23 +622,33 @@ client_store/
 3. **`activate` 本身不需要密钥**
    它只切版本、写 rollback，是否可见取决于 keyring。
 
-4. **GC 刚 activate 完回收不掉是设计如此**
+4. **`activate` 会拒绝块不全的版本**
+   目标清单 `download_plan` 里任何一个块不在本地，切换就失败并保持原版本与 pending 清单不动
+   （否则会切到一个读出来全是 `-1` 的版本，和库存损坏无法区分）。典型来源是 `sync` 中途失败或被打断——
+   重新跑一次 `sync` 补齐即可。`download_plan` 为空的清单不做这项检查。
+
+5. **`init()` 读不到清单就是失败，且此后 GC 拒绝运行**
+   `current_manifest.bin` / `rollback_manifest.bin` / `pending_manifests/*.bin` 只要「存在但读不了」
+   （文件锁、权限、被截断），`init()` 返回 false。此时内存里的存活集合是不完整的，
+   照常 GC 会把磁盘仍在引用的块回收掉，所以即使调用方忽略返回值，GC 也会空转不做事。
+
+6. **GC 刚 activate 完回收不掉是设计如此**
    存活集合包含 `rollback_manifest`（上一版），所以旧块仍被保护。要真正回收：再激活一个版本（rollback 前移）
    **且** 死块占比超过 `--threshold`。实测：死块占比 17.6% 时默认阈值 `0.35` 下 `Bytes Reclaimed: 0`，加 `--threshold 0.1` 才压缩生效。
 
-5. **`--rule` 是字符串前缀匹配，不是目录匹配**
+7. **`--rule` 是字符串前缀匹配，不是目录匹配**
    `event/` 能覆盖 `event/` 下所有文件；写 `event/boss_2` 会同时匹配 `event/boss_201.ab` 和 `event/boss_202.ab`。最长前缀胜出，空前缀为兜底。
 
-6. **`pack` 与 `diff-dedup` 的切块参数必须一致**
+8. **`pack` 与 `diff-dedup` 的切块参数必须一致**
    否则同一份数据会切出不同块，复用率结论无效。
 
-7. **`plan` 会初始化不存在的 `--store`**
+9. **`plan` 会初始化不存在的 `--store`**
    它是唯一有写副作用的"只读"命令；纯排查请用 `inspect` / `diff-dedup`。
 
-8. **默认零依赖 LZ77，数据压不动就回退 Raw**
+10. **默认零依赖 LZ77，数据压不动就回退 Raw**
    想用 Zstd 需 `-DCASVFS_USE_ZSTD=ON` 并保证能找到 `zstd.h` / `zstd.lib`；`pack` 首行会打印 `codec=` 与 `Active codec`，确认实际生效的编解码器。
 
-9. **`tests/test_durability.cpp` 只在 Linux 构建**
+11. **`tests/test_durability.cpp` 只在 Linux 构建**
    它靠 `-Wl,--wrap=fsync` 注入故障，MSVC 下不会编；Windows 的原子替换竞争由 `casvfs_tests` 中的 `test_windows_atomic_replace_contention` 覆盖。
 
 ---

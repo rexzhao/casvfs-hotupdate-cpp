@@ -512,9 +512,10 @@ void test_release_full_and_delta_outputs() {
     CasVfs client({store_dir.string(), 16 * 1024 * 1024, 0});
     check(client.init(), "Fresh install init failed");
     client.add_key(0, base_key);
-    check(client.activate_manifest(full2), "Fresh install failed to activate full manifest");
-    auto h = client.open("ab/scene.ab");
-    check(h != nullptr, "Full manifest did not unlock files");
+    // Nothing is downloaded yet, so activation must be refused rather than
+    // publishing a version whose chunks are missing (it would read back as -1).
+    check(!client.activate_manifest(full2), "Activation accepted a manifest with missing chunks");
+    // The unlocked file table appears once the chunks are committed and activated.
     const auto full_bytes = read_file(r2.full_pack_path);
     std::vector<VolumeStore::PendingChunk> chunks;
     for (const auto& dp : full2.download_plan) {
@@ -525,6 +526,8 @@ void test_release_full_and_delta_outputs() {
         chunks.push_back(std::move(pc));
     }
     check(client.commit_downloaded_chunks(chunks, &full2), "Fresh install commit from full pack failed");
+    auto h = client.open("ab/scene.ab");
+    check(h != nullptr, "Full manifest did not unlock files");
     std::vector<uint8_t> got(only_v2.size());
     check(client.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) && got == only_v2,
           "Fresh install from full pack produced wrong content");
@@ -1464,6 +1467,247 @@ void test_session_key_never_reaches_disk() {
     std::cout << "[PASS] test_session_key_never_reaches_disk\n";
 }
 
+// Regression cover for the review findings: each block reproduced a silent data loss
+// or a version switch that could not be read back.
+void test_review_regressions() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_review_regressions";
+
+    // 1. The plaintext cache must key on the decode parameters too. The same
+    //    ciphertext is a compressed frame for one file and a Raw payload for
+    //    another (smart_compress falls back to Raw when compressing does not help),
+    //    so a ChunkID-only key serves the wrong plaintext length.
+    {
+        fs::remove_all(root);
+        const std::vector<uint8_t> big(16, 'A');
+        const auto compressed = smart_compress(big.data(), big.size());
+        check(compressed.flags & kChunkFlagCompressed, "test setup: 16x'A' should compress");
+        const auto again = smart_compress(compressed.payload.data(), compressed.payload.size());
+        check((again.flags & kChunkFlagCompressed) == 0,
+              "test setup: the compressed payload should fall back to Raw");
+        check(again.payload == compressed.payload, "test setup: payloads should be identical");
+
+        write_file(root / "in/a", big);
+        write_file(root / "in/b", compressed.payload);
+        IngestOptions opts{};
+        opts.input_dir   = (root / "in").string();
+        opts.output_dir  = (root / "cdn").string();
+        opts.pack_mode   = PackMode::Delta;
+        opts.envelope_keys[0] = Key32{};
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(opts, rep, err), ("cache regression pack failed: " + err).c_str());
+
+        Manifest m{};
+        check(load_manifest_file(rep.manifest_path, m), "cache regression manifest unreadable");
+        check(m.download_plan.size() == 1, "test setup: both files should share one chunk id");
+
+        CasVfs vfs({(root / "store").string()});
+        check(vfs.init(), "cache regression init failed");
+        vfs.add_key(0, Key32{});
+        const auto pack = read_file(rep.cdn_pack_path);
+        std::vector<VolumeStore::PendingChunk> chunks;
+        for (const auto& dp : m.download_plan) {
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id = dp.chunk_id;
+            pc.ciphertext.assign(pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                 pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
+            chunks.push_back(std::move(pc));
+        }
+        check(vfs.commit_downloaded_chunks(chunks, &m), "cache regression commit failed");
+
+        auto a = vfs.open("a");
+        auto b = vfs.open("b");
+        check(a && b, "cache regression open failed");
+        std::vector<uint8_t> buf(big.size());
+        check(vfs.read_at(*a, 0, buf.data(), buf.size()) == static_cast<int64_t>(big.size()) && buf == big,
+              "cache regression: compressed file read wrong");
+        // Warm cache, opposite decode path: this is the read that used to return -1.
+        buf.assign(compressed.payload.size(), 0);
+        check(vfs.read_at(*b, 0, buf.data(), buf.size()) ==
+                  static_cast<int64_t>(compressed.payload.size()) &&
+              buf == compressed.payload,
+              "cache regression: Raw view of a cached chunk returned the wrong bytes");
+    }
+
+    // 2. A runtime-only switch (persist_atomic=false) must not let GC reclaim chunks
+    //    that the on-disk manifests still reference.
+    {
+        fs::remove_all(root);
+        auto make_version = [](uint32_t version, uint8_t fill) {
+            auto raw = std::make_shared<std::vector<uint8_t>>(100, fill);
+            auto enc = mle_encrypt_chunk(Key32{}, raw->data(), raw->size());
+            FileEntry fe{};
+            fe.virtual_path = "asset";
+            fe.raw_size     = raw->size();
+            fe.file_hash    = blake3_hash(raw->data(), raw->size());
+            ChunkRef ref{};
+            ref.chunk_id  = enc.chunk_id;
+            ref.enc_key   = enc.enc_key;
+            ref.raw_len   = static_cast<uint32_t>(raw->size());
+            ref.comp_len  = static_cast<uint32_t>(enc.ciphertext.size());
+            fe.chunks.push_back(ref);
+            struct Out {
+                Manifest manifest;
+                VolumeStore::PendingChunk chunk;
+                std::shared_ptr<std::vector<uint8_t>> plaintext;
+            } out{};
+            out.manifest.version = version;
+            out.manifest.download_plan.push_back({enc.chunk_id, version, 0, ref.comp_len});
+            out.manifest.envelopes.push_back(
+                seal_envelope(0, "v" + std::to_string(version) + ":key0", Key32{}, {fe}));
+            out.chunk = VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
+            out.plaintext = raw;
+            return out;
+        };
+        const auto v1 = make_version(1, 0x31);
+        const auto v2 = make_version(2, 0x32);
+        const auto v3 = make_version(3, 0x33);
+        const std::string store = (root / "runtime").string();
+        {
+            CasVfs vfs({store});
+            check(vfs.init(), "runtime activation init failed");
+            check(vfs.add_key_and_save(0, Key32{}), "runtime activation key failed");
+            check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "runtime v1 commit failed");
+            check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "runtime chunks commit failed");
+            check(vfs.activate_manifest(v2.manifest, false), "runtime v2 mount failed");
+            check(vfs.activate_manifest(v3.manifest, false), "runtime v3 mount failed");
+            check(vfs.current_version() == 3, "runtime mount did not switch in memory");
+            vfs.run_gc(0.0, 3);
+            check(vfs.store().has_chunk(v1.chunk.chunk_id),
+                  "GC reclaimed chunks still referenced by current_manifest.bin");
+        }
+        // Restart must still serve the version the disk names.
+        {
+            CasVfs vfs({store});
+            check(vfs.init(), "runtime restart failed");
+            check(vfs.current_version() == 1, "runtime mount leaked into current_manifest.bin");
+            auto h = vfs.open("asset");
+            check(h != nullptr, "runtime restart lost the on-disk version's file");
+            std::vector<uint8_t> buf(100);
+            check(vfs.read_at(*h, 0, buf.data(), buf.size()) == 100 && buf == *v1.plaintext,
+                  "runtime restart could not read the on-disk version");
+        }
+    }
+
+    // 3. Activation must refuse a manifest whose chunks are missing, leaving both the
+    //    current version and the pending manifest in place.
+    {
+        fs::remove_all(root);
+        const std::string store = (root / "incomplete").string();
+        auto raw_v1 = std::make_shared<std::vector<uint8_t>>(100, 0x41);
+        auto raw_v2 = std::make_shared<std::vector<uint8_t>>(100, 0x42);
+        auto enc1 = mle_encrypt_chunk(Key32{}, raw_v1->data(), raw_v1->size());
+        auto enc2 = mle_encrypt_chunk(Key32{}, raw_v2->data(), raw_v2->size());
+        auto build = [](uint32_t version, const decltype(enc1)& enc, size_t raw_len) {
+            FileEntry fe{};
+            fe.virtual_path = "asset";
+            fe.raw_size     = raw_len;
+            fe.file_hash    = blake3_hash(nullptr, 0); // not verified on this path
+            ChunkRef ref{};
+            ref.chunk_id = enc.chunk_id;
+            ref.enc_key  = enc.enc_key;
+            ref.raw_len  = static_cast<uint32_t>(raw_len);
+            ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+            fe.chunks.push_back(ref);
+            Manifest m{};
+            m.version = version;
+            m.download_plan.push_back({enc.chunk_id, version, 0, ref.comp_len});
+            m.envelopes.push_back(seal_envelope(0, "v" + std::to_string(version) + ":key0",
+                                                Key32{}, {fe}));
+            return m;
+        };
+        const Manifest v1 = build(1, enc1, raw_v1->size());
+        const Manifest v2 = build(2, enc2, raw_v2->size());
+
+        CasVfs vfs({store});
+        check(vfs.init(), "incomplete init failed");
+        vfs.add_key(0, Key32{});
+        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc1.chunk_id, enc1.ciphertext}},
+                                           &v1),
+              "incomplete v1 commit failed");
+        check(vfs.register_pending_manifest(v2), "incomplete pending registration failed");
+        check(vfs.compute_missing_chunks(v2).size() == 1, "test setup: v2 should miss one chunk");
+
+        check(!vfs.activate_manifest(v2), "activation accepted a manifest with missing chunks");
+        check(vfs.current_version() == 1, "a refused activation still switched the version");
+        check(fs::exists(root / "incomplete" / "pending_manifests" / "pending_v0002.bin"),
+              "a refused activation consumed the pending manifest");
+        auto h = vfs.open("asset");
+        check(h != nullptr, "a refused activation disturbed the current version");
+        std::vector<uint8_t> buf(100);
+        check(vfs.read_at(*h, 0, buf.data(), buf.size()) == 100 && buf == *raw_v1,
+              "a refused activation broke reads of the current version");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_review_regressions (cache key, runtime mount, incomplete activation)\n";
+}
+
+// A manifest that exists but cannot be parsed must fail init() instead of looking
+// like a missing one, and a caller that ignores that failure still may not run GC:
+// the mark phase would reclaim every chunk the unreadable manifest references.
+void test_unreadable_manifest_blocks_gc() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_unreadable_manifest";
+    fs::remove_all(root);
+    const std::string store = root.string();
+
+    const std::vector<uint8_t> raw(100, 0x61);
+    const auto enc = mle_encrypt_chunk(Key32{}, raw.data(), raw.size());
+    FileEntry fe{};
+    fe.virtual_path = "asset";
+    fe.raw_size     = raw.size();
+    fe.file_hash    = blake3_hash(raw.data(), raw.size());
+    ChunkRef ref{};
+    ref.chunk_id = enc.chunk_id;
+    ref.enc_key  = enc.enc_key;
+    ref.raw_len  = static_cast<uint32_t>(raw.size());
+    ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+    fe.chunks.push_back(ref);
+    Manifest m{};
+    m.version = 1;
+    m.download_plan.push_back({enc.chunk_id, 1, 0, ref.comp_len});
+    m.envelopes.push_back(seal_envelope(0, "v1:key0", Key32{}, {fe}));
+
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "unreadable-manifest setup failed");
+        check(vfs.add_key_and_save(0, Key32{}), "unreadable-manifest key failed");
+        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}, &m),
+              "unreadable-manifest commit failed");
+    }
+
+    // Corrupt a copy in place: the file is present, so this is a read failure, not
+    // an absent manifest. (Locking it would depend on Windows sharing semantics.)
+    const fs::path cm = root / "current_manifest.bin";
+    const auto good = read_file(cm);
+    write_file(cm, std::vector<uint8_t>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(good.size() / 2)));
+
+    {
+        CasVfs vfs({store});
+        check(!vfs.init(), "init() accepted a truncated current_manifest.bin");
+        // A caller that ignores the failure must still be unable to destroy data.
+        vfs.run_gc(0.0, 3);
+        check(vfs.store().has_chunk(enc.chunk_id),
+              "GC ran with an unreadable manifest and reclaimed its chunks");
+    }
+
+    // Once the manifest is readable again the store is intact.
+    write_file(cm, good);
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "recovery init failed");
+        check(vfs.current_version() == 1, "recovery lost the active version");
+        auto h = vfs.open("asset");
+        check(h != nullptr, "recovery lost the file");
+        std::vector<uint8_t> buf(raw.size());
+        check(vfs.read_at(*h, 0, buf.data(), buf.size()) == static_cast<int64_t>(raw.size()) && buf == raw,
+              "recovery could not read the file back");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_unreadable_manifest_blocks_gc\n";
+}
+
 void test_clear_pending_manifests_scope() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_pending_clear";
     fs::remove_all(root);
@@ -1599,6 +1843,8 @@ int main() {
     test_add_key_and_save();
     test_remove_key_relocks_and_deletes_keyring();
     test_session_key_never_reaches_disk();
+    test_review_regressions();
+    test_unreadable_manifest_blocks_gc();
     test_pending_download_does_not_switch_version();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
