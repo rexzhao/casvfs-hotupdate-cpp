@@ -69,13 +69,15 @@ public:
         render(p);
     }
 
-    // Ends the in-place line so the summary that follows starts on a clean one.
+    // Ends the in-place line so the summary that follows starts on a clean one. Only the
+    // TTY mode needs this: the redirected mode already terminates every line it writes, so
+    // an extra newline here would leave a blank line in the log.
     void finish() {
-        if (drew_) {
+        if (drew_ && tty_) {
             std::fputc('\n', stderr);
             std::fflush(stderr);
-            drew_ = false;
         }
+        drew_ = false;
     }
 
 private:

@@ -125,10 +125,13 @@ def retag_dynamic(tags: dict, selected, dynamic_name: str) -> tuple:
                 continue
             flag = meta[2] if isinstance(meta, list) and len(meta) >= 3 else 0
             if flag == 1:
-                dynamic[member] = meta
-                moved += 1
-                if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
-                    moved_bytes += meta[1]
+                # The same file can be claimed by several static tags. It belongs in the
+                # dynamic tag once, so the counters must only follow the first sighting.
+                if member not in dynamic:
+                    dynamic[member] = meta
+                    moved += 1
+                    if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
+                        moved_bytes += meta[1]
                 continue
             kept[member] = meta
             if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
@@ -141,14 +144,14 @@ def retag_dynamic(tags: dict, selected, dynamic_name: str) -> tuple:
         # A real tag may already be called `dynamic_name`; merge into it instead of
         # discarding what it already lists.
         target = retagged.get(dynamic_name, collections.OrderedDict())
+        for member, meta in dynamic.items():
+            target[member] = meta
+        # Sum in one pass over the merged tag: a member that the original tag already
+        # listed would otherwise be counted once per source dict.
         size = 0
         for member, meta in target.items():
             if is_meta_key(member):
                 continue
-            if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
-                size += meta[1]
-        for member, meta in dynamic.items():
-            target[member] = meta
             if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
                 size += meta[1]
         target[SIZE_KEY] = size

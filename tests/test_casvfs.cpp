@@ -3476,6 +3476,35 @@ void test_full_pack_tail_clustering() {
                std::to_string(ranges.size())).c_str());
         check(ranges[0].start_offset == front_end,
               "the single range should begin at the clustered tail");
+
+        // Perform the update the way sync would: read the one range out of the full pack,
+        // commit those chunks and activate. A v1 install must end up able to read every
+        // file, including the ones it already had.
+        const auto v2_bytes = read_file(v2_report.full_pack_path);
+        std::vector<VolumeStore::PendingChunk> update;
+        for (const auto& range : ranges) {
+            for (const auto& dp : range.chunks) {
+                update.push_back({dp.chunk_id,
+                                  std::vector<uint8_t>(v2_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                                       v2_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+            }
+        }
+        check(!update.empty(), "the tail range carried no chunks");
+        check(vfs.commit_downloaded_chunks(update, &v2_manifest),
+              "a v1 client could not apply the clustered update");
+
+        std::vector<FileEntry> entries;
+        check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", v2_manifest.download_plan, entries),
+              "tail-cluster v2 envelope did not open (incremental)");
+        for (const auto& fe : entries) {
+            auto handle = vfs.open(fe.virtual_path);
+            check(handle != nullptr, ("updated client cannot open " + fe.virtual_path).c_str());
+            std::vector<uint8_t> out(fe.raw_size);
+            check(vfs.read_at(*handle, 0, out.data(), out.size()) == static_cast<int64_t>(out.size()),
+                  ("updated client cannot read " + fe.virtual_path).c_str());
+            check(blake3_hash(out.data(), out.size()) == fe.file_hash,
+                  ("updated client read wrong bytes for " + fe.virtual_path).c_str());
+        }
     }
 
     // 3. Self-containment: a fresh install needs nothing but this pack.
