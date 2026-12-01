@@ -51,7 +51,11 @@ Failed to open local CDN pack: ./cdn/cdn_pack_v0002.bin
 后继清单中都保持 `P_base`；只有 `B` 之后新增的块指向各自的 pack。故 Inv 成立。
 
 **Inv 的直接收益**：保留集合 = `{P_base} ∪ {pack(B < v' ≤ now)}`，其余任意删。
-客户端版本 `≥ B` 一定可以走 delta；`< B` 走 base（即 full）。
+
+关键推论：**任意版本的客户端都能直接使用最新一份 delta 清单**，包括停得比 base 还早的。
+Inv 已经保证这份清单引用的 pack 全在保留集合里：base 之前就已存在的块位置收敛到 `P_base`，
+base 之后的块在各自己的 pack 里。所以「客户端版本 < base」本身不是问题——
+有问题的只是**去拉早于 base 的旧清单**（那些清单会引用已删的 pre-base pack）。
 
 ### 破坏 Inv 的三种操作（必须被拒绝）
 
@@ -98,7 +102,9 @@ Failed to open local CDN pack: ./cdn/cdn_pack_v0002.bin
 }
 ```
 
-宿主据此路由：客户端版本 `< base_version` → 下发 base（full）清单；否则 delta。
+宿主据此分发**清单**（不涉及客户端版本判断）：默认下发最新一份 delta；`full` 是全新安装的
+快路径与兜底（见 §5）。`base_version` 用来告诉宿主「多旧的清单已经不可用」，而不是用来
+决定该客户端能否走 delta。
 
 ---
 
@@ -163,31 +169,46 @@ casvfs_cli pack --rebase=201 --delta-out ./cdn --materialize --from ./cdn
 
 ## 5. 客户端侧
 
-`plan` / `sync` 本身**不需要改动**即可工作（算法只看「目标清单 − 本地块索引」）。本模型只增加
-诊断与路由信息：
+`plan` / `sync` 本身**不需要任何改动**：算法只看「目标清单 − 本地块索引」，与客户端版本无关。
 
-* `plan` / `sync` 读到 `release_v*.json`（或 `base.json`）且本地 `current_version() < base_version`
-  时打印一行提示：
+### 5.1 分发规则：按「清单是否可用」分，不按客户端版本分
 
-  ```
-  Note: this manifest targets base v201; your local v100 predates it.
-        Delta will miss chunks that only exist in retired packs. Use the base
-        (full) manifest instead:
-          plan --manifest ./cdn/manifest_v0201.full.bin
-  ```
+Inv 保证最新 delta 清单引用的 pack 全在保留集合里，所以：
 
-* 新增 `casvfs_cli verify --store <dir> --manifest <path>`（可选）：预检「本地版本能否用这份
-  清单完成更新」，即对比缺失块的 `remote_pack_id` 是否都等于本次可下载的 pack（本地
-  `--cdn` 目录或给定清单）。用于把它做成发布流水线的门禁。
+* **任何版本（含早于 base）的客户端，直接用最新 delta 清单即可完成增量更新** —
+  它缺的块要么在 `P_base`，要么在窗口内的某个 pack，全都在线；
+* 只有**去拉早于 base 的旧清单**才会 404（那些清单引用已删的 pre-base pack）。
 
-宿主侧推荐逻辑：
+因此宿主不需要 `if client_version < base_version` 这类分流：
 
 ```
-if client_version < release.base_version:  deliver release.full
-else:                                      deliver release.delta
+deliver release_v<latest>.delta      # 默认，适用于任何已有内容的客户端
+deliver release_v<latest>.full       # 全新安装：单包、少 ranges；也是兜底
 ```
 
----
+实测：base = v2，删掉 pre-base 的 `cdn_pack_v0001.bin`，停在 v1 的客户端直接拉 v4 的 delta：
+
+```
+Ranges Fetched: 3 (786528 B)；activate 后 6 个文件全部哈希一致
+```
+
+### 5.2 `full` 与 `base` 的角色
+
+`full` 不再承担「老客户端路由」职责，它只剩三个用途：
+
+1. **全新安装的快路径**：单包顺序读，ranges 最少（聚类后老玩家也能享受同样的连续性，见
+   `docs/casvfs_cli.md` 的「full 包尾部聚类」）；
+2. **兜底**：某个 pack 意外丢失、或被人工删除时，用它重新对齐；
+3. **在窗口内提前裁剪**：若为了省空间把 `(base, now]` 里的某些 pack 也删了，那么缺这些块的
+   客户端只能走 `full`——这是**裁剪**造成的，不是 base 本身造成的。
+
+### 5.3 诊断（可选）
+
+* `plan` / `sync` 在本地版本**低于清单的 base_version** 时不应提示「你必须改用 full」
+  （那是错的）。只有在**清单或 pack 缺失**不可用时才需要报错，而这类错误已经由
+  `Failed to open ... pack` 精确报出。
+* 可选新增 `casvfs_cli verify --store <dir> --manifest <path> [--cdn <dir>]`：预检缺失块的
+  `remote_pack_id` 是否都在给定 CDN 目录里存在，用于发布流水线做门禁。这是唯一值得加的东西。
 
 ## 6. 保留期计算
 
@@ -226,14 +247,15 @@ Deletable (no retained manifest references them):
 1. 选一个**已发布且自包含**的版本作为首个 base（`--pack-mode both` 的产物都满足）；
 2. `pack --rebase=<version> --delta-out ./cdn` 写 `base.json`；
 3. 之后按 §4.2 打包；
-4. 执行一次 `retain`，核对要删的包与「仍在服务期的客户端版本」不冲突后再删。
+4. 执行一次 `retain`，核对要删的包与「仍在服务期的客户端版本」不冲突后再删；
+   按期保留集合删除不需要任何客户端路由配合——旧客户端用最新 delta 照样能更新。
 
 若首个 base 选不出来（历史全是 delta），先跑 §4.4 的 `--materialize`。
 
 ### 7.2 回滚
 
 `base.json` 是纯元数据：把旧版本的值写回去，即回到旧 base。**在删除旧 pack 之前**，回滚是
-无损的；删除之后只能回滚到新 base（客户端重新走 full）。
+无损的；删除之后只能回滚到新 base（客户端重新走 full 或重新下载已删的 pack）。
 
 建议保留**上一个 base 及其窗口内的 pack** 至少一个观察期（例如一次发版），再执行最终删除。
 
@@ -256,7 +278,7 @@ Deletable (no retained manifest references them):
 | 拒绝 | `--rebase` 配 `--pack-mode delta` → 非零退出 |
 | 拒绝 | 把 delta 清单设为 base（`--rebase=<v>` 指向非自包含清单）→ 非零退出 |
 | 拒绝 | rebase 时 `salt_id` 与 `base.json` 不符 → 非零退出 |
-| 客户端 | 版本 `≥ base` 走 delta 成功；`< base` 走 delta 时打印提示，走 base(full) 成功 |
+| 客户端 | 停在任何版本（含早于 base）的客户端用最新 delta 清单都能完成更新；只有拉取早于 base 的旧清单才会失败 |
 | 保留 | `retain` 输出与手工计算一致；按其输出删除后，窗口内所有版本的 delta 仍可完成 |
 | 回归 | `base.json` 不存在时，全部行为与今天一致（含确定性、`--pack-mode both` 双产物） |
 
@@ -272,12 +294,13 @@ Deletable (no retained manifest references them):
 | --- | --- | --- |
 | CDN 保留上界 | 无界（依赖链无限向后延伸） | `P_base` + 窗口内 delta，可预测 |
 | 推进 base 的成本 | — | 一份自包含包的上传（≈ 项目体积）；可复用已有 full 免重打 |
-| 客户端路由 | 宿主自行判断，易错 | 读 `base_version` 即可 |
-| 老客户端（< base） | delta 硬失败，原因难查 | 明确提示并回落 full |
+| 客户端分发 | 宿主自行判断，易错 | 默认发最新 delta 即可；`full` 只用于新装/兜底 |
+| 老客户端（< base） | delta 硬失败，原因难查 | 同样可以用最新 delta，因为缺块都在 `P_base` + 窗口内 pack |
 | 格式兼容 | — | 清单格式、分卷、keyring、`subscriptions.bin` 全不变 |
 
 **唯一新增的成本是「每个 base 一份自包含包」。** 因此 rebase 频率应按 CDN 预算决定，
-典型为每月一次或每 N 个版本一次；rebase 间隔决定了老客户端走 full 的频率。
+典型为每月一次或每 N 个版本一次。rebase 间隔**不影响客户端能否走 delta**，只影响
+「可以删掉多少历史 pack」。
 
 ---
 
