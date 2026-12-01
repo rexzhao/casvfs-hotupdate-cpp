@@ -157,7 +157,7 @@ def retag_dynamic(tags: dict, selected, dynamic_name: str) -> tuple:
 
 
 def collect_files(tags: dict, selected) -> tuple:
-    """Returns (sorted unique paths, per-tag stats, duplicate owners)."""
+    """Returns (sorted paths, per-tag stats, owners map, files claimed by >1 tag)."""
     owners = collections.defaultdict(set)   # path -> tags
     stats = []                              # (tag, files, bytes, declared size)
     for tag in selected:
@@ -178,7 +178,8 @@ def collect_files(tags: dict, selected) -> tuple:
                 size += meta[1]
         declared = entry.get(SIZE_KEY)
         stats.append((tag, files, size, declared))
-    return sorted(owners.keys()), stats, {p: t for p, t in owners.items() if len(t) > 1}
+    owners = {p: sorted(t) for p, t in owners.items()}
+    return sorted(owners.keys()), stats, owners, {p: t for p, t in owners.items() if len(t) > 1}
 
 
 def read_tag_names(path: Path) -> list:
@@ -230,15 +231,18 @@ def main(argv=None) -> int:
     dynamic.add_argument("--no-dynamic-tag", dest="dynamic_tag", action="store_const",
                          const=None,
                          help="keep flag-1 files inside their original tags")
-    parser.add_argument("--emit", choices=["paths", "tags", "packagelist"], default="paths",
-                        help="write the file paths (default), the selected tag names, or a "
-                             "rewritten packagelist JSON (honours --dynamic-tag)")
+    parser.add_argument("--emit", choices=["paths", "tagged", "tags", "packagelist"],
+                        default="paths",
+                        help="write plain paths (default), 'path = tag' lines, the selected "
+                             "tag names, or a rewritten packagelist JSON (honours "
+                             "--dynamic-tag)")
     parser.add_argument("--list-tags", action="store_true",
                         help="print the selected tags with file/byte counts instead of paths")
     parser.add_argument("--list-all-tags", action="store_true",
                         help="print every tag in the packagelist and exit")
     parser.add_argument("--dedupe", action="store_true",
-                        help="drop a file from every tag but the first one that claims it")
+                        help="keep a file only under the first tag that claims it "
+                             "(combine with --emit tagged to see the surviving owner)")
     parser.add_argument("--crlf", action="store_true",
                         help="write CRLF line endings (Windows tooling)")
     parser.add_argument("--report", choices=["none", "summary", "duplicates"],
@@ -267,25 +271,21 @@ def main(argv=None) -> int:
             selected = list(retagged.keys())
             tags = {t: retagged[t] for t in selected}   # keep later stages unchanged
 
-        paths, stats, duplicates = collect_files(tags, selected)
+        paths, stats, owners, duplicates = collect_files(tags, selected)
 
         if args.dedupe:
             # First tag in sorted order keeps the file, so the result stays
             # deterministic regardless of how the selection was spelled.
             owner_of = {}
-            kept = []
             for tag in selected:
                 for member in tags[tag]:
                     if is_meta_key(member):
                         continue
                     path = normalize_relpath(member)
-                    if not path:
-                        continue
-                    if path in owner_of:
-                        continue
-                    owner_of[path] = tag
-                    kept.append(path)
-            paths = sorted(kept)
+                    if path and path not in owner_of:
+                        owner_of[path] = tag
+            paths = sorted(owner_of)
+            owners = {p: [owner_of[p]] for p in paths}
 
         if args.list_tags:
             for tag, files, size, declared in stats:
@@ -311,6 +311,10 @@ def main(argv=None) -> int:
                 return 0
             print(payload)
             return 0
+
+        if args.emit == "tagged":
+            # "path = tag" lines; --dedupe leaves the single surviving owner.
+            lines = [f"{path} = {','.join(owners[path])}" for path in paths]
 
         if args.output:
             write_list(args.output, lines, "\r\n" if args.crlf else "\n")
