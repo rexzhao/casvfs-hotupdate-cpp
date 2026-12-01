@@ -411,6 +411,9 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
             env.plain_raw_len > kMaxEnvelopePlainBytes) {
             return false;
         }
+        // Same reasoning for the ciphertext: a blob that cannot even hold a nonce and
+        // a tag was never sealed or was truncated, so it must not pass as "locked".
+        if (blob_len < kAeadNonceSize + kAeadTagSize) return false;
         if (static_cast<size_t>(blob_len) > r.remaining()) return false;
         env.cipher_blob.resize(blob_len);
         if (!r.read_bytes(env.cipher_blob.data(), blob_len)) return false;

@@ -480,6 +480,10 @@ Manifest v201 (salt_id=1, fmt_ver=2)
 `plain_bytes` / `cipher_bytes` 是信封在 AEAD 边界内的压缩前后体积（`fmt_ver=2` 起信封先压缩再加密）；
 只有 `fmt_ver=2` 的清单能被读取，v1 清单会被当作"版本不兼容"拒收。
 
+`inspect` 期望的 AAD 由清单自身的 `version` + `key_id` 推导，而不是直接采信信封里写的 `aad`：
+把旧版本信封嫁接到新清单时，这里会打印 `[AAD MISMATCH: expected "vNNNN:keyN"]`，
+与 `CasVfs` 运行期的拒收行为一致（否则工具会说 `[UNLOCKED]`，运行期却读不到）。
+
 ### 3.11 `diff-dedup` — 纯算复用率
 
 ```

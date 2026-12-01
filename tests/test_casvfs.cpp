@@ -2265,6 +2265,25 @@ void test_manifest_v2_wire_format() {
         check(got.empty(), "empty envelope reported files");
     }
 
+    // A ciphertext blob that cannot hold a nonce and a tag was never sealed (or was
+    // truncated) and is malformed, not merely locked: deserialize_manifest must refuse it.
+    {
+        Manifest truncated{};
+        truncated.version = 1;
+        // Hand-built, because seal_envelope() never produces such a blob.
+        ManifestEnvelope bad{};
+        bad.key_id        = 0;
+        bad.aad           = "v1:key0";
+        bad.plain_flags   = 0;
+        bad.plain_raw_len = kMinEnvelopePlainBytes;
+        bad.cipher_blob.assign(kAeadNonceSize + kAeadTagSize - 1, 0xAB);
+        truncated.envelopes.push_back(bad);
+        const auto bytes = serialize_manifest(truncated);
+        Manifest back{};
+        check(!deserialize_manifest(bytes.data(), bytes.size(), back),
+              "an undersized ciphertext blob should be rejected at parse time");
+    }
+
     // The envelope now stores plain_flags/plain_raw_len, and the manifest round-trips.
     {
         Manifest back{};
@@ -2310,11 +2329,22 @@ void test_manifest_v2_wire_format() {
         check(read_file(rep.manifest_path) == read_file(rep_again.manifest_path),
               "identical input produced different manifest bytes");
 
-        // The whitelist/tag fields belong to fmt_ver 3 and must fail loudly, not be ignored.
+        // The whitelist/tag fields belong to fmt_ver 3 and must fail loudly, naming the
+        // offending field, instead of being ignored or scanned past.
         IngestOptions unsupported = opt;
         unsupported.include_files = {"ab/scene_01.ab"};
-        check(!run_ingest(unsupported, rep, err) && err.find("fmt_ver=3") != std::string::npos,
+        check(!run_ingest(unsupported, rep, err) &&
+              err.find("include_files") != std::string::npos &&
+              err.find("fmt_ver=3") != std::string::npos,
               "include_files was silently ignored under fmt_ver 2");
+
+        IngestOptions unsupported_resolver = opt;
+        unsupported_resolver.tag_resolver = [](const std::string&, std::vector<std::string>&) {
+            return true;
+        };
+        check(!run_ingest(unsupported_resolver, rep, err) &&
+              err.find("tag_resolver") != std::string::npos,
+              "tag_resolver was silently ignored under fmt_ver 2");
     }
 
     fs::remove_all(root);

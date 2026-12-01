@@ -186,6 +186,17 @@ bool read_index_base_versions(const std::string& index_path, std::vector<uint32_
 
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
     out_report = IngestReport{};
+    // The file-tag entry points belong to the fmt_ver=3 manifest, which does not exist
+    // yet. Reject them before any filesystem work: walking the input tree first would
+    // do the work for a request that can only fail, and silently packing everything
+    // would ignore the whitelist the caller asked for.
+    if (!opts.include_files.empty() || opts.tag_resolver) {
+        const char* field = !opts.include_files.empty() ? "IngestOptions::include_files"
+                                                        : "IngestOptions::tag_resolver";
+        out_error = std::string(field) +
+                    " needs the fmt_ver=3 manifest (file tags), which is not implemented yet";
+        return false;
+    }
     std::error_code ec;
     if (!fs::exists(opts.input_dir, ec) || !fs::is_directory(opts.input_dir, ec)) {
         out_error = "Input directory does not exist: " + opts.input_dir;
@@ -241,15 +252,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    // IngestOptions::include_files (Step 2) narrows the scan to an explicit whitelist.
-    // The v1 manifest format has no per-file tag table, so this entry point is not
-    // wired up yet; be explicit instead of silently packing the whole tree.
-    if (!opts.include_files.empty() || opts.tag_resolver) {
-        out_error = "IngestOptions::include_files/tag_resolver need the fmt_ver=3 manifest "
-                    "(file tags), which is not implemented yet";
-        return false;
-    }
 
     // CDN outputs: a delta pack (incremental, references historical packs) and/or
     // a full pack (self-contained, so new installs need only one file and old

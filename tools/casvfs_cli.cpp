@@ -989,14 +989,24 @@ int cmd_inspect(int argc, char** argv) {
               << "  download_plan entries: " << m.download_plan.size() << "\n"
               << "  envelopes:             " << m.envelopes.size() << "\n";
     for (const auto& env : m.envelopes) {
+        // Derive the expectation the runtime will use instead of trusting the AAD
+        // carried in the file: otherwise an old-version envelope spliced into this
+        // manifest would print [UNLOCKED] here while CasVfs refuses it at activation.
+        const std::string expected_aad =
+            "v" + std::to_string(m.version) + ":key" + std::to_string(env.key_id);
         std::cout << "  Envelope key_id=" << env.key_id
                   << " aad=\"" << env.aad << "\""
                   << " plain_bytes=" << env.plain_raw_len
                   << " cipher_bytes=" << env.cipher_blob.size();
+        if (env.aad != expected_aad) {
+            std::cout << " [AAD MISMATCH: expected \"" << expected_aad
+                      << "\", the runtime will reject this envelope]\n";
+            continue;
+        }
         casvfs::Key32 k{};
         if (kr.get_key(env.key_id, k)) {
             std::vector<casvfs::FileEntry> entries;
-            if (casvfs::open_envelope(env, k, env.aad, m.download_plan, entries)) {
+            if (casvfs::open_envelope(env, k, expected_aad, m.download_plan, entries)) {
                 std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
                 for (const auto& fe : entries) {
                     std::cout << "    - " << fe.virtual_path
