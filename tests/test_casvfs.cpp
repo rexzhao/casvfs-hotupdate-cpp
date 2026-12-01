@@ -1741,6 +1741,69 @@ void test_unreadable_manifest_blocks_gc() {
     std::cout << "[PASS] test_unreadable_manifest_blocks_gc\n";
 }
 
+// init() used to hold state_mu_ and then take update_mu_ (in the unreadable-manifest
+// branch), while run_gc() takes them the other way round. A re-init that hit a slow,
+// unparseable current_manifest.bin therefore deadlocked against a concurrent GC.
+// The manifest is made large on purpose: the read has to stay in flight long enough
+// for GC to park on state_mu_ while holding update_mu_.
+void test_reinit_and_gc_do_not_deadlock() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_reinit_gc";
+    fs::remove_all(root);
+    const std::string store = root.string();
+
+    VolumeStore::PendingChunk chunk{};
+    chunk.ciphertext.assign(100, 7);
+    chunk.chunk_id = blake3_hash(chunk.ciphertext.data(), chunk.ciphertext.size());
+    Manifest m{};
+    m.version = 1;
+    m.download_plan.push_back({chunk.chunk_id, 1, 0, static_cast<uint32_t>(chunk.ciphertext.size())});
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "reinit/gc setup init failed");
+        check(vfs.commit_downloaded_chunks({chunk}, &m), "reinit/gc setup commit failed");
+    }
+
+    // Present but unparseable, and big enough that reading it takes a while.
+    {
+        const fs::path cm = root / "current_manifest.bin";
+        std::vector<uint8_t> block(8u << 20, 0);
+        std::ofstream ofs(cm, std::ios::binary | std::ios::trunc);
+        for (int i = 0; i < 32; ++i) {
+            ofs.write(reinterpret_cast<const char*>(block.data()),
+                      static_cast<std::streamsize>(block.size()));
+        }
+        check(static_cast<bool>(ofs), "reinit/gc could not write the large manifest");
+    }
+
+    CasVfs vfs({store});
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> init_ok{true};
+    std::thread reinit([&] {
+        init_ok.store(vfs.init());
+        init_done.store(true);
+    });
+    std::thread gc([&] {
+        while (!init_done.load()) vfs.run_gc();
+    });
+
+    // A deadlock hangs forever, so bound the wait instead of joining blindly.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!init_done.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!init_done.load()) {
+        // Threads blocked on each other cannot be joined; leave them for the OS.
+        std::cerr << "[FAIL] init() and run_gc() deadlocked\n";
+        std::_Exit(1);
+    }
+    reinit.join();
+    gc.join();
+    check(!init_ok.load(), "init() should fail when current_manifest.bin is unparseable");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_reinit_and_gc_do_not_deadlock\n";
+}
+
 void test_clear_pending_manifests_scope() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_pending_clear";
     fs::remove_all(root);
@@ -1878,6 +1941,7 @@ int main() {
     test_session_key_never_reaches_disk();
     test_review_regressions();
     test_unreadable_manifest_blocks_gc();
+    test_reinit_and_gc_do_not_deadlock();
     test_pending_download_does_not_switch_version();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
