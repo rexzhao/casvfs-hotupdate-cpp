@@ -456,10 +456,13 @@ CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_tag(casvfs_engine_t* engine, con
 
 CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_tag(casvfs_engine_t* engine, const char* tag) {
     if (!engine || !engine->impl || !tag || tag[0] == '\0') return CASVFS_ERR_INVALID_ARG;
+    // The default tag is the fallback subscription, so dropping it is an invalid
+    // request rather than a failure to persist. Check it here: unsubscribe_tag() also
+    // returns false when subscriptions.bin could not be written, and reporting that as
+    // "invalid argument" would send the caller looking for a bug in its own arguments.
+    if (std::strcmp(tag, casvfs::kDefaultTag) == 0) return CASVFS_ERR_INVALID_ARG;
     try {
-        // "core" is the fallback subscription; dropping it would leave an install that
-        // protects nothing, so it is an invalid request rather than an I/O failure.
-        return engine->impl->unsubscribe_tag(tag) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+        return engine->impl->unsubscribe_tag(tag) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

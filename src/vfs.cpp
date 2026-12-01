@@ -861,17 +861,30 @@ constexpr const char* kSubscriptionFileName = "/subscriptions.bin";
 
 } // namespace
 
-bool CasVfs::store_subscriptions(SubscriptionState next) {
-    // update_mu_ serializes this against activation and GC, which both read the
-    // subscription set to decide what may be collected.
+bool CasVfs::mutate_subscriptions(const std::function<bool(SubscriptionState&)>& mutate) {
+    // update_mu_ covers read-modify-write, not just the publish: two concurrent
+    // subscribe_tag() calls used to snapshot the same state before either wrote, and the
+    // later publish then dropped the earlier tag from disk and memory alike. It also
+    // serializes the mutation against activation and GC, which read this set to decide
+    // what may be collected.
     std::lock_guard<std::mutex> update_lock(update_mu_);
+
+    SubscriptionState next;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        next = subscriptions_;
+    }
+    if (!mutate(next)) {
+        return true; // no-op (already subscribed / not subscribed): not an error
+    }
     normalize_subscriptions(next);
+
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         if (next.tags == subscriptions_.tags &&
             next.pinned_files == subscriptions_.pinned_files &&
             next.prefetch_shards == subscriptions_.prefetch_shards) {
-            return true; // no-op: do not rewrite the file
+            return true; // the mutation cancelled out; do not rewrite the file
         }
     }
 
@@ -887,48 +900,32 @@ bool CasVfs::store_subscriptions(SubscriptionState next) {
 
 bool CasVfs::subscribe_tag(const std::string& tag) {
     if (tag.empty()) return false;
-    SubscriptionState next;
-    {
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
-        next = subscriptions_;
-    }
-    if (!subscription_add(next.tags, tag)) return true; // idempotent
-    return store_subscriptions(std::move(next));
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        return subscription_add(state.tags, tag);
+    });
 }
 
 bool CasVfs::unsubscribe_tag(const std::string& tag) {
+    // The default tag is the fallback subscription; dropping it would leave an install
+    // protecting nothing.
     if (tag.empty() || tag == kDefaultTag) return false;
-    SubscriptionState next;
-    {
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
-        next = subscriptions_;
-    }
-    if (!subscription_remove(next.tags, tag)) return true; // idempotent
-    // normalize_subscriptions() restores the default tag if this emptied the set, so an
-    // unsubscribe can never produce a state that protects nothing.
-    return store_subscriptions(std::move(next));
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        return subscription_remove(state.tags, tag);
+    });
 }
 
 bool CasVfs::pin_file(const std::string& virtual_path) {
     if (virtual_path.empty()) return false;
-    SubscriptionState next;
-    {
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
-        next = subscriptions_;
-    }
-    if (!subscription_add(next.pinned_files, virtual_path)) return true;
-    return store_subscriptions(std::move(next));
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        return subscription_add(state.pinned_files, virtual_path);
+    });
 }
 
 bool CasVfs::unpin_file(const std::string& virtual_path) {
     if (virtual_path.empty()) return false;
-    SubscriptionState next;
-    {
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
-        next = subscriptions_;
-    }
-    if (!subscription_remove(next.pinned_files, virtual_path)) return true;
-    return store_subscriptions(std::move(next));
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        return subscription_remove(state.pinned_files, virtual_path);
+    });
 }
 
 std::vector<std::string> CasVfs::subscribed_tags() const {

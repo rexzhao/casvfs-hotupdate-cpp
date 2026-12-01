@@ -6,6 +6,7 @@
 #include "casvfs/types.hpp"
 #include "casvfs/volume_store.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -186,9 +187,12 @@ private:
     bool manifest_ready_locked(const Manifest& manifest) const;
     // Requires state_mu_. True when the file is subscribed by tag or pinned by path.
     bool file_wanted_locked(const FileEntry& entry) const;
-    // Writes the record first and only then updates memory; false on I/O failure, in
-    // which case both sides keep their previous value.
-    bool store_subscriptions(SubscriptionState next);
+    // Read-modify-write of the subscription record under update_mu_: the mutation, the
+    // comparison against the current state and the durable publish are one critical
+    // section, so concurrent mutators cannot drop each other's change. `mutate` returns
+    // false when it changed nothing (an idempotent request), which is not a failure.
+    // False is only returned when the record could not be published.
+    bool mutate_subscriptions(const std::function<bool(SubscriptionState&)>& mutate);
 
     VfsConfig cfg_;
     VolumeStore store_;

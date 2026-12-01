@@ -2427,6 +2427,11 @@ void test_tag_whitelist_packing() {
     expect_failure({"ab/core.ab", "ab/core.ab"}, "duplicate whitelist entry was accepted");
     expect_failure({"ab/missing.ab"}, "missing whitelisted file was accepted");
     expect_failure({"../escape.ab"}, "escaping whitelist entry was accepted");
+    // An absolute path must be rejected as written: normalizing first would strip the
+    // leading '/' and quietly pack a different (relative) file instead.
+    expect_failure({"/ab/core.ab"}, "absolute whitelist entry was accepted");
+    expect_failure({"ab/../core.ab"}, "an embedded \"..\" was accepted");
+    expect_failure({"ab/core.ab/.."}, "a trailing \"..\" was accepted");
 
     fs::remove_all(root);
     std::cout << "[PASS] test_tag_whitelist_packing\n";
@@ -2686,6 +2691,81 @@ void test_subscription_gc() {
     std::cout << "[PASS] test_subscription_gc\n";
 }
 
+// Subscription mutations are read-modify-write over one record, and the record is the
+// only source of truth for GC. Two concurrent subscribes used to snapshot the same
+// state before either published, so the loser's tag vanished from memory *and* disk.
+void test_subscription_concurrency_and_abi() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_subs_race";
+    fs::remove_all(root);
+    const std::string store = (root / "store").string();
+    constexpr int kThreads = 8;
+
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "subscription race init failed");
+
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i) {
+            threads.emplace_back([&vfs, &failures, i] {
+                if (!vfs.subscribe_tag("tag_" + std::to_string(i))) failures.fetch_add(1);
+            });
+        }
+        for (auto& t : threads) t.join();
+        check(failures.load() == 0, "a concurrent subscribe reported failure");
+
+        const auto tags = vfs.subscribed_tags();
+        check(tags.size() == static_cast<size_t>(kThreads) + 1,
+              "a concurrent subscribe was lost (lost update)");
+        for (int i = 0; i < kThreads; ++i) {
+            check(std::find(tags.begin(), tags.end(), "tag_" + std::to_string(i)) != tags.end(),
+                  "a concurrently subscribed tag is missing from memory");
+        }
+    }
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "subscription race reopen failed");
+        const auto tags = vfs.subscribed_tags();
+        check(tags.size() == static_cast<size_t>(kThreads) + 1,
+              "a concurrent subscribe was lost on disk");
+    }
+
+    // C ABI error codes: "cannot drop the default tag" is an argument error, while a
+    // failed publish is an I/O error. Conflating them sends callers hunting for an
+    // argument bug that does not exist.
+    {
+        const fs::path abi = root / "abi";
+        casvfs_engine_t* engine = casvfs_create(abi.string().c_str(), 4096, 0);
+        check(engine != nullptr, "subscription ABI engine creation failed");
+        check(casvfs_subscribe_tag(engine, "hd") == CASVFS_OK, "ABI subscribe failed");
+        check(casvfs_unsubscribe_tag(engine, casvfs::kDefaultTag) == CASVFS_ERR_INVALID_ARG,
+              "unsubscribing the default tag must be INVALID_ARG");
+
+        // Make the record unpublishable: a non-empty directory cannot be replaced by a
+        // file, so the durable write must fail without touching memory.
+        std::error_code ec;
+        fs::remove(abi / "subscriptions.bin", ec);
+        write_file(abi / "subscriptions.bin" / "keep.txt", {'x'});
+        check(casvfs_subscribe_tag(engine, "ch3") == CASVFS_ERR_IO,
+              "a failed subscription publish must be reported as CASVFS_ERR_IO");
+
+        size_t needed = 0;
+        check(casvfs_subscribed_tags(engine, nullptr, 0, &needed) == CASVFS_OK,
+              "subscribed-tags sizing call failed");
+        std::vector<char> buf(needed + 1);
+        check(casvfs_subscribed_tags(engine, buf.data(), buf.size(), &needed) == CASVFS_OK,
+              "subscribed-tags read failed");
+        const std::string written(buf.data(), needed);
+        check(written.find("ch3") == std::string::npos,
+              "a subscription that failed to persist became live in memory");
+        casvfs_destroy(engine);
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_subscription_concurrency_and_abi\n";
+}
+
 } // namespace
 
 int main() {
@@ -2720,6 +2800,7 @@ int main() {
     test_tag_whitelist_packing();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
+    test_subscription_concurrency_and_abi();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

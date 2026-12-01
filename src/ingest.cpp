@@ -245,17 +245,28 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (!opts.include_files.empty()) {
         std::set<std::string> seen;
         for (const auto& raw : opts.include_files) {
-            const std::string vpath = normalize_vpath(fs::path(raw));
-            if (vpath.empty()) {
+            if (raw.empty()) {
                 out_error = "Whitelist entry is empty";
                 return false;
             }
-            // A whitelisted path must address the input tree itself. Letting ".." or an
-            // absolute path through would pack a file the release never meant to ship.
-            const fs::path as_path(vpath);
-            if (as_path.is_absolute() || vpath == ".." ||
-                vpath.rfind("../", 0) == 0 || vpath.find("/../") != std::string::npos) {
+            // Validate the path as written, before normalize_vpath() strips a leading
+            // '/': doing it afterwards would turn "/etc/passwd" into the harmless
+            // relative "etc/passwd" and pack a file the release never meant to ship.
+            const fs::path as_path(raw);
+            if (as_path.is_absolute()) {
                 out_error = "Whitelist entry escapes the input directory: " + raw;
+                return false;
+            }
+            for (const auto& part : as_path) {
+                // Catches "..", "a/../b" and a trailing "a/.." alike.
+                if (part == "..") {
+                    out_error = "Whitelist entry escapes the input directory: " + raw;
+                    return false;
+                }
+            }
+            const std::string vpath = normalize_vpath(as_path);
+            if (vpath.empty()) {
+                out_error = "Whitelist entry is empty: " + raw;
                 return false;
             }
             if (!seen.insert(vpath).second) {

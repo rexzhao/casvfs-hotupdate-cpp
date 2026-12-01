@@ -190,7 +190,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
 /* Subscription management (mode B). The record is the single source of truth for
  * activation preflight, planning and GC; every call writes it durably before touching
  * memory, so a failed call (CASVFS_ERR_IO) leaves both unchanged. All are idempotent.
- * casvfs_unsubscribe_tag refuses "core" with CASVFS_ERR_INVALID_ARG. */
+ * casvfs_unsubscribe_tag refuses "core" with CASVFS_ERR_INVALID_ARG (an argument error,
+ * never conflated with a failed write). */
 CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_tag(casvfs_engine_t* engine, const char* tag);
 CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_tag(casvfs_engine_t* engine, const char* tag);
 CASVFS_API int32_t CASVFS_CALL casvfs_pin_file(casvfs_engine_t* engine, const char* virtual_path);

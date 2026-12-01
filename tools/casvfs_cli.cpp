@@ -420,12 +420,24 @@ int cmd_plan(int argc, char** argv) {
     const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty();
 
     // A filtered plan can legitimately be empty, but the common cause is a filter that
-    // matched nothing because no envelope is unlocked - reporting "nothing to do" then
-    // would hide a missing key behind a successful exit.
-    if (filtered && missing.empty() && vfs.list_files().empty()) {
-        std::cerr << "warning: --tag/--file can only match files of unlocked envelopes, and this\n"
-                     "  store has none open. Pass --key <id>:<hex> (or run add-key first); the\n"
-                     "  unfiltered plan works without keys because it only reads download_plan.\n";
+    // matched nothing because the target's envelopes are not openable here. Checking
+    // the target (not the local mounted version) matters: on a first install nothing is
+    // activated yet, and a new version may use a key_id this store does not hold.
+    if (filtered && missing.empty()) {
+        const auto key_ids = vfs.key_ids();
+        bool target_openable = false;
+        for (const auto& env : target.envelopes) {
+            if (std::find(key_ids.begin(), key_ids.end(), env.key_id) != key_ids.end()) {
+                target_openable = true;
+                break;
+            }
+        }
+        if (!target_openable) {
+            std::cerr << "warning: --tag/--file can only match files of unlocked envelopes, and no\n"
+                         "  envelope of this manifest is openable here. Pass --key <id>:<hex> (or run\n"
+                         "  add-key first); the unfiltered plan works without keys because it only\n"
+                         "  reads download_plan.\n";
+        }
     }
 
     if (json_out) {

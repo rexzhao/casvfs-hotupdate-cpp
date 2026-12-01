@@ -7,9 +7,12 @@
 // asset paths, any of which may legally contain '=', '#' or ';'.
 //
 //   # deploy/files_v201.txt
-//   ab/ui/login.ab                      # no '=' => the default tag ("core")
+//   ab/ui/login.ab
 //   ab/cfg/main.json   = core
 //   ab/ch3/hd_tex.ab   = chapter_3,hd
+//
+// A line without '=' uses the packager's default tag ("core"). Only a leading '#' is a
+// comment: '#' inside a line is part of the path, because asset names may contain it.
 //
 // Splitting rule (needs to survive '=' inside a path):
 //   * an '=' preceded by whitespace is the separator, taken at its last occurrence;
@@ -17,7 +20,13 @@
 //     (no '/' and no '.'), so "ab/x=y.ab" stays one path;
 //   * anything else is a plain path line.
 //
+// Separators are normalized to '/' before the path is stored: the packager compares the
+// whitelist against virtual paths built from fs::path::generic_string(), so a "\" left
+// in the key would silently drop the file from the release.
+//
 // Header-only so both CLIs and the test suite share one parser.
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <set>
 #include <string>
@@ -68,6 +77,14 @@ inline size_t find_separator(const std::string& line) {
     return std::string::npos;
 }
 
+// Virtual paths are compared against fs::path::generic_string(), so a Windows-style
+// separator in the list would never match and the file would be silently left out.
+inline std::string normalize_path(std::string path) {
+    std::replace(path.begin(), path.end(), '\\', '/');
+    while (path.rfind("./", 0) == 0) path.erase(0, 2);
+    return path;
+}
+
 } // namespace detail
 
 // Loads a file list. Fails with a "path:line: reason" message on an empty path, a
@@ -104,8 +121,18 @@ inline bool load(const std::string& path, std::vector<Entry>& out, std::string& 
             err = where + "empty virtual path";
             return false;
         }
-        if (entry.path[0] == '/' || entry.path.rfind("../", 0) == 0 ||
-            entry.path.find("/../") != std::string::npos || entry.path == "..") {
+        entry.path = detail::normalize_path(std::move(entry.path));
+        if (entry.path.empty()) {
+            err = where + "empty virtual path";
+            return false;
+        }
+        const bool absolute       = entry.path[0] == '/';
+        const bool trailing_parent =
+            entry.path.size() >= 3 && entry.path.compare(entry.path.size() - 3, 3, "/..") == 0;
+        const bool escapes = absolute || trailing_parent || entry.path == ".." ||
+                             entry.path.rfind("../", 0) == 0 ||
+                             entry.path.find("/../") != std::string::npos;
+        if (escapes) {
             err = where + "path must stay inside --in (no absolute path, no \"..\"): " +
                   entry.path;
             return false;
