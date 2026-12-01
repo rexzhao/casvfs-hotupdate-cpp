@@ -281,12 +281,55 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             files.emplace_back(vpath, full);
         }
     } else {
-        for (const auto& entry : fs::recursive_directory_iterator(opts.input_dir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            fs::path rel = fs::relative(entry.path(), opts.input_dir, ec);
-            if (ec) continue;
+        // The input root, normalized lexically (no filesystem access). fs::relative()
+        // resolves volume information, which fails on a WinFsp/FUSE-style mount with
+        // ERROR_UNRECOGNIZED_VOLUME and made every scanned file drop out; the virtual
+        // path only needs component arithmetic.
+        fs::path root = fs::path(opts.input_dir).lexically_normal();
+        if (root.filename().empty()) root = root.parent_path();
+
+        // Bind the iterator and check every step. A virtual or network filesystem can fail
+        // mid-enumeration, and the range-for form would either throw or, when the error is
+        // ignored, quietly produce zero files: the pack then succeeds with an empty release
+        // that only shows up as "Files: 0" in the summary. Each step gets its own
+        // error_code so one failure cannot be mistaken for a successful stat.
+        fs::recursive_directory_iterator it(opts.input_dir, ec), end;
+        if (ec) {
+            out_error = "Cannot scan input directory " + opts.input_dir + ": " + ec.message();
+            return false;
+        }
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                out_error = "Cannot scan input directory " + opts.input_dir + ": " +
+                            ec.message();
+                return false;
+            }
+            const auto& entry = *it;
+            std::error_code stat_ec;
+            if (!entry.is_regular_file(stat_ec)) {
+                if (stat_ec) {
+                    out_error = "Cannot stat " + entry.path().string() + ": " + stat_ec.message();
+                    return false;
+                }
+                continue;
+            }
+            fs::path rel = entry.path().lexically_normal().lexically_relative(root);
+            if (rel.empty() || *rel.begin() == "..") {
+                out_error = "Cannot derive a virtual path for " + entry.path().string() +
+                            " under " + root.string();
+                return false;
+            }
             files.emplace_back(normalize_vpath(rel), entry.path());
         }
+    }
+
+    // An empty candidate set almost always means the input path is wrong or the
+    // enumeration silently failed; publishing a release with no files is worse than
+    // stopping.
+    if (files.empty()) {
+        out_error = "No files found under " + opts.input_dir +
+                    " (check the path, the --file-list contents, and any filters)";
+        return false;
     }
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });

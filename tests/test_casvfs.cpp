@@ -3277,6 +3277,83 @@ void test_ingest_progress_reporting() {
     std::cout << "[PASS] test_ingest_progress_reporting\n";
 }
 
+// The input scan must not depend on anything that resolves volume information: a
+// WinFsp/FUSE mount fails fs::relative() with ERROR_UNRECOGNIZED_VOLUME, which used to
+// make every file drop out and the pack "succeed" with an empty release. These two cases
+// pin the parts that can be observed without such a mount.
+void test_input_scan_robustness() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_scan_robust";
+    fs::remove_all(root);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ScanKey0"), 10);
+    IngestOptions opts{};
+    opts.output_dir = (root / "cdn").string();
+    opts.version    = 61;
+    opts.pack_id    = 61;
+    opts.pack_mode  = PackMode::Delta;
+    opts.envelope_keys[0] = key0;
+
+    // A trailing separator on --in is the normal way to write a directory. The virtual
+    // path must stay relative, and files nested a few levels deep must keep their
+    // components instead of collapsing to a bare file name.
+    {
+        write_file(root / "src/a/b/deep.txt", {'h', 'i'});
+        write_file(root / "src/top.txt", {'x'});
+        opts.input_dir = (root / "src").string() + "/";
+
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(opts, rep, err), ("scan with a trailing separator failed: " + err).c_str());
+        check(rep.total_files == 2, "the scan should find both files");
+        check(fs::exists(root / "cdn/manifest_v0061.bin"), "manifest missing after the scan");
+
+        // The manifest records the virtual paths; a path that escaped the input root or
+        // lost its directories would show up here.
+        Manifest m{};
+        check(load_manifest_file((root / "cdn/manifest_v0061.bin").string(), m),
+              "scan manifest did not load");
+        std::vector<FileEntry> entries;
+        check(open_envelope(m.envelopes[0], key0, "v61:key0", m.download_plan, entries),
+              "scan envelope did not open");
+        bool saw_nested = false;
+        for (const auto& fe : entries) {
+            check(fe.virtual_path.find('\\') == std::string::npos,
+                  ("virtual path should use '/' separators: " + fe.virtual_path).c_str());
+            check(fe.virtual_path.rfind("..", 0) != 0,
+                  ("virtual path escaped the input root: " + fe.virtual_path).c_str());
+            if (fe.virtual_path == "a/b/deep.txt") saw_nested = true;
+        }
+        check(saw_nested, "a nested file lost its path components");
+    }
+
+    // An input directory with no files is almost always a wrong path or a failed mount.
+    // Succeeding with "Files: 0" publishes an empty release, so this must fail instead.
+    {
+        fs::create_directories(root / "empty");
+        opts.input_dir = (root / "empty").string();
+        IngestReport rep{};
+        std::string err;
+        check(!run_ingest(opts, rep, err), "packing an empty input directory was accepted");
+        check(err.find("No files found") != std::string::npos,
+              ("the empty-input failure should say so: " + err).c_str());
+    }
+
+    // A whitelist that matches nothing is the same mistake through the other entry point.
+    {
+        fs::create_directories(root / "src2");
+        write_file(root / "src2/present.txt", {'y'});
+        IngestOptions filtered = opts;
+        filtered.input_dir = (root / "src2").string();
+        filtered.include_files = {"absent.txt"};
+        IngestReport rep{};
+        std::string err;
+        check(!run_ingest(filtered, rep, err), "a whitelist naming no real file was accepted");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_input_scan_robustness\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -3308,6 +3385,7 @@ int main() {
     test_manifest_v3_wire_format();
     test_tag_whitelist_packing();
     test_ingest_progress_reporting();
+    test_input_scan_robustness();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();
