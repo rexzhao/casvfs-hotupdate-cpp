@@ -669,14 +669,19 @@ int cmd_sync(int argc, char** argv) {
     }
     const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty();
 
-    // A filtered first install can only download part of what its subscribed tags
-    // need, so the activation precheck may refuse it. Register the pending manifest
-    // first in that case: if activation then fails the chunks still have a root, and
-    // a successful activation consumes the pending file on its own.
-    const bool needs_pending_root = !activate_now || (first_install && filtered);
-    if (needs_pending_root && !vfs.register_pending_manifest(target)) {
-        std::cerr << "Failed to register pending manifest\n";
-        return 1;
+    // Register a pending root whenever this run's chunks may have to outlive it: any
+    // download that does not activate, any filtered download (the readiness precheck can
+    // refuse it), and any first install (whose implicit activation can also be refused).
+    // A successful activation consumes the pending file, so registering one costs a
+    // single atomic write in the happy path and removes the case analysis below.
+    const bool needs_pending_root = !activate_now || filtered || first_install;
+    bool pending_registered = false;
+    if (needs_pending_root) {
+        if (!vfs.register_pending_manifest(target)) {
+            std::cerr << "Failed to register pending manifest\n";
+            return 1;
+        }
+        pending_registered = true;
     }
 
     const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
@@ -758,11 +763,18 @@ int cmd_sync(int argc, char** argv) {
         } else if (explicit_activate) {
             std::cerr << "Chunks are committed, but v" << target.version
                       << " cannot be activated yet: subscribed tag(s)";
-            for (const auto& t : vfs.subscribed_tags()) {
-                if (t != casvfs::kDefaultTag) std::cerr << ' ' << t;
+            // Print every subscribed tag, including the default one: it is often the
+            // tag whose chunks are actually missing, and hiding it left the message
+            // naming no tag at all.
+            for (const auto& t : vfs.subscribed_tags()) std::cerr << ' ' << t;
+            std::cerr << " still have missing chunks.\n";
+            // Only promise a kept root when this run really registered one.
+            if (pending_registered) {
+                std::cerr << "  The pending manifest is kept, so finish the download and"
+                             " activate again.\n";
+            } else {
+                std::cerr << "  Sync the remaining chunks of this manifest, then activate again.\n";
             }
-            std::cerr << " still have missing chunks.\n"
-                         "  The pending manifest is kept, so finish the download and activate again.\n";
             return 1;
         }
         // An implicit first-install activation that the readiness check refuses is not
