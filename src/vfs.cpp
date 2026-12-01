@@ -359,16 +359,15 @@ void CasVfs::rebuild_file_table_locked() {
     file_table_.clear();
     if (!has_current_manifest_) return;
     for (const auto& env : current_manifest_.envelopes) {
-        // Verify version-bound AAD to prevent cross-version envelope replay/splicing
-        if (env.aad != expected_envelope_aad(current_manifest_.version, env.key_id)) {
-            continue;
-        }
         Key32 k{};
         if (!keyring_.get_key(env.key_id, k)) {
             continue; // Envelope locked until release key is added
         }
+        // open_envelope() itself verifies the version-bound AAD, so a spliced
+        // envelope is rejected exactly where a wrong key is.
         std::vector<FileEntry> entries;
-        if (!open_envelope(env, k, entries)) {
+        if (!open_envelope(env, k, expected_envelope_aad(current_manifest_.version, env.key_id),
+                           current_manifest_.download_plan, entries)) {
             continue;
         }
         for (auto& fe : entries) {

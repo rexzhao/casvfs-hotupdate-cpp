@@ -242,6 +242,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
+    // IngestOptions::include_files (Step 2) narrows the scan to an explicit whitelist.
+    // The v1 manifest format has no per-file tag table, so this entry point is not
+    // wired up yet; be explicit instead of silently packing the whole tree.
+    if (!opts.include_files.empty() || opts.tag_resolver) {
+        out_error = "IngestOptions::include_files/tag_resolver need the fmt_ver=3 manifest "
+                    "(file tags), which is not implemented yet";
+        return false;
+    }
+
     // CDN outputs: a delta pack (incremental, references historical packs) and/or
     // a full pack (self-contained, so new installs need only one file and old
     // packs become retireable).
@@ -316,6 +325,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted;
     uint64_t delta_cursor = 0;
     uint64_t full_cursor  = 0;
+
+    // Every file is chunked first; envelopes are sealed afterwards because the v2
+    // envelope stores a download_plan index per chunk, so the plans must be complete.
+    struct PendingFile {
+        uint32_t  key_id = 0;
+        FileEntry entry;
+    };
+    std::vector<PendingFile> pending_files;
 
     for (const auto& fp : files) {
         const std::string& vpath = fp.first;
@@ -412,7 +429,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
         fe.file_hash = file_hasher.finalize();
-        env_groups[key_id].push_back(std::move(fe));
+        pending_files.push_back(PendingFile{key_id, std::move(fe)});
         out_report.total_files++;
     }
     if (want_delta) {
@@ -432,16 +449,48 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         full_ofs.close();
     }
 
-    // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>"). Both
-    // outputs carry identical envelopes: they differ only in download_plan/pack, so
-    // one seal serves both instead of running the AEAD twice over the same entries.
+    // Group the chunked files by envelope key_id (ordered map keeps envelope order
+    // deterministic). The v2 envelope addresses chunks by their download_plan index,
+    // so a chunk can only be sealed into a plan that actually contains it.
+    for (auto& pf : pending_files) {
+        env_groups[pf.key_id].push_back(std::move(pf.entry));
+    }
+
+    // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>").
+    //
+    // The v2 envelope addresses every chunk by its download_plan index, so which plan
+    // to seal against matters: a delta plan may locate a chunk in a historical pack,
+    // while a full plan is self-contained. Neither output can borrow the other's
+    // envelope any more, so each manifest is sealed against its own plan.
     for (const auto& kv : env_groups) {
         const uint32_t kid = kv.first;
         const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
         const Key32& env_key = opts.envelope_keys.at(kid);
-        ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second);
-        delta_manifest.envelopes.push_back(sealed);
-        full_manifest.envelopes.push_back(std::move(sealed));
+
+        if (want_delta) {
+            ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
+                                                    delta_manifest.download_plan,
+                                                    opts.compression_level);
+            if (sealed.cipher_blob.empty()) {
+                out_error = "Delta manifest cannot describe the files of key_id=" +
+                            std::to_string(kid) +
+                            " (chunk missing from its download plan or payload too large)";
+                return false;
+            }
+            delta_manifest.envelopes.push_back(std::move(sealed));
+        }
+        if (want_full) {
+            ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
+                                                    full_manifest.download_plan,
+                                                    opts.compression_level);
+            if (sealed.cipher_blob.empty()) {
+                out_error = "Full manifest cannot describe the files of key_id=" +
+                            std::to_string(kid) +
+                            " (chunk missing from its download plan or payload too large)";
+                return false;
+            }
+            full_manifest.envelopes.push_back(std::move(sealed));
+        }
     }
 
     if (want_full) {

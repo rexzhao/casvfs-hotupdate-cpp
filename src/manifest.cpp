@@ -1,21 +1,23 @@
 #include "casvfs/manifest.hpp"
+#include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include <cstring>
 #include <fstream>
+#include <unordered_map>
 
 namespace casvfs {
 
 namespace {
 
-constexpr uint32_t kManifestMagic  = 0x464E4D43u; // "CMNF"
-constexpr uint32_t kManifestFmtVer = 1u;
-constexpr uint32_t kKeyringMagic   = 0x47524B43u; // "CKRG"
+constexpr uint32_t kManifestMagic = 0x464E4D43u; // "CMNF"
+constexpr uint32_t kKeyringMagic  = 0x47524B43u; // "CKRG"
 
-constexpr size_t kKeyringEntryBytes       = 4 + 32;
-constexpr size_t kDownloadPlanEntryBytes  = 32 + 4 + 8 + 4;
-constexpr size_t kMinEnvelopeEntryBytes   = 4 + 4 + 4;
-constexpr size_t kMinFileEntryBytes       = 4 + 8 + 32 + 4;
-constexpr size_t kChunkRefBytes           = 32 + 32 + 8 + 4 + 4 + 1;
+constexpr size_t kKeyringEntryBytes      = 4 + 32;
+constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4;
+constexpr size_t kMinEnvelopeEntryBytes  = 4 + 4 + 1 + 4 + 4;
+// Serialized FileEntry size with zero chunks: path length(4) + raw_size(8) +
+// file_hash(32) + chunk_count(4).
+constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 32 + 4;
 
 class BinWriter {
 public:
@@ -155,7 +157,29 @@ bool Keyring::deserialize(const uint8_t* data, size_t len) {
 // ============================================================================
 // FileEntries & Envelopes
 // ============================================================================
-std::vector<uint8_t> serialize_file_entries(const std::vector<FileEntry>& entries) {
+namespace {
+
+// chunk_id -> download_plan index. Later duplicates deliberately overwrite so the
+// lookup stays O(1); the plan keeps every location either way.
+using PlanIndex = std::unordered_map<Hash32, uint32_t, Hash32Hash>;
+
+PlanIndex build_plan_index(const std::vector<DownloadPlanEntry>& download_plan) {
+    PlanIndex index;
+    index.reserve(download_plan.size());
+    for (uint32_t i = 0; i < download_plan.size(); ++i) {
+        index[download_plan[i].chunk_id] = i;
+    }
+    return index;
+}
+
+} // namespace
+
+bool serialize_file_entries(const std::vector<FileEntry>& entries,
+                            const std::vector<DownloadPlanEntry>& download_plan,
+                            std::vector<uint8_t>& out) {
+    const PlanIndex plan_index = build_plan_index(download_plan);
+    out.clear();
+
     BinWriter w;
     w.write_u32(static_cast<uint32_t>(entries.size()));
     for (const auto& fe : entries) {
@@ -164,23 +188,28 @@ std::vector<uint8_t> serialize_file_entries(const std::vector<FileEntry>& entrie
         w.write_bytes(fe.file_hash.data(), 32);
         w.write_u32(static_cast<uint32_t>(fe.chunks.size()));
         for (const auto& c : fe.chunks) {
-            w.write_bytes(c.chunk_id.data(), 32);
+            const auto it = plan_index.find(c.chunk_id);
+            // A chunk that is not in the plan cannot be described by its index, and
+            // silently inventing one would make the reader rehydrate wrong data.
+            if (it == plan_index.end()) return false;
+            w.write_u32(it->second);
             w.write_bytes(c.enc_key.data(), 32);
-            w.write_u64(c.raw_offset);
             w.write_u32(c.raw_len);
-            w.write_u32(c.comp_len);
             w.write_u8(c.flags);
         }
     }
-    return w.take();
+    out = w.take();
+    return true;
 }
 
-bool deserialize_file_entries(const uint8_t* data, size_t len, std::vector<FileEntry>& out) {
+bool deserialize_file_entries(const uint8_t* data, size_t len,
+                              const std::vector<DownloadPlanEntry>& download_plan,
+                              std::vector<FileEntry>& out) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t fcount = 0;
     if (!r.read_u32(fcount)) return false;
-    if (static_cast<size_t>(fcount) > r.remaining() / kMinFileEntryBytes) return false;
+    if (static_cast<size_t>(fcount) > r.remaining() / kEmptyFileEntryBytes) return false;
 
     std::vector<FileEntry> tmp;
     tmp.reserve(fcount);
@@ -193,19 +222,31 @@ bool deserialize_file_entries(const uint8_t* data, size_t len, std::vector<FileE
             !r.read_u32(ccount)) {
             return false;
         }
-        if (static_cast<size_t>(ccount) > r.remaining() / kChunkRefBytes) return false;
+        if (static_cast<size_t>(ccount) > r.remaining() / kChunkRefWireBytes) return false;
+
+        uint64_t raw_offset = 0;
         fe.chunks.resize(ccount);
         for (uint32_t j = 0; j < ccount; ++j) {
             auto& c = fe.chunks[j];
-            if (!r.read_bytes(c.chunk_id.data(), 32) ||
+            uint32_t plan_pos = 0;
+            if (!r.read_u32(plan_pos) ||
                 !r.read_bytes(c.enc_key.data(), 32) ||
-                !r.read_u64(c.raw_offset) ||
                 !r.read_u32(c.raw_len) ||
-                !r.read_u32(c.comp_len) ||
                 !r.read_u8(c.flags)) {
                 return false;
             }
+            // The wire format is self-describing only through the plan, so an index
+            // past the end (or one paired with the wrong manifest) is a hard error.
+            if (static_cast<size_t>(plan_pos) >= download_plan.size()) return false;
+            const DownloadPlanEntry& dp = download_plan[plan_pos];
+            c.chunk_id   = dp.chunk_id;
+            c.comp_len   = dp.comp_len;
+            c.raw_offset = raw_offset;
+            raw_offset += c.raw_len;
         }
+        // FileEntry::raw_offset is re-derived, so a tampered plan_index chain that
+        // no longer lines up with raw_size must not produce a readable file.
+        if (raw_offset != fe.raw_size) return false;
         tmp.push_back(std::move(fe));
     }
     if (!r.at_end()) return false;
@@ -216,12 +257,28 @@ bool deserialize_file_entries(const uint8_t* data, size_t len, std::vector<FileE
 ManifestEnvelope seal_envelope(uint32_t key_id,
                                const std::string& aad,
                                const Key32& key,
-                               const std::vector<FileEntry>& entries) {
-    const std::vector<uint8_t> plain = serialize_file_entries(entries);
-    // Deterministic synthetic 12-byte nonce derived from (key, aad, plain) so offline builds are 100% deterministic
+                               const std::vector<FileEntry>& entries,
+                               const std::vector<DownloadPlanEntry>& download_plan,
+                               int compression_level) {
+    ManifestEnvelope env{};
+    env.key_id = key_id;
+    env.aad    = aad;
+
+    std::vector<uint8_t> plain;
+    if (!serialize_file_entries(entries, download_plan, plain)) return env;
+    if (plain.size() > kMaxEnvelopePlainBytes) return env;
+
+    // Compress inside the AEAD boundary and record the codec next to the ciphertext
+    // so open_envelope() can reproduce it; raw fallback is flags == 0.
+    const CompressResult cr = smart_compress(plain.data(), plain.size(), compression_level);
+    env.plain_flags   = cr.flags;
+    env.plain_raw_len = static_cast<uint32_t>(plain.size());
+
+    // Deterministic synthetic 12-byte nonce derived from (key, aad, stored payload) so
+    // offline builds are 100% deterministic.
     Blake3Hasher nh(key);
     nh.update(reinterpret_cast<const uint8_t*>(aad.data()), aad.size());
-    if (!plain.empty()) nh.update(plain.data(), plain.size());
+    if (!cr.payload.empty()) nh.update(cr.payload.data(), cr.payload.size());
     const Hash32 nonce_hash = nh.finalize();
     uint8_t nonce[kAeadNonceSize];
     std::memcpy(nonce, nonce_hash.data(), kAeadNonceSize);
@@ -229,11 +286,8 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
     std::vector<uint8_t> ct = chacha20_poly1305_encrypt(
         key, nonce,
         reinterpret_cast<const uint8_t*>(aad.data()), aad.size(),
-        plain.data(), plain.size());
+        cr.payload.data(), cr.payload.size());
 
-    ManifestEnvelope env{};
-    env.key_id = key_id;
-    env.aad    = aad;
     env.cipher_blob.reserve(kAeadNonceSize + ct.size());
     env.cipher_blob.insert(env.cipher_blob.end(), nonce, nonce + kAeadNonceSize);
     env.cipher_blob.insert(env.cipher_blob.end(), ct.begin(), ct.end());
@@ -242,20 +296,39 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
 
 bool open_envelope(const ManifestEnvelope& env,
                    const Key32& key,
+                   const std::string& expected_aad,
+                   const std::vector<DownloadPlanEntry>& download_plan,
                    std::vector<FileEntry>& out_entries) {
+    // Version-bound (or shard-bound) AAD is checked before any crypto so a spliced
+    // envelope is rejected as a mismatch rather than as a generic decrypt failure.
+    if (env.aad != expected_aad) return false;
     if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
+    if (env.plain_raw_len < kMinEnvelopePlainBytes ||
+        env.plain_raw_len > kMaxEnvelopePlainBytes) {
+        return false;
+    }
+
     const uint8_t* nonce = env.cipher_blob.data();
     const uint8_t* ct    = env.cipher_blob.data() + kAeadNonceSize;
     const size_t   ct_len = env.cipher_blob.size() - kAeadNonceSize;
 
-    std::vector<uint8_t> plain;
+    std::vector<uint8_t> payload;
     if (!chacha20_poly1305_decrypt(
             key, nonce,
-            reinterpret_cast<const uint8_t*>(env.aad.data()), env.aad.size(),
-            ct, ct_len, plain)) {
+            reinterpret_cast<const uint8_t*>(expected_aad.data()), expected_aad.size(),
+            ct, ct_len, payload)) {
         return false;
     }
-    return deserialize_file_entries(plain.data(), plain.size(), out_entries);
+
+    std::vector<uint8_t> plain;
+    // smart_decompress() enforces the recorded plain size, which is what makes the
+    // declared bound above an actual bound and not just a header check.
+    if (!smart_decompress(payload.data(), payload.size(), env.plain_flags,
+                          env.plain_raw_len, plain)) {
+        return false;
+    }
+    if (plain.size() != env.plain_raw_len) return false;
+    return deserialize_file_entries(plain.data(), plain.size(), download_plan, out_entries);
 }
 
 // ============================================================================
@@ -280,6 +353,8 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
     for (const auto& env : m.envelopes) {
         w.write_u32(env.key_id);
         w.write_string(env.aad);
+        w.write_u8(env.plain_flags);
+        w.write_u32(env.plain_raw_len);
         w.write_u32(static_cast<uint32_t>(env.cipher_blob.size()));
         w.write_bytes(env.cipher_blob.data(), env.cipher_blob.size());
     }
@@ -290,6 +365,9 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t magic = 0, fmt = 0;
+    // fmt_ver 1 is rejected on purpose: the v1 layout (81-byte ChunkRef, uncompressed
+    // envelope) has no reader left, and reporting it as "corrupt" would hide upgrades
+    // that ship an old manifest. Callers surface this as a version mismatch.
     if (!r.read_u32(magic) || magic != kManifestMagic ||
         !r.read_u32(fmt) || fmt != kManifestFmtVer) {
         return false;
@@ -322,7 +400,15 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     for (uint32_t i = 0; i < env_count; ++i) {
         auto& env = m.envelopes[i];
         uint32_t blob_len = 0;
-        if (!r.read_u32(env.key_id) || !r.read_string(env.aad) || !r.read_u32(blob_len)) {
+        if (!r.read_u32(env.key_id) || !r.read_string(env.aad) ||
+            !r.read_u8(env.plain_flags) || !r.read_u32(env.plain_raw_len) ||
+            !r.read_u32(blob_len)) {
+            return false;
+        }
+        // Rejected here rather than at open time: a manifest carrying an impossible
+        // plain size is malformed, not merely locked.
+        if (env.plain_raw_len < kMinEnvelopePlainBytes ||
+            env.plain_raw_len > kMaxEnvelopePlainBytes) {
             return false;
         }
         if (static_cast<size_t>(blob_len) > r.remaining()) return false;

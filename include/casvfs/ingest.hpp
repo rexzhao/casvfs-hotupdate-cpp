@@ -2,6 +2,7 @@
 
 #include "casvfs/fastcdc.hpp"
 #include "casvfs/types.hpp"
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -56,6 +57,14 @@ struct IngestOptions {
     // A previous manifest with a different salt_id can never share chunks, so the
     // pack would silently publish a full baseline. Require an explicit opt-in.
     bool        allow_salt_change = false;
+
+    // File tags (manifest fmt_ver 3, see docs/casvfs_tag_and_manifest_v2_design.md
+    // Step 2). Deliberately rejected while only fmt_ver 2 exists: run_ingest() fails
+    // loudly instead of silently ignoring a whitelist or a tag callback.
+    std::vector<std::string> include_files;
+    std::function<bool(const std::string& virtual_path,
+                       std::vector<std::string>& out_tags)> tag_resolver;
+    std::string default_tag = "core";
 };
 
 struct IngestReport {

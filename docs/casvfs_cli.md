@@ -466,17 +466,19 @@ casvfs_cli inspect --manifest <path> [--key <id>:<64hex>]...
 ```
 
 ```
-Manifest v201 (salt_id=1)
+Manifest v201 (salt_id=1, fmt_ver=2)
   download_plan entries: 8
   envelopes:             2
-  Envelope key_id=0 aad="v201:key0" cipher_bytes=766 [UNLOCKED: 4 files]
+  Envelope key_id=0 aad="v201:key0" plain_bytes=747 cipher_bytes=766 [UNLOCKED: 4 files]
     - ab/scene_01.ab (300000 B, 2 chunks)
     ...
-  Envelope key_id=20101 aad="v201:key20101" cipher_bytes=259 [UNLOCKED: 1 files]
+  Envelope key_id=20101 aad="v201:key20101" plain_bytes=240 cipher_bytes=259 [UNLOCKED: 1 files]
     - event/boss_201.ab (60000 B, 2 chunks)
 ```
 
 不需要 store，用于排查"为什么某个文件是锁的"：看 `aad` 的版本绑定和 `[LOCKED]` / `[DECRYPT FAILED]` 标记。
+`plain_bytes` / `cipher_bytes` 是信封在 AEAD 边界内的压缩前后体积（`fmt_ver=2` 起信封先压缩再加密）；
+只有 `fmt_ver=2` 的清单能被读取，v1 清单会被当作"版本不兼容"拒收。
 
 ### 3.11 `diff-dedup` — 纯算复用率
 

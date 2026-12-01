@@ -39,14 +39,31 @@ struct DownloadPlanEntry {
     uint32_t comp_len       = 0;
 };
 
+// Manifest wire format version. v1 manifests are rejected: the format was slimmed
+// in v2 (see docs/casvfs_tag_and_manifest_v2_design.md Step 1).
+constexpr uint32_t kManifestFmtVer = 2u;
+
+// Ser-invariant physical size of one ChunkRef on the wire: plan_index(4) +
+// enc_key(32) + raw_len(4) + flags(1). chunk_id/comp_len/raw_offset are no longer
+// stored: they are rehydrated from the manifest's download_plan and the
+// within-file chunk order when the envelope is opened.
+constexpr size_t kChunkRefWireBytes = 4 + 32 + 4 + 1;
+
 // Encrypted envelope holding a group of FileEntries
 struct ManifestEnvelope {
     uint32_t             key_id = 0; // 0 = public base key; others = pre-release/event key
     std::string          aad;        // e.g., "v201:key20101"
+    // Compression of the serialized FileEntries performed before AEAD. Without the
+    // codec bit set the payload is raw (this is also what an uncompressed /
+    // hand-built envelope carries).
+    uint8_t              plain_flags   = 0;
+    uint32_t             plain_raw_len = 0; // decompressed plaintext size (bomb guard)
     std::vector<uint8_t> cipher_blob; // 12B nonce + AEAD(serialized FileEntries, aad) + 16B tag
 };
 
-// Single chunk reference inside a FileEntry
+// Single chunk reference inside a FileEntry (in-memory form). Only enc_key,
+// raw_len and flags are persisted; chunk_id, raw_offset and comp_len are restored
+// from the owning manifest's download_plan when the envelope is opened.
 struct ChunkRef {
     Hash32   chunk_id{};    // BLAKE3(ciphertext)
     Key32    enc_key{};     // BLAKE3_Keyed(Salt, P)

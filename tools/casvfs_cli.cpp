@@ -984,17 +984,19 @@ int cmd_inspect(int argc, char** argv) {
         std::cerr << "Failed to load manifest: " << mpath << "\n";
         return 1;
     }
-    std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id << ")\n"
+    std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id
+              << ", fmt_ver=" << casvfs::kManifestFmtVer << ")\n"
               << "  download_plan entries: " << m.download_plan.size() << "\n"
               << "  envelopes:             " << m.envelopes.size() << "\n";
     for (const auto& env : m.envelopes) {
         std::cout << "  Envelope key_id=" << env.key_id
                   << " aad=\"" << env.aad << "\""
+                  << " plain_bytes=" << env.plain_raw_len
                   << " cipher_bytes=" << env.cipher_blob.size();
         casvfs::Key32 k{};
         if (kr.get_key(env.key_id, k)) {
             std::vector<casvfs::FileEntry> entries;
-            if (casvfs::open_envelope(env, k, entries)) {
+            if (casvfs::open_envelope(env, k, env.aad, m.download_plan, entries)) {
                 std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
                 for (const auto& fe : entries) {
                     std::cout << "    - " << fe.virtual_path

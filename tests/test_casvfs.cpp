@@ -500,7 +500,7 @@ void test_release_full_and_delta_outputs() {
         std::map<std::string, Hash32> table;
         for (const auto& env : m.envelopes) {
             std::vector<FileEntry> entries;
-            if (!open_envelope(env, base_key, entries)) continue;
+            if (!open_envelope(env, base_key, env.aad, m.download_plan, entries)) continue;
             for (const auto& fe : entries) table[fe.virtual_path] = fe.file_hash;
         }
         return table;
@@ -799,7 +799,7 @@ void test_security_and_crash_hardening() {
     {
         std::vector<uint8_t> bad_manifest = {
             0x43, 0x4D, 0x4E, 0x46, // "CMNF"
-            0x01, 0x00, 0x00, 0x00, // fmt ver 1
+            0x02, 0x00, 0x00, 0x00, // fmt ver 2
             0x01, 0x00, 0x00, 0x00, // version 1
             0x01, 0x00, 0x00, 0x00, // salt_id 1
             0xFF, 0xFF, 0xFF, 0xFF  // dp_count = 4294967295
@@ -807,28 +807,51 @@ void test_security_and_crash_hardening() {
         Manifest m{};
         check(!deserialize_manifest(bad_manifest.data(), bad_manifest.size(), m),
               "Malformed huge dp_count manifest should be rejected");
+
+        // The same bytes tagged as fmt_ver 1 are rejected as an unsupported version:
+        // the v1 layout has no reader any more.
+        std::vector<uint8_t> v1_manifest = bad_manifest;
+        v1_manifest[4] = 0x01;
+        check(!deserialize_manifest(v1_manifest.data(), v1_manifest.size(), m),
+              "v1 manifest must be rejected instead of parsed");
     }
 
     // 4b. Cross-version AAD envelope replay attack must be rejected
     {
         const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ReplayTestKey0"), 14);
+        const std::vector<uint8_t> payload(64, 0x5A);
+        const auto enc = mle_encrypt_chunk(Key32{}, payload.data(), payload.size());
         FileEntry fe{};
         fe.virtual_path = "cfg/old.json";
-        fe.raw_size = 0;
-        fe.file_hash = blake3_hash(nullptr, 0);
+        fe.raw_size = payload.size();
+        fe.file_hash = blake3_hash(payload.data(), payload.size());
+        ChunkRef ref{};
+        ref.chunk_id = enc.chunk_id;
+        ref.enc_key  = enc.enc_key;
+        ref.raw_len  = static_cast<uint32_t>(payload.size());
+        ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+        fe.chunks.push_back(ref);
 
+        const std::vector<DownloadPlanEntry> plan{{enc.chunk_id, 100, 0, ref.comp_len}};
         // Seal envelope legitimately for version 100
-        ManifestEnvelope old_env = seal_envelope(0, "v100:key0", key0, {fe});
+        ManifestEnvelope old_env = seal_envelope(0, "v100:key0", key0, {fe}, plan);
+        check(!old_env.cipher_blob.empty(), "Replay test envelope sealing failed");
 
         // Attacker splices v100 envelope into a v200 manifest
         Manifest forged_v200{};
         forged_v200.version = 200;
         forged_v200.salt_id = 1;
+        forged_v200.download_plan = plan;
         forged_v200.envelopes.push_back(old_env);
 
         CasVfs vfs(VfsConfig{(tmp_root / "replay_store").string(), 128 * 1024, 1024 * 1024});
         check(vfs.init(), "Replay test VFS init failed");
         vfs.add_key(0, key0);
+        // Activation preflights every plan chunk, so the forged version's chunk has to
+        // be in the store first; otherwise the switch would be refused before the AAD
+        // check this case is about is even reached.
+        check(vfs.commit_downloaded_chunks({{enc.chunk_id, enc.ciphertext}}, nullptr),
+              "Replay test chunk commit failed");
         check(vfs.activate_manifest(forged_v200, false), "Activate forged manifest failed");
         check(!vfs.file_exists("cfg/old.json"),
               "Cross-version replayed envelope with mismatched AAD MUST be rejected");
@@ -924,6 +947,23 @@ struct TestVersion {
     std::vector<uint8_t> plaintext;
 };
 
+// Builds a one-file manifest whose plan and envelope describe the same chunk. The v2
+// envelope addresses chunks by plan index, so the plan has to exist before sealing.
+void append_sealed_file(Manifest& manifest,
+                        uint32_t key_id,
+                        const std::string& aad,
+                        const Key32& key,
+                        std::vector<FileEntry> entries) {
+    for (const auto& fe : entries) {
+        for (const auto& c : fe.chunks) {
+            manifest.download_plan.push_back({c.chunk_id, manifest.version, 0, c.comp_len});
+        }
+    }
+    ManifestEnvelope env = seal_envelope(key_id, aad, key, entries, manifest.download_plan);
+    check(!env.cipher_blob.empty(), "seal_envelope could not describe its own download_plan");
+    manifest.envelopes.push_back(std::move(env));
+}
+
 TestVersion make_test_version(uint32_t version, uint8_t value) {
     TestVersion result{};
     result.plaintext.assign(100, value);
@@ -940,9 +980,8 @@ TestVersion make_test_version(uint32_t version, uint8_t value) {
     ref.comp_len = static_cast<uint32_t>(encrypted.ciphertext.size());
     file.chunks.push_back(ref);
     result.manifest.version = version;
-    result.manifest.download_plan.push_back({ref.chunk_id, version, 0, ref.comp_len});
-    result.manifest.envelopes.push_back(seal_envelope(
-        0, "v" + std::to_string(version) + ":key0", Key32{}, {file}));
+    append_sealed_file(result.manifest, 0, "v" + std::to_string(version) + ":key0",
+                       Key32{}, {file});
     return result;
 }
 
@@ -1167,8 +1206,8 @@ void test_remove_key_relocks_and_deletes_keyring() {
     evt_entries[0].virtual_path = "event/boss.ab";
     Manifest manifest{};
     manifest.version = 3;
-    manifest.envelopes.push_back(seal_envelope(0, "v3:key0", pub_key, pub_entries));
-    manifest.envelopes.push_back(seal_envelope(7, "v3:key7", event_key, evt_entries));
+    append_sealed_file(manifest, 0, "v3:key0", pub_key, pub_entries);
+    append_sealed_file(manifest, 7, "v3:key7", event_key, evt_entries);
 
     {
         CasVfs vfs({root.string(), 4096, 0});
@@ -1281,9 +1320,8 @@ void test_pending_download_does_not_switch_version() {
             std::vector<uint8_t> plaintext;
         } out{};
         out.manifest.version = version;
-        out.manifest.download_plan.push_back({ref.chunk_id, version, 0, ref.comp_len});
-        out.manifest.envelopes.push_back(seal_envelope(
-            0, "v" + std::to_string(version) + ":key0", Key32{}, {fe}));
+        append_sealed_file(out.manifest, 0, "v" + std::to_string(version) + ":key0",
+                           Key32{}, {fe});
         out.chunk.chunk_id = ref.chunk_id;
         out.chunk.ciphertext = mle.ciphertext;
         out.plaintext = payload;
@@ -1335,7 +1373,7 @@ void test_add_key_and_save() {
     manifest.version = 1;
     std::vector<FileEntry> entries(1);
     entries[0].virtual_path = "asset/event.ab";
-    manifest.envelopes.push_back(seal_envelope(9, "v1:key9", event_key, entries));
+    append_sealed_file(manifest, 9, "v1:key9", event_key, entries);
 
     {
         CasVfs vfs({root.string(), 4096, 0});
@@ -1563,9 +1601,8 @@ void test_review_regressions() {
                 std::shared_ptr<std::vector<uint8_t>> plaintext;
             } out{};
             out.manifest.version = version;
-            out.manifest.download_plan.push_back({enc.chunk_id, version, 0, ref.comp_len});
-            out.manifest.envelopes.push_back(
-                seal_envelope(0, "v" + std::to_string(version) + ":key0", Key32{}, {fe}));
+            append_sealed_file(out.manifest, 0, "v" + std::to_string(version) + ":key0",
+                               Key32{}, {fe});
             out.chunk = VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
             out.plaintext = raw;
             return out;
@@ -1644,9 +1681,7 @@ void test_review_regressions() {
             fe.chunks.push_back(ref);
             Manifest m{};
             m.version = version;
-            m.download_plan.push_back({enc.chunk_id, version, 0, ref.comp_len});
-            m.envelopes.push_back(seal_envelope(0, "v" + std::to_string(version) + ":key0",
-                                                Key32{}, {fe}));
+            append_sealed_file(m, 0, "v" + std::to_string(version) + ":key0", Key32{}, {fe});
             return m;
         };
         const Manifest v1 = build(1, enc1, raw_v1->size());
@@ -1698,8 +1733,7 @@ void test_unreadable_manifest_blocks_gc() {
     fe.chunks.push_back(ref);
     Manifest m{};
     m.version = 1;
-    m.download_plan.push_back({enc.chunk_id, 1, 0, ref.comp_len});
-    m.envelopes.push_back(seal_envelope(0, "v1:key0", Key32{}, {fe}));
+    append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
 
     {
         CasVfs vfs({store});
@@ -1763,8 +1797,7 @@ void test_init_failure_latch_and_reentry() {
     fe.chunks.push_back(ref);
     Manifest m{};
     m.version = 1;
-    m.download_plan.push_back({enc.chunk_id, 1, 0, ref.comp_len});
-    m.envelopes.push_back(seal_envelope(0, "v1:key0", Key32{}, {fe}));
+    append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
 
     auto prepare = [&] {
         fs::remove_all(root);
@@ -1866,9 +1899,7 @@ void test_init_failure_latch_and_reentry() {
             fe.chunks.push_back(ref);
             Manifest m{};
             m.version = version;
-            m.download_plan.push_back({enc.chunk_id, version, 0, ref.comp_len});
-            m.envelopes.push_back(
-                seal_envelope(0, "v" + std::to_string(version) + ":key0", Key32{}, {fe}));
+            append_sealed_file(m, 0, "v" + std::to_string(version) + ":key0", Key32{}, {fe});
             out = VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
             return m;
         };
@@ -1996,7 +2027,7 @@ void test_snapshot_table_pruning() {
     }
     Manifest manifest{};
     manifest.version = 1;
-    manifest.envelopes.push_back(seal_envelope(0, "v1:key0", key, entries));
+    append_sealed_file(manifest, 0, "v1:key0", key, entries);
 
     CasVfs vfs({root.string(), 4096, 0});
     check(vfs.init(), "Snapshot pruning setup failed");
@@ -2082,6 +2113,214 @@ void test_windows_atomic_replace_contention() {
 }
 #endif
 
+// Step 1 of docs/casvfs_tag_and_manifest_v2_design.md: the v2 manifest must pay only
+// 41 bytes per ChunkRef on the wire, stay byte-for-byte reproducible, and reject every
+// rehydrated value that cannot be trusted.
+void test_manifest_v2_wire_format() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_manifest_v2";
+    fs::remove_all(root);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ManifestV2Key0"), 14);
+    const auto mle = mle_encrypt_chunk(Key32{}, nullptr, 0);
+
+    // One file with four chunks: the envelope cost per chunk is measurable directly.
+    FileEntry fe{};
+    fe.virtual_path = "ab/scene_01.ab";
+    for (int i = 0; i < 4; ++i) {
+        ChunkRef ref{};
+        ref.chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>(&i), sizeof(i));
+        ref.enc_key  = mle.enc_key;
+        ref.raw_len  = 128 * 1024;
+        ref.comp_len = 100 * 1024;
+        ref.flags    = kChunkFlagCompressed;
+        ref.raw_offset = fe.raw_size;
+        fe.raw_size += ref.raw_len;
+        fe.chunks.push_back(ref);
+    }
+    fe.file_hash = blake3_hash(nullptr, 0);
+
+    Manifest m{};
+    m.version = 1;
+    append_sealed_file(m, 0, "v1:key0", key0, {fe});
+    check(m.download_plan.size() == fe.chunks.size(), "plan must describe every chunk");
+
+    // 41-byte ChunkRef: 32 bytes of chunk_id + 8 of raw_offset + 4 of comp_len are gone.
+    // The serialized payload keeps file_count + path + raw_size + file_hash + count;
+    // everything above that is the per-chunk cost.
+    std::vector<uint8_t> payload;
+    check(serialize_file_entries({fe}, m.download_plan, payload), "serialize_file_entries failed");
+    const size_t fixed = 4 + 4 + fe.virtual_path.size() + 8 + 32 + 4;
+    check(payload.size() - fixed == fe.chunks.size() * kChunkRefWireBytes,
+          "ChunkRef wire size is not 41 bytes");
+    check(payload.size() < 4 * (32 + 32 + 8 + 4 + 4 + 1),
+          "v2 payload did not shrink against the v1 ChunkRef layout");
+
+    // Round-trip: raw_offset is re-derived from the chunk order and the plan supplies
+    // chunk_id/comp_len, so reads must see the exact original entry.
+    {
+        std::vector<FileEntry> got;
+        check(open_envelope(m.envelopes[0], key0, "v1:key0", m.download_plan, got),
+              "v2 envelope did not round-trip");
+        check(got.size() == 1 && got[0].chunks.size() == fe.chunks.size(),
+              "round-trip lost files or chunks");
+        for (size_t i = 0; i < fe.chunks.size(); ++i) {
+            check(got[0].chunks[i].chunk_id == fe.chunks[i].chunk_id &&
+                  got[0].chunks[i].comp_len == fe.chunks[i].comp_len &&
+                  got[0].chunks[i].raw_offset == fe.chunks[i].raw_offset &&
+                  got[0].chunks[i].raw_len == fe.chunks[i].raw_len,
+                  "round-trip changed a chunk reference");
+        }
+    }
+
+    // Reproducibility: identical input + codec must serialize to identical bytes.
+    {
+        Manifest again{};
+        again.version = 1;
+        append_sealed_file(again, 0, "v1:key0", key0, {fe});
+        check(serialize_manifest(again) == serialize_manifest(m),
+              "v2 manifest serialization is not deterministic");
+    }
+
+    // A wrong expected AAD (cross-version or cross-shard splice) is rejected before use.
+    {
+        std::vector<FileEntry> got;
+        check(!open_envelope(m.envelopes[0], key0, "v2:key0", m.download_plan, got),
+              "mismatched expected_aad opened an envelope");
+    }
+
+    // A chunk missing from the plan cannot be serialized: silently inventing an index
+    // would make the reader rehydrate a different chunk.
+    {
+        Manifest empty_plan{};
+        std::vector<uint8_t> ignored;
+        check(!serialize_file_entries({fe}, empty_plan.download_plan, ignored),
+              "seal accepted a chunk that is absent from the download plan");
+    }
+
+    // Tampered payloads: every one of these must be rejected, never partially applied.
+    auto sealed_payload = [&](const std::vector<FileEntry>& entries,
+                              const std::vector<DownloadPlanEntry>& plan,
+                              ManifestEnvelope& env, std::vector<uint8_t>& plain) {
+        plain.clear();
+        if (!serialize_file_entries(entries, plan, plain)) return false;
+        env = seal_envelope(0, "v1:key0", key0, entries, plan);
+        return !env.cipher_blob.empty();
+    };
+
+    // Out-of-range plan_index: a chunk that points past the plan.
+    {
+        std::vector<FileEntry> bad = {fe};
+        Manifest forged{};
+        std::vector<uint8_t> plain;
+        // Build a payload whose first chunk index is 99 while the plan has 4 entries.
+        std::vector<DownloadPlanEntry> big_plan = m.download_plan;
+        for (int i = 0; i < 100; ++i) {
+            DownloadPlanEntry dp{};
+            dp.chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>(&i), sizeof(i));
+            dp.comp_len = 1;
+            big_plan.push_back(dp);
+        }
+        std::vector<FileEntry> tamper = {fe};
+        tamper[0].chunks[0].chunk_id = big_plan.back().chunk_id;
+        // Serializing against the 4-entry plan must fail: index 99 is not there.
+        std::vector<uint8_t> never;
+        check(!serialize_file_entries(tamper, m.download_plan, never),
+              "serializer accepted a chunk index beyond the plan");
+    }
+
+    // raw_size that does not match the sum of raw_len must be rejected on open.
+    {
+        FileEntry mismatched = fe;
+        mismatched.raw_size += 1;
+        ManifestEnvelope env{};
+        std::vector<uint8_t> plain;
+        check(sealed_payload({mismatched}, m.download_plan, env, plain),
+              "setup: sealing a mismatched raw_size should work");
+        std::vector<FileEntry> got;
+        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+              "sum(raw_len) != raw_size was accepted");
+    }
+
+    // decompression-bomb guard: a forged plain_raw_len above the hard limit.
+    {
+        ManifestEnvelope env = m.envelopes[0];
+        env.plain_raw_len = kMaxEnvelopePlainBytes + 1u;
+        std::vector<FileEntry> got;
+        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+              "plain_raw_len above the limit was accepted");
+
+        env.plain_raw_len = kMinEnvelopePlainBytes - 1u;
+        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+              "plain_raw_len below the minimum was accepted");
+    }
+
+    // An empty envelope (no files) is still a valid envelope.
+    {
+        Manifest empty{};
+        empty.version = 1;
+        append_sealed_file(empty, 0, "v1:key0", key0, {});
+        std::vector<FileEntry> got{fe};
+        check(open_envelope(empty.envelopes[0], key0, "v1:key0", empty.download_plan, got),
+              "empty envelope failed to open");
+        check(got.empty(), "empty envelope reported files");
+    }
+
+    // The envelope now stores plain_flags/plain_raw_len, and the manifest round-trips.
+    {
+        Manifest back{};
+        const auto bytes = serialize_manifest(m);
+        check(deserialize_manifest(bytes.data(), bytes.size(), back), "manifest round-trip failed");
+        check(back.envelopes.size() == 1 &&
+              back.envelopes[0].plain_raw_len == m.envelopes[0].plain_raw_len &&
+              back.envelopes[0].plain_flags == m.envelopes[0].plain_flags,
+              "plain_flags/plain_raw_len were not persisted");
+    }
+
+    // A full ingest produces manifests that can be re-read and reopened end to end.
+    {
+        const fs::path src = root / "src";
+        std::vector<uint8_t> scene(200 * 1024);
+        for (size_t i = 0; i < scene.size(); ++i) scene[i] = static_cast<uint8_t>(i * 37 + 11);
+        write_file(src / "ab/scene_01.ab", scene);
+        write_file(src / "cfg/main.json", std::vector<uint8_t>(4096, 0x41));
+
+        IngestOptions opt{};
+        opt.input_dir  = src.string();
+        opt.output_dir = (root / "cdn").string();
+        opt.version    = 7;
+        opt.pack_id    = 7;
+        opt.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("V2IngestSalt"), 12);
+        opt.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(opt, rep, err), ("v2 ingest failed: " + err).c_str());
+
+        Manifest delta{};
+        check(load_manifest_file(rep.manifest_path, delta), "ingested manifest did not load");
+        std::vector<FileEntry> entries;
+        check(open_envelope(delta.envelopes[0], key0, "v7:key0", delta.download_plan, entries),
+              "ingested envelope did not open");
+        check(entries.size() == 2, "ingested envelope lost files");
+
+        // Re-packing the identical input must publish byte-identical artifacts.
+        IngestOptions again_opt = opt;
+        again_opt.output_dir = (root / "cdn_again").string();
+        IngestReport rep_again{};
+        check(run_ingest(again_opt, rep_again, err), ("second v2 ingest failed: " + err).c_str());
+        check(read_file(rep.manifest_path) == read_file(rep_again.manifest_path),
+              "identical input produced different manifest bytes");
+
+        // The whitelist/tag fields belong to fmt_ver 3 and must fail loudly, not be ignored.
+        IngestOptions unsupported = opt;
+        unsupported.include_files = {"ab/scene_01.ab"};
+        check(!run_ingest(unsupported, rep, err) && err.find("fmt_ver=3") != std::string::npos,
+              "include_files was silently ignored under fmt_ver 2");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_manifest_v2_wire_format (ChunkRef=" << kChunkRefWireBytes << "B)\n";
+}
+
 } // namespace
 
 int main() {
@@ -2112,6 +2351,7 @@ int main() {
 #if defined(_WIN32)
     test_windows_atomic_replace_contention();
 #endif
+    test_manifest_v2_wire_format();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

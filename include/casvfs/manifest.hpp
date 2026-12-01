@@ -23,21 +23,49 @@ private:
     std::unordered_map<uint32_t, Key32> keys_;
 };
 
-// Serialize / deserialize FileEntry lists
-std::vector<uint8_t> serialize_file_entries(const std::vector<FileEntry>& entries);
-bool deserialize_file_entries(const uint8_t* data, size_t len, std::vector<FileEntry>& out);
+// Hard bounds on an envelope's decompressed plaintext (decompression-bomb guard).
+// The lower bound is the file_count field of an empty envelope, which must stay
+// representable so a manifest without files is still a valid manifest.
+constexpr uint32_t kMaxEnvelopePlainBytes = 256u * 1024u * 1024u;
+constexpr uint32_t kMinEnvelopePlainBytes = 4u;
 
-// Seal (encrypt) and open (decrypt) a ManifestEnvelope using ChaCha20-Poly1305 with AAD
+// Serialize FileEntries against the manifest's download_plan. Only references whose
+// chunk_id appears in `download_plan` can be serialized; the plan index replaces the
+// 32-byte chunk_id, and raw_offset/comp_len are dropped (both are recoverable).
+// Returns false when a chunk_id is missing from the plan.
+bool serialize_file_entries(const std::vector<FileEntry>& entries,
+                            const std::vector<DownloadPlanEntry>& download_plan,
+                            std::vector<uint8_t>& out);
+
+// Rebuilds the in-memory FileEntries from a plaintext payload: chunk_id and
+// comp_len come from download_plan[plan_index], raw_offset accumulates raw_len and
+// must end at the file's raw_size. Rejects an out-of-range plan_index, a chunk
+// count that cannot fit the remaining bytes, and a raw_size mismatch.
+bool deserialize_file_entries(const uint8_t* data, size_t len,
+                              const std::vector<DownloadPlanEntry>& download_plan,
+                              std::vector<FileEntry>& out);
+
+// Seal (encrypt) an envelope: serialize FileEntries, compress inside the AEAD
+// boundary and record the codec in plain_flags. Every chunk_id must be present in
+// `download_plan`; local compression keeps the output deterministic for identical
+// input and codec.
 ManifestEnvelope seal_envelope(uint32_t key_id,
                                const std::string& aad,
                                const Key32& key,
-                               const std::vector<FileEntry>& entries);
+                               const std::vector<FileEntry>& entries,
+                               const std::vector<DownloadPlanEntry>& download_plan,
+                               int compression_level = 3);
 
+// Open an envelope: verify env.aad == expected_aad, bound plain_raw_len, decrypt,
+// decompress and rehydrate against `download_plan`. A locked/foreign envelope or a
+// plan that does not describe these chunks is reported as false, never as partial data.
 bool open_envelope(const ManifestEnvelope& env,
                    const Key32& key,
+                   const std::string& expected_aad,
+                   const std::vector<DownloadPlanEntry>& download_plan,
                    std::vector<FileEntry>& out_entries);
 
-// Serialize / deserialize full Manifest binary representation
+// Serialize / deserialize full Manifest binary representation (fmt_ver 2 only)
 std::vector<uint8_t> serialize_manifest(const Manifest& manifest);
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out);
 

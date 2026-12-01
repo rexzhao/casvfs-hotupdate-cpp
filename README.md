@@ -9,7 +9,7 @@
 | **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、Cut-point Skipping、双掩码归一化（MaskS / MaskL），默认 `Min=32KB / Avg=128KB / Max=512KB` |
 | **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；若压缩后体积 `>=` 原始体积自动回退 `Raw`（`flags` bit0=0）。默认内置零依赖 LZ77，可通过 `-DCASVFS_USE_ZSTD=ON` 链接 `libzstd` |
 | **加盐收敛加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖官方规范 BLAKE3（标准 + `Keyed`）与 RFC 8439 ChaCha20-Poly1305；`K = BLAKE3_Keyed(GlobalSalt, P)`，全 0 Nonce 确定性 AEAD 加密，`ChunkID = BLAKE3(C)`，支持 DomainSalt 混合隔离 |
-| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | 公开 `download_plan` + 分级 `envelopes`（强制校验版本绑定 AAD 如 `v201:key20101` 防跨版本重放），支持预下载静默落盘、下发 32B 密钥毫秒级秒开与后续版本无损回迁 |
+| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | v2 线格式（`fmt_ver=2`，v1 清单直接拒收）：公开 `download_plan` + 分级 `envelopes`（版本绑定 AAD 如 `v201:key20101` 防跨版本重放，打开前先比对 `expected_aad`）；`ChunkRef` 只存 `plan_index/enc_key/raw_len/flags`（41B/块，`chunk_id`、`comp_len`、`raw_offset` 由 `download_plan` 与块序还原），信封明文先压缩再加密，清单体积实测下降约 1/3；支持预下载静默落盘、下发 32B 密钥毫秒级秒开与后续版本无损回迁 |
 | **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256MB 只追加分卷 `vol_XXXX.dat` + 44 字节定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）、内存 HashMap 索引、损坏尾帧自动截断重建与三段式崩溃安全提交 |
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close` 二分定位 + 线程安全字节预算 LRU 明文缓存（默认 32MB）、HTTP Range 区间合并计划、EOF 优雅截断、例外资源按需导出 `extract_to_file`（含整文件 BLAKE3 校验与原子重命名） |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact 策略：联合标记 `current_manifest`（及持久化的回滚清单与所有 `pending` 预下载清单）；`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次压缩卷数 |

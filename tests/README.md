@@ -31,6 +31,13 @@ reopened and disk metadata is reloaded. These syscall tests are not a substitute
 `make test` builds and runs both suites on Linux (the `--wrap` linker options are
 gated on `uname -s`); on other platforms it runs `casvfs_tests` only.
 
+`test_manifest_v2_wire_format` pins the manifest v2 layout: a `ChunkRef` costs
+exactly 41 bytes on the wire (`kChunkRefWireBytes`), `chunk_id`/`comp_len`/`raw_offset`
+are rehydrated from the download plan and must add up to `raw_size`, identical input
+packs byte-identical manifests, and out-of-range `plan_index`, forged
+`plain_raw_len`, a mismatched `expected_aad` and a v1 (`fmt_ver=1`) manifest are all
+rejected.
+
 Managed read-bounds tests (no Unity/native plugin needed):
 
 ```sh
