@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""
+Generates the tag file list this project needs from a packagelist.txt.
+
+`packagelist.txt` (produced by the game's VFS packer) maps every *tag* to the
+files it contains:
+
+    {
+      "action_suit_1024": {
+        ".size": 3415531,
+        "i6/live2d/action_suit_1024/....png": ["aabcf4bf...", 2599789, 0],
+        ...
+      },
+      ...
+    }
+
+A tag is a download unit ("package"). This script turns a selection of tags into
+a deterministic file list that can drive ingestion, auditing or a CDN sweep.
+
+Examples
+--------
+  # every tag
+  python3 scripts/gen_tag_filelist.py -i D:/vfs/update/261119/packagelist.txt -o tags.txt
+
+  # only what this project ships
+  python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tags.txt \\
+      -t pet -t fitness --tag-prefix anniversary
+
+  # review the selection without writing anything
+  python3 scripts/gen_tag_filelist.py -i packagelist.txt --tags-file build/tags.txt --list-tags
+"""
+
+import argparse
+import collections
+import fnmatch
+import json
+import sys
+from pathlib import Path
+
+SIZE_KEY = ".size"  # per-tag metadata entry, not a file
+
+
+class PackagelistError(RuntimeError):
+    pass
+
+
+def load_packagelist(path: Path) -> dict:
+    """Loads packagelist.txt, raising on anything that is not the expected shape."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        raise PackagelistError(f"packagelist not found: {path}")
+    except json.JSONDecodeError as exc:
+        raise PackagelistError(f"packagelist is not valid JSON ({path}): {exc}")
+    if not isinstance(data, dict):
+        raise PackagelistError(f"packagelist must be an object of tag -> files ({path})")
+    return data
+
+
+def normalize_relpath(raw: str) -> str:
+    """Normalizes a game-relative path to forward slashes without a leading ./ or /."""
+    path = raw.replace("\\", "/").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path.lstrip("/")
+
+
+def select_tags(tags: dict, names, prefixes, patterns, excludes) -> list:
+    """Applies exact names, prefixes, globs and exclusions; returns sorted tag names."""
+    all_tags = sorted(t for t in tags.keys())
+
+    if not names and not prefixes and not patterns:
+        selected = set(all_tags)
+    else:
+        selected = set()
+        for name in names:
+            # Allow "pet" and "pet.json"-style typos to fail loudly instead of
+            # silently producing an empty list.
+            if name not in tags:
+                raise PackagelistError(
+                    f"unknown tag: {name} (use --list-tags to see what is available)")
+            selected.add(name)
+        for prefix in prefixes:
+            matches = [t for t in all_tags if t.startswith(prefix)]
+            if not matches:
+                raise PackagelistError(f"no tag starts with the prefix: {prefix}")
+            selected.update(matches)
+        for pattern in patterns:
+            matches = [t for t in all_tags if fnmatch.fnmatchcase(t, pattern)]
+            if not matches:
+                raise PackagelistError(f"no tag matches the pattern: {pattern}")
+            selected.update(matches)
+
+    for pattern in excludes:
+        selected = {t for t in selected if not fnmatch.fnmatchcase(t, pattern)}
+    return sorted(selected)
+
+
+def collect_files(tags: dict, selected) -> tuple:
+    """Returns (sorted unique paths, per-tag stats, duplicate owners)."""
+    owners = collections.defaultdict(set)   # path -> tags
+    stats = []                              # (tag, files, bytes, declared size)
+    for tag in selected:
+        entry = tags[tag]
+        if not isinstance(entry, dict):
+            raise PackagelistError(f"tag '{tag}' is not an object of files")
+        files = 0
+        size = 0
+        for member, meta in entry.items():
+            if member == SIZE_KEY:
+                continue
+            path = normalize_relpath(member)
+            if not path:
+                continue
+            owners[path].add(tag)
+            files += 1
+            if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
+                size += meta[1]
+        declared = entry.get(SIZE_KEY)
+        stats.append((tag, files, size, declared))
+    return sorted(owners.keys()), stats, {p: t for p, t in owners.items() if len(t) > 1}
+
+
+def read_tag_names(path: Path) -> list:
+    """Reads one tag per line; '#' comments and blank lines are ignored."""
+    names = []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    names.append(line)
+    except FileNotFoundError:
+        raise PackagelistError(f"tags file not found: {path}")
+    return names
+
+
+def write_list(path: Path, lines, newline: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline=newline) as handle:
+        for line in lines:
+            handle.write(line + "\n")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate the tag file list a project needs from packagelist.txt",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("Examples")[-1] if __doc__ else None)
+    parser.add_argument("-i", "--input", required=True, type=Path,
+                        help="packagelist.txt to read")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="file list to write (default: stdout). "
+                             "Each line is one game-relative path.")
+    parser.add_argument("-t", "--tag", action="append", default=[],
+                        help="tag name to include (repeatable)")
+    parser.add_argument("--tag-prefix", action="append", default=[],
+                        help="include every tag starting with this text (repeatable)")
+    parser.add_argument("--tag-glob", action="append", default=[],
+                        help="include tags matching this glob, e.g. 'anniversary*' (repeatable)")
+    parser.add_argument("--exclude-tag", action="append", default=[],
+                        help="drop tags matching this glob after selection (repeatable)")
+    parser.add_argument("--tags-file", type=Path,
+                        help="read tag names from a file (one per line, '#' comments)")
+    parser.add_argument("--emit", choices=["paths", "tags"], default="paths",
+                        help="write the file paths (default) or just the selected tag names, "
+                             "e.g. to commit the project's tag manifest")
+    parser.add_argument("--list-tags", action="store_true",
+                        help="print the selected tags with file/byte counts instead of paths")
+    parser.add_argument("--list-all-tags", action="store_true",
+                        help="print every tag in the packagelist and exit")
+    parser.add_argument("--dedupe", action="store_true",
+                        help="drop a file from every tag but the first one that claims it")
+    parser.add_argument("--crlf", action="store_true",
+                        help="write CRLF line endings (Windows tooling)")
+    parser.add_argument("--report", choices=["none", "summary", "duplicates"],
+                        default="summary",
+                        help="extra information on stdout after writing (default: summary)")
+    args = parser.parse_args(argv)
+
+    try:
+        tags = load_packagelist(args.input)
+        if args.list_all_tags:
+            for tag in sorted(tags):
+                print(tag)
+            return 0
+
+        names = list(args.tag)
+        if args.tags_file:
+            names.extend(read_tag_names(args.tags_file))
+
+        selected = select_tags(tags, names, args.tag_prefix, args.tag_glob,
+                               args.exclude_tag)
+        if not selected:
+            raise PackagelistError("the selection is empty; check --tag/--tag-prefix")
+        paths, stats, duplicates = collect_files(tags, selected)
+
+        if args.dedupe:
+            # First tag in sorted order keeps the file, so the result stays
+            # deterministic regardless of how the selection was spelled.
+            owner_of = {}
+            kept = []
+            for tag in selected:
+                for member in tags[tag]:
+                    if member == SIZE_KEY:
+                        continue
+                    path = normalize_relpath(member)
+                    if not path:
+                        continue
+                    if path in owner_of:
+                        continue
+                    owner_of[path] = tag
+                    kept.append(path)
+            paths = sorted(kept)
+
+        if args.list_tags:
+            for tag, files, size, declared in stats:
+                note = ""
+                if isinstance(declared, int) and declared != size:
+                    note = f"  (packagelist .size={declared})"
+                print(f"{tag}\t{files} files\t{size} B{note}")
+            print(f"-- {len(stats)} tags, {len(paths)} unique files, "
+                  f"{sum(s[2] for s in stats)} B before dedupe")
+            return 0
+
+        # --emit tags writes the selection itself, so the file can be committed and
+        # reused with --tags-file without re-deciding which tags the project needs.
+        lines = selected if args.emit == "tags" else paths
+
+        if args.output:
+            write_list(args.output, lines, "\r\n" if args.crlf else "\n")
+        else:
+            for line in lines:
+                print(line)
+
+        if args.report != "none":
+            # Keep the path stream clean: summary goes to stderr when the list is on stdout.
+            sink = sys.stderr if args.output is None else sys.stdout
+            total_bytes = sum(s[2] for s in stats)
+            print(f"tags:            {len(stats)}", file=sink)
+            print(f"unique files:    {len(paths)}", file=sink)
+            print(f"bytes (per-tag): {total_bytes}", file=sink)
+            if args.report == "duplicates" and duplicates:
+                print(f"files claimed by >1 tag: {len(duplicates)}", file=sink)
+                for path, owners in list(duplicates.items())[:20]:
+                    print(f"  {path}  <- {', '.join(sorted(owners))}", file=sink)
+                if len(duplicates) > 20:
+                    print(f"  ... {len(duplicates) - 20} more", file=sink)
+            if args.output:
+                print(f"written:         {args.output}", file=sink)
+        return 0
+    except PackagelistError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
