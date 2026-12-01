@@ -124,6 +124,8 @@ public:
 private:
     // Requires update_mu_; acquires state_mu_ internally.
     bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
+    // Caller holds update_mu_; takes state_mu_ internally.
+    bool read_persisted_live_roots(std::vector<Manifest>& out) const;
     void rebuild_file_table_locked();
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref) const;
 
@@ -138,9 +140,14 @@ private:
     // pass cannot block key delivery (and vice versa).
     mutable std::mutex update_mu_;
     mutable std::mutex keyring_io_mu_;
-    // A manifest rename may succeed before its directory fsync fails. Until a
-    // fresh init reconciles disk state, do not GC using possibly stale metadata.
+    // A manifest rename may succeed before its directory fsync fails. The disk state
+    // itself is then unknown, so only a fresh init() re-reading it may clear this.
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
+    // The in-memory current/rollback pair no longer matches the (intact) manifests on
+    // disk, because a runtime-only activate bypassed them. GC must not mark from
+    // memory, but the disk is still a trustworthy source: reloading it - which a
+    // later persisted activate does on its own - restores agreement and clears this.
+    bool runtime_mount_diverged_ = false; // guarded by update_mu_
     // init() could not load an on-disk manifest. The in-memory live set is then
     // incomplete, so GC must never run: it would reclaim chunks the disk still
     // references. Callers are expected to stop on a failed init(); this flag keeps

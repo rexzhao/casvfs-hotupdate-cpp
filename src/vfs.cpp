@@ -114,13 +114,27 @@ CasVfs::CasVfs(const VfsConfig& cfg)
 CasVfs::~CasVfs() = default;
 
 bool CasVfs::init() {
-    if (!store_.init()) return false;
+    // VolumeStore::init() takes the store's own mutex, which run_gc() holds while it
+    // waits for update_mu_. Acquiring it outside update_mu_ keeps init() out of that
+    // cycle.
+    if (!store_.init()) {
+        std::lock_guard<std::mutex> update_lock(update_mu_);
+        init_failed_ = true;
+        return false;
+    }
+
+    // Take update_mu_ first, before state_mu_, so every path in the class uses the
+    // documented update_mu_ -> state_mu_ order. Holding it for the whole load also
+    // makes the failure latch consistent: no GC or activation can observe a
+    // half-loaded state.
+    std::lock_guard<std::mutex> update_lock(update_mu_);
 
     // Clear any earlier verdict so a successful re-init re-enables maintenance.
-    {
-        std::lock_guard<std::mutex> update_lock(update_mu_);
-        init_failed_ = false;
-    }
+    init_failed_ = false;
+    // init() is the one place that re-reads the manifests from disk, so it is the
+    // authority for every "memory may not match disk" pause.
+    manifest_persistence_uncertain_ = false;
+    runtime_mount_diverged_ = false;
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
@@ -146,9 +160,9 @@ bool CasVfs::init() {
 
     // Any manifest that exists but cannot be read leaves the in-memory live set
     // incomplete. Report failure and latch it, so maintenance stays disabled even if
-    // the caller ignores the return value.
+    // the caller ignores the return value. update_mu_ is already held by init(), so
+    // this must not re-acquire it (that would invert the documented lock order).
     auto fail_unreadable = [this]() {
-        std::lock_guard<std::mutex> update_lock(update_mu_);
         init_failed_ = true;
         return false;
     };
@@ -406,11 +420,15 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
     // current_manifest.bin/rollback_manifest.bin pointing at versions this process
     // no longer tracks. GC marks from memory, so collecting now would reclaim
     // chunks the disk still references: the next start would open the old version
-    // and read -1. Block collection until a persisted switch (or a fresh init that
-    // reloads the disk state) re-establishes memory/disk agreement. activate() does
-    // not fail: the caller asked for a runtime-only mount and got it.
+    // and read -1. Pause collection until memory and disk agree again. activate()
+    // does not fail: the caller asked for a runtime-only mount and got it.
     if (!persist_atomic) {
-        manifest_persistence_uncertain_ = true;
+        runtime_mount_diverged_ = true;
+    } else {
+        // A persisted switch rewrote current_manifest.bin (and rollback_manifest.bin)
+        // to match memory, so the extra GC roots the divergence needed are no longer
+        // required.
+        runtime_mount_diverged_ = false;
     }
 
     // Remove activated version from pending manifests if present
@@ -439,6 +457,43 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
 
 std::string CasVfs::pending_manifest_file(const std::string& storage_dir, uint32_t version) {
     return pending_manifest_path(storage_dir, version);
+}
+
+// Reads the manifests the disk currently references, without touching the mounted
+// state. Caller holds update_mu_. Returns false when the disk cannot be read, in
+// which case the collection must be skipped rather than guessed at.
+bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
+    out.clear();
+    Manifest current{};
+    const ManifestLoad current_state =
+        read_manifest_file(cfg_.storage_dir + "/current_manifest.bin", current);
+    if (current_state == ManifestLoad::Unreadable) return false;
+    if (current_state == ManifestLoad::Loaded) out.push_back(std::move(current));
+
+    Manifest rollback{};
+    const ManifestLoad rollback_state =
+        read_manifest_file(cfg_.storage_dir + "/rollback_manifest.bin", rollback);
+    if (rollback_state == ManifestLoad::Unreadable) return false;
+    if (rollback_state == ManifestLoad::Loaded) out.push_back(std::move(rollback));
+
+    const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
+    std::error_code ec;
+    if (!fs::exists(pdir, ec)) return !ec;
+    for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code stat_ec;
+        if (!entry.is_regular_file(stat_ec)) {
+            if (stat_ec) return false;
+            continue;
+        }
+        if (entry.path().extension() != ".bin") continue;
+        Manifest pm{};
+        if (read_manifest_file(entry.path().string(), pm) == ManifestLoad::Unreadable) {
+            return false;
+        }
+        out.push_back(std::move(pm));
+    }
+    return !ec;
 }
 
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
@@ -757,6 +812,12 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     // then would delete chunks the on-disk manifests still reference.
     if (init_failed_) return {};
     if (manifest_persistence_uncertain_) return {};
+    // A runtime-only mount moved memory ahead of the disk. Marking from memory alone
+    // would miss what current_manifest.bin still references, so add the disk's own
+    // roots to the mark set. This deliberately does not touch the mounted state: a
+    // runtime mount stays visible until the process exits.
+    std::vector<Manifest> disk_roots;
+    if (runtime_mount_diverged_ && !read_persisted_live_roots(disk_roots)) return {};
     // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
     // AND pending manifests and open snapshots from any version.
     std::unordered_set<Hash32, Hash32Hash> live_set;
@@ -771,6 +832,11 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
         if (has_rollback_manifest_) mark_manifest(rollback_manifest_);
         for (const auto& pm : pending_manifests_) {
             mark_manifest(pm);
+        }
+        // Roots the disk still references that memory no longer lists: present only
+        // after a runtime-only mount moved the mounted state ahead of the disk.
+        for (const auto& m : disk_roots) {
+            mark_manifest(m);
         }
         auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
             [&](const std::weak_ptr<const FileEntry>& weak) {
