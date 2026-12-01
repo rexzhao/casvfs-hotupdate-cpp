@@ -1844,7 +1844,62 @@ void test_init_failure_latch_and_reentry() {
               "a failed re-init left the instance unable to read");
     }
 
-    fs::remove_all(root);
+    // 5. A pending manifest that is present but unreadable must stop GC from
+    //    collecting, not be skipped: the chunks it protects are invisible to the mark
+    //    phase, so treating it as absent reclaims live pre-downloaded data. This only
+    //    runs through read_persisted_live_roots(), i.e. while a runtime-only mount is
+    //    in effect, because a normal init() refuses to start in this state.
+    {
+        prepare();
+        auto make = [](uint32_t version, uint8_t fill, VolumeStore::PendingChunk& out) {
+            std::vector<uint8_t> raw(100, fill);
+            const auto enc = mle_encrypt_chunk(Key32{}, raw.data(), raw.size());
+            FileEntry fe{};
+            fe.virtual_path = "asset";
+            fe.raw_size     = raw.size();
+            fe.file_hash    = blake3_hash(raw.data(), raw.size());
+            ChunkRef ref{};
+            ref.chunk_id = enc.chunk_id;
+            ref.enc_key  = enc.enc_key;
+            ref.raw_len  = static_cast<uint32_t>(raw.size());
+            ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+            fe.chunks.push_back(ref);
+            Manifest m{};
+            m.version = version;
+            m.download_plan.push_back({enc.chunk_id, version, 0, ref.comp_len});
+            m.envelopes.push_back(
+                seal_envelope(0, "v" + std::to_string(version) + ":key0", Key32{}, {fe}));
+            out = VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
+            return m;
+        };
+        VolumeStore::PendingChunk c1{}, c2{}, c3{};
+        const Manifest v1 = make(1, 0x51, c1);
+        const Manifest v2 = make(2, 0x52, c2);
+        const Manifest v3 = make(3, 0x53, c3);
+
+        {
+            CasVfs vfs({store});
+            check(vfs.init(), "pending-unreadable setup init failed");
+            check(vfs.add_key_and_save(0, Key32{}), "pending-unreadable setup key failed");
+            check(vfs.commit_downloaded_chunks({c1}, &v1), "pending-unreadable v1 failed");
+            check(vfs.commit_downloaded_chunks({c2, c3}), "pending-unreadable chunks failed");
+        }
+
+        CasVfs vfs({store});
+        check(vfs.init(), "pending-unreadable init failed");
+        vfs.add_key(0, Key32{});
+        check(vfs.activate_manifest(v2, false), "pending-unreadable runtime mount failed");
+
+        // The pending file that protects v3 exists but cannot be parsed.
+        fs::create_directories(root / "pending_manifests");
+        write_file(root / "pending_manifests" / "pending_v0003.bin", {'b', 'a', 'd'});
+
+        const auto stats = vfs.run_gc(0.0, 3);
+        check(stats.volumes_scanned == 0,
+              "GC collected while a pending manifest was unreadable");
+        check(vfs.store().has_chunk(c3.chunk_id),
+              "GC reclaimed chunks protected by an unreadable pending manifest");
+    }
     std::cout << "[PASS] test_init_failure_latch_and_reentry\n";
 }
 
