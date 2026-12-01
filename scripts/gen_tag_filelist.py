@@ -37,7 +37,12 @@ import json
 import sys
 from pathlib import Path
 
-SIZE_KEY = ".size"  # per-tag metadata entry, not a file
+SIZE_KEY = ".size"  # per-tag metadata entries (".size", ".tag", ...) are not files
+
+
+def is_meta_key(key: str) -> bool:
+    """Tag-level metadata (".size", ".tag") — never a file path."""
+    return key.startswith(".")
 
 
 class PackagelistError(RuntimeError):
@@ -97,6 +102,60 @@ def select_tags(tags: dict, names, prefixes, patterns, excludes) -> list:
     return sorted(selected)
 
 
+def retag_dynamic(tags: dict, selected, dynamic_name: str) -> tuple:
+    """Moves every member whose third field is 1 into `dynamic_name`.
+
+    The packer marks those files as dynamic (independently updatable), so keeping
+    them inside a static tag would pin them to that tag's update cadence.
+    Returns (retagged entries in tag order, moved count, moved bytes).
+    """
+    retagged = collections.OrderedDict()
+    dynamic = collections.OrderedDict()
+    moved = 0
+    moved_bytes = 0
+    for tag in selected:
+        entry = tags[tag]
+        if not isinstance(entry, dict):
+            raise PackagelistError(f"tag '{tag}' is not an object of files")
+        kept = collections.OrderedDict()
+        size = 0
+        for member, meta in entry.items():
+            if is_meta_key(member):
+                kept[member] = meta          # .tag and friends survive as-is
+                continue
+            flag = meta[2] if isinstance(meta, list) and len(meta) >= 3 else 0
+            if flag == 1:
+                dynamic[member] = meta
+                moved += 1
+                if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
+                    moved_bytes += meta[1]
+                continue
+            kept[member] = meta
+            if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
+                size += meta[1]
+        if not any(not is_meta_key(k) for k in kept):
+            continue                          # tag became empty: drop it
+        kept[SIZE_KEY] = size                 # recomputed after the move
+        retagged[tag] = kept
+    if dynamic:
+        # A real tag may already be called `dynamic_name`; merge into it instead of
+        # discarding what it already lists.
+        target = retagged.get(dynamic_name, collections.OrderedDict())
+        size = 0
+        for member, meta in target.items():
+            if is_meta_key(member):
+                continue
+            if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
+                size += meta[1]
+        for member, meta in dynamic.items():
+            target[member] = meta
+            if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
+                size += meta[1]
+        target[SIZE_KEY] = size
+        retagged[dynamic_name] = target
+    return retagged, moved, moved_bytes
+
+
 def collect_files(tags: dict, selected) -> tuple:
     """Returns (sorted unique paths, per-tag stats, duplicate owners)."""
     owners = collections.defaultdict(set)   # path -> tags
@@ -108,7 +167,7 @@ def collect_files(tags: dict, selected) -> tuple:
         files = 0
         size = 0
         for member, meta in entry.items():
-            if member == SIZE_KEY:
+            if is_meta_key(member):
                 continue
             path = normalize_relpath(member)
             if not path:
@@ -163,9 +222,17 @@ def main(argv=None) -> int:
                         help="drop tags matching this glob after selection (repeatable)")
     parser.add_argument("--tags-file", type=Path,
                         help="read tag names from a file (one per line, '#' comments)")
-    parser.add_argument("--emit", choices=["paths", "tags"], default="paths",
-                        help="write the file paths (default) or just the selected tag names, "
-                             "e.g. to commit the project's tag manifest")
+    dynamic = parser.add_mutually_exclusive_group()
+    dynamic.add_argument("--dynamic-tag", metavar="NAME", default="dynamic",
+                         help="tag that receives every file whose packagelist flag is 1 "
+                              "(default: dynamic); those assets are updated separately, so "
+                              "leaving them inside a static tag pins their cadence")
+    dynamic.add_argument("--no-dynamic-tag", dest="dynamic_tag", action="store_const",
+                         const=None,
+                         help="keep flag-1 files inside their original tags")
+    parser.add_argument("--emit", choices=["paths", "tags", "packagelist"], default="paths",
+                        help="write the file paths (default), the selected tag names, or a "
+                             "rewritten packagelist JSON (honours --dynamic-tag)")
     parser.add_argument("--list-tags", action="store_true",
                         help="print the selected tags with file/byte counts instead of paths")
     parser.add_argument("--list-all-tags", action="store_true",
@@ -194,6 +261,12 @@ def main(argv=None) -> int:
                                args.exclude_tag)
         if not selected:
             raise PackagelistError("the selection is empty; check --tag/--tag-prefix")
+        moved_files = moved_bytes = 0
+        if args.dynamic_tag:
+            retagged, moved_files, moved_bytes = retag_dynamic(tags, selected, args.dynamic_tag)
+            selected = list(retagged.keys())
+            tags = {t: retagged[t] for t in selected}   # keep later stages unchanged
+
         paths, stats, duplicates = collect_files(tags, selected)
 
         if args.dedupe:
@@ -203,7 +276,7 @@ def main(argv=None) -> int:
             kept = []
             for tag in selected:
                 for member in tags[tag]:
-                    if member == SIZE_KEY:
+                    if is_meta_key(member):
                         continue
                     path = normalize_relpath(member)
                     if not path:
@@ -226,7 +299,18 @@ def main(argv=None) -> int:
 
         # --emit tags writes the selection itself, so the file can be committed and
         # reused with --tags-file without re-deciding which tags the project needs.
+        # --emit packagelist writes the (optionally re-tagged) JSON structure.
         lines = selected if args.emit == "tags" else paths
+        if args.emit == "packagelist":
+            payload = json.dumps({t: tags[t] for t in selected}, indent=2, ensure_ascii=False)
+            if args.output:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                with open(args.output, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(payload + "\n")
+                print(f"written:         {args.output}", file=sys.stderr)
+                return 0
+            print(payload)
+            return 0
 
         if args.output:
             write_list(args.output, lines, "\r\n" if args.crlf else "\n")
@@ -241,6 +325,9 @@ def main(argv=None) -> int:
             print(f"tags:            {len(stats)}", file=sink)
             print(f"unique files:    {len(paths)}", file=sink)
             print(f"bytes (per-tag): {total_bytes}", file=sink)
+            if args.dynamic_tag:
+                print(f"moved to {args.dynamic_tag}: {moved_files} files, {moved_bytes} B",
+                      file=sink)
             if args.report == "duplicates" and duplicates:
                 print(f"files claimed by >1 tag: {len(duplicates)}", file=sink)
                 for path, owners in list(duplicates.items())[:20]:
