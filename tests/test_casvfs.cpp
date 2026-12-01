@@ -3187,6 +3187,96 @@ void test_cli_filtered_sync_end_to_end() {
     std::cout << "[PASS] test_cli_filtered_sync_end_to_end\n";
 }
 
+// The pack progress hook is opt-in and only ever reports numbers: nothing is printed by
+// the library, and skipping the hook must not change the result. This pins the contract a
+// front-end relies on (a zero snapshot, one per file, one sealing marker, monotone
+// counters) without asserting on any terminal formatting.
+void test_ingest_progress_reporting() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_ingest_progress";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ProgressSalt"), 13);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ProgressKey0"), 13);
+
+    const fs::path src = root / "src";
+    write_file(src / "a.ab", std::vector<uint8_t>(40 * 1024, 0x01));
+    write_file(src / "b.ab", std::vector<uint8_t>(40 * 1024, 0x02));
+    write_file(src / "c.ab", std::vector<uint8_t>(40 * 1024, 0x03));
+    // Excluded by the resolver below: it must still be counted as handled, otherwise the
+    // ratio would stall below 100% for a perfectly normal run.
+    write_file(src / "skip.ab", std::vector<uint8_t>(40 * 1024, 0x04));
+
+    IngestOptions base{};
+    base.input_dir  = src.string();
+    base.output_dir = (root / "cdn").string();
+    base.version    = 21;
+    base.pack_id    = 21;
+    base.pack_mode  = PackMode::Delta;
+    base.global_salt = salt;
+    base.envelope_keys[0] = key0;
+    base.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+        if (vpath == "skip.ab") return false;
+        tags = {"core"};
+        return true;
+    };
+
+    std::vector<casvfs::IngestProgress> seen;
+    IngestOptions with_hook = base;
+    with_hook.on_progress = [&](const casvfs::IngestProgress& p) { seen.push_back(p); };
+
+    IngestReport with_report{};
+    std::string err;
+    check(run_ingest(with_hook, with_report, err), ("progress ingest failed: " + err).c_str());
+
+    // The same pack without a hook must produce the same manifest: observing a run cannot
+    // change what it publishes.
+    IngestOptions without_hook = base;
+    without_hook.output_dir = (root / "cdn2").string();
+    IngestReport plain_report{};
+    check(run_ingest(without_hook, plain_report, err), ("plain ingest failed: " + err).c_str());
+    check(read_file(with_report.manifest_path) == read_file(plain_report.manifest_path),
+          "attaching a progress hook changed the published manifest");
+
+    check(!seen.empty(), "the hook was never called");
+    check(seen.front().files_done == 0 && seen.front().files_total == 3 + 1,
+          "the first snapshot should announce the totals before any work");
+    check(seen.front().bytes_total == 4 * 40 * 1024,
+          "the first snapshot should announce the scanned byte total");
+
+    // One sealing marker, and it is the only snapshot with that flag.
+    size_t sealing_calls = 0;
+    for (const auto& p : seen) {
+        if (p.sealing) ++sealing_calls;
+    }
+    check(sealing_calls == 1, "expected exactly one sealing snapshot");
+
+    // Counters never go backwards and end at the announced totals.
+    uint64_t last_files = 0;
+    uint64_t last_bytes = 0;
+    for (const auto& p : seen) {
+        check(p.files_done >= last_files, "files_done went backwards");
+        check(p.bytes_done >= last_bytes, "bytes_done went backwards");
+        check(p.files_done <= p.files_total, "files_done exceeded files_total");
+        last_files = p.files_done;
+        last_bytes = p.bytes_done;
+    }
+    check(seen.back().files_done == seen.back().files_total,
+          "the last snapshot should reach files_total even when files are filtered out");
+    check(seen.back().bytes_done == seen.back().bytes_total,
+          "the last snapshot should reach bytes_total");
+
+    // current_file is set for per-file snapshots and cleared for the bookends.
+    check(seen.front().current_file.empty(), "the opening snapshot should not name a file");
+    size_t named = 0;
+    for (const auto& p : seen) {
+        if (!p.current_file.empty()) ++named;
+    }
+    check(named == 4, "every candidate file should be reported once, including skipped ones");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_ingest_progress_reporting\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -3217,6 +3307,7 @@ int main() {
 #endif
     test_manifest_v3_wire_format();
     test_tag_whitelist_packing();
+    test_ingest_progress_reporting();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();

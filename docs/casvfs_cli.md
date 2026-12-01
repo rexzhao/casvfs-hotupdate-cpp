@@ -210,6 +210,22 @@ Tag 存在**信封明文**里（`fmt_ver=3` 的 `tag_table`），所以分片/�
 
 `casvfs_ingest pack` 同样支持 `--file-list`。
 
+`pack` 会在 **stderr** 上实时显示进度，结束后再打印汇总：
+
+```
+  Chunking    42%  8400/20000 files  2.1 GB / 5.0 GB  ab/ui/login.ab
+  Sealing envelopes 5.0 GB in 20000 files...
+```
+
+| 行为 | 说明 |
+| :--- | :--- |
+| 终端（TTY） | 原地刷新同一行（`\r`），完成后换行再打汇总 |
+| stderr 被重定向 | 每 10% 打一行，不写控制字符，适合 CI 日志 |
+| stdout | **不受影响**，可以继续 `\| grep` / `\| jq` |
+| `CASVFS_PROGRESS` | `always` / `never` 强制开关（MSYS 伪终端下，原生 Windows 程序看到的 stderr 是管道，自动检测不到 TTY） |
+
+`casvfs_ingest pack` 同样输出进度。
+
 ### 3.1.1 双产物：full / delta 与发布索引
 
 `--pack-mode both`（默认）一次产出三件套，解决"全新安装"与"增量更新"两种客户端的矛盾：
