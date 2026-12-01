@@ -1741,6 +1741,113 @@ void test_unreadable_manifest_blocks_gc() {
     std::cout << "[PASS] test_unreadable_manifest_blocks_gc\n";
 }
 
+// Review round 3: the failure latch must cover every way init() can give up, the
+// pending directory must be filtered the same way everywhere, and a re-init must
+// replace the in-memory state instead of merging the new disk into it.
+void test_init_failure_latch_and_reentry() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_init_latch";
+    fs::remove_all(root);
+    const std::string store = root.string();
+
+    const std::vector<uint8_t> raw(100, 0x71);
+    const auto enc = mle_encrypt_chunk(Key32{}, raw.data(), raw.size());
+    FileEntry fe{};
+    fe.virtual_path = "asset";
+    fe.raw_size     = raw.size();
+    fe.file_hash    = blake3_hash(raw.data(), raw.size());
+    ChunkRef ref{};
+    ref.chunk_id = enc.chunk_id;
+    ref.enc_key  = enc.enc_key;
+    ref.raw_len  = static_cast<uint32_t>(raw.size());
+    ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+    fe.chunks.push_back(ref);
+    Manifest m{};
+    m.version = 1;
+    m.download_plan.push_back({enc.chunk_id, 1, 0, ref.comp_len});
+    m.envelopes.push_back(seal_envelope(0, "v1:key0", Key32{}, {fe}));
+
+    auto prepare = [&] {
+        fs::remove_all(root);
+        CasVfs vfs({store});
+        check(vfs.init(), "latch setup init failed");
+        check(vfs.add_key_and_save(0, Key32{}), "latch setup key failed");
+        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}, &m),
+              "latch setup commit failed");
+    };
+
+    // 1a. A keyring.bin that fails to load must latch the failure too. It used to
+    //     return before fail_unreadable() existed, so a caller ignoring the result
+    //     could run GC with an empty live set and wipe every volume.
+    prepare();
+    {
+        std::ofstream(root / "keyring.bin", std::ios::binary | std::ios::trunc); // present, empty
+    }
+    {
+        CasVfs vfs({store});
+        check(!vfs.init(), "init() accepted an unparseable keyring.bin");
+        const auto stats = vfs.run_gc(0.0, 3); // deliberately ignoring the failure
+        check(stats.volumes_deleted == 0,
+              "GC deleted volumes after init() failed on keyring.bin");
+        check(vfs.store().has_chunk(enc.chunk_id),
+              "GC reclaimed the only chunk after init() failed on keyring.bin");
+    }
+
+    // 2. A stray .bin in pending_manifests/ must not make init() fail forever: it is
+    //    not a manifest, and clear_pending_manifests() leaves it alone by design.
+    prepare();
+    {
+        fs::create_directories(root / "pending_manifests");
+        write_file(root / "pending_manifests" / "notes.bin", {'n', 'o', 't'});
+        CasVfs vfs({store});
+        check(vfs.init(), "a stray .bin in pending_manifests/ made init() fail");
+        // And it must not be counted as a root either.
+        const auto stats = vfs.run_gc(0.0, 3);
+        check(stats.volumes_deleted == 0, "GC deleted a live volume");
+        check(vfs.store().has_chunk(enc.chunk_id), "GC dropped the active version's chunk");
+        check(fs::exists(root / "pending_manifests" / "notes.bin"),
+              "a stray file was deleted from pending_manifests/");
+    }
+
+    // 3. Re-initialising an instance must reflect the disk it now sees. Previously
+    //    only pending_manifests_ was cleared, so deleted manifests and a deleted
+    //    keyring lingered in memory.
+    prepare();
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "reentry setup init failed");
+        check(vfs.current_version() == 1 && vfs.list_files().size() == 1 && vfs.key_ids().size() == 1,
+              "reentry setup did not load the store");
+        fs::remove(root / "current_manifest.bin");
+        fs::remove(root / "keyring.bin");
+        check(vfs.init(), "reentry init failed");
+        check(vfs.current_version() == 0, "a deleted current_manifest.bin survived a re-init");
+        check(vfs.list_files().empty(), "stale files survived a re-init");
+        check(vfs.key_ids().empty(), "a deleted keyring.bin survived a re-init");
+    }
+
+    // 3b. A failed re-init must leave the previously loaded state alone, not half of it.
+    prepare();
+    {
+        CasVfs vfs({store});
+        check(vfs.init(), "failed-reentry setup init failed");
+        check(vfs.current_version() == 1, "failed-reentry setup lost the version");
+        // Corrupt the manifest, then re-init: it must fail and keep serving v1.
+        const auto good = read_file(root / "current_manifest.bin");
+        write_file(root / "current_manifest.bin",
+                   std::vector<uint8_t>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(good.size() / 2)));
+        check(!vfs.init(), "a truncated current_manifest.bin was accepted on re-init");
+        check(vfs.current_version() == 1, "a failed re-init discarded the loaded version");
+        auto h = vfs.open("asset");
+        check(h != nullptr, "a failed re-init discarded the loaded file table");
+        std::vector<uint8_t> buf(raw.size());
+        check(vfs.read_at(*h, 0, buf.data(), buf.size()) == static_cast<int64_t>(raw.size()) && buf == raw,
+              "a failed re-init left the instance unable to read");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_init_failure_latch_and_reentry\n";
+}
+
 // init() used to hold state_mu_ and then take update_mu_ (in the unreadable-manifest
 // branch), while run_gc() takes them the other way round. A re-init that hit a slow,
 // unparseable current_manifest.bin therefore deadlocked against a concurrent GC.
@@ -1942,6 +2049,7 @@ int main() {
     test_review_regressions();
     test_unreadable_manifest_blocks_gc();
     test_reinit_and_gc_do_not_deadlock();
+    test_init_failure_latch_and_reentry();
     test_pending_download_does_not_switch_version();
     test_clear_pending_manifests_scope();
     test_snapshot_table_pruning();
