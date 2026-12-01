@@ -405,8 +405,47 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     const std::string full_pack_path  = want_full  ? pack_file_path(full_output_dir, full_pack_id)
                                                    : std::string{};
 
+    // Tail clustering for the full pack (layout only).
+    //
+    // A rebased full pack is self-contained, so a new install reads it front to back. An
+    // online client coming from the previous release only misses the chunks that appeared
+    // since then; laying those out contiguously at the end turns its update into a couple
+    // of ranges instead of many scattered ones. The cluster is derived from --prev-manifest,
+    // so there is no new option, no client change and no runtime dependency on old packs.
+    //
+    // Only the *newest* previous manifest is used, not the whole known_chunks map: a chunk
+    // that existed long ago, was dropped and then came back is absent from the previous
+    // version, hence absent from its clients, so it belongs in the tail as well.
+    std::unordered_set<Hash32, Hash32Hash> prev_tip_chunks;
+    if (want_full && !opts.previous_manifests.empty()) {
+        const Manifest* tip = nullptr;
+        for (const auto& pm : opts.previous_manifests) {
+            // Re-packing a version cannot use itself as its own predecessor.
+            if (pm.version == opts.version) continue;
+            if (tip == nullptr || pm.version > tip->version) tip = &pm;
+        }
+        if (tip != nullptr) {
+            for (const auto& dp : tip->download_plan) prev_tip_chunks.insert(dp.chunk_id);
+        }
+    }
+    const bool tail_clustering = want_full && !prev_tip_chunks.empty();
+    const std::string full_tail_path = tail_clustering ? full_pack_path + ".tail.tmp"
+                                                      : std::string{};
+
+    // Removes the staging file on every exit path, including the early returns below.
+    struct TailFileGuard {
+        std::string path;
+        bool        active = false;
+        ~TailFileGuard() {
+            if (!active || path.empty()) return;
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } tail_guard{full_tail_path, tail_clustering};
+
     std::ofstream delta_ofs;
     std::ofstream full_ofs;
+    std::ofstream full_tail_ofs;
     if (want_delta) {
         delta_ofs.open(delta_pack_path, std::ios::binary | std::ios::trunc);
         if (!delta_ofs) {
@@ -419,6 +458,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (!full_ofs) {
             out_error = "Failed to open full CDN pack for writing: " + full_pack_path;
             return false;
+        }
+        if (tail_clustering) {
+            full_tail_ofs.open(full_tail_path, std::ios::binary | std::ios::trunc);
+            if (!full_tail_ofs) {
+                out_error = "Failed to open the full pack staging file: " + full_tail_path;
+                return false;
+            }
         }
     }
 
@@ -435,7 +481,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Chunks emitted by this run, so a chunk shared by several files is written once.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted;
     uint64_t delta_cursor = 0;
-    uint64_t full_cursor  = 0;
+    // full_cursor tracks the front (previous-version) section; the clustered tail is
+    // written to its own file and appended once everything has been chunked.
+    uint64_t full_cursor      = 0;
+    uint64_t full_tail_cursor = 0;
+    // Tail entries are collected with offsets relative to the tail file and rebased by
+    // full_cursor when the two sections are joined.
+    std::vector<DownloadPlanEntry> full_tail_plan;
 
     // Every file is chunked first; envelopes are sealed afterwards because the v2
     // envelope stores a download_plan index per chunk, so the plans must be complete.
@@ -521,17 +573,30 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 DownloadPlanEntry full_dp{};
                 if (want_full) {
                     // Every chunk of this version goes into the self-contained pack,
-                    // regardless of whether an older version already published it.
+                    // regardless of whether an older version already published it. What
+                    // changes with a previous manifest is only *where*: the previous
+                    // version's chunks stay in front, everything new lands in the tail.
+                    const bool in_prev_tip = prev_tip_chunks.find(mle.chunk_id) !=
+                                             prev_tip_chunks.end();
                     full_dp.chunk_id       = mle.chunk_id;
                     full_dp.remote_pack_id = full_pack_id;
-                    full_dp.remote_offset  = full_cursor;
                     full_dp.comp_len       = comp_len;
 
-                    full_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
-                                   static_cast<std::streamsize>(comp_len));
-                    if (!full_ofs) return false;
-                    full_cursor += comp_len;
-                    full_manifest.download_plan.push_back(full_dp);
+                    if (!tail_clustering || in_prev_tip) {
+                        full_dp.remote_offset = full_cursor;
+                        full_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                                       static_cast<std::streamsize>(comp_len));
+                        if (!full_ofs) return false;
+                        full_cursor += comp_len;
+                        full_manifest.download_plan.push_back(full_dp);
+                    } else {
+                        full_dp.remote_offset = full_tail_cursor;
+                        full_tail_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                                            static_cast<std::streamsize>(comp_len));
+                        if (!full_tail_ofs) return false;
+                        full_tail_cursor += comp_len;
+                        full_tail_plan.push_back(full_dp);
+                    }
                     out_report.full_pack_bytes += comp_len;
                     out_report.full_plan_chunks++;
                 }
@@ -582,6 +647,54 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         delta_ofs.close();
     }
     if (want_full) {
+        // Join the two sections: flush and close the staging stream, append it to the
+        // front section with a fixed buffer (the pack may be tens of GB, so neither side
+        // is ever held in memory), then rebase the tail plan onto the front cursor.
+        if (tail_clustering) {
+            full_tail_ofs.flush();
+            if (!full_tail_ofs) {
+                out_error = "Failed to flush the full pack staging file: " + full_tail_path;
+                return false;
+            }
+            full_tail_ofs.close();
+
+            if (full_tail_cursor > 0) {
+                std::ifstream tail_in(full_tail_path, std::ios::binary);
+                if (!tail_in) {
+                    out_error = "Failed to reopen the full pack staging file: " + full_tail_path;
+                    return false;
+                }
+                std::vector<char> copy_buf(1u << 20);
+                while (true) {
+                    tail_in.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
+                    const std::streamsize got = tail_in.gcount();
+                    if (got <= 0) break;
+                    full_ofs.write(copy_buf.data(), got);
+                    if (!full_ofs) {
+                        out_error = "Failed to append the clustered tail to " + full_pack_path;
+                        return false;
+                    }
+                }
+                if (tail_in.bad()) {
+                    out_error = "Failed to read the full pack staging file: " + full_tail_path;
+                    return false;
+                }
+                for (auto& dp : full_tail_plan) {
+                    dp.remote_offset += full_cursor;
+                    full_manifest.download_plan.push_back(dp);
+                }
+                full_cursor += full_tail_cursor;
+            }
+
+            std::error_code rm_ec;
+            fs::remove(full_tail_path, rm_ec);
+            if (rm_ec) {
+                out_error = "Failed to remove the full pack staging file: " + full_tail_path;
+                return false;
+            }
+            tail_guard.active = false;
+        }
+
         full_ofs.flush();
         if (!full_ofs) {
             out_error = "Failed to flush full CDN pack: " + full_pack_path;
