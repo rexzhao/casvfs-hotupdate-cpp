@@ -1478,14 +1478,25 @@ void test_review_regressions() {
     //    so a ChunkID-only key serves the wrong plaintext length.
     {
         fs::remove_all(root);
-        const std::vector<uint8_t> big(16, 'A');
+        // Find data the *active* codec actually compresses. Asserting a particular
+        // input compresses would encode one backend's frame overhead into the test:
+        // 16 bytes of 'A' compress under the built-in LZ77 but fall back to Raw under
+        // Zstd, whose frame header alone exceeds the input.
+        auto find_compressible = []() {
+            for (size_t n = 16; n <= 8192; n *= 2) {
+                const std::vector<uint8_t> candidate(n, 'A');
+                const auto probe = smart_compress(candidate.data(), candidate.size());
+                if (probe.flags & kChunkFlagCompressed) return candidate;
+            }
+            return std::vector<uint8_t>{};
+        };
+        const std::vector<uint8_t> big = find_compressible();
+        check(!big.empty(), "test setup: the active codec compressed none of the probes");
         const auto compressed = smart_compress(big.data(), big.size());
-        check(compressed.flags & kChunkFlagCompressed, "test setup: 16x'A' should compress");
-        const auto again = smart_compress(compressed.payload.data(), compressed.payload.size());
-        check((again.flags & kChunkFlagCompressed) == 0,
-              "test setup: the compressed payload should fall back to Raw");
-        check(again.payload == compressed.payload, "test setup: payloads should be identical");
-
+        check(compressed.flags & kChunkFlagCompressed, "test setup: probe should compress");
+        // The Raw view of the same bytes is the compressed payload itself: whatever
+        // the codec decided, storing those bytes verbatim yields a chunk whose
+        // ciphertext matches the first file while its decode path does not.
         write_file(root / "in/a", big);
         write_file(root / "in/b", compressed.payload);
         IngestOptions opts{};
@@ -1572,11 +1583,17 @@ void test_review_regressions() {
             check(vfs.activate_manifest(v2.manifest, false), "runtime v2 mount failed");
             check(vfs.activate_manifest(v3.manifest, false), "runtime v3 mount failed");
             check(vfs.current_version() == 3, "runtime mount did not switch in memory");
+
+            // GC must protect both sides: the disk still names v1, and the process is
+            // serving v3. Note it must not resync the mounted state either.
             vfs.run_gc(0.0, 3);
             check(vfs.store().has_chunk(v1.chunk.chunk_id),
                   "GC reclaimed chunks still referenced by current_manifest.bin");
+            check(vfs.store().has_chunk(v3.chunk.chunk_id),
+                  "GC reclaimed chunks of the runtime-mounted version");
+            check(vfs.current_version() == 3, "GC silently dropped the runtime mount");
         }
-        // Restart must still serve the version the disk names.
+        // Restart must still serve the version the disk names, with every byte intact.
         {
             CasVfs vfs({store});
             check(vfs.init(), "runtime restart failed");
@@ -1586,6 +1603,22 @@ void test_review_regressions() {
             std::vector<uint8_t> buf(100);
             check(vfs.read_at(*h, 0, buf.data(), buf.size()) == 100 && buf == *v1.plaintext,
                   "runtime restart could not read the on-disk version");
+        }
+        // A persisted switch realigns memory and disk, which lifts the extra GC
+        // protection and lets the superseded version be collected.
+        {
+            CasVfs vfs({store});
+            check(vfs.init(), "persisted-switch init failed");
+            check(vfs.activate_manifest(v1.manifest, false), "runtime mount for switch test failed");
+            check(vfs.activate_manifest(v3.manifest, true), "runtime -> persisted switch failed");
+            // Scanning again proves the pause is lifted. v1's chunks stay because the
+            // persisted switch wrote v1 into rollback_manifest.bin, and rollback is a
+            // GC root by design (see the rollback-protection rule in docs).
+            const auto after = vfs.run_gc(0.0, 3);
+            check(after.volumes_scanned > 0,
+                  "GC stayed paused after a persisted activation realigned memory and disk");
+            check(vfs.store().has_chunk(v1.chunk.chunk_id),
+                  "GC dropped a rollback-protected version");
         }
     }
 
