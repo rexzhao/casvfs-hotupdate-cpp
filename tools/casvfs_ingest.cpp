@@ -3,6 +3,7 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "file_list.hpp"
+#include "progress.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -297,7 +298,11 @@ int cmd_pack(int argc, char** argv) {
 
     casvfs::IngestReport rep{};
     std::string err;
-    if (!casvfs::run_ingest(opts, rep, err)) {
+    cli_progress::PackReporter reporter;
+    opts.on_progress = std::ref(reporter);
+    const bool ingested = casvfs::run_ingest(opts, rep, err);
+    reporter.finish(); // close the in-place line before the summary
+    if (!ingested) {
         std::cerr << "Ingest failed: " << err << "\n";
         return 1;
     }

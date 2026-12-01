@@ -291,6 +291,34 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
+    // Progress is opt-in so the common case pays nothing: the totals below need an extra
+    // stat per input, which is only worth doing when a front-end is going to show them.
+    std::vector<uint64_t> file_bytes;
+    uint64_t bytes_total = 0;
+    if (opts.on_progress) {
+        file_bytes.reserve(files.size());
+        for (const auto& fp : files) {
+            std::error_code size_ec;
+            const uint64_t sz = static_cast<uint64_t>(fs::file_size(fp.second, size_ec));
+            const uint64_t size = size_ec ? 0u : sz;
+            file_bytes.push_back(size);
+            bytes_total += size;
+        }
+    }
+    uint64_t files_done = 0;
+    uint64_t bytes_done = 0;
+    auto publish_progress = [&](const std::string& current) {
+        if (!opts.on_progress) return;
+        IngestProgress p{};
+        p.files_done   = files_done;
+        p.files_total  = files.size();
+        p.bytes_done   = bytes_done;
+        p.bytes_total  = bytes_total;
+        p.current_file = current;
+        opts.on_progress(p);
+    };
+    publish_progress(std::string());
+
     // CDN outputs: a delta pack (incremental, references historical packs) and/or
     // a full pack (self-contained, so new installs need only one file and old
     // packs become retireable).
@@ -374,15 +402,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     };
     std::vector<PendingFile> pending_files;
 
-    for (const auto& fp : files) {
-        const std::string& vpath = fp.first;
-        const fs::path& full_path = fp.second;
+    for (size_t fi = 0; fi < files.size(); ++fi) {
+        const std::string& vpath = files[fi].first;
+        const fs::path& full_path = files[fi].second;
 
         // Classify before chunking: a resolver that excludes the file should not cost a
         // full FastCDC + encryption pass, and the tag decides nothing about content.
         std::vector<std::string> tags;
         if (opts.tag_resolver && !opts.tag_resolver(vpath, tags)) {
-            continue; // excluded by the packager
+            // Excluded by the packager. Count it as handled so the ratio stays honest.
+            ++files_done;
+            if (!file_bytes.empty()) bytes_done += file_bytes[fi];
+            publish_progress(vpath);
+            continue;
         }
         if (tags.empty()) tags.push_back(opts.default_tag);
         for (const auto& tag : tags) {
@@ -494,6 +526,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         fe.file_hash = file_hasher.finalize();
         pending_files.push_back(PendingFile{key_id, std::move(fe)});
         out_report.total_files++;
+        ++files_done;
+        if (!file_bytes.empty()) bytes_done += file_bytes[fi];
+        publish_progress(vpath);
     }
     if (want_delta) {
         delta_ofs.flush();
@@ -517,6 +552,20 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // so a chunk can only be sealed into a plan that actually contains it.
     for (auto& pf : pending_files) {
         env_groups[pf.key_id].push_back(std::move(pf.entry));
+    }
+
+    // Compressing and sealing every envelope is the last long phase; tell the front-end
+    // the ratio is about to stop moving so it can say what is happening.
+    if (opts.on_progress) {
+        files_done  = files.size();
+        bytes_done  = bytes_total;
+        IngestProgress sealing{};
+        sealing.files_done  = files_done;
+        sealing.files_total = files.size();
+        sealing.bytes_done  = bytes_done;
+        sealing.bytes_total = bytes_total;
+        sealing.sealing     = true;
+        opts.on_progress(sealing);
     }
 
     // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>").

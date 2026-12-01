@@ -31,6 +31,22 @@ enum class PackMode {
 // sharing the id, so their manifests stay byte identical.
 constexpr uint32_t kIncrementalFullPackIdBase = 1000000u;
 
+// Progress snapshot handed to IngestOptions::on_progress. The library never prints
+// anything itself: this only exists so a front-end can render a progress line for a pack
+// that takes minutes.
+struct IngestProgress {
+    uint64_t files_done   = 0; // candidates handled, including ones the tag filter dropped
+    uint64_t files_total  = 0;
+    uint64_t bytes_done   = 0; // bytes of the files above, from the scan-time sizes
+    uint64_t bytes_total  = 0;
+    // Empty for the opening and sealing snapshots. Copied rather than pointed at: a
+    // front-end commonly stores snapshots (to throttle or to log), and a pointer into the
+    // loop's locals would dangle the moment the call returns.
+    std::string current_file;
+    // Set once chunking is over and the (single-threaded) sealing pass has begun.
+    bool sealing = false;
+};
+
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
@@ -75,6 +91,11 @@ struct IngestOptions {
     // tag would belong to no subscription and could be garbage collected while the
     // client still lists it.
     std::string default_tag = kDefaultTag;
+
+    // Optional progress hook. Called once after the input scan, then once per file, then
+    // once when sealing starts. When it is set, run_ingest() also pre-stats the inputs so
+    // the totals are known; leaving it empty costs one branch per file and no extra I/O.
+    std::function<void(const IngestProgress&)> on_progress;
 };
 
 struct IngestReport {

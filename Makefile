@@ -68,16 +68,20 @@ $(SHARED_LIB): $(LIB_OBJS)
 $(STATIC_LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 
-$(INGEST_BIN): tools/casvfs_ingest.cpp $(STATIC_LIB)
+# The tools include their headers from this directory (quoted includes resolve next to
+# the source), so track them as prerequisites or a header edit leaves a stale binary.
+TOOL_HEADERS := $(wildcard tools/*.hpp)
+
+$(INGEST_BIN): tools/casvfs_ingest.cpp $(TOOL_HEADERS) $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
-$(CLI_BIN): tools/casvfs_cli.cpp $(STATIC_LIB)
+$(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
-$(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp
+$(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -Itools -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 ifneq ($(DURABILITY_TEST_BIN),)

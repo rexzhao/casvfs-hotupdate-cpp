@@ -5,6 +5,7 @@
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
 #include "file_list.hpp"
+#include "progress.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -326,7 +327,11 @@ int cmd_pack(int argc, char** argv) {
     }
 
     casvfs::IngestReport rep{};
-    if (!casvfs::run_ingest(opts, rep, err)) {
+    cli_progress::PackReporter reporter;
+    opts.on_progress = std::ref(reporter);
+    const bool ingested = casvfs::run_ingest(opts, rep, err);
+    reporter.finish(); // close the in-place line before the summary
+    if (!ingested) {
         std::cerr << "Pack failed: " << err << "\n";
         return 1;
     }
