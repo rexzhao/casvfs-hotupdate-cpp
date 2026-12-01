@@ -103,6 +103,82 @@ namespace CasVfs.Unity
             UIntPtr maxRequests,
             out UIntPtr outTotalRequests);
 
+        // Tag/path filtered planning. tagsNl / filesNl are '\n'-separated lists; null or
+        // "" means "none". They are a union. With both empty, includeAllWhenEmpty decides
+        // whether the whole plan is synced (also reaching chunks behind locked
+        // envelopes) or nothing is. Only files inside an openable envelope are
+        // addressable by tag or path.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_ranges_filtered(
+            IntPtr engine,
+            byte[] manifestBytes,
+            UIntPtr manifestLen,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string tagsNl,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string filesNl,
+            int includeAllWhenEmpty,
+            ulong maxGapBytes,
+            ulong maxRangeBytes,
+            [Out] CasVfsRangeRequest[] outRequests,
+            UIntPtr maxRequests,
+            out UIntPtr outTotalRequests);
+
+        // 1 = ready, 0 = not ready or not visible (locked envelope / unknown path),
+        // negative = CASVFS_ERR_*.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_is_file_ready(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_file_missing_bytes(
+            IntPtr engine,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath,
+            out ulong outBytes);
+
+        // List accessors share one buffer contract: pass buf == null / cap == 0 to learn
+        // the required size (outLen, excluding the NUL), then allocate outLen + 1 bytes.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_file_tags(
+            IntPtr engine,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath,
+            byte[] buf,
+            UIntPtr cap,
+            out UIntPtr outLen);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_subscribed_tags(
+            IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_pinned_files(
+            IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_list_files_by_tag(
+            IntPtr engine,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string tag,
+            byte[] buf,
+            UIntPtr cap,
+            out UIntPtr outLen);
+
+        // Subscription management. Each call persists subscriptions.bin before touching
+        // memory, so a CASVFS_ERR_IO leaves both unchanged; all are idempotent.
+        // casvfs_unsubscribe_tag("core") returns CASVFS_ERR_INVALID_ARG on purpose.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_subscribe_tag(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string tag);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_unsubscribe_tag(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string tag);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_pin_file(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_unpin_file(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_commit_chunks(
             IntPtr engine,
@@ -138,6 +214,57 @@ namespace CasVfs.Unity
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_rebuild_index(IntPtr engine);
+    }
+
+    /// <summary>
+    /// Managed helpers over the '\n'-separated list accessors. Every native list call
+    /// takes a sizing pass first, so these never guess a buffer size.
+    /// </summary>
+    public static class CasVfsLists
+    {
+        private static string[] Decode(byte[] buffer, UIntPtr length)
+        {
+            int n = checked((int)length.ToUInt64());
+            if (n == 0) return Array.Empty<string>();
+            return System.Text.Encoding.UTF8.GetString(buffer, 0, n).Split('\n');
+        }
+
+        public static string[] GetSubscribedTags(IntPtr engine)
+        {
+            Check(NativeMethods.casvfs_subscribed_tags(engine, null, UIntPtr.Zero, out UIntPtr len));
+            var buf = new byte[(int)len.ToUInt64() + 1];
+            Check(NativeMethods.casvfs_subscribed_tags(engine, buf, (UIntPtr)buf.Length, out len));
+            return Decode(buf, len);
+        }
+
+        public static string[] GetPinnedFiles(IntPtr engine)
+        {
+            Check(NativeMethods.casvfs_pinned_files(engine, null, UIntPtr.Zero, out UIntPtr len));
+            var buf = new byte[(int)len.ToUInt64() + 1];
+            Check(NativeMethods.casvfs_pinned_files(engine, buf, (UIntPtr)buf.Length, out len));
+            return Decode(buf, len);
+        }
+
+        public static string[] GetFileTags(IntPtr engine, string virtualPath)
+        {
+            Check(NativeMethods.casvfs_file_tags(engine, virtualPath, null, UIntPtr.Zero, out UIntPtr len));
+            var buf = new byte[(int)len.ToUInt64() + 1];
+            Check(NativeMethods.casvfs_file_tags(engine, virtualPath, buf, (UIntPtr)buf.Length, out len));
+            return Decode(buf, len);
+        }
+
+        public static string[] GetFilesByTag(IntPtr engine, string tag)
+        {
+            Check(NativeMethods.casvfs_list_files_by_tag(engine, tag, null, UIntPtr.Zero, out UIntPtr len));
+            var buf = new byte[(int)len.ToUInt64() + 1];
+            Check(NativeMethods.casvfs_list_files_by_tag(engine, tag, buf, (UIntPtr)buf.Length, out len));
+            return Decode(buf, len);
+        }
+
+        private static void Check(int code)
+        {
+            if (code != 0) throw new IOException($"CasVfs list call failed with error code {code}");
+        }
     }
 
     /// <summary>

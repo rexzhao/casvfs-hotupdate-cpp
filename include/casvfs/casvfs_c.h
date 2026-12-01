@@ -110,6 +110,28 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     size_t max_requests,
     size_t* out_total_requests);
 
+/* Tag/path filtered planning (fmt_ver 3 subscriptions).
+ *
+ * tags_nl / files_nl are '\n'-separated UTF-8 lists; NULL or "" means "none". They are
+ * a union: a file matching either is included. With both empty, include_all_when_empty
+ * decides whether the whole download plan is synced (1, also reaches chunks behind
+ * still-locked envelopes) or nothing is (0).
+ *
+ * Only files inside an envelope the keyring can open are addressable by tag or path; a
+ * locked envelope has no readable file table. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
+    casvfs_engine_t* engine,
+    const uint8_t* manifest_bytes,
+    size_t manifest_len,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
+    uint64_t max_gap_bytes,
+    uint64_t max_range_bytes,
+    casvfs_range_request_t* out_requests,
+    size_t max_requests,
+    size_t* out_total_requests);
+
 CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
     casvfs_engine_t* engine,
     const casvfs_chunk_input_t* chunks,
@@ -139,6 +161,52 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
     casvfs_engine_t* engine,
     const char* virtual_path,
     const char* dest_path);
+
+/* Readiness of one virtual file, answered from memory (no disk I/O).
+ * Returns 1 ready, 0 not ready or not visible (locked envelope / unknown path), or a
+ * negative CASVFS_ERR_* code. */
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
+    casvfs_engine_t* engine,
+    const char* virtual_path);
+
+/* Bytes still missing for one virtual file; *out_bytes is set to 0 for a path that is
+ * not visible. Returns CASVFS_OK or a negative error code. */
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    uint64_t* out_bytes);
+
+/* Tags of one virtual file, written as a '\n'-separated UTF-8 list (no trailing
+ * newline). *out_len always receives the required length excluding the NUL. A buffer
+ * that is too small returns CASVFS_ERR_INVALID_ARG without writing, so the caller can
+ * size it from a first call with buf == NULL, cap == 0. */
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len);
+
+/* Subscription management (mode B). The record is the single source of truth for
+ * activation preflight, planning and GC; every call writes it durably before touching
+ * memory, so a failed call (CASVFS_ERR_IO) leaves both unchanged. All are idempotent.
+ * casvfs_unsubscribe_tag refuses "core" with CASVFS_ERR_INVALID_ARG. */
+CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_tag(casvfs_engine_t* engine, const char* tag);
+CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_tag(casvfs_engine_t* engine, const char* tag);
+CASVFS_API int32_t CASVFS_CALL casvfs_pin_file(casvfs_engine_t* engine, const char* virtual_path);
+CASVFS_API int32_t CASVFS_CALL casvfs_unpin_file(casvfs_engine_t* engine, const char* virtual_path);
+
+/* Subscribed tags / pinned files as a '\n'-separated list, same buffer contract as
+ * casvfs_file_tags. */
+CASVFS_API int32_t CASVFS_CALL casvfs_subscribed_tags(
+    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_pinned_files(
+    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
+
+/* Files of one tag as a '\n'-separated list, same buffer contract. A tag with no local
+ * files yields a zero-length list, which is not an error. */
+CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
+    casvfs_engine_t* engine, const char* tag, char* buf, size_t cap, size_t* out_len);
 
 /* Mark-Sweep-Compact Volume GC */
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(

@@ -27,7 +27,9 @@
 >
 > 压缩列里 zlib L3 与 Zstd 在整数序列上的压缩率并不相同，它只作 `-DCASVFS_USE_ZSTD=ON` 的参考，不作为验收依据；验收以默认 `builtin-lz77` 为准。
 >
-> **Step 1 实装后的真实测量（`casvfs_cli pack`，8,090 块 / 2,000 文件，内置 `builtin-lz77`）**：v1 清单模型 **1,195,683 B（147.8 B/块）** → v2 实测 **802,897 B（99.2 B/块）**，**整体 −32.9%**；其中信封明文从 807,294 B 降到 483,694 B（**−40.1%**，与 `41 B/81 B` 的字段削减一致），`builtin-lz77` 在随机块上只再压缩 14.3%（整数/路径字段可压，`enc_key`/`chunk_id`/`file_hash` 压不动），与“每块高熵下界 ≈ 72 B”的结论一致。逐块绝对值随块熵与文件数略有浮动，所以本表的“压缩后”列是基准样本的估算值，验收以“未压缩 ≥ 25% / 压缩后 ≥ 30%”两条下界为准。
+> **Step 1 实装后的真实测量（`casvfs_cli pack`，8,090 块 / 2,000 文件，内置 `builtin-lz77`）**：v1 清单模型 **1,195,683 B（147.8 B/块）** → v2（`fmt_ver=2`）实测 **802,897 B（99.2 B/块）**，**整体 −32.9%**；其中信封明文从 807,294 B 降到 483,694 B（**−40.1%**，与 `41 B/81 B` 的字段削减一致），`builtin-lz77` 在随机块上只再压缩 14.3%（整数/路径字段可压，`enc_key`/`chunk_id`/`file_hash` 压不动），与“每块高熵下界 ≈ 72 B”的结论一致。逐块绝对值随块熵与文件数略有浮动，所以本表的“压缩后”列是基准样本的估算值，验收以“未压缩 ≥ 25% / 压缩后 ≥ 30%”两条下界为准。
+>
+> **Step 2 实装后的同基准复测（`fmt_ver=3`，同样 8,090 块 / 2,000 文件）**：**806,329 B（99.7 B/块，相对 v1 −32.6%）**。Tag 表在每块上约 `+0.5 B`（每文件 `+2B` 计数 + 每块 `+2B` Tag 下标，部分被压缩吸收），与 §2.1 的估算一致。
 
 | 字段来源 | 代码位置 | v1（81B ref） | Step 1（`fmt_ver=2`，无 tag）未压缩 | Step 2（`fmt_ver=3`，+1 tag/文件）未压缩 | `builtin-lz77` 实测（默认） | Zstd/zlib L3 参考（`-DCASVFS_USE_ZSTD=ON`） |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -114,6 +116,12 @@ FileEntries:
 ---
 
 ## Step 2：文件 Tag、按需同步与模式 B 可选包 GC（`kManifestFmtVer = 3`）
+
+> **实装状态：已完成。** 本节描述的 `tag_table`、`TagResolver`/`--file-list`、`SyncFilter` 与就绪度查询、`subscriptions.bin` 与模式 B GC、C ABI/Unity 绑定均已落地，并由 `tests/test_casvfs.cpp` 的 `test_manifest_v3_wire_format`、`test_tag_whitelist_packing`、`test_tag_filtered_sync_and_readiness`、`test_subscription_gc` 覆盖。
+>
+> 两处实装时的补充约束（评审时的空白，已写入代码）：
+> 1. **GC 的存活集合不能直接用 `file_table_` 全量标活**：`file_snapshots_` 里同时存在「当前表中」与「已被版本切换挤出」的条目。当前表中的条目已由订阅判定处理，只有 `use_count() > 2`（存在打开的句柄）时才额外标活——这正是「退订瞬间正在播放的流不断裂」的实现方式；已挤出表的条目仍按全量标活，保护旧版本句柄。
+> 2. **`plan --tag/--file` 必须带 `--key`**：未解锁信封没有可读文件表，因此按 Tag/路径筛选无法命中；CLI 在「筛选命中为空且没有任何已解锁文件」时会打印显式告警，避免把缺 key 误读成「无需下载」。
 
 ### 2.1 清单格式递增至 `fmt_ver = 3`
 
@@ -273,5 +281,5 @@ RootManifest (Magic = "CRMN", fmt_ver = 1):
 | 阶段 | 核心产出 | 前置依赖 | 真实实测基准（4 块/文件, 29B 路径） |
 | :--- | :--- | :--- | :--- |
 | **Step 1：Manifest 瘦身** | `fmt_ver = 2`（去 v1 兼容）、41B `ChunkRef`、信封压缩、`open_envelope` 统一 `expected_aad` | 无 | `148.0 B` → **108.0 B（−27.0% 未压缩）/ 98.5 B（−33.5% `builtin-lz77`）/ 95.3 B（−35.6% Zstd 参考）** |
-| **Step 2：文件 Tag + 模式 B GC** | `fmt_ver = 3` + `tag_table`、`TagResolver` 回调、独立 `--file-list` 白名单、`SyncFilter` 语义矩阵、`is_file_ready`、`subscriptions.bin` | Step 1 | 未压缩 `109.0 B（−26.4%）`，`builtin-lz77` 仍为 **98.5 B（−33.4%）**；完整支持按需补齐与可选包卸载 |
+| **Step 2：文件 Tag + 模式 B GC** | `fmt_ver = 3` + `tag_table`、`TagResolver` 回调、独立 `--file-list` 白名单、`SyncFilter` 语义矩阵、`is_file_ready`、`subscriptions.bin` | Step 1 | `builtin-lz77` 实测 **99.7 B/块（相对 v1 `−32.6%`）**，Tag 字段净增约 `0.5 B/块`；完整支持按需补齐与可选包卸载 |
 | **Step 3：Root + Sub-Manifest 分片** | `RootManifest`（`"CRMN"`）、公开 Tag 路由 + 私有信封、`profile → subscribed_tags` 归一化、`prefetch-shard` 私有分片预下载、4 条分片确定性不变量 | Step 1 + Step 2 | 20GB+ 大项目热更仅拉 `< 32KB` Root + 变动分片（约 `变动块数 × ~98.5B`），未变分片零重下 |

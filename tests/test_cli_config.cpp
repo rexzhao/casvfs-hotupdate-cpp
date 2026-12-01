@@ -320,6 +320,32 @@ int main() {
         check(out.size() == 6 && trace.empty(), "pass-through must not rewrite arguments");
     }
 
+    // 7. file-list is resolved relative to the .conf that names it, and only for pack.
+    {
+        const fs::path conf = root / "deploy/files.conf";
+        write_file(conf, "[pack]\nfile-list = ./files_v201.txt\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("file-list expansion failed: ") + err).c_str());
+        const std::string expected =
+            (root / "deploy" / "files_v201.txt").lexically_normal().string();
+        check(last_token_value(out, "--file-list") == expected,
+              ("file-list should resolve against the conf directory, got: " +
+               last_token_value(out, "--file-list")).c_str());
+
+        // A command line value keeps its cwd-relative meaning.
+        check(expand_args({"casvfs_cli", "pack", "--file-list", "./local.txt"}, out, trace, err),
+              "file-list pass-through failed");
+        check(last_token_value(out, "--file-list") == "./local.txt",
+              "command-line file-list must not be rewritten");
+
+        // sync does not accept it, so a shared conf can carry it without leaking through.
+        check(expand_args({"casvfs_cli", "sync", "--config", conf.string()}, out, trace, err),
+              "sync should skip the pack-only file-list");
+        check(!has_token(out, "--file-list"), "file-list must not reach the sync parser");
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] cli config expansion (env:/file:, include, sections, precedence, errors)\n";
     return 0;

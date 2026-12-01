@@ -39,9 +39,15 @@ struct DownloadPlanEntry {
     uint32_t comp_len       = 0;
 };
 
-// Manifest wire format version. v1 manifests are rejected: the format was slimmed
-// in v2 (see docs/casvfs_tag_and_manifest_v2_design.md Step 1).
-constexpr uint32_t kManifestFmtVer = 2u;
+// Manifest wire format version. Only the current version is accepted: v1 was slimmed
+// away in Step 1 and v2 gained the per-file tag table in Step 2, so an older manifest
+// is reported as a version mismatch instead of being parsed.
+// See docs/casvfs_tag_and_manifest_v2_design.md.
+constexpr uint32_t kManifestFmtVer = 3u;
+
+// Tag given to a file that the packager did not classify. Clients subscribe to it by
+// default, so "no tag" can never mean "never downloaded" (see kDefaultTag below).
+inline constexpr const char* kDefaultTag = "core";
 
 // Ser-invariant physical size of one ChunkRef on the wire: plan_index(4) +
 // enc_key(32) + raw_len(4) + flags(1). chunk_id/comp_len/raw_offset are no longer
@@ -78,6 +84,10 @@ struct FileEntry {
     std::string           virtual_path;
     uint64_t              raw_size = 0;
     Hash32                file_hash{}; // BLAKE3(original plaintext)
+    // Routing tags carried by the manifest's tag table (sorted, unique). A file with
+    // no tags is treated as belonging to kDefaultTag, so an unclassified entry can
+    // never be silently excluded from every subscription.
+    std::vector<std::string> tags;
     std::vector<ChunkRef> chunks;
 };
 

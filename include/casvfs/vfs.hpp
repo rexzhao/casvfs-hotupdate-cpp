@@ -2,6 +2,7 @@
 
 #include "casvfs/lru_cache.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/subscriptions.hpp"
 #include "casvfs/types.hpp"
 #include "casvfs/volume_store.hpp"
 #include <cstdint>
@@ -24,6 +25,19 @@ struct VfsConfig {
 struct SyncPlanOptions {
     uint64_t max_gap_bytes   = 64ULL * 1024ULL;        // Merge adjacent ranges if hole <= 64KB
     uint64_t max_range_bytes = 4ULL * 1024ULL * 1024ULL; // Cap single HTTP Range request at 4MB
+};
+
+// Which files of a target manifest to sync. Tags and virtual_paths are a union (a file
+// matching either is included); with both empty the filter either means "everything"
+// or "nothing", decided by include_all_when_empty.
+//
+// Only files inside an envelope the keyring can open are addressable by tag or path:
+// a locked envelope hides its file table, so its chunks are reachable only through the
+// unfiltered form (which is how a pre-release shard is pre-downloaded).
+struct SyncFilter {
+    std::vector<std::string> tags;
+    std::vector<std::string> virtual_paths;
+    bool include_all_when_empty = true;
 };
 
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
@@ -80,11 +94,44 @@ public:
     // because an unconfirmed unlink could resurrect a manifest after a crash.
     void clear_pending_manifests();
 
-    // Computes missing chunks and merges them into HTTP Range requests
+    // Computes missing chunks and merges them into HTTP Range requests.
+    //
+    // The unfiltered overload syncs the whole download plan (including chunks behind
+    // envelopes this client cannot open yet, which is what makes a silent pre-download
+    // of a pre-release shard possible). The filtered overload resolves tags/paths
+    // against the target manifest's openable envelopes.
     std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest) const;
+    std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest,
+                                                          const SyncFilter& filter) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const Manifest& target_manifest,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const Manifest& target_manifest,
+        const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+
+    // Readiness of one virtual file, answered from memory (no disk I/O).
+    // Only files whose envelope is currently unlocked are visible: a locked file
+    // reports "not found" by returning false / 0 / an empty tag list, exactly like
+    // open() would.
+    bool     is_file_ready(const std::string& virtual_path) const;
+    uint64_t file_missing_bytes(const std::string& virtual_path) const;
+    std::vector<std::string> file_tags(const std::string& virtual_path) const;
+    std::vector<std::string> list_files_by_tag(const std::string& tag) const;
+
+    // Subscription management (mode B). The on-disk record is the single source of
+    // truth for activation preflight, download planning and GC; every mutator writes
+    // subscriptions.bin first and only then updates memory, so a failed write leaves
+    // both in agreement. All of them are idempotent.
+    bool subscribe_tag(const std::string& tag);
+    // Refuses kDefaultTag: an install that subscribes to nothing would let GC reclaim
+    // the very content it is still listing.
+    bool unsubscribe_tag(const std::string& tag);
+    bool pin_file(const std::string& virtual_path);
+    bool unpin_file(const std::string& virtual_path);
+    std::vector<std::string> subscribed_tags() const;
+    std::vector<std::string> pinned_files() const;
 
     // 3-phase crash-safe commit:
     // 1. Append verified ciphertext chunks to volume + fsync
@@ -108,6 +155,10 @@ public:
 
     // Mark-Sweep-Compact GC protecting current/rollback/pending manifests and
     // all still-referenced file snapshots, including handles from older versions.
+    // With subscriptions, only the subscribed/pinned files of the mounted manifest are
+    // marked live, plus every plan chunk no openable envelope accounts for: chunks that
+    // belong to a still-locked envelope must survive so the release key can still be
+    // delivered later.
     GcStats run_gc(double compaction_threshold = 0.35, uint32_t max_volumes = 3);
 
     // Maintenance & diagnostics
@@ -128,6 +179,16 @@ private:
     bool read_persisted_live_roots(std::vector<Manifest>& out) const;
     void rebuild_file_table_locked();
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref) const;
+
+    // Activation preflight: every chunk of a subscribed or pinned file in an envelope
+    // the keyring can open must already be here. Files of unsubscribed tags and chunks
+    // behind still-locked envelopes are allowed to be missing.
+    bool manifest_ready_locked(const Manifest& manifest) const;
+    // Requires state_mu_. True when the file is subscribed by tag or pinned by path.
+    bool file_wanted_locked(const FileEntry& entry) const;
+    // Writes the record first and only then updates memory; false on I/O failure, in
+    // which case both sides keep their previous value.
+    bool store_subscriptions(SubscriptionState next);
 
     VfsConfig cfg_;
     VolumeStore store_;
@@ -162,6 +223,8 @@ private:
     Manifest rollback_manifest_;
     bool has_rollback_manifest_ = false;
     std::vector<Manifest> pending_manifests_;
+    // What this install asked to keep on disk. Sorted, and never without kDefaultTag.
+    SubscriptionState subscriptions_;           // guarded by state_mu_
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
     // Weak references do not prolong handle lifetimes or require callbacks into
     // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.

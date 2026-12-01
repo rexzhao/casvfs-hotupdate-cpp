@@ -2,10 +2,13 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
+#include "file_list.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -51,6 +54,7 @@ void print_usage(const char* prog) {
         << "      --domain-rule <prefix:key_id:64hex_salt>\n"
         << "                               High-security domain salt rule (repeatable)\n"
         << "      --prev-manifest <path>   Previous manifest file or pack output directory (repeatable)\n"
+        << "      --file-list <path>       Strict whitelist: <virtual_path> [= tag,tag,...] per line\n"
         << "      --pack-mode <mode>       delta|full|both (default: both)\n"
         << "      --full-pack-id <u32>     Override the full pack id (default: same as --pack-id)\n"
         << "      --full-out <dir>         Write the full manifest/pack here (default: <out>/full)\n"
@@ -78,6 +82,7 @@ int cmd_pack(int argc, char** argv) {
     casvfs::IngestOptions opts{};
     bool has_salt = false;
     bool has_pack_id = false;
+    std::string file_list_path;
     std::vector<std::string> prev_manifest_paths;
 
     for (int i = 2; i < argc; ++i) {
@@ -213,6 +218,9 @@ int cmd_pack(int argc, char** argv) {
                 std::cerr << "Invalid --level: " << v << "\n";
                 return 1;
             }
+        } else if (a == "--file-list") {
+            const char* v = need_val(); if (!v) return 1;
+            file_list_path = v;
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -224,6 +232,29 @@ int cmd_pack(int argc, char** argv) {
         return 1;
     }
     if (!has_pack_id) opts.pack_id = opts.version;
+
+    // --file-list turns the run into a strict whitelist: --in becomes only the root that
+    // resolves the listed paths, and everything else in the tree is ignored.
+    if (!file_list_path.empty()) {
+        std::vector<file_list::Entry> listed;
+        std::string list_err;
+        if (!file_list::load(file_list_path, listed, list_err)) {
+            std::cerr << list_err << "\n";
+            return 1;
+        }
+        auto tags_by_path = std::make_shared<std::map<std::string, std::vector<std::string>>>();
+        for (const auto& entry : listed) {
+            opts.include_files.push_back(entry.path);
+            (*tags_by_path)[entry.path] = entry.tags;
+        }
+        opts.tag_resolver = [tags_by_path](const std::string& virtual_path,
+                                           std::vector<std::string>& out_tags) {
+            const auto it = tags_by_path->find(virtual_path);
+            if (it == tags_by_path->end()) return false;
+            out_tags = it->second;
+            return true;
+        };
+    }
 
     for (const auto& p : prev_manifest_paths) {
         std::string chain_err;

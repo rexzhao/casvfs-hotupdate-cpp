@@ -9,13 +9,14 @@
 | **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、Cut-point Skipping、双掩码归一化（MaskS / MaskL），默认 `Min=32KB / Avg=128KB / Max=512KB` |
 | **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；若压缩后体积 `>=` 原始体积自动回退 `Raw`（`flags` bit0=0）。默认内置零依赖 LZ77，可通过 `-DCASVFS_USE_ZSTD=ON` 链接 `libzstd` |
 | **加盐收敛加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖官方规范 BLAKE3（标准 + `Keyed`）与 RFC 8439 ChaCha20-Poly1305；`K = BLAKE3_Keyed(GlobalSalt, P)`，全 0 Nonce 确定性 AEAD 加密，`ChunkID = BLAKE3(C)`，支持 DomainSalt 混合隔离 |
-| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | v2 线格式（`fmt_ver=2`，v1 清单直接拒收）：公开 `download_plan` + 分级 `envelopes`（版本绑定 AAD 如 `v201:key20101` 防跨版本重放，打开前先比对 `expected_aad`）；`ChunkRef` 只存 `plan_index/enc_key/raw_len/flags`（41B/块，`chunk_id`、`comp_len`、`raw_offset` 由 `download_plan` 与块序还原），信封明文先压缩再加密，清单体积实测下降约 1/3；支持预下载静默落盘、下发 32B 密钥毫秒级秒开与后续版本无损回迁 |
+| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | v3 线格式（`fmt_ver=3`，旧版清单一律拒收）：公开 `download_plan` + 分级 `envelopes`（版本绑定 AAD 如 `v201:key20101` 防跨版本重放，打开前先比对 `expected_aad`）；`ChunkRef` 只存 `plan_index/enc_key/raw_len/flags`（41B/块，`chunk_id`、`comp_len`、`raw_offset` 由 `download_plan` 与块序还原），信封明文先压缩再加密，清单体积实测下降约 1/3；`FileEntry` 带分类 Tag（与 `tag_table` 一起锁在 AEAD 信封内）；支持预下载静默落盘、下发 32B 密钥毫秒级秒开与后续版本无损回迁 |
+| **文件 Tag 与可选包** | `include/casvfs/subscriptions.hpp`, `src/subscriptions.cpp`, `src/vfs.cpp` | 打包侧 `TagResolver` 回调 / `--file-list` 严格白名单；运行期 `SyncFilter`（tag ∪ 单文件）按需同步、`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询；`subscriptions.bin`（原子写 + CRC32）为订阅唯一真值，模式 B GC 只标活订阅或 pin 的已解锁文件块，未解锁信封整片兜底保护 |
 | **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256MB 只追加分卷 `vol_XXXX.dat` + 44 字节定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）、内存 HashMap 索引、损坏尾帧自动截断重建与三段式崩溃安全提交 |
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close` 二分定位 + 线程安全字节预算 LRU 明文缓存（默认 32MB）、HTTP Range 区间合并计划、EOF 优雅截断、例外资源按需导出 `extract_to_file`（含整文件 BLAKE3 校验与原子重命名） |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact 策略：联合标记 `current_manifest`（及持久化的回滚清单与所有 `pending` 预下载清单）；`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次压缩卷数 |
 | **极简 C ABI & Unity** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp`, `bindings/unity/CasChunkStream.cs` | 隐藏内部符号，仅导出 `CASVFS_API` C 接口，直接对接 Unity 2019 `AssetBundle.LoadFromStream / LoadFromStreamAsync` |
-| **全流程测试 CLI** | `tools/casvfs_cli.cpp` | 一站式端到端测试工具：`pack`、`plan`（生成下载列表/Range 计划）、`sync`（直读本地 CDN 块包替代 HTTP 执行下载提交）、`dump`（按虚拟路径导出明文文件并校验哈希）、`ls`、`add-key`、`activate`、`gc`、`rebuild-index`、`inspect`、`diff-dedup`、`genkey` |
-| **离线打包 CLI** | `tools/casvfs_ingest.cpp` | `pack`、`inspect`、`diff-dedup`、`genkey` |
+| **全流程测试 CLI** | `tools/casvfs_cli.cpp` | 一站式端到端测试工具：`pack`、`plan`（生成下载列表/Range 计划）、`sync`（直读本地 CDN 块包替代 HTTP 执行下载提交）、`dump`（按虚拟路径导出明文文件并校验哈希）、`ls`、`add-key`、`activate`、`gc`、`subscribe`/`unsubscribe`/`pin`/`unpin`、`rebuild-index`、`inspect`、`diff-dedup`、`genkey` |
+| **离线打包 CLI** | `tools/casvfs_ingest.cpp`, `tools/file_list.hpp` | `pack`（含 `--file-list` 白名单与 Tag 映射）、`inspect`、`diff-dedup`、`genkey` |
 
 ## 跨平台构建指南（.so / .dll / .dylib / .a）
 

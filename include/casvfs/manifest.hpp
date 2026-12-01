@@ -32,6 +32,8 @@ constexpr uint32_t kMinEnvelopePlainBytes = 4u;
 // Serialize FileEntries against the manifest's download_plan. Only references whose
 // chunk_id appears in `download_plan` can be serialized; the plan index replaces the
 // 32-byte chunk_id, and raw_offset/comp_len are dropped (both are recoverable).
+// The per-file tags are written as one shared, sorted tag table at the head of the
+// payload and referenced by index, so a repeated tag costs 2 bytes, not its length.
 // Returns false when a chunk_id is missing from the plan.
 bool serialize_file_entries(const std::vector<FileEntry>& entries,
                             const std::vector<DownloadPlanEntry>& download_plan,
@@ -39,8 +41,9 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
 
 // Rebuilds the in-memory FileEntries from a plaintext payload: chunk_id and
 // comp_len come from download_plan[plan_index], raw_offset accumulates raw_len and
-// must end at the file's raw_size. Rejects an out-of-range plan_index, a chunk
-// count that cannot fit the remaining bytes, and a raw_size mismatch.
+// must end at the file's raw_size, and tag indices are mapped back to their strings.
+// Rejects an out-of-range plan_index or tag index, a chunk count that cannot fit the
+// remaining bytes, and a raw_size mismatch.
 bool deserialize_file_entries(const uint8_t* data, size_t len,
                               const std::vector<DownloadPlanEntry>& download_plan,
                               std::vector<FileEntry>& out);
@@ -65,7 +68,7 @@ bool open_envelope(const ManifestEnvelope& env,
                    const std::vector<DownloadPlanEntry>& download_plan,
                    std::vector<FileEntry>& out_entries);
 
-// Serialize / deserialize full Manifest binary representation (fmt_ver 2 only)
+// Serialize / deserialize full Manifest binary representation (fmt_ver 3 only)
 std::vector<uint8_t> serialize_manifest(const Manifest& manifest);
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out);
 

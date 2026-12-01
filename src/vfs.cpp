@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -135,6 +136,8 @@ bool CasVfs::init() {
     bool has_next_rollback = false;
     Manifest next_rollback{};
     std::vector<Manifest> next_pending;
+    SubscriptionState next_subscriptions{};
+    next_subscriptions.tags.push_back(kDefaultTag);
 
     // Every failure below latches init_failed_. The in-memory live set is then not a
     // faithful picture of the disk, so GC must keep refusing to collect - even if the
@@ -207,6 +210,25 @@ bool CasVfs::init() {
         return fail();
     }
 
+    // Subscriptions decide what activation, planning and GC treat as "wanted", so a
+    // corrupted file must not degrade to the default: silently dropping to {core}
+    // would let the next GC reclaim every optional package the player downloaded.
+    const std::string subs_path = cfg_.storage_dir + "/subscriptions.bin";
+    {
+        std::ifstream ifs(subs_path, std::ios::binary | std::ios::ate);
+        std::error_code subs_ec;
+        if (ifs) {
+            const std::streamoff sz = ifs.tellg();
+            if (sz <= 0) return fail(); // serialize() always emits a header
+            ifs.seekg(0, std::ios::beg);
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return fail();
+            if (!deserialize_subscriptions(buf.data(), buf.size(), next_subscriptions)) return fail();
+        } else if (fs::exists(subs_path, subs_ec) || subs_ec) {
+            return fail();
+        }
+    }
+
     // Everything loaded: publish it in one step. This is also the authority for
     // clearing the "memory may not match disk" pauses, because init() is the one
     // place that re-reads the manifests from disk.
@@ -218,6 +240,8 @@ bool CasVfs::init() {
         rollback_manifest_      = std::move(next_rollback);
         has_rollback_manifest_  = has_next_rollback;
         pending_manifests_      = std::move(next_pending);
+        subscriptions_          = std::move(next_subscriptions);
+        normalize_subscriptions(subscriptions_);
         // The keyring was just re-read, so no session-scoped marking can still apply.
         session_keys_.clear();
         rebuild_file_table_locked();
@@ -384,23 +408,64 @@ bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
     return activate_manifest_locked(manifest, persist_atomic);
 }
 
+bool CasVfs::file_wanted_locked(const FileEntry& entry) const {
+    if (subscription_has_pin(subscriptions_, entry.virtual_path)) return true;
+    if (entry.tags.empty()) {
+        // An untagged entry belongs to the default tag: excluding it would leave a file
+        // that is visible but never protected.
+        return subscription_has_tag(subscriptions_, kDefaultTag);
+    }
+    for (const auto& tag : entry.tags) {
+        if (subscription_has_tag(subscriptions_, tag)) return true;
+    }
+    return false;
+}
+
+bool CasVfs::manifest_ready_locked(const Manifest& manifest) const {
+    // A manifest with an empty download_plan carries no chunks this store can fetch;
+    // skip the preflight rather than refusing to mount hand-built manifests.
+    if (manifest.download_plan.empty()) return true;
+
+    std::unordered_set<Hash32, Hash32Hash> required;
+    bool saw_openable_envelope = false;
+    for (const auto& env : manifest.envelopes) {
+        Key32 key{};
+        if (!keyring_.get_key(env.key_id, key)) continue;
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, key,
+                           expected_envelope_aad(manifest.version, env.key_id),
+                           manifest.download_plan, entries)) {
+            continue;
+        }
+        saw_openable_envelope = true;
+        for (const auto& fe : entries) {
+            // Unsubscribed optional tags are allowed to be absent: that is the whole
+            // point of a per-tag sync, and sync + activate can land in either order.
+            if (!file_wanted_locked(fe)) continue;
+            for (const auto& c : fe.chunks) required.insert(c.chunk_id);
+        }
+    }
+    // Nothing is readable yet (no key, or every envelope is locked). Publishing the
+    // version hides no data that could read back as truncated, so let it through; the
+    // files appear once the key arrives.
+    if (!saw_openable_envelope) return true;
+
+    for (const auto& id : required) {
+        if (!store_.has_chunk(id)) return false;
+    }
+    return true;
+}
+
 bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_atomic) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
-    // Switching to a manifest whose chunks are not all here would publish a version
+    // Switching to a manifest whose wanted chunks are not here would publish a version
     // that reads back as truncated: open() succeeds and read_at() returns -1, which
     // is indistinguishable from a corrupt store. That is exactly the state a failed
     // or interrupted download leaves behind, so refuse the switch and keep both the
     // current version and the pending manifest intact. update_mu_ is already held,
     // so no commit or GC can add chunks underneath this check.
-    //
-    // A manifest with an empty download_plan carries no chunks this store can fetch;
-    // skip the preflight rather than refusing to mount hand-built manifests.
-    if (!manifest.download_plan.empty()) {
-        for (const auto& dp : manifest.download_plan) {
-            if (!store_.has_chunk(dp.chunk_id)) {
-                return false;
-            }
-        }
+    if (!manifest_ready_locked(manifest)) {
+        return false;
     }
     if (persist_atomic) {
         if (has_current_manifest_ && current_manifest_.version != manifest.version) {
@@ -593,13 +658,65 @@ void CasVfs::clear_pending_manifests() {
 }
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& target_manifest) const {
+    return compute_missing_chunks(target_manifest, SyncFilter{});
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
+    const Manifest& target_manifest, const SyncFilter& filter) const {
     std::vector<DownloadPlanEntry> missing;
     std::unordered_set<Hash32, Hash32Hash> seen;
-    for (const auto& dp : target_manifest.download_plan) {
-        if (seen.find(dp.chunk_id) != seen.end()) continue;
-        seen.insert(dp.chunk_id);
-        if (!store_.has_chunk(dp.chunk_id)) {
-            missing.push_back(dp);
+
+    const bool has_selector = !filter.tags.empty() || !filter.virtual_paths.empty();
+    if (!has_selector) {
+        // Unfiltered: the whole plan, including chunks only a locked envelope can
+        // explain. This is the silent pre-download path.
+        if (!filter.include_all_when_empty) return missing;
+        for (const auto& dp : target_manifest.download_plan) {
+            if (!seen.insert(dp.chunk_id).second) continue;
+            if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+        }
+        return missing;
+    }
+
+    // Filtered: resolve tags/paths against the target manifest itself, because a
+    // changed file's chunks exist only in the new plan. Envelopes this keyring cannot
+    // open contribute nothing (their file table is unreadable by construction).
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> by_chunk;
+    by_chunk.reserve(target_manifest.download_plan.size());
+    for (const auto& dp : target_manifest.download_plan) by_chunk.emplace(dp.chunk_id, dp);
+
+    const std::set<std::string> tags(filter.tags.begin(), filter.tags.end());
+    const std::set<std::string> paths(filter.virtual_paths.begin(), filter.virtual_paths.end());
+    auto wanted = [&](const FileEntry& fe) {
+        if (paths.count(fe.virtual_path) != 0) return true;
+        if (fe.tags.empty()) return tags.count(kDefaultTag) != 0;
+        for (const auto& tag : fe.tags) {
+            if (tags.count(tag) != 0) return true;
+        }
+        return false;
+    };
+
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    for (const auto& env : target_manifest.envelopes) {
+        Key32 key{};
+        if (!keyring_.get_key(env.key_id, key)) continue;
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, key,
+                           expected_envelope_aad(target_manifest.version, env.key_id),
+                           target_manifest.download_plan, entries)) {
+            continue;
+        }
+        for (const auto& fe : entries) {
+            if (!wanted(fe)) continue;
+            for (const auto& c : fe.chunks) {
+                if (!seen.insert(c.chunk_id).second) continue;
+                const auto it = by_chunk.find(c.chunk_id);
+                // Every chunk of a file entry came from this plan, so a miss means the
+                // manifest is internally inconsistent; skipping would silently leave a
+                // file incomplete after a "successful" sync.
+                if (it == by_chunk.end()) continue;
+                if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
+            }
         }
     }
     return missing;
@@ -608,7 +725,14 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& ta
 std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     const Manifest& target_manifest,
     const SyncPlanOptions& opts) const {
-    auto missing = compute_missing_chunks(target_manifest);
+    return build_range_sync_plan(target_manifest, SyncFilter{}, opts);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
+    const Manifest& target_manifest,
+    const SyncFilter& filter,
+    const SyncPlanOptions& opts) const {
+    auto missing = compute_missing_chunks(target_manifest, filter);
     if (missing.empty()) return {};
 
     std::sort(missing.begin(), missing.end(),
@@ -682,6 +806,139 @@ std::vector<std::string> CasVfs::list_files() const {
     for (const auto& kv : file_table_) out.push_back(kv.first);
     std::sort(out.begin(), out.end());
     return out;
+}
+
+bool CasVfs::is_file_ready(const std::string& virtual_path) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const auto it = file_table_.find(virtual_path);
+    if (it == file_table_.end()) return false;
+    for (const auto& c : it->second->chunks) {
+        if (!store_.has_chunk(c.chunk_id)) return false;
+    }
+    return true;
+}
+
+uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const auto it = file_table_.find(virtual_path);
+    if (it == file_table_.end()) return 0;
+    uint64_t missing = 0;
+    for (const auto& c : it->second->chunks) {
+        if (!store_.has_chunk(c.chunk_id)) missing += c.comp_len;
+    }
+    return missing;
+}
+
+std::vector<std::string> CasVfs::file_tags(const std::string& virtual_path) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const auto it = file_table_.find(virtual_path);
+    if (it == file_table_.end()) return {};
+    // Untagged entries are reported as the default tag rather than as an empty list:
+    // that is how GC and the planner treat them, and a caller comparing against
+    // subscribed_tags() must see the same answer.
+    if (it->second->tags.empty()) return {kDefaultTag};
+    return it->second->tags;
+}
+
+std::vector<std::string> CasVfs::list_files_by_tag(const std::string& tag) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    std::vector<std::string> out;
+    for (const auto& kv : file_table_) {
+        const auto& tags = kv.second->tags;
+        const bool hit = tags.empty() ? (tag == kDefaultTag)
+                                      : std::find(tags.begin(), tags.end(), tag) != tags.end();
+        if (hit) out.push_back(kv.first);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+namespace {
+
+// The subscription file is the only place this state may live, so a failed publish
+// must leave memory untouched: callers compare the two after an I/O error.
+constexpr const char* kSubscriptionFileName = "/subscriptions.bin";
+
+} // namespace
+
+bool CasVfs::store_subscriptions(SubscriptionState next) {
+    // update_mu_ serializes this against activation and GC, which both read the
+    // subscription set to decide what may be collected.
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    normalize_subscriptions(next);
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (next.tags == subscriptions_.tags &&
+            next.pinned_files == subscriptions_.pinned_files &&
+            next.prefetch_shards == subscriptions_.prefetch_shards) {
+            return true; // no-op: do not rewrite the file
+        }
+    }
+
+    const auto bytes = serialize_subscriptions(next);
+    if (!VolumeStore::atomic_write_file(cfg_.storage_dir + kSubscriptionFileName,
+                                        bytes.data(), bytes.size())) {
+        return false;
+    }
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    subscriptions_ = std::move(next);
+    return true;
+}
+
+bool CasVfs::subscribe_tag(const std::string& tag) {
+    if (tag.empty()) return false;
+    SubscriptionState next;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        next = subscriptions_;
+    }
+    if (!subscription_add(next.tags, tag)) return true; // idempotent
+    return store_subscriptions(std::move(next));
+}
+
+bool CasVfs::unsubscribe_tag(const std::string& tag) {
+    if (tag.empty() || tag == kDefaultTag) return false;
+    SubscriptionState next;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        next = subscriptions_;
+    }
+    if (!subscription_remove(next.tags, tag)) return true; // idempotent
+    // normalize_subscriptions() restores the default tag if this emptied the set, so an
+    // unsubscribe can never produce a state that protects nothing.
+    return store_subscriptions(std::move(next));
+}
+
+bool CasVfs::pin_file(const std::string& virtual_path) {
+    if (virtual_path.empty()) return false;
+    SubscriptionState next;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        next = subscriptions_;
+    }
+    if (!subscription_add(next.pinned_files, virtual_path)) return true;
+    return store_subscriptions(std::move(next));
+}
+
+bool CasVfs::unpin_file(const std::string& virtual_path) {
+    if (virtual_path.empty()) return false;
+    SubscriptionState next;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        next = subscriptions_;
+    }
+    if (!subscription_remove(next.pinned_files, virtual_path)) return true;
+    return store_subscriptions(std::move(next));
+}
+
+std::vector<std::string> CasVfs::subscribed_tags() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return subscriptions_.tags;
+}
+
+std::vector<std::string> CasVfs::pinned_files() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return subscriptions_.pinned_files;
 }
 
 std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const ChunkRef& ref) const {
@@ -830,8 +1087,9 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     // runtime mount stays visible until the process exits.
     std::vector<Manifest> disk_roots;
     if (runtime_mount_diverged_ && !read_persisted_live_roots(disk_roots)) return {};
-    // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
-    // AND pending manifests and open snapshots from any version.
+    // Joint Mark phase. The mounted manifest is marked selectively so an unsubscribed
+    // package can actually be reclaimed; every other root is marked wholesale, because
+    // it is not what the client is currently playing from.
     std::unordered_set<Hash32, Hash32Hash> live_set;
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
@@ -840,7 +1098,60 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                 live_set.insert(dp.chunk_id);
             }
         };
-        if (has_current_manifest_)  mark_manifest(current_manifest_);
+        if (has_current_manifest_) {
+            // file_table_ is exactly the set of files this install can currently read
+            // (one entry per unlocked envelope), so no envelope has to be decrypted
+            // again here. Everything it references is "visible".
+            std::unordered_set<const FileEntry*> current_entries;
+            std::unordered_set<Hash32, Hash32Hash> visible;
+            for (const auto& kv : file_table_) {
+                const FileEntry& fe = *kv.second;
+                current_entries.insert(&fe);
+                const bool wanted = file_wanted_locked(fe);
+                for (const auto& c : fe.chunks) {
+                    visible.insert(c.chunk_id);
+                    if (wanted) live_set.insert(c.chunk_id);
+                }
+            }
+            // Chunks no visible file accounts for belong to a still-locked (or
+            // unreadable) envelope. The release key may arrive later, so they must
+            // survive: reclaiming them would break a pre-release unlock that has
+            // already been paid for by a download.
+            for (const auto& dp : current_manifest_.download_plan) {
+                if (visible.find(dp.chunk_id) == visible.end()) {
+                    live_set.insert(dp.chunk_id);
+                }
+            }
+
+            // Snapshots normally cover entries evicted from the table by a version
+            // switch, which are not considered above. An entry still in the table has
+            // already been decided: only an extra holder (an open handle) can still
+            // need an unsubscribed file's chunks, e.g. a track that is playing while
+            // its tag is being removed.
+            auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
+                [&](const std::weak_ptr<const FileEntry>& weak) {
+                    auto snapshot = weak.lock();
+                    if (!snapshot) return true;
+                    // lock() itself holds one reference, the table holds another.
+                    const bool held_by_handle =
+                        snapshot.use_count() > 2 ||
+                        current_entries.find(snapshot.get()) == current_entries.end();
+                    if (held_by_handle) {
+                        for (const auto& chunk : snapshot->chunks) live_set.insert(chunk.chunk_id);
+                    }
+                    return false;
+                });
+            file_snapshots_.erase(expired, file_snapshots_.end());
+        } else {
+            auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
+                [&](const std::weak_ptr<const FileEntry>& weak) {
+                    auto snapshot = weak.lock();
+                    if (!snapshot) return true;
+                    for (const auto& chunk : snapshot->chunks) live_set.insert(chunk.chunk_id);
+                    return false;
+                });
+            file_snapshots_.erase(expired, file_snapshots_.end());
+        }
         if (has_rollback_manifest_) mark_manifest(rollback_manifest_);
         for (const auto& pm : pending_manifests_) {
             mark_manifest(pm);
@@ -850,14 +1161,6 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
         for (const auto& m : disk_roots) {
             mark_manifest(m);
         }
-        auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
-            [&](const std::weak_ptr<const FileEntry>& weak) {
-                auto snapshot = weak.lock();
-                if (!snapshot) return true;
-                for (const auto& chunk : snapshot->chunks) live_set.insert(chunk.chunk_id);
-                return false;
-            });
-        file_snapshots_.erase(expired, file_snapshots_.end());
     }
     return store_.run_gc(live_set, compaction_threshold, max_volumes);
 }

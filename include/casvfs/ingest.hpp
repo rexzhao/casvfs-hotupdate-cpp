@@ -59,12 +59,22 @@ struct IngestOptions {
     bool        allow_salt_change = false;
 
     // File tags (manifest fmt_ver 3, see docs/casvfs_tag_and_manifest_v2_design.md
-    // Step 2). Deliberately rejected while only fmt_ver 2 exists: run_ingest() fails
-    // loudly instead of silently ignoring a whitelist or a tag callback.
+    // Step 2). Classification is decided at pack time and travels inside the encrypted
+    // envelope, so clients can sync or uninstall a whole class without a second index.
+    //
+    // When non-empty, this is a strict whitelist: only these virtual paths are packed
+    // and the input tree is not scanned. A missing, duplicated, absolute or ".."-
+    // escaping entry fails the run instead of being skipped.
     std::vector<std::string> include_files;
+    // Returns false to exclude the file, or fills out_tags (order does not matter: the
+    // result is sorted and de-duplicated). An empty list means default_tag. Only called
+    // for files that survived the whitelist.
     std::function<bool(const std::string& virtual_path,
                        std::vector<std::string>& out_tags)> tag_resolver;
-    std::string default_tag = "core";
+    // Tag applied to files the resolver did not classify. Never empty: a file with no
+    // tag would belong to no subscription and could be garbage collected while the
+    // client still lists it.
+    std::string default_tag = kDefaultTag;
 };
 
 struct IngestReport {

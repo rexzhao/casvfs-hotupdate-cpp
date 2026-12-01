@@ -44,6 +44,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"salt", true},            {"salt-id", true},         {"pack-id", true},
         {"pack-mode", true},       {"full-pack-id", true},    {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
+        {"file-list", true},       {"tag", true},             {"status", false},
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
@@ -62,17 +63,17 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
         "in", "delta-out", "full-out", "version", "salt", "salt-id", "pack-id", "pack-mode",
         "full-pack-id", "allow-salt-change", "key", "rule", "domain-rule",
-        "prev-manifest", "min", "avg", "max", "level",
+        "prev-manifest", "file-list", "min", "avg", "max", "level",
     };
     static const std::vector<std::string> plan = {
-        "store", "manifest", "max-gap", "max-range", "verbose", "json",
+        "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "manifest", "key", "activate", "pending",
-        "max-gap", "max-range", "max-vol", "delay",
+        "max-gap", "max-range", "max-vol", "delay", "tag", "file",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
-    static const std::vector<std::string> ls = {"store", "key"};
+    static const std::vector<std::string> ls = {"store", "key", "tag", "status"};
     static const std::vector<std::string> add_key = {"store", "key"};
     static const std::vector<std::string> remove_key = {"store", "key-id", "key"};
     static const std::vector<std::string> activate = {"store", "manifest", "version"};
@@ -82,6 +83,10 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
+    static const std::vector<std::string> subscribe = {"store", "tag"};
+    static const std::vector<std::string> unsubscribe = {"store", "tag"};
+    static const std::vector<std::string> pin = {"store", "file"};
+    static const std::vector<std::string> unpin = {"store", "file"};
 
     if (command == "pack")          return &pack;
     if (command == "plan")          return &plan;
@@ -95,6 +100,10 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "rebuild-index") return &rebuild;
     if (command == "inspect")       return &inspect;
     if (command == "diff-dedup")    return &diff;
+    if (command == "subscribe")     return &subscribe;
+    if (command == "unsubscribe")   return &unsubscribe;
+    if (command == "pin")           return &pin;
+    if (command == "unpin")         return &unpin;
     return nullptr;
 }
 
@@ -371,6 +380,16 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
             }
             value = value.substr(0, secret_at) + secret;
             rendered = "--domain-rule " + value.substr(0, secret_at) + redact(secret);
+        } else if (entry.key == "file-list") {
+            // The whitelist lives next to the release definition, so a relative path is
+            // resolved against the .conf that named it. --file-list on the command line
+            // keeps the usual cwd-relative meaning.
+            std::filesystem::path list_path(value);
+            if (!entry_base_dir.empty() && !list_path.is_absolute()) {
+                list_path = std::filesystem::path(entry_base_dir) / list_path;
+            }
+            value = list_path.lexically_normal().string();
+            rendered = "--file-list " + value;
         } else {
             rendered = "--" + entry.key + " " + value;
         }

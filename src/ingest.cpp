@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -186,18 +187,13 @@ bool read_index_base_versions(const std::string& index_path, std::vector<uint32_
 
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
     out_report = IngestReport{};
-    // The file-tag entry points belong to the fmt_ver=3 manifest, which does not exist
-    // yet. Reject them before any filesystem work: walking the input tree first would
-    // do the work for a request that can only fail, and silently packing everything
-    // would ignore the whitelist the caller asked for.
-    if (!opts.include_files.empty() || opts.tag_resolver) {
-        const char* field = !opts.include_files.empty() ? "IngestOptions::include_files"
-                                                        : "IngestOptions::tag_resolver";
-        out_error = std::string(field) +
-                    " needs the fmt_ver=3 manifest (file tags), which is not implemented yet";
+    std::error_code ec;
+    // A file without a tag belongs to no subscription, so it could be collected while a
+    // client still lists it. An empty default would make that happen silently.
+    if (opts.default_tag.empty()) {
+        out_error = "IngestOptions::default_tag must not be empty";
         return false;
     }
-    std::error_code ec;
     if (!fs::exists(opts.input_dir, ec) || !fs::is_directory(opts.input_dir, ec)) {
         out_error = "Input directory does not exist: " + opts.input_dir;
         return false;
@@ -242,13 +238,44 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Collect all input files and sort deterministically (StringComparer.Ordinal equivalent)
+    // Collect the input files. A whitelist replaces the recursive scan: it is the only
+    // way to pack a subset of a tree that also holds build junk, and "strictly these
+    // files" is easier to audit than any include/exclude pattern.
     std::vector<std::pair<std::string, fs::path>> files;
-    for (const auto& entry : fs::recursive_directory_iterator(opts.input_dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        fs::path rel = fs::relative(entry.path(), opts.input_dir, ec);
-        if (ec) continue;
-        files.emplace_back(normalize_vpath(rel), entry.path());
+    if (!opts.include_files.empty()) {
+        std::set<std::string> seen;
+        for (const auto& raw : opts.include_files) {
+            const std::string vpath = normalize_vpath(fs::path(raw));
+            if (vpath.empty()) {
+                out_error = "Whitelist entry is empty";
+                return false;
+            }
+            // A whitelisted path must address the input tree itself. Letting ".." or an
+            // absolute path through would pack a file the release never meant to ship.
+            const fs::path as_path(vpath);
+            if (as_path.is_absolute() || vpath == ".." ||
+                vpath.rfind("../", 0) == 0 || vpath.find("/../") != std::string::npos) {
+                out_error = "Whitelist entry escapes the input directory: " + raw;
+                return false;
+            }
+            if (!seen.insert(vpath).second) {
+                out_error = "Whitelist lists the same path twice: " + vpath;
+                return false;
+            }
+            const fs::path full = fs::path(opts.input_dir) / as_path;
+            if (!fs::is_regular_file(full, ec)) {
+                out_error = "Whitelisted file does not exist: " + vpath;
+                return false;
+            }
+            files.emplace_back(vpath, full);
+        }
+    } else {
+        for (const auto& entry : fs::recursive_directory_iterator(opts.input_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            fs::path rel = fs::relative(entry.path(), opts.input_dir, ec);
+            if (ec) continue;
+            files.emplace_back(normalize_vpath(rel), entry.path());
+        }
     }
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -340,6 +367,28 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         const std::string& vpath = fp.first;
         const fs::path& full_path = fp.second;
 
+        // Classify before chunking: a resolver that excludes the file should not cost a
+        // full FastCDC + encryption pass, and the tag decides nothing about content.
+        std::vector<std::string> tags;
+        if (opts.tag_resolver && !opts.tag_resolver(vpath, tags)) {
+            continue; // excluded by the packager
+        }
+        if (tags.empty()) tags.push_back(opts.default_tag);
+        for (const auto& tag : tags) {
+            if (tag.empty()) {
+                out_error = "Empty tag for " + vpath + " (tags must be non-empty strings)";
+                return false;
+            }
+        }
+        // Sorted and de-duplicated here rather than trusting the caller: the tag table
+        // and the file's index list must not depend on the order the resolver used.
+        std::sort(tags.begin(), tags.end());
+        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+        if (tags.size() > 0xFFFFu) {
+            out_error = "Too many tags for " + vpath;
+            return false;
+        }
+
         const EnvelopeRule* rule = match_rule(vpath, opts.rules);
         const uint32_t key_id = rule ? rule->key_id : 0u;
         const Key32& chunk_salt = (rule && rule->use_domain_salt) ? rule->domain_salt : opts.global_salt;
@@ -351,6 +400,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
         FileEntry fe{};
         fe.virtual_path = vpath;
+        fe.tags = std::move(tags);
         Blake3Hasher file_hasher;
 
         bool chunk_ok = chunker.chunk_file(full_path.string(),

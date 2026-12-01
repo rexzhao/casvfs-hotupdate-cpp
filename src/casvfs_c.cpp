@@ -15,6 +15,45 @@ struct casvfs_file {
     std::shared_ptr<casvfs::VirtualFileHandle> handle;
 };
 
+namespace {
+
+// '\n'-separated UTF-8 list -> vector. Empty entries are dropped, so a trailing
+// newline (the natural output of a shell variable) does not become an empty tag.
+void split_lines(const char* text, std::vector<std::string>& out) {
+    out.clear();
+    if (!text) return;
+    std::string current;
+    for (const char* p = text; ; ++p) {
+        if (*p == '\n' || *p == '\0') {
+            if (!current.empty()) out.push_back(current);
+            current.clear();
+            if (*p == '\0') break;
+            continue;
+        }
+        current.push_back(*p);
+    }
+}
+
+// Renders a list as '\n'-separated text. The buffer contract is shared by every list
+// accessor here: *out_len always receives the required size (without the NUL), and a
+// short buffer is rejected without a partial write, so the caller can size it first.
+int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap, size_t* out_len) {
+    if (!out_len) return CASVFS_ERR_INVALID_ARG;
+    std::string joined;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) joined.push_back('\n');
+        joined += items[i];
+    }
+    *out_len = joined.size();
+    if (!buf) return CASVFS_OK; // sizing call
+    if (cap < joined.size() + 1) return CASVFS_ERR_INVALID_ARG;
+    if (!joined.empty()) std::memcpy(buf, joined.data(), joined.size());
+    buf[joined.size()] = '\0';
+    return CASVFS_OK;
+}
+
+} // namespace
+
 extern "C" {
 
 CASVFS_API const char* CASVFS_CALL casvfs_version(void) {
@@ -203,6 +242,52 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     }
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
+    casvfs_engine_t* engine,
+    const uint8_t* manifest_bytes,
+    size_t manifest_len,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
+    uint64_t max_gap_bytes,
+    uint64_t max_range_bytes,
+    casvfs_range_request_t* out_requests,
+    size_t max_requests,
+    size_t* out_total_requests) {
+    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0 || !out_total_requests) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        casvfs::Manifest m{};
+        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
+            return CASVFS_ERR_CORRUPT;
+        }
+        casvfs::SyncFilter filter{};
+        filter.include_all_when_empty = include_all_when_empty != 0;
+        split_lines(tags_nl, filter.tags);
+        split_lines(files_nl, filter.virtual_paths);
+
+        casvfs::SyncPlanOptions opts{};
+        if (max_gap_bytes > 0) opts.max_gap_bytes = max_gap_bytes;
+        if (max_range_bytes > 0) opts.max_range_bytes = max_range_bytes;
+
+        auto plan = engine->impl->build_range_sync_plan(m, filter, opts);
+        *out_total_requests = plan.size();
+        if (out_requests && max_requests > 0) {
+            const size_t n = std::min(max_requests, plan.size());
+            for (size_t i = 0; i < n; ++i) {
+                out_requests[i].remote_pack_id = plan[i].remote_pack_id;
+                out_requests[i].start_offset   = plan[i].start_offset;
+                out_requests[i].end_offset     = plan[i].end_offset;
+                out_requests[i].chunk_count    = static_cast<uint32_t>(plan[i].chunks.size());
+            }
+        }
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
     casvfs_engine_t* engine,
     const casvfs_chunk_input_t* chunks,
@@ -316,6 +401,117 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
             out_stats->bytes_relocated   = s.bytes_relocated;
         }
         return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
+    casvfs_engine_t* engine,
+    const char* virtual_path) {
+    if (!engine || !engine->impl || !virtual_path) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return engine->impl->is_file_ready(virtual_path) ? 1 : 0;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    uint64_t* out_bytes) {
+    if (!engine || !engine->impl || !virtual_path || !out_bytes) return CASVFS_ERR_INVALID_ARG;
+    try {
+        *out_bytes = engine->impl->file_missing_bytes(virtual_path);
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len) {
+    if (!engine || !engine->impl || !virtual_path) return CASVFS_ERR_INVALID_ARG;
+    try {
+        const auto tags = engine->impl->file_tags(virtual_path);
+        return write_list(tags, buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_tag(casvfs_engine_t* engine, const char* tag) {
+    if (!engine || !engine->impl || !tag || tag[0] == '\0') return CASVFS_ERR_INVALID_ARG;
+    try {
+        return engine->impl->subscribe_tag(tag) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_tag(casvfs_engine_t* engine, const char* tag) {
+    if (!engine || !engine->impl || !tag || tag[0] == '\0') return CASVFS_ERR_INVALID_ARG;
+    try {
+        // "core" is the fallback subscription; dropping it would leave an install that
+        // protects nothing, so it is an invalid request rather than an I/O failure.
+        return engine->impl->unsubscribe_tag(tag) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_pin_file(casvfs_engine_t* engine, const char* virtual_path) {
+    if (!engine || !engine->impl || !virtual_path || virtual_path[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        return engine->impl->pin_file(virtual_path) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_unpin_file(casvfs_engine_t* engine, const char* virtual_path) {
+    if (!engine || !engine->impl || !virtual_path || virtual_path[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        return engine->impl->unpin_file(virtual_path) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_subscribed_tags(
+    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return write_list(engine->impl->subscribed_tags(), buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_pinned_files(
+    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return write_list(engine->impl->pinned_files(), buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
+    casvfs_engine_t* engine, const char* tag, char* buf, size_t cap, size_t* out_len) {
+    if (!engine || !engine->impl || !tag) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return write_list(engine->impl->list_files_by_tag(tag), buf, cap, out_len);
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

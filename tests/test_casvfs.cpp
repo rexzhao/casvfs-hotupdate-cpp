@@ -808,12 +808,14 @@ void test_security_and_crash_hardening() {
         check(!deserialize_manifest(bad_manifest.data(), bad_manifest.size(), m),
               "Malformed huge dp_count manifest should be rejected");
 
-        // The same bytes tagged as fmt_ver 1 are rejected as an unsupported version:
-        // the v1 layout has no reader any more.
-        std::vector<uint8_t> v1_manifest = bad_manifest;
-        v1_manifest[4] = 0x01;
-        check(!deserialize_manifest(v1_manifest.data(), v1_manifest.size(), m),
-              "v1 manifest must be rejected instead of parsed");
+        // An older format version is rejected as an unsupported version rather than
+        // parsed: v1 (no plan index) and v2 (no tag table) have no reader any more.
+        for (uint8_t old_fmt : {1, 2}) {
+            std::vector<uint8_t> old_manifest = bad_manifest;
+            old_manifest[4] = old_fmt;
+            check(!deserialize_manifest(old_manifest.data(), old_manifest.size(), m),
+                  "an older fmt_ver manifest must be rejected instead of parsed");
+        }
     }
 
     // 4b. Cross-version AAD envelope replay attack must be rejected
@@ -2113,19 +2115,20 @@ void test_windows_atomic_replace_contention() {
 }
 #endif
 
-// Step 1 of docs/casvfs_tag_and_manifest_v2_design.md: the v2 manifest must pay only
-// 41 bytes per ChunkRef on the wire, stay byte-for-byte reproducible, and reject every
-// rehydrated value that cannot be trusted.
-void test_manifest_v2_wire_format() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_manifest_v2";
+// docs/casvfs_tag_and_manifest_v2_design.md Step 1 + 2: the manifest must pay only
+// 41 bytes per ChunkRef on the wire plus one shared tag table per envelope, stay
+// byte-for-byte reproducible, and reject every rehydrated value that cannot be trusted.
+void test_manifest_v3_wire_format() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_manifest_v3";
     fs::remove_all(root);
 
-    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ManifestV2Key0"), 14);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ManifestV3Key0"), 14);
     const auto mle = mle_encrypt_chunk(Key32{}, nullptr, 0);
 
     // One file with four chunks: the envelope cost per chunk is measurable directly.
     FileEntry fe{};
     fe.virtual_path = "ab/scene_01.ab";
+    fe.tags = {"chapter_1", "hd"};
     for (int i = 0; i < 4; ++i) {
         ChunkRef ref{};
         ref.chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>(&i), sizeof(i));
@@ -2145,22 +2148,25 @@ void test_manifest_v2_wire_format() {
     check(m.download_plan.size() == fe.chunks.size(), "plan must describe every chunk");
 
     // 41-byte ChunkRef: 32 bytes of chunk_id + 8 of raw_offset + 4 of comp_len are gone.
-    // The serialized payload keeps file_count + path + raw_size + file_hash + count;
-    // everything above that is the per-chunk cost.
+    // The fixed part is the tag table (u16 count + strings), the file count, and one
+    // file header; everything above that is the per-chunk cost.
     std::vector<uint8_t> payload;
     check(serialize_file_entries({fe}, m.download_plan, payload), "serialize_file_entries failed");
-    const size_t fixed = 4 + 4 + fe.virtual_path.size() + 8 + 32 + 4;
+    size_t tag_table_bytes = 2;
+    for (const auto& tag : fe.tags) tag_table_bytes += 4 + tag.size();
+    const size_t fixed = tag_table_bytes + 4 + 4 + fe.virtual_path.size() + 8 + 32 +
+                         2 + fe.tags.size() * 2 + 4;
     check(payload.size() - fixed == fe.chunks.size() * kChunkRefWireBytes,
           "ChunkRef wire size is not 41 bytes");
     check(payload.size() < 4 * (32 + 32 + 8 + 4 + 4 + 1),
-          "v2 payload did not shrink against the v1 ChunkRef layout");
+          "payload did not shrink against the v1 ChunkRef layout");
 
     // Round-trip: raw_offset is re-derived from the chunk order and the plan supplies
-    // chunk_id/comp_len, so reads must see the exact original entry.
+    // chunk_id/comp_len, so reads must see the exact original entry including tags.
     {
         std::vector<FileEntry> got;
         check(open_envelope(m.envelopes[0], key0, "v1:key0", m.download_plan, got),
-              "v2 envelope did not round-trip");
+              "envelope did not round-trip");
         check(got.size() == 1 && got[0].chunks.size() == fe.chunks.size(),
               "round-trip lost files or chunks");
         for (size_t i = 0; i < fe.chunks.size(); ++i) {
@@ -2170,6 +2176,9 @@ void test_manifest_v2_wire_format() {
                   got[0].chunks[i].raw_len == fe.chunks[i].raw_len,
                   "round-trip changed a chunk reference");
         }
+        // Tags travel inside the envelope, so a locked manifest reveals nothing about
+        // how the content is classified.
+        check(got[0].tags == fe.tags, "round-trip lost or reordered the file tags");
     }
 
     // Reproducibility: identical input + codec must serialize to identical bytes.
@@ -2178,7 +2187,7 @@ void test_manifest_v2_wire_format() {
         again.version = 1;
         append_sealed_file(again, 0, "v1:key0", key0, {fe});
         check(serialize_manifest(again) == serialize_manifest(m),
-              "v2 manifest serialization is not deterministic");
+              "manifest serialization is not deterministic");
     }
 
     // A wrong expected AAD (cross-version or cross-shard splice) is rejected before use.
@@ -2308,11 +2317,11 @@ void test_manifest_v2_wire_format() {
         opt.output_dir = (root / "cdn").string();
         opt.version    = 7;
         opt.pack_id    = 7;
-        opt.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("V2IngestSalt"), 12);
+        opt.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("V3IngestSalt"), 12);
         opt.envelope_keys[0] = key0;
         IngestReport rep{};
         std::string err;
-        check(run_ingest(opt, rep, err), ("v2 ingest failed: " + err).c_str());
+        check(run_ingest(opt, rep, err), ("ingest failed: " + err).c_str());
 
         Manifest delta{};
         check(load_manifest_file(rep.manifest_path, delta), "ingested manifest did not load");
@@ -2320,35 +2329,361 @@ void test_manifest_v2_wire_format() {
         check(open_envelope(delta.envelopes[0], key0, "v7:key0", delta.download_plan, entries),
               "ingested envelope did not open");
         check(entries.size() == 2, "ingested envelope lost files");
+        // Files the packager did not classify land in the default tag, never in "no tag".
+        for (const auto& entry : entries) {
+            check(entry.tags == std::vector<std::string>{kDefaultTag},
+                  "unclassified file did not get the default tag");
+        }
 
         // Re-packing the identical input must publish byte-identical artifacts.
         IngestOptions again_opt = opt;
         again_opt.output_dir = (root / "cdn_again").string();
         IngestReport rep_again{};
-        check(run_ingest(again_opt, rep_again, err), ("second v2 ingest failed: " + err).c_str());
+        check(run_ingest(again_opt, rep_again, err), ("second ingest failed: " + err).c_str());
         check(read_file(rep.manifest_path) == read_file(rep_again.manifest_path),
               "identical input produced different manifest bytes");
-
-        // The whitelist/tag fields belong to fmt_ver 3 and must fail loudly, naming the
-        // offending field, instead of being ignored or scanned past.
-        IngestOptions unsupported = opt;
-        unsupported.include_files = {"ab/scene_01.ab"};
-        check(!run_ingest(unsupported, rep, err) &&
-              err.find("include_files") != std::string::npos &&
-              err.find("fmt_ver=3") != std::string::npos,
-              "include_files was silently ignored under fmt_ver 2");
-
-        IngestOptions unsupported_resolver = opt;
-        unsupported_resolver.tag_resolver = [](const std::string&, std::vector<std::string>&) {
-            return true;
-        };
-        check(!run_ingest(unsupported_resolver, rep, err) &&
-              err.find("tag_resolver") != std::string::npos,
-              "tag_resolver was silently ignored under fmt_ver 2");
     }
 
     fs::remove_all(root);
-    std::cout << "[PASS] test_manifest_v2_wire_format (ChunkRef=" << kChunkRefWireBytes << "B)\n";
+    std::cout << "[PASS] test_manifest_v3_wire_format (ChunkRef=" << kChunkRefWireBytes << "B)\n";
+}
+
+// Step 2: a whitelist file plus a tag callback decide what is packed and how it is
+// classified. Everything the packager was told is verifiable from the sealed manifest.
+void test_tag_whitelist_packing() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_tags";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TagSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("TagKey0"), 7);
+
+    const fs::path src = root / "src";
+    write_file(src / "ab/core.ab", std::vector<uint8_t>(64 * 1024, 0x11));
+    write_file(src / "ab/hd_tex.ab", std::vector<uint8_t>(64 * 1024, 0x22));
+    write_file(src / "audio/jp_01.ab", std::vector<uint8_t>(64 * 1024, 0x33));
+    write_file(src / "build_junk.o", std::vector<uint8_t>(4096, 0x44)); // never listed
+
+    IngestOptions opt{};
+    opt.input_dir  = src.string();
+    opt.output_dir = (root / "cdn").string();
+    opt.version    = 11;
+    opt.pack_id    = 11;
+    opt.pack_mode  = PackMode::Delta;
+    opt.global_salt = salt;
+    opt.envelope_keys[0] = key0;
+    opt.include_files = {"ab/core.ab", "ab/hd_tex.ab", "audio/jp_01.ab"};
+    opt.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+        if (vpath == "ab/core.ab") tags = {"core"};
+        else if (vpath == "ab/hd_tex.ab") tags = {"hd", "chapter_1", "hd"}; // dup on purpose
+        else tags = {"voice_jp"};
+        return true;
+    };
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("tagged ingest failed: " + err).c_str());
+    check(rep.total_files == 3, "whitelist packed more or fewer files than listed");
+
+    Manifest m{};
+    check(load_manifest_file(rep.manifest_path, m), "tagged manifest did not load");
+    std::vector<FileEntry> entries;
+    check(open_envelope(m.envelopes[0], key0, "v11:key0", m.download_plan, entries),
+          "tagged envelope did not open");
+    check(entries.size() == 3, "tagged envelope lost files");
+
+    std::map<std::string, std::vector<std::string>> tags_by_path;
+    for (const auto& fe : entries) tags_by_path[fe.virtual_path] = fe.tags;
+    check(tags_by_path.count("build_junk.o") == 0, "an unlisted file was packed anyway");
+    check(tags_by_path["ab/core.ab"] == std::vector<std::string>({"core"}), "core tag lost");
+    // Sorted and de-duplicated by the packager, not by the callback.
+    check(tags_by_path["ab/hd_tex.ab"] == std::vector<std::string>({"chapter_1", "hd"}),
+          "tags were not sorted/de-duplicated");
+    check(tags_by_path["audio/jp_01.ab"] == std::vector<std::string>({"voice_jp"}), "voice tag lost");
+
+    // A resolver that excludes a whitelisted file must drop it, not resurrect it.
+    {
+        IngestOptions excluding = opt;
+        excluding.output_dir = (root / "cdn_excl").string();
+        excluding.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+            if (vpath == "audio/jp_01.ab") return false;
+            tags = {"core"};
+            return true;
+        };
+        IngestReport rep2{};
+        check(run_ingest(excluding, rep2, err), ("excluding ingest failed: " + err).c_str());
+        check(rep2.total_files == 2, "a file the resolver rejected was packed");
+    }
+
+    // Every malformed whitelist must fail the run instead of packing a partial release.
+    auto expect_failure = [&](std::vector<std::string> whitelist, const char* what) {
+        IngestOptions bad = opt;
+        bad.output_dir = (root / "cdn_bad").string();
+        bad.include_files = std::move(whitelist);
+        bad.tag_resolver = nullptr;
+        IngestReport bad_rep{};
+        std::string bad_err;
+        check(!run_ingest(bad, bad_rep, bad_err), what);
+    };
+    expect_failure({"ab/core.ab", "ab/core.ab"}, "duplicate whitelist entry was accepted");
+    expect_failure({"ab/missing.ab"}, "missing whitelisted file was accepted");
+    expect_failure({"../escape.ab"}, "escaping whitelist entry was accepted");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_tag_whitelist_packing\n";
+}
+
+// Step 2: per-tag sync, per-file on-demand fill, and the readiness queries a host uses
+// to decide whether it may open a file yet.
+void test_tag_filtered_sync_and_readiness() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_tag_sync";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TagSyncSalt"), 11);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("TagSyncKey0"), 11);
+
+    std::vector<uint8_t> core_bytes(96 * 1024), voice_bytes(96 * 1024);
+    for (size_t i = 0; i < core_bytes.size(); ++i) core_bytes[i] = static_cast<uint8_t>(i * 13 + 5);
+    for (size_t i = 0; i < voice_bytes.size(); ++i) voice_bytes[i] = static_cast<uint8_t>(i * 29 + 7);
+
+    const fs::path src = root / "src";
+    write_file(src / "ab/core.ab", core_bytes);
+    write_file(src / "audio/vo_jp.ab", voice_bytes);
+
+    IngestOptions opt{};
+    opt.input_dir  = src.string();
+    opt.output_dir = (root / "cdn").string();
+    opt.version    = 21;
+    opt.pack_id    = 21;
+    opt.pack_mode  = PackMode::Delta;
+    opt.global_salt = salt;
+    opt.envelope_keys[0] = key0;
+    opt.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+        tags = (vpath == "ab/core.ab") ? std::vector<std::string>{"core"}
+                                       : std::vector<std::string>{"voice_jp"};
+        return true;
+    };
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("tag sync ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file(rep.manifest_path, m), "tag sync manifest did not load");
+    const auto cdn = root / "cdn";
+
+    CasVfs vfs({(root / "client").string()});
+    check(vfs.init(), "tag sync init failed");
+    check(vfs.subscribed_tags() == std::vector<std::string>{kDefaultTag},
+          "a fresh store must subscribe to the default tag only");
+    vfs.add_key(0, key0);
+
+    // Core only: the voice chunks are deliberately left behind.
+    casvfs::SyncFilter core_only{};
+    core_only.tags = {"core"};
+    const auto core_ranges = vfs.build_range_sync_plan(m, core_only);
+    check(core_ranges.size() == 1, "core-only plan should be a single range");
+
+    std::vector<VolumeStore::PendingChunk> core_chunks;
+    for (const auto& r : core_ranges) {
+        const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
+        for (const auto& c : r.chunks) {
+            core_chunks.push_back({c.chunk_id,
+                                   std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                                        pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+        }
+    }
+    check(vfs.commit_downloaded_chunks(core_chunks),
+          "core-only commit failed");
+
+    // Activation is allowed even though the voice file's chunks are missing: that is
+    // exactly what a per-tag first install looks like.
+    check(vfs.activate_manifest(m, true), "activation must accept an unsubscribed tag being absent");
+    check(vfs.is_file_ready("ab/core.ab"), "subscribed file should be ready");
+    check(!vfs.is_file_ready("audio/vo_jp.ab"), "unsubscribed file must not report ready");
+    check(vfs.file_missing_bytes("audio/vo_jp.ab") > 0, "missing bytes should be reported");
+    check(vfs.file_tags("ab/core.ab") == std::vector<std::string>({"core"}), "file_tags mismatch");
+    check(vfs.list_files_by_tag("voice_jp") == std::vector<std::string>({"audio/vo_jp.ab"}),
+          "list_files_by_tag mismatch");
+    auto handle = vfs.open("ab/core.ab");
+    check(handle != nullptr, "the ready file should open");
+    std::vector<uint8_t> got(core_bytes.size());
+    check(vfs.read_at(*handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+          got == core_bytes, "the synced core file read back wrong");
+
+    // Single-file on-demand fill: no version switch, no new handle required afterwards.
+    casvfs::SyncFilter one_file{};
+    one_file.virtual_paths = {"audio/vo_jp.ab"};
+    const auto file_ranges = vfs.build_range_sync_plan(m, one_file);
+    check(file_ranges.size() == 1, "single-file plan should be a single range");
+    std::vector<VolumeStore::PendingChunk> file_chunks;
+    const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
+    for (const auto& r : file_ranges) {
+        for (const auto& c : r.chunks) {
+            file_chunks.push_back({c.chunk_id,
+                                   std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                                        pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+        }
+    }
+    check(vfs.commit_downloaded_chunks(file_chunks), "on-demand commit failed");
+    check(vfs.current_version() == 21, "on-demand fill must not switch versions");
+    check(vfs.is_file_ready("audio/vo_jp.ab"), "on-demand file should be ready now");
+    check(vfs.file_missing_bytes("audio/vo_jp.ab") == 0, "ready file still reports missing bytes");
+
+    auto voice = vfs.open("audio/vo_jp.ab");
+    check(voice != nullptr, "on-demand file should open");
+    std::vector<uint8_t> voice_got(voice_bytes.size());
+    check(vfs.read_at(*voice, 0, voice_got.data(), voice_got.size()) ==
+              static_cast<int64_t>(voice_got.size()) && voice_got == voice_bytes,
+          "on-demand file read back wrong");
+
+    // The unfiltered plan still reaches everything, which is what an explicit
+    // pre-download of a locked shard relies on.
+    check(vfs.compute_missing_chunks(m).empty(), "everything is local, the full plan should be empty");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_tag_filtered_sync_and_readiness\n";
+}
+
+// Step 2 mode B: subscriptions decide what survives GC, and the record itself is
+// durable, recoverable and refuses to be silently replaced by a default.
+void test_subscription_gc() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_subs_gc";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SubsGcSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("SubsGcKey0"), 10);
+
+    std::vector<uint8_t> core_bytes(64 * 1024), voice_bytes(64 * 1024);
+    for (size_t i = 0; i < core_bytes.size(); ++i) core_bytes[i] = static_cast<uint8_t>(i * 17 + 3);
+    for (size_t i = 0; i < voice_bytes.size(); ++i) voice_bytes[i] = static_cast<uint8_t>(i * 41 + 9);
+
+    const fs::path src = root / "src";
+    write_file(src / "ab/core.ab", core_bytes);
+    write_file(src / "audio/vo_jp.ab", voice_bytes);
+
+    IngestOptions opt{};
+    opt.input_dir  = src.string();
+    opt.output_dir = (root / "cdn").string();
+    opt.version    = 31;
+    opt.pack_id    = 31;
+    opt.pack_mode  = PackMode::Delta;
+    opt.global_salt = salt;
+    opt.envelope_keys[0] = key0;
+    opt.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+        tags = (vpath == "ab/core.ab") ? std::vector<std::string>{"core"}
+                                       : std::vector<std::string>{"voice_jp"};
+        return true;
+    };
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("subs gc ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file(rep.manifest_path, m), "subs gc manifest did not load");
+    const auto pack = read_file(root / "cdn/cdn_pack_v0031.bin");
+    std::vector<VolumeStore::PendingChunk> chunks;
+    for (const auto& dp : m.download_plan) {
+        chunks.push_back({dp.chunk_id,
+                          std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                               pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+    }
+    // One chunk per volume, so a fully unsubscribed file's volume is 100% dead and GC
+    // can delete it without any compaction heuristic in the way.
+    const std::string store = (root / "client").string();
+
+    Hash32 voice_chunk{};
+    {
+        CasVfs vfs({store, 4096, 0});
+        check(vfs.init(), "subs gc init failed");
+        check(vfs.add_key_and_save(0, key0), "subs gc key failed");
+        check(vfs.commit_downloaded_chunks(chunks, &m), "subs gc commit failed");
+        check(vfs.is_file_ready("audio/vo_jp.ab"), "voice file should start ready");
+
+        auto voice_handle = vfs.open("audio/vo_jp.ab");
+        check(voice_handle != nullptr, "voice file should open");
+        voice_chunk = voice_handle->entry->chunks[0].chunk_id;
+        voice_handle.reset();
+
+        // Subscribing to the tag makes the file legitimately wanted; unsubscribing it
+        // again leaves the chunks to GC.
+        check(vfs.subscribe_tag("voice_jp"), "subscribe failed");
+        check(vfs.subscribed_tags() == std::vector<std::string>({"core", "voice_jp"}),
+              "subscribe did not persist the tag");
+        check(!vfs.unsubscribe_tag(kDefaultTag), "unsubscribing the default tag must be refused");
+        check(vfs.unsubscribe_tag("voice_jp"), "unsubscribe failed");
+        check(vfs.subscribed_tags() == std::vector<std::string>({kDefaultTag}),
+              "unsubscribe did not drop the tag");
+        // Idempotent: repeating either operation is not an error.
+        check(vfs.unsubscribe_tag("voice_jp"), "repeated unsubscribe should be a no-op");
+        check(vfs.subscribe_tag("core"), "subscribing an existing tag should be a no-op");
+
+        // A handle that is still open (a track that is playing) must keep its file paid
+        // for even though the tag was just dropped.
+        {
+            auto playing = vfs.open("audio/vo_jp.ab");
+            check(playing != nullptr, "voice file should still be readable");
+            vfs.run_gc(0.0, 8);
+            check(vfs.store().has_chunk(voice_chunk),
+                  "GC collected chunks an open handle is still reading");
+            check(vfs.is_file_ready("audio/vo_jp.ab"), "open handle lost its file");
+        }
+
+        // Once nothing holds it, the unsubscribed chunks are reclaimable.
+        const auto stats = vfs.run_gc(0.0, 8);
+        check(stats.volumes_deleted + stats.volumes_compacted > 0,
+              "GC reclaimed nothing after the handle was released");
+        check(!vfs.store().has_chunk(voice_chunk), "unsubscribed chunks survived GC");
+        check(vfs.is_file_ready("ab/core.ab"), "subscribed file lost its chunks");
+    }
+
+    // The decision survives a restart: the record is on disk, not in memory.
+    {
+        CasVfs vfs({store, 4096, 0});
+        check(vfs.init(), "subs gc reopen failed");
+        check(vfs.subscribed_tags() == std::vector<std::string>({kDefaultTag}),
+              "subscriptions did not survive a restart");
+        check(vfs.is_file_ready("ab/core.ab"), "core file lost after restart");
+    }
+
+    // Pinning protects a file from a tag unsubscribe.
+    {
+        const fs::path pin_root = root / "pin";
+        CasVfs vfs({pin_root.string(), 4096, 0});
+        check(vfs.init(), "pin store init failed");
+        check(vfs.add_key_and_save(0, key0), "pin key failed");
+        check(vfs.commit_downloaded_chunks(chunks, &m), "pin commit failed");
+        check(vfs.pin_file("audio/vo_jp.ab"), "pin failed");
+        check(vfs.pinned_files() == std::vector<std::string>({"audio/vo_jp.ab"}),
+              "pinned_files did not report the pin");
+        check(vfs.unsubscribe_tag("voice_jp"), "unsubscribe with a pin failed");
+        vfs.run_gc(0.0, 8);
+        check(vfs.is_file_ready("audio/vo_jp.ab"), "a pinned file was collected");
+        check(vfs.unpin_file("audio/vo_jp.ab"), "unpin failed");
+        vfs.run_gc(0.0, 8);
+        check(!vfs.is_file_ready("audio/vo_jp.ab"), "an unpinned, unsubscribed file survived GC");
+    }
+
+    // A corrupt record must not degrade to "core only": that would let the next GC
+    // reclaim every optional package the player paid to download.
+    {
+        const fs::path broken = root / "broken";
+        CasVfs vfs({broken.string(), 4096, 0});
+        check(vfs.init(), "broken store init failed");
+        write_file(broken / "subscriptions.bin", std::vector<uint8_t>{'C', 'S', 'U', 'B', 1, 0, 0, 0});
+        CasVfs again({broken.string(), 4096, 0});
+        check(!again.init(), "a corrupt subscriptions.bin must fail init");
+        // Recovery is explicit: drop the file and start over with the default tag.
+        std::error_code ec;
+        fs::remove(broken / "subscriptions.bin", ec);
+        CasVfs recovered({broken.string(), 4096, 0});
+        check(recovered.init(), "removing subscriptions.bin should allow recovery");
+        check(recovered.subscribed_tags() == std::vector<std::string>({kDefaultTag}),
+              "recovered store should subscribe to the default tag");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_subscription_gc\n";
 }
 
 } // namespace
@@ -2381,7 +2716,10 @@ int main() {
 #if defined(_WIN32)
     test_windows_atomic_replace_contention();
 #endif
-    test_manifest_v2_wire_format();
+    test_manifest_v3_wire_format();
+    test_tag_whitelist_packing();
+    test_tag_filtered_sync_and_readiness();
+    test_subscription_gc();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

@@ -3,6 +3,7 @@
 #include "casvfs/crypto.hpp"
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <unordered_map>
 
 namespace casvfs {
@@ -15,13 +16,19 @@ constexpr uint32_t kKeyringMagic  = 0x47524B43u; // "CKRG"
 constexpr size_t kKeyringEntryBytes      = 4 + 32;
 constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4;
 constexpr size_t kMinEnvelopeEntryBytes  = 4 + 4 + 1 + 4 + 4;
-// Serialized FileEntry size with zero chunks: path length(4) + raw_size(8) +
-// file_hash(32) + chunk_count(4).
-constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 32 + 4;
+// Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
+// + file_hash(32) + file_tag_count(2) + chunk_count(4).
+constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 32 + 2 + 4;
+// Tags are addressed by a u16 index, so an envelope cannot carry more than this many.
+constexpr size_t kMaxTagsPerEnvelope     = 0xFFFFu;
 
 class BinWriter {
 public:
     void write_u8(uint8_t v) { buf_.push_back(v); }
+    void write_u16(uint16_t v) {
+        buf_.push_back(static_cast<uint8_t>(v & 0xFFu));
+        buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    }
     void write_u32(uint32_t v) {
         buf_.push_back(static_cast<uint8_t>(v & 0xFFu));
         buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
@@ -54,6 +61,13 @@ public:
     bool read_u8(uint8_t& v) {
         if (1 > remaining()) return false;
         v = p_[pos_++];
+        return true;
+    }
+    bool read_u16(uint16_t& v) {
+        if (2 > remaining()) return false;
+        v = static_cast<uint16_t>(static_cast<uint16_t>(p_[pos_]) |
+                                  (static_cast<uint16_t>(p_[pos_ + 1]) << 8));
+        pos_ += 2;
         return true;
     }
     bool read_u32(uint32_t& v) {
@@ -172,20 +186,63 @@ PlanIndex build_plan_index(const std::vector<DownloadPlanEntry>& download_plan) 
     return index;
 }
 
+// One sorted tag table per envelope. Every tag an entry uses is interned once here and
+// referenced by index, so a chapter tag repeated across a thousand files costs 2 bytes
+// per file instead of its full length.
+struct TagTable {
+    std::vector<std::string> tags;                       // sorted, unique
+    std::unordered_map<std::string, uint16_t> index;     // tag -> position
+
+    bool build(const std::vector<FileEntry>& entries) {
+        std::set<std::string> unique;
+        for (const auto& fe : entries) {
+            for (const auto& t : fe.tags) unique.insert(t);
+        }
+        if (unique.size() > kMaxTagsPerEnvelope) return false;
+        tags.assign(unique.begin(), unique.end());
+        index.reserve(tags.size());
+        for (size_t i = 0; i < tags.size(); ++i) {
+            index.emplace(tags[i], static_cast<uint16_t>(i));
+        }
+        return true;
+    }
+
+    bool lookup(const std::string& tag, uint16_t& out) const {
+        const auto it = index.find(tag);
+        if (it == index.end()) return false;
+        out = it->second;
+        return true;
+    }
+};
+
 } // namespace
 
 bool serialize_file_entries(const std::vector<FileEntry>& entries,
                             const std::vector<DownloadPlanEntry>& download_plan,
                             std::vector<uint8_t>& out) {
     const PlanIndex plan_index = build_plan_index(download_plan);
+    TagTable tag_table;
+    if (!tag_table.build(entries)) return false;
     out.clear();
 
     BinWriter w;
+    w.write_u16(static_cast<uint16_t>(tag_table.tags.size()));
+    for (const auto& tag : tag_table.tags) w.write_string(tag);
+
     w.write_u32(static_cast<uint32_t>(entries.size()));
     for (const auto& fe : entries) {
         w.write_string(fe.virtual_path);
         w.write_u64(fe.raw_size);
         w.write_bytes(fe.file_hash.data(), 32);
+        w.write_u16(static_cast<uint16_t>(fe.tags.size()));
+        for (const auto& tag : fe.tags) {
+            uint16_t idx = 0;
+            // Every entry tag was folded into the table above, so this cannot miss
+            // unless a caller mutated the entry after build(); fail loudly rather
+            // than writing an index that maps to a different tag on read.
+            if (!tag_table.lookup(tag, idx)) return false;
+            w.write_u16(idx);
+        }
         w.write_u32(static_cast<uint32_t>(fe.chunks.size()));
         for (const auto& c : fe.chunks) {
             const auto it = plan_index.find(c.chunk_id);
@@ -207,6 +264,17 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
                               std::vector<FileEntry>& out) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
+
+    uint16_t tag_count = 0;
+    if (!r.read_u16(tag_count)) return false;
+    // Each tag costs at least its 4-byte length prefix, which bounds a forged count
+    // before any allocation happens.
+    if (static_cast<size_t>(tag_count) > r.remaining() / 4) return false;
+    std::vector<std::string> tags(tag_count);
+    for (auto& tag : tags) {
+        if (!r.read_string(tag)) return false;
+    }
+
     uint32_t fcount = 0;
     if (!r.read_u32(fcount)) return false;
     if (static_cast<size_t>(fcount) > r.remaining() / kEmptyFileEntryBytes) return false;
@@ -215,13 +283,25 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
     tmp.reserve(fcount);
     for (uint32_t i = 0; i < fcount; ++i) {
         FileEntry fe{};
+        uint16_t tcount = 0;
         uint32_t ccount = 0;
         if (!r.read_string(fe.virtual_path) ||
             !r.read_u64(fe.raw_size) ||
             !r.read_bytes(fe.file_hash.data(), 32) ||
-            !r.read_u32(ccount)) {
+            !r.read_u16(tcount)) {
             return false;
         }
+        if (static_cast<size_t>(tcount) > r.remaining() / 2) return false;
+        fe.tags.reserve(tcount);
+        for (uint16_t j = 0; j < tcount; ++j) {
+            uint16_t idx = 0;
+            if (!r.read_u16(idx)) return false;
+            // An index outside the envelope's own table would otherwise read past the
+            // vector, and a wrong table (spliced envelope) must not yield plausible tags.
+            if (idx >= tags.size()) return false;
+            fe.tags.push_back(tags[idx]);
+        }
+        if (!r.read_u32(ccount)) return false;
         if (static_cast<size_t>(ccount) > r.remaining() / kChunkRefWireBytes) return false;
 
         uint64_t raw_offset = 0;

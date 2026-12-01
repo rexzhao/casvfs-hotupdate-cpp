@@ -160,6 +160,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
                [--domain-rule <prefix>:<key_id>:<64hex>]...
                [--prev-manifest <path|dir>]... [--pack-mode delta|full|both]
                [--full-pack-id N] [--allow-salt-change]
+               [--file-list <path>]
                [--min N] [--avg N] [--max N] [--level N]
 ```
 
@@ -179,8 +180,34 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
 | `--prev-manifest` | | 上一版清单**文件**或**输出目录**；传目录时自动收录所有旧版本并按 `release_*.json` 的 `base_versions` 补齐到最早基线 |
+| `--file-list` | | **严格白名单**：只打包清单里列出的文件，`--in` 退化为解析相对路径的根目录（见下节） |
 | `--min/--avg/--max` | | FastCDC 切块参数 |
 | `--level` | | 压缩级别（内置 LZ77 使用） |
+
+### 3.1.2 `--file-list`：文件 → Tag 白名单
+
+一行一个文件，可带 Tag 列表；不写 Tag 则归入 `core`：
+
+```text
+# deploy/files_v201.txt
+ab/ui/login.ab
+ab/cfg/main.json   = core
+ab/ch3/hd_tex.ab   = chapter_3,hd
+audio/jp/vo_01.ab  = voice_jp
+```
+
+| 规则 | 说明 |
+| :--- | :--- |
+| 注释 | 空行、行首 `#` |
+| 分隔符 | `路径 = tag1,tag2`。分隔符取**最后一个** `=`；若该 `=` 前没有空白、且右侧含 `/` 或 `.`，则整行按**纯路径**处理（所以 `ab/x=y.ab` 不会被切坏） |
+| 严格性 | 只打包列出的文件；未列出的（`.meta`、临时产物等）一律忽略 |
+| 出错即失败 | 路径重复、文件不存在、绝对路径、含 `..` → 打包前直接报错，不会产出半个版本 |
+| 确定性 | 内部按虚拟路径字典序排序后送入打包器 |
+| 相对路径 | 写在 `.conf` 里时按该 `.conf` 所在目录解析；命令行传入时按当前目录 |
+
+Tag 存在**信封明文**里（`fmt_ver=3` 的 `tag_table`），所以分片/分类名不会泄露给未持密钥的人；打包时同一 Tag 在信封内只存一次，文件侧只存 2 字节下标。
+
+`casvfs_ingest pack` 同样支持 `--file-list`。
 
 ### 3.1.1 双产物：full / delta 与发布索引
 
@@ -259,7 +286,8 @@ CDN 包比原始数据大的那点差额就是每块 44 字节帧头 + 元数据
 ### 3.2 `plan` — 生成差量下载计划
 
 ```
-casvfs_cli plan --store <dir> --manifest <path> [--max-gap N] [--max-range N] [--verbose] [--json]
+casvfs_cli plan --store <dir> --manifest <path> [--tag <t>]... [--file <path>]...
+                [--key <id>:<64hex>]... [--max-gap N] [--max-range N] [--verbose] [--json]
 ```
 
 只读语义，但**会在 `--store` 不存在时初始化它**（`vfs.init()` 的副作用）。纯只读场景请用 `inspect` / `diff-dedup`。
@@ -275,14 +303,18 @@ Download Plan (target v201, local v100)
 ```
 
 - `--verbose`：逐块打印 `chunk=BLAKE3 off=<远端偏移> len=<压缩后长度>`。
-- `--json`：输出机器可读计划（`target_version / local_version / missing_chunks / missing_bytes / merged_ranges / range_transfer_bytes / ranges[]`），供客户端或 CI 直接消费。
+- `--json`：输出机器可读计划（`target_version / local_version / filtered / missing_chunks / missing_bytes / merged_ranges / range_transfer_bytes / ranges[]`），供客户端或 CI 直接消费。
 - `range_transfer_bytes` 是**含空隙**的实际传输量，`missing_bytes` 是纯块负载量，二者差值即合并策略的代价。
+
+**`--tag` / `--file`**（可重复，取并集）：只规划匹配文件所需的块。两个前提：
+1. **必须带 `--key`**（或该 store 的 keyring 里已有对应密钥）。未解锁信封没有可读文件表，按 Tag/路径筛选根本看不到它，会得到"0 块"；CLI 在"筛选为空且没有任何已解锁文件"时会打印显式告警，避免把缺 key 误读成"无需下载"。
+2. 不带 `--tag/--file` 时是**全量**计划：直接读公开的 `download_plan`，**不需要密钥**，也会覆盖仍锁着的私有信封里已预下载的块。
 
 ### 3.3 `sync` — 模拟 Range 下载并提交
 
 ```
 casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
-             [--key <id>:<64hex>]... [--activate]
+             [--key <id>:<64hex>]... [--activate] [--tag <t>]... [--file <path>]...
              [--max-gap N] [--max-range N] [--max-vol N] [--delay ms]
 ```
 
@@ -291,6 +323,7 @@ casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
 | 参数 | 说明 |
 | :--- | :--- |
 | `--key` | 追加到本地 keyring 并**持久化**（`keyring.bin`） |
+| `--tag` / `--file` | 只下载匹配文件（并集）。与 `plan` 相同的限制：需要密钥才能按 Tag/路径匹配 |
 | `--activate` | 下完立刻切换版本（旧的一步式行为）。**不加时只下载不切换** |
 | `--pending` | 历史上用于"预下载"，现在已是默认；显式写上还能阻止首次安装的自动激活 |
 | `--max-vol` | 落盘分卷大小上限，用于验证多卷/GC 场景 |
@@ -346,16 +379,39 @@ Sync succeeded (manifest v201)
 ### 3.4 `ls` — 列出已解锁文件
 
 ```
-casvfs_cli ls --store <dir> [--key <id>:<64hex>]...
+casvfs_cli ls --store <dir> [--key <id>:<64hex>]... [--tag <t>] [--status]
 ```
 
 ```
 Store: ./client_store (active v201, indexed chunks=10, unlocked files=4)
+  Subscribed:       chapter_1, core
   ab/scene_01.ab  (300000 B, 2 chunks, blake3=28d370afefada128...)
   config.json  (9 B, 1 chunks, blake3=24030c539ac27bac...)
 ```
 
 只列出**密钥可解**的文件；索引里块齐了但信封锁着就不显示。
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--tag <t>` | 只列属于该 Tag 的文件（未打 Tag 的文件按 `core` 计） |
+| `--status` | 每行附加 `[READY]` 或 `[MISSING <N> B]`。就绪是**按文件**判断的：订阅了但同步被打断的文件仍会显示 `MISSING` |
+
+### 3.4.1 `subscribe` / `unsubscribe` / `pin` / `unpin` — 订阅与保护
+
+```
+casvfs_cli subscribe   --store <dir> --tag <t>...
+casvfs_cli unsubscribe --store <dir> --tag <t>...
+casvfs_cli pin         --store <dir> --file <virtual_path>...
+casvfs_cli unpin       --store <dir> --file <virtual_path>...
+```
+
+订阅集合持久化在 `<store>/subscriptions.bin`，是**激活预检、下载计划与 GC 的唯一真值**：
+
+- `subscribe` 之后，命中该 Tag 的文件成为"必须存在"，`activate` 会为它们做完整性预检；
+- `unsubscribe` 之后这些块可被 `gc` 回收（**共享块**因仍被其它订阅 Tag 标活而保留）；
+- `unsubscribe core` 被拒绝（返回码 1）：一个不保护任何内容的安装会导致 GC 回收仍在列表里的资源；
+- `pin` 的文件**优先级高于 Tag**：即使 Tag 被退订，在 `unpin` 之前仍受 GC 保护；
+- 所有操作幂等；写盘失败时内存与磁盘都不变（`subscriptions.bin` 损坏会让 `init()` 直接失败，删掉该文件即可恢复为默认订阅 `{core}`）。
 
 ### 3.5 `dump` — 导出明文并校验
 
@@ -442,9 +498,11 @@ GC completed:
   Indexed Chunks:    8
 ```
 
-存活集合 = `current_manifest` + `rollback_manifest` + 所有 `pending_manifests` 引用的块。
+存活集合 = `current_manifest` 中**被订阅 Tag 或 pin 命中的已解锁文件**的块 + 当前清单里**任何已解锁文件都没有引用到的块**（即仍锁着的信封，等密钥到位）+ `rollback_manifest` + 所有 `pending_manifests` + 打开中句柄的快照。
 死块占比 100% 的卷直接删盘；超过 `--threshold` 的卷搬迁存活块（单次最多 `--max-volumes` 个）。
 `--clear-pending` 先清空预下载清单再回收。
+
+因此「退订后回收」需要两步：先 `unsubscribe --tag <t>`，再 `gc`。共享块因为仍被 `core`（或其它仍订阅的 Tag）标活而保留；正在读取的句柄（`open()` 未释放）也会让对应块留在存活集合里，直到句柄关闭。
 
 ### 3.9 `rebuild-index` — 重建内存索引
 
@@ -605,6 +663,7 @@ client_store/
 ├── current_manifest.bin     当前生效清单（GC 存活根）
 ├── rollback_manifest.bin    上一版清单（支持无损回迁，同时是 GC 存活根）
 ├── pending_manifests/       预下载清单（GC 存活根；pending 模式下写入）
+├── subscriptions.bin        订阅集合（magic "CSUB" v1：tags + pinned + prefetch，尾部 CRC32）
 └── keyring.bin              已下发的信封密钥
 ```
 
@@ -655,7 +714,16 @@ client_store/
    想用 Zstd 需 `-DCASVFS_USE_ZSTD=ON` 并保证能找到 `zstd.h` / `zstd.lib`；`pack` 首行会打印 `codec=` 与 `Active codec`，确认实际生效的编解码器。
 
 11. **`tests/test_durability.cpp` 只在 Linux 构建**
-   它靠 `-Wl,--wrap=fsync` 注入故障，MSVC 下不会编；Windows 的原子替换竞争由 `casvfs_tests` 中的 `test_windows_atomic_replace_contention` 覆盖。
+    它靠 `-Wl,--wrap=fsync` 注入故障，MSVC 下不会编；Windows 的原子替换竞争由 `casvfs_tests` 中的 `test_windows_atomic_replace_contention` 覆盖。
+
+12. **`plan/sync --tag/--file` 需要密钥，全量不需要**
+    未解锁信封没有可读文件表，按 Tag/路径匹配不到它；不带筛选时读的是公开 `download_plan`，无需密钥。
+
+13. **`activate` 只预检「订阅命中」的块**
+    未订阅的可选 Tag 允许缺失（这正是按 Tag 首次安装的前提）；仍锁着的信封不做预检——它们的文件本来就不可见，等密钥到位后再补齐。这一点与旧版「`download_plan` 必须全齐」不同。
+
+14. **`subscriptions.bin` 损坏会让 `init()` 失败**
+    这是有意的：静默退回 `{core}` 会让下一次 GC 回收掉玩家已下载的可选包。恢复方式是删掉该文件后重新打开（订阅重置为 `{core}`，宿主再重新同步订阅集合）。
 
 ---
 
@@ -672,4 +740,8 @@ client_store/
 | `Virtual file not found (or envelope locked)` | 路径拼错，或信封未解锁（用 `inspect` 看 `[LOCKED]`） |
 | `Integrity check failed for <vpath>` | 导出后整文件 `BLAKE3` 与清单不符（`dump --out -` 路径） |
 | `Failed to persist keyring.bin` | 目录不可写 / 沙箱权限限制 |
-| GC `Bytes Reclaimed: 0` | 见「常见坑」第 3 条：rollback 保护或死块占比未达阈值 |
+| GC `Bytes Reclaimed: 0` | 见「常见坑」第 3 条：rollback 保护或死块占比未达阈值；退订场景还要确认没有打开中的句柄 |
+| `plan` 报 `Missing Chunks: 0` 但 `sync` 仍在下载 | 用了 `--tag/--file` 却没带 `--key`：筛选看不到锁着的信封（CLI 会打印 warning） |
+| `Cannot unsubscribe tag: core` | 默认 Tag 不允许退订，见 §3.4.1 |
+| `Failed to initialize local store` 且目录里有 `subscriptions.bin` | 该文件损坏/被截断，删掉后重新打开即可恢复默认订阅 |
+| `Failed to load manifest` 且清单来自老版本 | 只接受当前 `fmt_ver`；v1/v2 清单会被拒收 |
