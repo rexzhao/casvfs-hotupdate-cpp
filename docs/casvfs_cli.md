@@ -316,7 +316,7 @@ Download Plan (target v201, local v100)
 ```
 casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
              [--key <id>:<64hex>]... [--activate] [--tag <t>]... [--file <path>]...
-             [--max-gap N] [--max-range N] [--max-vol N] [--delay ms]
+             [--no-pin] [--max-gap N] [--max-range N] [--max-vol N] [--delay ms]
 ```
 
 按 plan 生成的 Range 切片，从 `<cdn>/cdn_pack_vXXXX.bin` 直接读区间（等价 HTTP Range GET），校验后三段式提交。
@@ -325,10 +325,20 @@ casvfs_cli sync --store <dir> --cdn <dir> --manifest <path>
 | :--- | :--- |
 | `--key` | 追加到本地 keyring 并**持久化**（`keyring.bin`） |
 | `--tag` / `--file` | 只下载匹配文件（并集）。与 `plan` 相同的限制：需要密钥才能按 Tag/路径匹配 |
+| `--no-pin` | 关闭 `--file` 的自动 pin（见下） |
 | `--activate` | 下完立刻切换版本（旧的一步式行为）。**不加时只下载不切换** |
 | `--pending` | 历史上用于"预下载"，现在已是默认；显式写上还能阻止首次安装的自动激活 |
 | `--max-vol` | 落盘分卷大小上限，用于验证多卷/GC 场景 |
 | `--delay` | **人为延迟**：每个 Range 前 sleep N 毫秒（0..600000）。用于模拟弱网、放大中断窗口做崩溃/续传测试 |
+
+**`--file` 会自动 pin**：按路径下载的文件在块提交成功后会写入 `pinned_files`（`subscriptions.bin`），
+因为块提交与 `activate` 是两步——`activate` 会消费掉保护这批块的 pending 清单，
+而一个既未订阅 Tag 又未 pin 的文件会被下一次 `gc` 当成无用数据回收，尽管调用方明确要它。
+pin 发生在提交之后，所以下载/校验失败不会留下僵尸 pin 卡住后续激活预检。
+不需要这个保护时加 `--no-pin`（例如调用方自己管理 pin，或只是临时看一眼）。
+
+> `--tag` 不会替你订阅。指定一个当前**未订阅**的 Tag 时，块会正常下载，但下次 `gc` 会回收它们；
+> `sync` 会额外打印一行提示，告诉你需要 `subscribe --tag <T>`。
 
 **两阶段默认**：`sync` 只负责把块落到本地并登记 pending 清单，**不切换版本**——
 这样「版本已经切过去、key 还没发下来」这种所有 gated 文件突然消失的状态就不会出现。
