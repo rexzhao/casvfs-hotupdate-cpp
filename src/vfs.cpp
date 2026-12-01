@@ -117,11 +117,7 @@ bool CasVfs::init() {
     // VolumeStore::init() takes the store's own mutex, which run_gc() holds while it
     // waits for update_mu_. Acquiring it outside update_mu_ keeps init() out of that
     // cycle.
-    if (!store_.init()) {
-        std::lock_guard<std::mutex> update_lock(update_mu_);
-        init_failed_ = true;
-        return false;
-    }
+    bool store_ok = store_.init();
 
     // Take update_mu_ first, before state_mu_, so every path in the class uses the
     // documented update_mu_ -> state_mu_ order. Holding it for the whole load also
@@ -129,92 +125,104 @@ bool CasVfs::init() {
     // half-loaded state.
     std::lock_guard<std::mutex> update_lock(update_mu_);
 
-    // Clear any earlier verdict so a successful re-init re-enables maintenance.
-    init_failed_ = false;
-    // init() is the one place that re-reads the manifests from disk, so it is the
-    // authority for every "memory may not match disk" pause.
-    manifest_persistence_uncertain_ = false;
-    runtime_mount_diverged_ = false;
+    // The loaded state is accumulated here and only published once every file has
+    // been read successfully. A failed init therefore never wrecks what the instance
+    // was already serving, and a re-init that follows deleted files really does drop
+    // the stale entries instead of merging the new (empty) disk into memory.
+    Keyring next_keyring{};
+    bool has_next_current = false;
+    Manifest next_current{};
+    bool has_next_rollback = false;
+    Manifest next_rollback{};
+    std::vector<Manifest> next_pending;
 
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    // Every failure below latches init_failed_. The in-memory live set is then not a
+    // faithful picture of the disk, so GC must keep refusing to collect - even if the
+    // caller ignores this function's return value.
+    auto fail = [this]() {
+        init_failed_ = true;
+        return false;
+    };
+    if (!store_ok) return fail();
 
-    // Load keyring if present. A keyring file that exists but cannot be parsed
-    // must fail init: silently continuing degrades every envelope to "locked",
-    // so list_files() returns nothing and callers cannot distinguish corruption
-    // from a genuinely empty manifest.
+    // Load keyring if present. A keyring file that exists but cannot be parsed must
+    // fail init: silently continuing degrades every envelope to "locked", so
+    // list_files() returns nothing and callers cannot distinguish corruption from a
+    // genuinely empty manifest.
     const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
     {
         std::ifstream ifs(kr_path, std::ios::binary | std::ios::ate);
         std::error_code ec;
         if (ifs) {
             const std::streamoff sz = ifs.tellg();
-            if (sz <= 0) return false; // serialize() always emits a magic header
+            if (sz <= 0) return fail(); // serialize() always emits a magic header
             ifs.seekg(0, std::ios::beg);
             std::vector<uint8_t> buf(static_cast<size_t>(sz));
-            if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
-            if (!keyring_.deserialize(buf.data(), buf.size())) return false;
-        } else if (fs::exists(kr_path, ec) && !ec) {
-            return false; // Present but unreadable (permissions / locked)
+            if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return fail();
+            if (!next_keyring.deserialize(buf.data(), buf.size())) return fail();
+        } else if (fs::exists(kr_path, ec)) {
+            // Present but unreadable (permissions / locked); an indeterminate
+            // existence check is just as bad as a known-unreadable file.
+            return fail();
         }
     }
 
-    // Any manifest that exists but cannot be read leaves the in-memory live set
-    // incomplete. Report failure and latch it, so maintenance stays disabled even if
-    // the caller ignores the return value. update_mu_ is already held by init(), so
-    // this must not re-acquire it (that would invert the documented lock order).
-    auto fail_unreadable = [this]() {
-        init_failed_ = true;
-        return false;
-    };
-
     // Load current_manifest.bin if present
     const std::string cm_path = cfg_.storage_dir + "/current_manifest.bin";
-    Manifest m{};
-    const ManifestLoad current_state = read_manifest_file(cm_path, m);
-    if (current_state == ManifestLoad::Unreadable) return fail_unreadable();
-    if (current_state == ManifestLoad::Loaded) {
-        current_manifest_     = std::move(m);
-        has_current_manifest_ = true;
-        rebuild_file_table_locked();
-    }
+    const ManifestLoad current_state = read_manifest_file(cm_path, next_current);
+    if (current_state == ManifestLoad::Unreadable) return fail();
+    has_next_current = current_state == ManifestLoad::Loaded;
 
     // Load rollback_manifest.bin if present (for GC joint mark protection)
     const std::string rb_path = cfg_.storage_dir + "/rollback_manifest.bin";
-    Manifest rb{};
-    const ManifestLoad rollback_state = read_manifest_file(rb_path, rb);
-    if (rollback_state == ManifestLoad::Unreadable) return fail_unreadable();
-    if (rollback_state == ManifestLoad::Loaded) {
-        rollback_manifest_     = std::move(rb);
-        has_rollback_manifest_ = true;
-    }
+    const ManifestLoad rollback_state = read_manifest_file(rb_path, next_rollback);
+    if (rollback_state == ManifestLoad::Unreadable) return fail();
+    has_next_rollback = rollback_state == ManifestLoad::Loaded;
 
-    // Load persisted pending manifests so GC protects pre-downloaded chunks across restarts
-    pending_manifests_.clear();
+    // Load persisted pending manifests so GC protects pre-downloaded chunks across
+    // restarts. Filter by the exact name clear_pending_manifests() maintains, so a
+    // stray .bin a host dropped in here can neither fail init nor lock GC out.
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
-    if (fs::exists(pdir, ec) && fs::is_directory(pdir, ec)) {
+    if (fs::exists(pdir, ec)) {
         // Bind the iterator so an unreadable directory surfaces instead of ending
         // the walk like a completed scan (which would drop every pending chunk).
         for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
             const auto& entry = *it;
             std::error_code stat_ec;
             if (!entry.is_regular_file(stat_ec)) {
-                if (stat_ec) return fail_unreadable();
+                if (stat_ec) return fail();
                 continue;
             }
-            if (entry.path().extension() != ".bin") continue;
+            if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
             Manifest pm{};
             const ManifestLoad pm_state = read_manifest_file(entry.path().string(), pm);
-            if (pm_state == ManifestLoad::Unreadable) return fail_unreadable();
-            if (pm_state == ManifestLoad::Loaded) {
-                pending_manifests_.push_back(std::move(pm));
-            }
+            if (pm_state == ManifestLoad::Unreadable) return fail();
+            if (pm_state == ManifestLoad::Loaded) next_pending.push_back(std::move(pm));
         }
-        if (ec) return fail_unreadable();
+        if (ec) return fail();
     } else if (ec) {
-        return fail_unreadable();
+        return fail();
     }
 
+    // Everything loaded: publish it in one step. This is also the authority for
+    // clearing the "memory may not match disk" pauses, because init() is the one
+    // place that re-reads the manifests from disk.
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        keyring_                = std::move(next_keyring);
+        current_manifest_       = std::move(next_current);
+        has_current_manifest_   = has_next_current;
+        rollback_manifest_      = std::move(next_rollback);
+        has_rollback_manifest_  = has_next_rollback;
+        pending_manifests_      = std::move(next_pending);
+        // The keyring was just re-read, so no session-scoped marking can still apply.
+        session_keys_.clear();
+        rebuild_file_table_locked();
+    }
+    init_failed_ = false;
+    manifest_persistence_uncertain_ = false;
+    runtime_mount_diverged_ = false;
     return true;
 }
 
@@ -486,12 +494,14 @@ bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
             if (stat_ec) return false;
             continue;
         }
-        if (entry.path().extension() != ".bin") continue;
+        if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
         Manifest pm{};
-        if (read_manifest_file(entry.path().string(), pm) == ManifestLoad::Unreadable) {
-            return false;
+        // Only a successfully parsed manifest contributes roots. A stray .bin that is
+        // not a manifest is skipped, the same way init() and
+        // clear_pending_manifests() ignore it.
+        if (read_manifest_file(entry.path().string(), pm) == ManifestLoad::Loaded) {
+            out.push_back(std::move(pm));
         }
-        out.push_back(std::move(pm));
     }
     return !ec;
 }
