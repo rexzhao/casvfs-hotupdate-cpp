@@ -179,7 +179,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--allow-salt-change` | | 允许 `--prev-manifest` 的 `salt_id` 与本次不一致（默认直接报错） |
 | `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
-| `--prev-manifest` | | 上一版清单**文件**或**输出目录**；传目录时自动收录所有旧版本并按 `release_*.json` 的 `base_versions` 补齐到最早基线 |
+| `--prev-manifest` | | 上一版清单**文件**或**输出目录**；传目录时自动收录所有旧版本并按 `release_*.json` 的 `base_versions` 补齐到最早基线。见下方「full 包尾部聚类」 |
 | `--file-list` | | **严格白名单**：只打包清单里列出的文件，`--in` 退化为解析相对路径的根目录（见下节） |
 | `--min/--avg/--max` | | FastCDC 切块参数 |
 | `--level` | | 压缩级别（内置 LZ77 使用） |
@@ -225,6 +225,24 @@ Tag 存在**信封明文**里（`fmt_ver=3` 的 `tag_table`），所以分片/�
 | `CASVFS_PROGRESS` | `always` / `never` 强制开关（MSYS 伪终端下，原生 Windows 程序看到的 stderr 是管道，自动检测不到 TTY） |
 
 `casvfs_ingest pack` 同样输出进度。
+
+**full 包尾部聚类（配合 `--prev-manifest`）**：
+
+`--pack-mode full`（或 `both` 的 full 侧）传入 `--prev-manifest` 时，`pack` 会把
+**上一版已有的块排在前段、相对上一版新增的块集中排到文件尾段**。这样同一份自包含全量包同时兼顾两种客户端：
+
+* 新安装：从头到尾顺序拉取单文件，零碎片；
+* 在线老玩家（上一版 → 本版）：缺少的块全部落在末尾一整段连续区间，HTTP Range 数量与单独下 delta 包持平。
+
+聚类只参照**最新一份**历史清单，不新增任何选项，也不产生对旧包的运行时依赖——
+`release_vXXXX.json` 依然只描述自包含的 full 产物。不传 `--prev-manifest` 时输出字节与未聚类版本完全一致。
+
+```bash
+# 新 Epoch 基线：把相对上一版的新块聚到尾部
+casvfs_cli pack --in ./assets_v200 --delta-out ./cdn/v200 --version 200 \
+                --pack-mode full --salt "$SALT" --key "0:$PUB" \
+                --prev-manifest ./cdn/history
+```
 
 ### 3.1.1 双产物：full / delta 与发布索引
 

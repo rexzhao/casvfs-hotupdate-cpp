@@ -3354,6 +3354,185 @@ void test_input_scan_robustness() {
     std::cout << "[PASS] test_input_scan_robustness\n";
 }
 
+// Building a self-contained full pack with a previous manifest clusters the chunks that
+// version did not have at the end of the file. A new install still reads the pack front to
+// back, while a client coming from that previous version finds every chunk it is missing in
+// one contiguous tail instead of scattered through the whole pack. This pins the layout, the
+// range-merging benefit, self-containment, determinism and the staging-file cleanup.
+void test_full_pack_tail_clustering() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_tail_cluster";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TailClusterSalt"), 15);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("TailClusterKey0"), 15);
+
+    // Twenty files across the alphabet, so a change "at the beginning", "in the middle" and
+    // "at the end" really are far apart in packing order.
+    const char* names = "abcdefghijklmnopqrst";
+    const fs::path src = root / "src";
+    std::vector<uint8_t> seed(256 * 1024);
+    for (size_t i = 0; i < 20; ++i) {
+        for (size_t j = 0; j < seed.size(); ++j) {
+            seed[j] = static_cast<uint8_t>((i + 1) * 31 + j * 17);
+        }
+        write_file(src / "ab" / (std::string(1, names[i]) + ".bin"), seed);
+    }
+
+    IngestOptions v1{};
+    v1.input_dir  = src.string();
+    v1.output_dir = (root / "cdn").string();
+    v1.version    = 71;
+    v1.pack_id    = 71;
+    v1.full_pack_id = 71;
+    v1.pack_mode  = PackMode::Full;
+    v1.global_salt = salt;
+    v1.envelope_keys[0] = key0;
+    IngestReport v1_report{};
+    std::string err;
+    check(run_ingest(v1, v1_report, err), ("tail-cluster v1 failed: " + err).c_str());
+
+    Manifest v1_manifest{};
+    check(load_manifest_file(v1_report.full_manifest_path, v1_manifest),
+          "tail-cluster v1 manifest did not load");
+    std::unordered_set<Hash32, Hash32Hash> v1_chunks;
+    for (const auto& dp : v1_manifest.download_plan) v1_chunks.insert(dp.chunk_id);
+
+    // Change four files spread across the order, and add two that sort into the middle.
+    for (const char* changed : {"a", "g", "j", "t"}) {
+        for (size_t j = 0; j < seed.size(); ++j) {
+            seed[j] = static_cast<uint8_t>(static_cast<uint8_t>(changed[0]) * 7 + j * 13);
+        }
+        write_file(src / "ab" / (std::string(changed) + ".bin"), seed);
+    }
+    for (const char* added : {"new1", "new2"}) {
+        for (size_t j = 0; j < seed.size(); ++j) {
+            seed[j] = static_cast<uint8_t>(static_cast<uint8_t>(added[0]) * 11 + j * 23);
+        }
+        write_file(src / "ab" / (std::string(added) + ".bin"), seed);
+    }
+
+    IngestOptions v2 = v1;
+    v2.version = 72;
+    v2.pack_id = 72;
+    v2.full_pack_id = 72;
+    v2.previous_manifests = {v1_manifest};
+
+    IngestReport v2_report{};
+    check(run_ingest(v2, v2_report, err), ("tail-cluster v2 failed: " + err).c_str());
+
+    Manifest v2_manifest{};
+    check(load_manifest_file(v2_report.full_manifest_path, v2_manifest),
+          "tail-cluster v2 manifest did not load");
+
+    // 1. Layout: previous-version chunks in front, everything new strictly after them and
+    //    packed back to back with no hole in between.
+    std::vector<DownloadPlanEntry> front, tail;
+    for (const auto& dp : v2_manifest.download_plan) {
+        (v1_chunks.count(dp.chunk_id) != 0 ? front : tail).push_back(dp);
+    }
+    check(!front.empty() && !tail.empty(), "tail-cluster fixture should have both sections");
+
+    auto by_offset = [](const DownloadPlanEntry& a, const DownloadPlanEntry& b) {
+        return a.remote_offset < b.remote_offset;
+    };
+    std::sort(front.begin(), front.end(), by_offset);
+    std::sort(tail.begin(), tail.end(), by_offset);
+
+    const uint64_t front_end = front.back().remote_offset + front.back().comp_len;
+    check(tail.front().remote_offset == front_end,
+          "the tail must start immediately after the front section");
+    check(tail.back().remote_offset + tail.back().comp_len == v2_report.full_pack_bytes,
+          "the tail must run to the end of the pack/");
+    for (size_t i = 1; i < tail.size(); ++i) {
+        check(tail[i].remote_offset == tail[i - 1].remote_offset + tail[i - 1].comp_len,
+              "the clustered tail must be contiguous");
+    }
+    for (const auto& dp : front) {
+        check(dp.remote_offset + dp.comp_len <= front_end,
+              ("a previous-version chunk landed in the tail: " +
+               to_hex(dp.chunk_id)).c_str());
+    }
+
+    // 2. Range merging: a client on the previous version needs only the tail, so the whole
+    //    update is one request (the fixture's new bytes are well under max_range_bytes).
+    const std::string client = (root / "client").string();
+    {
+        CasVfs vfs({client, 8 * 1024 * 1024, 0});
+        check(vfs.init(), "tail-cluster client init failed");
+        check(vfs.add_key_and_save(0, key0), "tail-cluster client key failed");
+        // A real v1 install: commit v1's own chunks, then activate it.
+        const auto v1_bytes = read_file(v1_report.full_pack_path);
+        std::vector<VolumeStore::PendingChunk> v1_data;
+        for (const auto& dp : v1_manifest.download_plan) {
+            v1_data.push_back({dp.chunk_id,
+                               std::vector<uint8_t>(v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                                    v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+        }
+        check(vfs.commit_downloaded_chunks(v1_data, &v1_manifest), "tail-cluster v1 activation failed");
+
+        const auto ranges = vfs.build_range_sync_plan(v2_manifest);
+        check(ranges.size() == 1,
+              ("a clustered full pack should need one range, got " +
+               std::to_string(ranges.size())).c_str());
+        check(ranges[0].start_offset == front_end,
+              "the single range should begin at the clustered tail");
+    }
+
+    // 3. Self-containment: a fresh install needs nothing but this pack.
+    {
+        const std::string fresh = (root / "client_fresh").string();
+        CasVfs vfs({fresh, 8 * 1024 * 1024, 0});
+        check(vfs.init(), "tail-cluster fresh init failed");
+        vfs.add_key(0, key0);
+        const auto pack_bytes = read_file(v2_report.full_pack_path);
+        std::vector<VolumeStore::PendingChunk> chunks;
+        for (const auto& dp : v2_manifest.download_plan) {
+            chunks.push_back({dp.chunk_id,
+                              std::vector<uint8_t>(pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                                   pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+        }
+        check(vfs.commit_downloaded_chunks(chunks, &v2_manifest), "tail-cluster fresh commit failed");
+
+        std::vector<FileEntry> entries;
+        check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", v2_manifest.download_plan, entries),
+              "tail-cluster v2 envelope did not open");
+        check(entries.size() == 22, "tail-cluster fixture should hold 22 files");
+        for (const auto& fe : entries) {
+            auto handle = vfs.open(fe.virtual_path);
+            check(handle != nullptr, ("fresh install cannot open " + fe.virtual_path).c_str());
+            std::vector<uint8_t> out(fe.raw_size);
+            check(vfs.read_at(*handle, 0, out.data(), out.size()) == static_cast<int64_t>(out.size()),
+                  ("fresh install cannot read " + fe.virtual_path).c_str());
+            check(blake3_hash(out.data(), out.size()) == fe.file_hash,
+                  ("fresh install read wrong bytes for " + fe.virtual_path).c_str());
+        }
+        check(vfs.store().has_chunk(tail.front().chunk_id),
+              "the clustered tail chunk was not stored");
+    }
+
+    // 4. Determinism and cleanup: same inputs, same bytes, no staging file left behind.
+    {
+        IngestOptions again = v2;
+        again.output_dir = (root / "cdn_again").string();
+        IngestReport again_report{};
+        check(run_ingest(again, again_report, err), ("tail-cluster repack failed: " + err).c_str());
+        check(read_file(again_report.full_pack_path) == read_file(v2_report.full_pack_path),
+              "tail clustering is not deterministic (pack bytes differ)");
+        check(read_file(again_report.full_manifest_path) == read_file(v2_report.full_manifest_path),
+              "tail clustering is not deterministic (manifest bytes differ)");
+    }
+    for (const auto& dir : {root / "cdn", root / "cdn_again"}) {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            check(entry.path().extension() != ".tmp",
+                  ("staging file left behind: " + entry.path().string()).c_str());
+        }
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_full_pack_tail_clustering\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -3386,6 +3565,7 @@ int main() {
     test_tag_whitelist_packing();
     test_ingest_progress_reporting();
     test_input_scan_robustness();
+    test_full_pack_tail_clustering();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();

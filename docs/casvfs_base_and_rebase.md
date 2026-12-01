@@ -1,0 +1,292 @@
+# CASVFS Base / Rebase 模型设计
+
+本文档定义 casvfs 发布侧的 **base（基线）与 delta 保留模型**，以及 `casvfs_cli pack` 的
+rebase 交互。目标：让 CDN 保留量有上界、让「哪个包能删」变成机械判断、让老客户端的
+路由规则可判定。
+
+现状（`main` 分支 `adf7898`）不需要修改磁盘格式、清单格式或客户端存储布局；改动集中在
+打包校验、发布元数据与 CLI。
+
+---
+
+## 1. 问题
+
+当前 delta 清单的每个块记录 `remote_pack_id`，而**未变更块的位置是从历史清单继承的**。
+后果：
+
+```
+v1=full(v1 自包含) → v2 delta → v3 delta(prev 只传 v2)
+                                ↑ v3 的 plan 仍引用 pack 1
+```
+
+即「把基线提到 v2」并不能让 pack 1 变成可删——只要 v2 的清单里还有指向 pack 1 的块，
+删除 pack 1 就会让「本地缺这些块的客户端」下载失败。**任何按 tag 部分同步过的客户端都可能
+缺这些块**，所以这不是理论风险。
+
+实测：客户端 v1 升级到最新版本，若 pack 2 已删，直接失败：
+
+```
+Failed to open local CDN pack: ./cdn/cdn_pack_v0002.bin
+```
+
+于是运维只有两个选择：永不删包（CDN 无限增长），或者删包并接受老客户端失败。缺一个
+中间状态。
+
+---
+
+## 2. 核心不变量
+
+设 base 为 `(B, P_base)`：版本 `B`、其自包含 pack `P_base`。
+
+> **不变量 Inv**：对任何已发布的清单 `M_v`（`v ≥ B`），
+> `∀ dp ∈ M_v.download_plan : dp.remote_pack_id ∈ {P_base} ∪ {pack(v') : B < v' ≤ v}`
+
+三条充分条件：
+
+1. **`M_B` 自包含**：`∀ dp ∈ M_B.download_plan : dp.remote_pack_id == P_base`；
+2. **只从 base 之后继承**：构建 `M_v` 时传入的 `--prev-manifest` 全部满足 `version ≥ B`；
+3. **位置继承不改写**：块位置取自「最近的、包含该块的历史清单」。
+
+由 (1)：`M_B` 里每个块都指向 `P_base`；由 (3)：任何在 `B` 之前就已存在的块，其位置在任何
+后继清单中都保持 `P_base`；只有 `B` 之后新增的块指向各自的 pack。故 Inv 成立。
+
+**Inv 的直接收益**：保留集合 = `{P_base} ∪ {pack(B < v' ≤ now)}`，其余任意删。
+客户端版本 `≥ B` 一定可以走 delta；`< B` 走 base（即 full）。
+
+### 破坏 Inv 的三种操作（必须被拒绝）
+
+| 操作 | 后果 |
+| --- | --- |
+| 把 **delta** 清单当 base | `M_B` 的 plan 仍指向 base 之前的 pack，Inv 前提 (1) 不成立 |
+| `--prev-manifest` 传入早于 B 的清单 | 把 base 之前的块位置带进新清单 |
+| rebase 时改 `salt` | `chunk_id` 全变，所有块无法复用，等于全量重下（且 base 失去意义） |
+
+第三种不是格式错误而是**语义自杀**，必须显式拒绝（现有 `--allow-salt-change` 只能用于
+明确知道后果的场合，不能与 rebase 同时使用）。
+
+---
+
+## 3. 发布元数据
+
+### 3.1 `base.json`（新增，与 `release_v*.json` 同级）
+
+```json
+{
+  "base_version": 201,
+  "salt_id": 1,
+  "chunking": {"min": 32768, "avg": 131072, "max": 524288},
+  "manifest": "manifest_v0201.full.bin",
+  "pack_id": 1201,
+  "pack": "cdn_pack_v1201.bin",
+  "pack_bytes": 41950241,
+  "chunks": 305,
+  "self_contained": true
+}
+```
+
+* `base.json` 不存在 = 未启用 base 模型（行为与今天完全一致，向后兼容）。
+* `self_contained` 由打包时校验得出，值恒为 `true`（写 `false` 的文件视为无效）。
+
+### 3.2 `release_v*.json` 增加 `base_version`
+
+```json
+{
+  "version": 205,
+  "base_version": 201,
+  "salt_id": 1,
+  ...
+}
+```
+
+宿主据此路由：客户端版本 `< base_version` → 下发 base（full）清单；否则 delta。
+
+---
+
+## 4. `pack` 的 rebase 交互
+
+### 4.1 建立新 base：`pack --rebase`
+
+```bash
+# 一次 rebase 发布：本次版本成为新 base
+casvfs_cli pack --in ./assets_v201 --delta-out ./cdn --version 201 \
+                --salt "$SALT" --key "0:$PUB" --rebase
+```
+
+行为：
+
+1. 隐式等于 `--pack-mode full`——rebase 版本没有「更新版本」可作为 delta 目标，只产出自包含包；
+   （显式指定 `--pack-mode delta` 与 `--rebase` 同时出现时**报错**。）
+2. 校验产出的 full 清单**自包含**（所有 `remote_pack_id` == 本次 pack id）；
+3. 写入 `base.json`；
+4. 输出保留提示：本次之前的 pack 中，除新 base 外均已不可达，可删除（见 §6）；
+5. `--prev-manifest` 在 rebase 模式下可选；传入时仅用于统计复用率，**不影响产出的包**
+   （full 恒自包含）。传入早于旧 base 的清单不报错，但会在摘要里标注「未参与」。
+
+### 4.2 后续版本：自动读 `base.json`
+
+```bash
+casvfs_cli pack --in ./assets_v202 --delta-out ./cdn --version 202 \
+                --salt "$SALT" --key "0:$PUB" --prev-manifest ./cdn
+```
+
+行为变化：
+
+1. `--prev-manifest` 目录扫描结果**按 `base_version` 过滤**，早于 base 的清单静默丢弃
+   （并在摘要里列出被丢弃的版本，避免「以为复用了其实没复用」）；
+2. 显式指定**单个**早于 base 的清单 → **报错**（这是操作失误，不应静默）；
+3. 产出后校验 Inv：若任何 `dp.remote_pack_id ∉ 保留集合`，报错并指出违规的块数与 pack id；
+4. `release_v*.json` 写入 `base_version`。
+
+### 4.3 不改清单、只改元数据：`pack --rebase=<version>`（可选，Phase 2）
+
+历史 CDN 里**已经存在**某版本的 full 时，不必重新打包：
+
+```bash
+casvfs_cli pack --rebase=201 --delta-out ./cdn     # 复用已发布的 manifest_v0201.full.bin
+```
+
+校验该清单自包含后写 `base.json`。适用于「回填 base」或在已有发布线上启用本模型。
+
+### 4.4 从历史 delta-only 生成 base（可选，Phase 3）
+
+若历史只有 delta（没有对应 full），可用块拷贝生成自包含包，**不需要资源目录**：
+
+```bash
+casvfs_cli pack --rebase=201 --delta-out ./cdn --materialize --from ./cdn
+```
+
+实现要点：按 `M_201.download_plan` 逐块从各历史 pack 读取密文并写入新 pack，**不改
+`chunk_id`/`enc_key`**（`chunk_id == BLAKE3(ciphertext)`，密文可原样搬运，无需解密或
+重新压缩）。产出的 full 清单复用原信封，仅重建 `download_plan`。
+
+---
+
+## 5. 客户端侧
+
+`plan` / `sync` 本身**不需要改动**即可工作（算法只看「目标清单 − 本地块索引」）。本模型只增加
+诊断与路由信息：
+
+* `plan` / `sync` 读到 `release_v*.json`（或 `base.json`）且本地 `current_version() < base_version`
+  时打印一行提示：
+
+  ```
+  Note: this manifest targets base v201; your local v100 predates it.
+        Delta will miss chunks that only exist in retired packs. Use the base
+        (full) manifest instead:
+          plan --manifest ./cdn/manifest_v0201.full.bin
+  ```
+
+* 新增 `casvfs_cli verify --store <dir> --manifest <path>`（可选）：预检「本地版本能否用这份
+  清单完成更新」，即对比缺失块的 `remote_pack_id` 是否都等于本次可下载的 pack（本地
+  `--cdn` 目录或给定清单）。用于把它做成发布流水线的门禁。
+
+宿主侧推荐逻辑：
+
+```
+if client_version < release.base_version:  deliver release.full
+else:                                      deliver release.delta
+```
+
+---
+
+## 6. 保留期计算
+
+新增命令（或 `pack` 的 `--print-retention` 输出）：
+
+```bash
+casvfs_cli retain --cdn ./cdn --serve-from 201
+```
+
+输出「必须保留 / 可删除」两段：
+
+```
+Base: v201  (manifest_v0201.full.bin -> cdn_pack_v1201.bin, 40.0 MB)
+
+Must keep:
+  cdn_pack_v1201.bin   base pack (delta clients fetch base-era chunks from it,
+                       and new installs fetch everything from it)
+  cdn_pack_v0202.bin   delta v202
+  cdn_pack_v0203.bin   delta v203
+
+Deletable (no retained manifest references them):
+  cdn_pack_v0001.bin .. cdn_pack_v0200.bin
+  cdn_pack_v0201.bin   the pre-rebase delta pack of v201, superseded by the base pack
+```
+
+规则：取 `[base_version, now]` 内每份清单（含 base 的 full 清单）的 `remote_pack_id` 并集，
+再并上 `base.json` 的 `pack_id`；不在集合内的均可删。**base 的 full 清单与 pack 不能删**：
+它既是 delta 客户端的块来源，也是全新安装的入口。
+
+---
+
+## 7. 迁移与回滚
+
+### 7.1 从现状启用
+
+1. 选一个**已发布且自包含**的版本作为首个 base（`--pack-mode both` 的产物都满足）；
+2. `pack --rebase=<version> --delta-out ./cdn` 写 `base.json`；
+3. 之后按 §4.2 打包；
+4. 执行一次 `retain`，核对要删的包与「仍在服务期的客户端版本」不冲突后再删。
+
+若首个 base 选不出来（历史全是 delta），先跑 §4.4 的 `--materialize`。
+
+### 7.2 回滚
+
+`base.json` 是纯元数据：把旧版本的值写回去，即回到旧 base。**在删除旧 pack 之前**，回滚是
+无损的；删除之后只能回滚到新 base（客户端重新走 full）。
+
+建议保留**上一个 base 及其窗口内的 pack** 至少一个观察期（例如一次发版），再执行最终删除。
+
+### 7.3 salt 约束
+
+`base.json` 记录 `salt_id`。`pack` 在启用 base 模型时，若本次 `salt_id` 与 `base.json`
+不一致 → **报错**（不提供覆盖开关）。轮换 salt 必须在没有存量客户端的前提下单独处理，
+届时 `base.json` 与所有历史一起重置。
+
+---
+
+## 8. 验收矩阵
+
+| 项 | 断言 |
+| --- | --- |
+| rebase 产出 | 新 base 清单的 `∀dp.remote_pack_id == pack_id` |
+| 位置收敛 | rebase 后打 v=B+2，其清单引用集合 ⊆ `{P_base, pack(B+1), pack(B+2)}`，且不含任何 `< B` 的 pack |
+| 过滤 | `--prev-manifest <dir>` 含早于 base 的清单时被丢弃并在摘要中列出 |
+| 拒绝 | 显式传早于 base 的清单 → 非零退出 |
+| 拒绝 | `--rebase` 配 `--pack-mode delta` → 非零退出 |
+| 拒绝 | 把 delta 清单设为 base（`--rebase=<v>` 指向非自包含清单）→ 非零退出 |
+| 拒绝 | rebase 时 `salt_id` 与 `base.json` 不符 → 非零退出 |
+| 客户端 | 版本 `≥ base` 走 delta 成功；`< base` 走 delta 时打印提示，走 base(full) 成功 |
+| 保留 | `retain` 输出与手工计算一致；按其输出删除后，窗口内所有版本的 delta 仍可完成 |
+| 回归 | `base.json` 不存在时，全部行为与今天一致（含确定性、`--pack-mode both` 双产物） |
+
+测试分布：不变量与过滤用 `tests/test_casvfs.cpp` 的库级用例（解码 `download_plan` 断言
+`remote_pack_id` 集合）；CLI 交互（退出码、提示文本、`retain` 输出）走
+`test_cli_filtered_sync_end_to_end` 同款的 `CASVFS_CLI_BIN` 端到端测试。
+
+---
+
+## 9. 成本与取舍
+
+| 维度 | base 模型前 | base 模型后 |
+| --- | --- | --- |
+| CDN 保留上界 | 无界（依赖链无限向后延伸） | `P_base` + 窗口内 delta，可预测 |
+| 推进 base 的成本 | — | 一份自包含包的上传（≈ 项目体积）；可复用已有 full 免重打 |
+| 客户端路由 | 宿主自行判断，易错 | 读 `base_version` 即可 |
+| 老客户端（< base） | delta 硬失败，原因难查 | 明确提示并回落 full |
+| 格式兼容 | — | 清单格式、分卷、keyring、`subscriptions.bin` 全不变 |
+
+**唯一新增的成本是「每个 base 一份自包含包」。** 因此 rebase 频率应按 CDN 预算决定，
+典型为每月一次或每 N 个版本一次；rebase 间隔决定了老客户端走 full 的频率。
+
+---
+
+## 10. 实施顺序
+
+1. **Phase 1（元数据 + 校验）**：`base.json`、`release_v*.json.base_version`、`pack --rebase`、
+   `--prev-manifest` 过滤与 Inv 校验、`retain`。**不涉及块拷贝与格式变更**，可独立上线。
+2. **Phase 2（回填）**：`pack --rebase=<version>` 复用已有 full。
+3. **Phase 3（物化）**：`--materialize` 从历史 pack 拷贝块生成 base。
+4. **Phase 4（客户端）**：`plan/sync` 的 base 提示、`verify` 门禁。
+
+Phase 1 完成即可获得全部保留期收益；2/3 只是降低启用门槛（免重打、支持 delta-only 历史）。
