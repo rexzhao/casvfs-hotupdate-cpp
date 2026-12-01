@@ -160,9 +160,11 @@ bool CasVfs::init() {
             std::vector<uint8_t> buf(static_cast<size_t>(sz));
             if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return fail();
             if (!next_keyring.deserialize(buf.data(), buf.size())) return fail();
-        } else if (fs::exists(kr_path, ec)) {
-            // Present but unreadable (permissions / locked); an indeterminate
-            // existence check is just as bad as a known-unreadable file.
+        } else if (fs::exists(kr_path, ec) || ec) {
+            // Present but unreadable (permissions / locked). exists() sets ec and
+            // returns false when the status cannot be determined at all, which is just
+            // as bad: "maybe there is a keyring we cannot see" must not pass as
+            // "there is none".
             return fail();
         }
     }
@@ -496,12 +498,13 @@ bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
         }
         if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
         Manifest pm{};
-        // Only a successfully parsed manifest contributes roots. A stray .bin that is
-        // not a manifest is skipped, the same way init() and
-        // clear_pending_manifests() ignore it.
-        if (read_manifest_file(entry.path().string(), pm) == ManifestLoad::Loaded) {
-            out.push_back(std::move(pm));
-        }
+        const ManifestLoad pm_state = read_manifest_file(entry.path().string(), pm);
+        // A manifest that is present but unreadable hides the chunks it protects, so
+        // the caller's mark set would be incomplete. Report failure instead of
+        // silently collecting those chunks as dead. Only a file that parsed
+        // contributes roots; a stray .bin is skipped the way init() skips it.
+        if (pm_state == ManifestLoad::Unreadable) return false;
+        if (pm_state == ManifestLoad::Loaded) out.push_back(std::move(pm));
     }
     return !ec;
 }
