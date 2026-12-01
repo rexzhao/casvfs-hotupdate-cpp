@@ -115,6 +115,12 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     add_executable(casvfs_tests tests/test_casvfs.cpp)
     target_link_libraries(casvfs_tests PRIVATE casvfs_static)
     add_test(NAME casvfs_unit_and_e2e COMMAND casvfs_tests)
+    # The CLI end-to-end cases drive the real binary; without this the suite reports a
+    # skip, because the test has no portable way to locate a build artifact on its own.
+    if(TARGET casvfs_cli)
+        set_tests_properties(casvfs_unit_and_e2e PROPERTIES
+            ENVIRONMENT "CASVFS_CLI_BIN=$<TARGET_FILE:casvfs_cli>")
+    endif()
 
     # CLI config/option-table tests (header-only tools/cli_config.hpp).
     add_executable(casvfs_cli_config_tests tests/test_cli_config.cpp)

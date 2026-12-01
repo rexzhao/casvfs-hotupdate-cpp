@@ -86,8 +86,12 @@ $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
 		-Wl,--wrap=fsync -Wl,--wrap=rename
 endif
 
-test: $(TEST_BINS) $(CLI_TEST_BIN)
-	$(RUN_ENV)./$(TEST_BIN)
+# The CLI end-to-end cases exec the real binary. On Windows that goes through cmd.exe,
+# which does not understand an MSYS '/f/work/...' path, so hand it a native one.
+CLI_BIN_ABS := $(shell cygpath -w "$(CURDIR)/$(CLI_BIN)" 2>/dev/null || echo "$(CURDIR)/$(CLI_BIN)")
+
+test: $(TEST_BINS) $(CLI_TEST_BIN) $(CLI_BIN)
+	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(TEST_BIN)
 	$(RUN_ENV)./$(CLI_TEST_BIN)
 ifneq ($(DURABILITY_TEST_BIN),)
 	$(RUN_ENV)./$(DURABILITY_TEST_BIN)

@@ -2768,6 +2768,375 @@ void test_subscription_concurrency_and_abi() {
 
 } // namespace
 
+// The CLI protects a `sync --file` download by pinning it once the chunks are durable.
+// This reproduces cmd_sync's exact ordering against the library, so a change to either
+// side that drops the protection fails here: without the pin, activate() consumes the
+// pending manifest and the next gc reclaims a file the caller explicitly asked for.
+void test_filtered_sync_pin_protection() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_filtered_pin";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("FilteredPinSalt"), 16);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("FilteredPinKey0"), 16);
+
+    const fs::path src = root / "src";
+    write_file(src / "ab/core_a.ab", std::vector<uint8_t>(48 * 1024, 0x11));
+    write_file(src / "ab/core_b.ab", std::vector<uint8_t>(48 * 1024, 0x22));
+    write_file(src / "ab/ch3_boss.ab", std::vector<uint8_t>(48 * 1024, 0x33));
+
+    IngestOptions opt{};
+    opt.input_dir  = src.string();
+    opt.output_dir = (root / "cdn").string();
+    opt.version    = 41;
+    opt.pack_id    = 41;
+    opt.pack_mode  = PackMode::Delta;
+    opt.global_salt = salt;
+    opt.envelope_keys[0] = key0;
+    opt.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+        tags = (vpath == "ab/ch3_boss.ab") ? std::vector<std::string>{"chapter_3"}
+                                          : std::vector<std::string>{"core"};
+        return true;
+    };
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("filtered-sync ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file(rep.manifest_path, m), "filtered-sync manifest did not load");
+    const auto pack = read_file(root / "cdn/cdn_pack_v0041.bin");
+
+    // Pull the exact ciphertext for one file out of the pack.
+    std::vector<FileEntry> entries;
+    check(open_envelope(m.envelopes[0], key0, "v41:key0", m.download_plan, entries),
+          "filtered-sync could not open the envelope");
+    auto chunk_of = [&](const char* vpath) {
+        for (const auto& fe : entries) {
+            if (fe.virtual_path != vpath) continue;
+            check(fe.chunks.size() == 1, "fixture should have one chunk per file");
+            const auto& c = fe.chunks[0];
+            for (const auto& dp : m.download_plan) {
+                if (dp.chunk_id != c.chunk_id) continue;
+                return VolumeStore::PendingChunk{
+                    dp.chunk_id,
+                    std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                         pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))};
+            }
+        }
+        check(false, "fixture file not found in the envelope");
+        return VolumeStore::PendingChunk{};
+    };
+
+    const auto core_a = chunk_of("ab/core_a.ab");
+    const auto core_b = chunk_of("ab/core_b.ab");
+    const auto ch3    = chunk_of("ab/ch3_boss.ab");
+
+    const std::string store = (root / "client").string();
+
+    // sync --tag core on a fresh store: the default first-install activation applies.
+    {
+        CasVfs vfs({store, 4096, 0});
+        check(vfs.init(), "filtered-sync init failed");
+        check(vfs.add_key_and_save(0, key0), "filtered-sync key failed");
+        check(vfs.commit_downloaded_chunks({core_a, core_b}, nullptr), "core chunks failed");
+        check(vfs.activate_manifest(m, true), "core-only first install did not activate");
+        check(vfs.is_file_ready("ab/core_a.ab"), "core file should be ready");
+        check(!vfs.is_file_ready("ab/ch3_boss.ab"), "chapter_3 should start missing");
+    }
+
+    // sync --file ab/ch3_boss.ab: pending root, commit, pin, then activate.
+    {
+        CasVfs vfs({store, 4096, 0});
+        check(vfs.init(), "filtered-sync reopen failed");
+        vfs.add_key(0, key0);
+        check(vfs.register_pending_manifest(m), "pending root was not registered");
+        check(vfs.commit_downloaded_chunks({ch3}, nullptr), "chapter_3 chunk failed");
+        check(vfs.pin_file("ab/ch3_boss.ab"), "pin after commit failed");
+        check(vfs.activate_manifest(m, true), "activation after the filtered sync failed");
+        check(vfs.is_file_ready("ab/ch3_boss.ab"), "chapter_3 should be ready after the sync");
+
+        // The pin is what keeps it: activation consumed the pending manifest above.
+        vfs.run_gc(0.0, 8);
+        check(vfs.store().has_chunk(ch3.chunk_id),
+              "gc reclaimed a file that sync --file downloaded and pinned");
+        check(vfs.is_file_ready("ab/ch3_boss.ab"), "pinned file stopped being ready after gc");
+    }
+
+    // --no-pin: without the pin the same sequence legitimately reclaims the chunks.
+    {
+        const std::string no_pin_store = (root / "client_nopin").string();
+        CasVfs vfs({no_pin_store, 4096, 0});
+        check(vfs.init(), "no-pin init failed");
+        check(vfs.add_key_and_save(0, key0), "no-pin key failed");
+        check(vfs.commit_downloaded_chunks({core_a, core_b}, nullptr), "no-pin core failed");
+        check(vfs.activate_manifest(m, true), "no-pin activation failed");
+        check(vfs.register_pending_manifest(m), "no-pin pending failed");
+        check(vfs.commit_downloaded_chunks({ch3}, nullptr), "no-pin chapter_3 failed");
+        check(vfs.activate_manifest(m, true), "no-pin second activation failed");
+        vfs.run_gc(0.0, 8);
+        check(!vfs.store().has_chunk(ch3.chunk_id),
+              "--no-pin should leave the file collectable");
+    }
+
+    // A fresh store that only fetches a non-core file must keep a pending root: the
+    // first-install activation is refused, and without the root the chunk would be an
+    // orphan the next gc deletes.
+    {
+        const std::string fresh = (root / "client_fresh").string();
+        CasVfs vfs({fresh, 4096, 0});
+        check(vfs.init(), "fresh filtered init failed");
+        check(vfs.add_key_and_save(0, key0), "fresh filtered key failed");
+        check(vfs.register_pending_manifest(m), "fresh filtered pending failed");
+        check(vfs.commit_downloaded_chunks({ch3}, nullptr), "fresh filtered chunk failed");
+        // The precheck refuses: subscribed core files still lack their chunks.
+        check(!vfs.activate_manifest(m, true), "filtered first install should not activate");
+        check(fs::exists(root / "client_fresh" / "pending_manifests" / "pending_v0041.bin"),
+              "a refused filtered first install must keep its pending root");
+        vfs.run_gc(0.0, 8);
+        check(vfs.store().has_chunk(ch3.chunk_id),
+              "gc reclaimed the only chunk of a filtered first install");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_filtered_sync_pin_protection\n";
+}
+
+// peek_manifest_fmt_ver() exists so a tool can say "this is an old format" instead of
+// "this file is broken". Both readings have to stay distinguishable.
+void test_manifest_fmt_probe() {
+    // A v3 image from the real serializer, then the same bytes relabelled as v1/v2.
+    Manifest m{};
+    m.version = 5;
+    m.salt_id = 1;
+    const auto v3 = serialize_manifest(m);
+    check(v3.size() >= 8, "serialized manifest is too short");
+
+    uint32_t fmt = 0;
+    check(peek_manifest_fmt_ver(v3.data(), v3.size(), fmt) && fmt == kManifestFmtVer,
+          "peek did not report the current format version");
+
+    for (uint32_t old_fmt : {1u, 2u}) {
+        auto bytes = v3;
+        // fmt_ver is the second u32, little-endian.
+        bytes[4] = static_cast<uint8_t>(old_fmt & 0xFFu);
+        bytes[5] = static_cast<uint8_t>((old_fmt >> 8) & 0xFFu);
+        bytes[6] = static_cast<uint8_t>((old_fmt >> 16) & 0xFFu);
+        bytes[7] = static_cast<uint8_t>((old_fmt >> 24) & 0xFFu);
+
+        check(peek_manifest_fmt_ver(bytes.data(), bytes.size(), fmt) && fmt == old_fmt,
+              "peek did not report an older format version");
+        Manifest parsed{};
+        check(!deserialize_manifest(bytes.data(), bytes.size(), parsed),
+              "deserialize accepted an older fmt_ver");
+    }
+
+    // Anything without the magic, or too short to carry one, is not "a manifest of
+    // another version" and the probe has to say so.
+    const std::vector<uint8_t> not_a_manifest = {'N', 'O', 'P', 'E', 3, 0, 0, 0};
+    check(!peek_manifest_fmt_ver(not_a_manifest.data(), not_a_manifest.size(), fmt),
+          "peek accepted a file without the CMNF magic");
+    check(!peek_manifest_fmt_ver(v3.data(), 7, fmt), "peek accepted a truncated header");
+    check(!peek_manifest_fmt_ver(nullptr, 0, fmt), "peek accepted an empty buffer");
+
+    std::cout << "[PASS] test_manifest_fmt_probe\n";
+}
+
+// End-to-end cover for the cmd_sync decision table: the CLI is what decides when to
+// register a pending root, when to pin a --file download and when to activate, and
+// none of that lives in the library. The binary path comes from CASVFS_CLI_BIN (wired
+// by CMake/Makefile test targets); without it the test reports a skip instead of
+// guessing a path and turning a packaging detail into a failure.
+namespace {
+
+std::string cli_bin() {
+    const char* env = std::getenv("CASVFS_CLI_BIN");
+    if (env == nullptr || *env == '\0') return {};
+    std::error_code ec;
+    if (!fs::exists(env, ec) || ec) return {};
+    return std::string(env);
+}
+
+std::string shell_quote(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+// Runs the CLI with the given argument list; returns the process exit status.
+int run_cli(const std::string& exe, const std::vector<std::string>& args,
+            std::string* out_text = nullptr) {
+    std::string cmd = shell_quote(exe);
+    for (const auto& a : args) {
+        cmd.push_back(' ');
+        cmd.push_back('"');
+        for (char c : a) {
+            if (c == '"') cmd.push_back('\\');
+            cmd.push_back(c);
+        }
+        cmd.push_back('"');
+    }
+    // Redirect stderr into the captured stream: the tests assert on exit codes, and the
+    // diagnostics are printed on both streams.
+#if defined(_WIN32)
+    // _popen runs through cmd.exe, which strips the outermost quote pair when the line
+    // starts with one. Wrapping the whole line keeps the executable path intact.
+    cmd = "\"" + cmd + " 2>&1\"";
+#else
+    cmd += " 2>&1";
+#endif
+#if defined(_WIN32)
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
+    FILE* pipe = popen(cmd.c_str(), "r");
+#endif
+    if (pipe == nullptr) return -1;
+    std::string captured;
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) captured += buf;
+#if defined(_WIN32)
+    const int status = _pclose(pipe);
+#else
+    const int raw = pclose(pipe);
+    const int status = WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
+#endif
+    if (out_text != nullptr) *out_text = std::move(captured);
+    return status;
+}
+
+} // namespace
+
+void test_cli_filtered_sync_end_to_end() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_filtered_sync_end_to_end (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_cli_filtered";
+    fs::remove_all(root);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("CliSalt"), 7));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("CliKey"), 6));
+
+    write_file(root / "src/ab/core.ab", std::vector<uint8_t>(48 * 1024, 0x11));
+    write_file(root / "src/ab/ch3.ab", std::vector<uint8_t>(48 * 1024, 0x22));
+    write_file(root / "files.txt",
+               std::vector<uint8_t>{'a','b','/','c','o','r','e','.','a','b','\n',
+                                    'a','b','/','c','h','3','.','a','b',' ','=',' ',
+                                    'c','h','a','p','t','e','r','_','3','\n'});
+
+    const std::string src = (root / "src").string();
+    const std::string cdn = (root / "cdn").string();
+    const std::string store = (root / "store").string();
+    const std::string manifest = cdn + "/manifest_v0012.bin";
+
+    std::string out;
+    check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "12",
+                        "--pack-mode", "delta", "--salt", salt_hex, "--key", "0:" + key_hex,
+                        "--file-list", (root / "files.txt").string()}, &out) == 0,
+          ("cli pack failed: " + out).c_str());
+
+    // 1. A first install filtered to core still activates by itself.
+    check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+          ("cli sync --tag core failed: " + out).c_str());
+    check(out.find("activated (first install)") != std::string::npos,
+          ("a filtered first install should still activate: " + out).c_str());
+
+    // 2. A --file sync pins what it downloaded, so activate + gc cannot reclaim it.
+    check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out) == 0,
+          ("cli sync --file failed: " + out).c_str());
+    check(out.find("Pinned:") != std::string::npos,
+          ("sync --file should report the automatic pin: " + out).c_str());
+    check(run_cli(exe, {"activate", "--store", store, "--manifest", manifest}, &out) == 0,
+          ("cli activate failed: " + out).c_str());
+    check(run_cli(exe, {"gc", "--store", store, "--threshold", "0"}, &out) == 0,
+          ("cli gc failed: " + out).c_str());
+    check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
+                        "--out", (root / "dumped.ab").string()}, &out) == 0,
+          ("a pinned --file download must survive gc: " + out).c_str());
+
+    // 3. --no-pin keeps the old behaviour: the same sequence reclaims it.
+    const std::string nopin_store = (root / "store_nopin").string();
+    check(run_cli(exe, {"sync", "--store", nopin_store, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+          ("no-pin core install failed: " + out).c_str());
+    check(run_cli(exe, {"sync", "--store", nopin_store, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab", "--no-pin"}, &out) == 0,
+          ("sync --file --no-pin failed: " + out).c_str());
+    check(out.find("Pinned:") == std::string::npos,
+          ("--no-pin must not report a pin: " + out).c_str());
+    check(run_cli(exe, {"activate", "--store", nopin_store, "--manifest", manifest}, &out) == 0,
+          "no-pin activate failed");
+    check(run_cli(exe, {"gc", "--store", nopin_store, "--threshold", "0"}, &out) == 0,
+          "no-pin gc failed");
+    check(run_cli(exe, {"dump", "--store", nopin_store, "--file", "ab/ch3.ab",
+                        "--out", (root / "dumped_nopin.ab").string()}, &out) != 0,
+          "--no-pin should leave the file collectable");
+
+    // 4. A fresh store that only fetches a non-core file: no bogus hash/I-O error, and a
+    //    pending root so the chunk is not an orphan.
+    const std::string fresh = (root / "store_fresh").string();
+    const int fresh_status = run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn,
+                                           "--manifest", manifest, "--key", "0:" + key_hex,
+                                           "--file", "ab/ch3.ab"}, &out);
+    check(fresh_status == 0, ("filtered first install should not fail: " + out).c_str());
+    check(out.find("hash mismatch") == std::string::npos,
+          ("a filtered first install must not be reported as a commit failure: " + out).c_str());
+    check(out.find("pending (subscribed tag(s) still missing chunks") != std::string::npos,
+          ("a filtered first install should report why it stayed pending: " + out).c_str());
+    check(fs::exists(fs::path(fresh) / "pending_manifests" / "pending_v0012.bin"),
+          "a filtered first install must keep a pending root");
+    check(run_cli(exe, {"gc", "--store", fresh, "--threshold", "0"}, &out) == 0,
+          "fresh filtered gc failed");
+    // The pending root keeps the chunk, not the file table: the manifest is still not
+    // active, so readability follows a later activation. What must not happen is the
+    // chunk being collected as an orphan.
+    check(run_cli(exe, {"ls", "--store", fresh}, &out) == 0, "fresh filtered ls failed");
+    check(out.find("indexed chunks=1") != std::string::npos,
+          ("gc reclaimed the only chunk of a filtered first install: " + out).c_str());
+    // Completing the download activates it and the pending file is consumed.
+    check(run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex}, &out) == 0,
+          ("completing the filtered install failed: " + out).c_str());
+    check(run_cli(exe, {"dump", "--store", fresh, "--file", "ab/ch3.ab",
+                        "--out", (root / "dumped_fresh.ab").string()}, &out) == 0,
+          ("the completed install should read the file back: " + out).c_str());
+
+    // 5. An explicit --activate that the precheck refuses explains itself.
+    const std::string forced = (root / "store_forced").string();
+    const int forced_status = run_cli(exe, {"sync", "--store", forced, "--cdn", cdn,
+                                            "--manifest", manifest, "--key", "0:" + key_hex,
+                                            "--file", "ab/ch3.ab", "--activate"}, &out);
+    check(forced_status == 1, "an explicitly requested activation should fail here");
+    check(out.find("cannot be activated yet") != std::string::npos,
+          ("an refused explicit activation should say why: " + out).c_str());
+
+    // 6. An old-format manifest is reported as a version mismatch, not as corruption.
+    {
+        const auto v3 = read_file(manifest);
+        auto v1 = v3;
+        v1[4] = 1; v1[5] = 0; v1[6] = 0; v1[7] = 0;
+        const fs::path old = root / "manifest_old.bin";
+        write_file(old, v1);
+        check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out) != 0,
+              "inspect accepted an old-format manifest");
+        check(out.find("Incompatible manifest format v1") != std::string::npos,
+              ("inspect should name the version mismatch: " + out).c_str());
+        check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out) != 0,
+              "activate accepted an old-format manifest");
+        check(out.find("Incompatible manifest format v1") != std::string::npos,
+              ("activate should name the version mismatch: " + out).c_str());
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_cli_filtered_sync_end_to_end\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -2801,6 +3170,9 @@ int main() {
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();
+    test_filtered_sync_pin_protection();
+    test_manifest_fmt_probe();
+    test_cli_filtered_sync_end_to_end();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }
