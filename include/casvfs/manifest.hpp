@@ -72,6 +72,13 @@ bool open_envelope(const ManifestEnvelope& env,
 std::vector<uint8_t> serialize_manifest(const Manifest& manifest);
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out);
 
+// Reads just the format version out of a manifest image. Use it to tell "this file is a
+// manifest from an older/other format version" apart from "this file is corrupt or
+// not a manifest at all": deserialize_manifest() only reports a plain bool, so callers
+// that want to explain a refusal need this cheap probe. Returns false when the image
+// is too short or does not start with the CMNF magic (so out_fmt_ver is meaningless).
+bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
+
 bool save_manifest_file(const std::string& path, const Manifest& manifest);
 bool load_manifest_file(const std::string& path, Manifest& out);
 

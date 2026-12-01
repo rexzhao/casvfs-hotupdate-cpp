@@ -52,6 +52,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
         {"activate", false},
+        {"no-pin", false},
         {"key-id", true},
     };
     return options;
@@ -69,7 +70,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
     };
     static const std::vector<std::string> sync = {
-        "store", "cdn", "manifest", "key", "activate", "pending",
+        "store", "cdn", "manifest", "key", "activate", "pending", "no-pin",
         "max-gap", "max-range", "max-vol", "delay", "tag", "file",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};

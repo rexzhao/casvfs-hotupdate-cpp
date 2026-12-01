@@ -5,7 +5,9 @@
 #include "file_list.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -13,6 +15,35 @@
 #include <vector>
 
 namespace {
+
+// Same contract as the casvfs_cli helper: distinguish "old format version" from
+// "corrupt or missing" so an upgrade mismatch is not reported as a broken file.
+bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
+    if (casvfs::load_manifest_file(path, out)) return true;
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "Failed to load manifest: " << path << " (cannot open)\n";
+        return false;
+    }
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>());
+    uint32_t fmt = 0;
+    if (!casvfs::peek_manifest_fmt_ver(buf.data(), buf.size(), fmt)) {
+        std::cerr << "Failed to load manifest: " << path
+                  << " (not a CMNF manifest, or truncated)\n";
+        return false;
+    }
+    if (fmt != casvfs::kManifestFmtVer) {
+        std::cerr << "Incompatible manifest format v" << fmt << " in " << path
+                  << " (this build requires fmt_ver=" << casvfs::kManifestFmtVer
+                  << ")\n";
+        return false;
+    }
+    std::cerr << "Failed to load manifest: " << path
+              << " (fmt_ver=" << fmt << " but the body is corrupt or truncated)\n";
+    return false;
+}
 
 bool parse_u32(const std::string& s, uint32_t& out) {
     if (s.empty() || s[0] == '-') return false;
@@ -306,8 +337,11 @@ int cmd_inspect(int argc, char** argv) {
         }
     }
     casvfs::Manifest m{};
-    if (mpath.empty() || !casvfs::load_manifest_file(mpath, m)) {
-        std::cerr << "Failed to load manifest: " << mpath << "\n";
+    if (mpath.empty()) {
+        std::cerr << "Usage: casvfs_ingest inspect --manifest <path> [--key id:64hex]...\n";
+        return 1;
+    }
+    if (!load_manifest_or_explain(mpath, m)) {
         return 1;
     }
     std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id

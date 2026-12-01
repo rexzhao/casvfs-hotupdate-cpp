@@ -25,6 +25,39 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Loads a manifest and, when that fails, says why. A file that is present, carries the
+// CMNF magic and only differs in fmt_ver is an upgrade mismatch, not corruption: the
+// plain bool from load_manifest_file() cannot tell those apart, and reporting
+// "failed to load" for an old manifest sends an operator looking at the disk instead of
+// at the format.
+bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
+    if (casvfs::load_manifest_file(path, out)) return true;
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "Failed to load manifest: " << path << " (cannot open)\n";
+        return false;
+    }
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>());
+    uint32_t fmt = 0;
+    if (!casvfs::peek_manifest_fmt_ver(buf.data(), buf.size(), fmt)) {
+        std::cerr << "Failed to load manifest: " << path
+                  << " (not a CMNF manifest, or truncated)\n";
+        return false;
+    }
+    if (fmt != casvfs::kManifestFmtVer) {
+        std::cerr << "Incompatible manifest format v" << fmt << " in " << path
+                  << " (this build requires fmt_ver=" << casvfs::kManifestFmtVer
+                  << "). Rebuild the release with the current tools; an old manifest\n"
+                     "  cannot be read or converted in place.\n";
+        return false;
+    }
+    std::cerr << "Failed to load manifest: " << path
+              << " (fmt_ver=" << fmt << " but the body is corrupt or truncated)\n";
+    return false;
+}
+
 bool parse_u32(const std::string& s, uint32_t& out) {
     if (s.empty() || s[0] == '-') return false;
     try {
@@ -396,10 +429,7 @@ int cmd_plan(int argc, char** argv) {
     }
 
     casvfs::Manifest target{};
-    if (!casvfs::load_manifest_file(manifest_path, target)) {
-        std::cerr << "Failed to load manifest: " << manifest_path << "\n";
-        return 1;
-    }
+    if (!load_manifest_or_explain(manifest_path, target)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
@@ -524,6 +554,10 @@ int cmd_sync(int argc, char** argv) {
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
     // exercised against a local pack file.
     uint32_t delay_ms = 0;
+    // A file fetched by path is only protected while its pending manifest exists, so
+    // pin it once the chunks are durable. --no-pin keeps the old behaviour for callers
+    // that manage pins themselves.
+    bool auto_pin = true;
     casvfs::SyncFilter filter{};
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
 
@@ -548,6 +582,8 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--file") {
             const char* v = need_val(); if (!v) return 1;
             filter.virtual_paths.emplace_back(v);
+        } else if (a == "--no-pin") {
+            auto_pin = false;
         } else if (a == "--key") {
             const char* v = need_val(); if (!v) return 1;
             uint32_t kid = 0; casvfs::Key32 k{};
@@ -595,7 +631,8 @@ int cmd_sync(int argc, char** argv) {
                      "[--tag T...] [--file PATH...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
-                     "  the whole download plan is synced.\n"
+                     "  the whole download plan is synced. --file pins each path after the chunks\n"
+                     "  are durable so a later gc cannot reclaim it; --no-pin opts out.\n"
                      "  Without --activate the chunks land under a pending manifest and the\n"
                      "  active version is left alone; a first install (no active version yet)\n"
                      "  does switch, since there is nothing to protect.\n";
@@ -603,10 +640,7 @@ int cmd_sync(int argc, char** argv) {
     }
 
     casvfs::Manifest target{};
-    if (!casvfs::load_manifest_file(manifest_path, target)) {
-        std::cerr << "Failed to load manifest: " << manifest_path << "\n";
-        return 1;
-    }
+    if (!load_manifest_or_explain(manifest_path, target)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
@@ -633,8 +667,14 @@ int cmd_sync(int argc, char** argv) {
     if (first_install && !force_pending) {
         activate_now = true;
     }
+    const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty();
 
-    if (!activate_now && !vfs.register_pending_manifest(target)) {
+    // A filtered first install can only download part of what its subscribed tags
+    // need, so the activation precheck may refuse it. Register the pending manifest
+    // first in that case: if activation then fails the chunks still have a root, and
+    // a successful activation consumes the pending file on its own.
+    const bool needs_pending_root = !activate_now || (first_install && filtered);
+    if (needs_pending_root && !vfs.register_pending_manifest(target)) {
         std::cerr << "Failed to register pending manifest\n";
         return 1;
     }
@@ -684,25 +724,85 @@ int cmd_sync(int argc, char** argv) {
         }
     }
 
-    const casvfs::Manifest* to_activate = activate_now ? &target : nullptr;
-    if (!vfs.commit_downloaded_chunks(downloaded, to_activate, true)) {
+    // Step 1: land and verify the chunks. Only a real commit failure is reported as
+    // such; refusing to activate afterwards is a different, explainable outcome.
+    if (!vfs.commit_downloaded_chunks(downloaded, nullptr, true)) {
         std::cerr << "Failed to verify/commit downloaded chunks (hash mismatch or I/O error)\n";
         return 1;
+    }
+
+    // Step 2: protect files that were fetched by path. Until the pending manifest is
+    // consumed they are safe, but activate() drops it and an unsubscribed, unpinned
+    // file would then be reclaimed by the next gc even though the caller asked for it.
+    // Pinning happens after a successful commit so a failed download cannot leave a
+    // stale pin behind that later makes activation demand chunks nobody has.
+    std::vector<std::string> pinned;
+    if (auto_pin && !filter.virtual_paths.empty()) {
+        for (const auto& path : filter.virtual_paths) {
+            if (vfs.pin_file(path)) {
+                pinned.push_back(path);
+            } else {
+                // pin_file() reports false only on a failed publish, so the file would
+                // stay unprotected and collectable.
+                std::cerr << "Warning: could not persist a pin for " << path
+                          << "; a later gc may reclaim it\n";
+            }
+        }
+    }
+
+    // Step 3: switch, when this run was supposed to.
+    bool activated = false;
+    if (activate_now) {
+        if (vfs.activate_manifest(target, true)) {
+            activated = true;
+        } else if (explicit_activate) {
+            std::cerr << "Chunks are committed, but v" << target.version
+                      << " cannot be activated yet: subscribed tag(s)";
+            for (const auto& t : vfs.subscribed_tags()) {
+                if (t != casvfs::kDefaultTag) std::cerr << ' ' << t;
+            }
+            std::cerr << " still have missing chunks.\n"
+                         "  The pending manifest is kept, so finish the download and activate again.\n";
+            return 1;
+        }
+        // An implicit first-install activation that the readiness check refuses is not
+        // an error: the chunks are on disk under the pending manifest and the next sync
+        // completes the picture. Report it as pending instead of failing the run.
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - sync_started).count();
 
+    std::string mode;
+    if (activated) {
+        mode = (first_install && !explicit_activate) ? "activated (first install)" : "activated";
+    } else if (activate_now) {
+        mode = "pending (subscribed tag(s) still missing chunks; sync them, then activate)";
+    } else {
+        mode = "pending (pre-download; run activate to switch)";
+    }
+
     std::cout << "Sync succeeded (manifest v" << target.version << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
-              << "  Mode:                  "
-              << (activate_now
-                      ? (first_install && !explicit_activate ? "activated (first install)" : "activated")
-                      : "pending (pre-download; run activate to switch)") << "\n"
+              << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
+    if (!pinned.empty()) {
+        std::cout << "  Pinned:                " << pinned.size()
+                  << " file(s) (protected from gc until unpinned)\n";
+    }
+    // A tag the caller asked for but never subscribed is downloaded and then dropped by
+    // the next gc, which looks like the sync itself did nothing.
+    for (const auto& tag : filter.tags) {
+        const auto subs = vfs.subscribed_tags();
+        if (std::find(subs.begin(), subs.end(), tag) == subs.end()) {
+            std::cout << "  Note:                  tag '" << tag
+                      << "' is not subscribed; run `casvfs_cli subscribe --store " << store_dir
+                      << " --tag " << tag << "` or the next gc will reclaim it.\n";
+        }
+    }
     if (delay_ms > 0) {
         std::cout << "  Simulated Latency:     " << delay_ms << " ms/range x " << ranges.size()
                   << " (transfer took " << elapsed_ms << " ms)\n";
@@ -1122,8 +1222,7 @@ int cmd_activate(int argc, char** argv) {
     }
 
     casvfs::Manifest m{};
-    if (!casvfs::load_manifest_file(manifest_path, m)) {
-        std::cerr << "Failed to load manifest: " << manifest_path << "\n";
+    if (!load_manifest_or_explain(manifest_path, m)) {
         return 1;
     }
     if (has_version && m.version != from_version) {
@@ -1232,9 +1331,12 @@ int cmd_inspect(int argc, char** argv) {
             kr.set_key(kid, k);
         }
     }
+    if (mpath.empty()) {
+        std::cerr << "Usage: casvfs_cli inspect --manifest <path> [--key id:64hex]...\n";
+        return 1;
+    }
     casvfs::Manifest m{};
-    if (mpath.empty() || !casvfs::load_manifest_file(mpath, m)) {
-        std::cerr << "Failed to load manifest: " << mpath << "\n";
+    if (!load_manifest_or_explain(mpath, m)) {
         return 1;
     }
     std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id

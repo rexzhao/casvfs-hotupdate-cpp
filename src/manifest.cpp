@@ -514,6 +514,17 @@ bool save_manifest_file(const std::string& path, const Manifest& manifest) {
     return static_cast<bool>(ofs);
 }
 
+bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
+    // magic (4) + fmt_ver (4) is the whole prefix this needs.
+    if (!data || len < 8) return false;
+    uint32_t magic = 0, fmt = 0;
+    BinReader r(data, len);
+    if (!r.read_u32(magic) || magic != kManifestMagic) return false;
+    if (!r.read_u32(fmt)) return false;
+    out_fmt_ver = fmt;
+    return true;
+}
+
 bool load_manifest_file(const std::string& path, Manifest& out) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return false;
