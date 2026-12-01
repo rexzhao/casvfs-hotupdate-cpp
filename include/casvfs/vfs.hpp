@@ -141,6 +141,11 @@ private:
     // A manifest rename may succeed before its directory fsync fails. Until a
     // fresh init reconciles disk state, do not GC using possibly stale metadata.
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
+    // init() could not load an on-disk manifest. The in-memory live set is then
+    // incomplete, so GC must never run: it would reclaim chunks the disk still
+    // references. Callers are expected to stop on a failed init(); this flag keeps
+    // a caller that ignores the return value from destroying data anyway.
+    bool init_failed_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
     // Key ids that must never be written to keyring.bin (add_key_session).

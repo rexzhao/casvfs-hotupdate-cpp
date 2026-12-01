@@ -881,7 +881,21 @@ int cmd_activate(int argc, char** argv) {
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
     casvfs::CasVfs vfs(cfg);
-    if (!vfs.init() || !vfs.activate_manifest(m, true)) {
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    // Say why the switch was refused: an incomplete pre-download is the common case,
+    // and "Failed to activate" alone would hide that the fix is to re-run sync.
+    const auto missing = vfs.compute_missing_chunks(m);
+    if (!missing.empty()) {
+        std::cerr << "Cannot activate v" << m.version << ": " << missing.size()
+                  << " chunk(s) of its download plan are missing.\n"
+                  << "  The current version and the pending manifest were left untouched;\n"
+                  << "  re-run sync for this manifest to finish the download.\n";
+        return 1;
+    }
+    if (!vfs.activate_manifest(m, true)) {
         std::cerr << "Failed to activate manifest\n";
         return 1;
     }

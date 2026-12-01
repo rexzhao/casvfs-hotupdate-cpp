@@ -10,16 +10,44 @@
 namespace casvfs {
 
 // Thread-safe byte-budgeted LRU cache for decrypted/decompressed plaintext chunks.
+//
+// The key is not the ChunkID alone. A ChunkID identifies the ciphertext, while the
+// cached buffer is the plaintext after decompression, and the same ciphertext can be
+// a compressed frame for one file and a Raw payload for another (smart_compress
+// falls back to Raw whenever compressing does not help). Keying on ChunkID only
+// would serve the 16-byte plaintext of the compressed view to a reader that asked
+// for the 10 raw bytes. flags and raw_len are what the decompressor needs, so they
+// belong in the key.
 class ChunkLruCache {
 public:
     using BufferPtr = std::shared_ptr<const std::vector<uint8_t>>;
 
+    struct Key {
+        Hash32   chunk_id{};
+        uint8_t  flags   = 0;
+        uint32_t raw_len = 0;
+
+        bool operator==(const Key& other) const noexcept {
+            return flags == other.flags && raw_len == other.raw_len &&
+                   chunk_id == other.chunk_id;
+        }
+    };
+
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            size_t h = Hash32Hash{}(k.chunk_id);
+            h ^= static_cast<size_t>(k.raw_len) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.flags) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
     explicit ChunkLruCache(size_t max_bytes = 32u * 1024u * 1024u)
         : max_bytes_(max_bytes) {}
 
-    BufferPtr get(const Hash32& chunk_id) {
+    BufferPtr get(const Key& key) {
         std::lock_guard<std::mutex> lock(mu_);
-        auto it = map_.find(chunk_id);
+        auto it = map_.find(key);
         if (it == map_.end()) {
             ++misses_;
             return nullptr;
@@ -29,21 +57,21 @@ public:
         return it->second->data;
     }
 
-    void put(const Hash32& chunk_id, BufferPtr data) {
+    void put(const Key& key, BufferPtr data) {
         if (!data || max_bytes_ == 0) return;
         const size_t sz = data->size();
         if (sz > max_bytes_) return;
 
         std::lock_guard<std::mutex> lock(mu_);
-        auto it = map_.find(chunk_id);
+        auto it = map_.find(key);
         if (it != map_.end()) {
             current_bytes_ -= it->second->data->size();
             it->second->data = std::move(data);
             current_bytes_ += sz;
             lru_.splice(lru_.begin(), lru_, it->second);
         } else {
-            lru_.push_front(Node{chunk_id, std::move(data)});
-            map_[chunk_id] = lru_.begin();
+            lru_.push_front(Node{key, std::move(data)});
+            map_[key] = lru_.begin();
             current_bytes_ += sz;
         }
         evict_locked();
@@ -73,7 +101,7 @@ public:
 
 private:
     struct Node {
-        Hash32    key;
+        Key       key;
         BufferPtr data;
     };
 
@@ -92,7 +120,7 @@ private:
     uint64_t hits_        = 0;
     uint64_t misses_      = 0;
     std::list<Node> lru_;
-    std::unordered_map<Hash32, std::list<Node>::iterator, Hash32Hash> map_;
+    std::unordered_map<Key, std::list<Node>::iterator, KeyHash> map_;
 };
 
 } // namespace casvfs

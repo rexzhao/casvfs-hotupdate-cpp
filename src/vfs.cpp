@@ -89,6 +89,21 @@ bool publish_keyring_file(const std::string& storage_dir, const PersistedKeyring
     return VolumeStore::fsync_directory(storage_dir);
 }
 
+// A manifest file that exists but cannot be parsed must not be treated like a
+// missing one. GC marks what the loaded manifests reference, so continuing with an
+// empty live set after a read error would reclaim every chunk the on-disk manifest
+// still points at. "Present but unreadable" (sharing violation on Windows,
+// permissions) and "present but corrupt" both land here.
+enum class ManifestLoad { Missing, Loaded, Unreadable };
+
+ManifestLoad read_manifest_file(const std::string& path, Manifest& out) {
+    if (load_manifest_file(path, out)) return ManifestLoad::Loaded;
+    std::error_code ec;
+    if (!fs::exists(path, ec) && !ec) return ManifestLoad::Missing;
+    // exists() failed (ec set) or the path is there and unreadable.
+    return ManifestLoad::Unreadable;
+}
+
 } // namespace
 
 CasVfs::CasVfs(const VfsConfig& cfg)
@@ -100,6 +115,12 @@ CasVfs::~CasVfs() = default;
 
 bool CasVfs::init() {
     if (!store_.init()) return false;
+
+    // Clear any earlier verdict so a successful re-init re-enables maintenance.
+    {
+        std::lock_guard<std::mutex> update_lock(update_mu_);
+        init_failed_ = false;
+    }
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
@@ -123,10 +144,21 @@ bool CasVfs::init() {
         }
     }
 
+    // Any manifest that exists but cannot be read leaves the in-memory live set
+    // incomplete. Report failure and latch it, so maintenance stays disabled even if
+    // the caller ignores the return value.
+    auto fail_unreadable = [this]() {
+        std::lock_guard<std::mutex> update_lock(update_mu_);
+        init_failed_ = true;
+        return false;
+    };
+
     // Load current_manifest.bin if present
     const std::string cm_path = cfg_.storage_dir + "/current_manifest.bin";
     Manifest m{};
-    if (load_manifest_file(cm_path, m)) {
+    const ManifestLoad current_state = read_manifest_file(cm_path, m);
+    if (current_state == ManifestLoad::Unreadable) return fail_unreadable();
+    if (current_state == ManifestLoad::Loaded) {
         current_manifest_     = std::move(m);
         has_current_manifest_ = true;
         rebuild_file_table_locked();
@@ -135,7 +167,9 @@ bool CasVfs::init() {
     // Load rollback_manifest.bin if present (for GC joint mark protection)
     const std::string rb_path = cfg_.storage_dir + "/rollback_manifest.bin";
     Manifest rb{};
-    if (load_manifest_file(rb_path, rb)) {
+    const ManifestLoad rollback_state = read_manifest_file(rb_path, rb);
+    if (rollback_state == ManifestLoad::Unreadable) return fail_unreadable();
+    if (rollback_state == ManifestLoad::Loaded) {
         rollback_manifest_     = std::move(rb);
         has_rollback_manifest_ = true;
     }
@@ -145,14 +179,26 @@ bool CasVfs::init() {
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
     if (fs::exists(pdir, ec) && fs::is_directory(pdir, ec)) {
-        for (const auto& entry : fs::directory_iterator(pdir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
+        // Bind the iterator so an unreadable directory surfaces instead of ending
+        // the walk like a completed scan (which would drop every pending chunk).
+        for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& entry = *it;
+            std::error_code stat_ec;
+            if (!entry.is_regular_file(stat_ec)) {
+                if (stat_ec) return fail_unreadable();
+                continue;
+            }
             if (entry.path().extension() != ".bin") continue;
             Manifest pm{};
-            if (load_manifest_file(entry.path().string(), pm)) {
+            const ManifestLoad pm_state = read_manifest_file(entry.path().string(), pm);
+            if (pm_state == ManifestLoad::Unreadable) return fail_unreadable();
+            if (pm_state == ManifestLoad::Loaded) {
                 pending_manifests_.push_back(std::move(pm));
             }
         }
+        if (ec) return fail_unreadable();
+    } else if (ec) {
+        return fail_unreadable();
     }
 
     return true;
@@ -317,6 +363,22 @@ bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
 
 bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_atomic) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
+    // Switching to a manifest whose chunks are not all here would publish a version
+    // that reads back as truncated: open() succeeds and read_at() returns -1, which
+    // is indistinguishable from a corrupt store. That is exactly the state a failed
+    // or interrupted download leaves behind, so refuse the switch and keep both the
+    // current version and the pending manifest intact. update_mu_ is already held,
+    // so no commit or GC can add chunks underneath this check.
+    //
+    // A manifest with an empty download_plan carries no chunks this store can fetch;
+    // skip the preflight rather than refusing to mount hand-built manifests.
+    if (!manifest.download_plan.empty()) {
+        for (const auto& dp : manifest.download_plan) {
+            if (!store_.has_chunk(dp.chunk_id)) {
+                return false;
+            }
+        }
+    }
     if (persist_atomic) {
         if (has_current_manifest_ && current_manifest_.version != manifest.version) {
             const auto rb_bytes = serialize_manifest(current_manifest_);
@@ -339,6 +401,17 @@ bool CasVfs::activate_manifest_locked(const Manifest& manifest, bool persist_ato
     }
     current_manifest_     = manifest;
     has_current_manifest_ = true;
+
+    // A switch that deliberately skipped the on-disk manifests leaves the pair
+    // current_manifest.bin/rollback_manifest.bin pointing at versions this process
+    // no longer tracks. GC marks from memory, so collecting now would reclaim
+    // chunks the disk still references: the next start would open the old version
+    // and read -1. Block collection until a persisted switch (or a fresh init that
+    // reloads the disk state) re-establishes memory/disk agreement. activate() does
+    // not fail: the caller asked for a runtime-only mount and got it.
+    if (!persist_atomic) {
+        manifest_persistence_uncertain_ = true;
+    }
 
     // Remove activated version from pending manifests if present
     auto it = std::remove_if(pending_manifests_.begin(), pending_manifests_.end(),
@@ -545,7 +618,10 @@ std::vector<std::string> CasVfs::list_files() const {
 }
 
 std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const ChunkRef& ref) const {
-    if (auto cached = cache_.get(ref.chunk_id)) {
+    // Key on everything the decompressor needs, not just the ChunkID: the same
+    // ciphertext is a compressed frame in one file and a Raw payload in another.
+    const ChunkLruCache::Key cache_key{ref.chunk_id, ref.flags, ref.raw_len};
+    if (auto cached = cache_.get(cache_key)) {
         return cached;
     }
 
@@ -564,7 +640,7 @@ std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const C
         return nullptr;
     }
 
-    cache_.put(ref.chunk_id, raw);
+    cache_.put(cache_key, raw);
     return raw;
 }
 
@@ -677,6 +753,9 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
 
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
+    // An unreadable manifest during init leaves the live set incomplete; collecting
+    // then would delete chunks the on-disk manifests still reference.
+    if (init_failed_) return {};
     if (manifest_persistence_uncertain_) return {};
     // Joint Mark phase: collect all ChunkIDs from current_manifest, optional rollback_manifest,
     // AND pending manifests and open snapshots from any version.
