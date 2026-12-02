@@ -150,4 +150,109 @@ inline bool load(const std::string& path, std::vector<Entry>& out, std::string& 
     return true;
 }
 
+// Tag selection for a pack run: which entries of a file list to keep. The three lists are
+// comma separated on the command line (`--tags a,b`, `--tag-prefix ch --exclude-tags hd`)
+// and are matched against the tags the list assigned to each file.
+struct TagFilter {
+    std::vector<std::string> tags;     // exact names; any match keeps the file
+    std::vector<std::string> prefixes; // a tag starting with one of these keeps the file
+    std::vector<std::string> excludes; // a tag matching one of these globs drops the file
+    // Applied to entries the list left untagged, exactly like the packer will: otherwise
+    // `--tags core` would silently skip every untagged file.
+    std::string default_tag = "core";
+
+    bool empty() const { return tags.empty() && prefixes.empty() && excludes.empty(); }
+};
+
+namespace detail {
+
+// 'a, b ,c' -> {'a','b','c'}; empty entries are dropped.
+inline std::vector<std::string> split_csv(const std::string& raw) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = raw.find(',', start);
+        const std::string piece = trim(raw.substr(start, comma == std::string::npos
+                                                            ? std::string::npos
+                                                            : comma - start));
+        if (!piece.empty()) out.push_back(piece);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+// Shell-style match with '*' and '?'. Tag names are short identifiers, so the bracket
+// expressions fnmatch also supports are not worth carrying here.
+inline bool glob_match(const char* pattern, const char* text) {
+    const char* star = nullptr;
+    const char* resume = nullptr;
+    while (*text) {
+        if (*pattern == '?' || *pattern == *text) {
+            ++pattern;
+            ++text;
+        } else if (*pattern == '*') {
+            star = pattern++;
+            resume = text;
+        } else if (star != nullptr) {
+            pattern = star + 1;
+            text = ++resume;
+        } else {
+            return false;
+        }
+    }
+    while (*pattern == '*') ++pattern;
+    return *pattern == '\0';
+}
+
+inline const std::vector<std::string>& effective_tags(const std::vector<std::string>& tags,
+                                                      const std::string& default_tag) {
+    static const std::vector<std::string> kNone{};
+    if (!tags.empty()) return tags;
+    // A one-element static is enough for the untagged case and avoids allocating per entry.
+    static thread_local std::vector<std::string> fallback;
+    fallback.assign(1, default_tag);
+    return default_tag.empty() ? kNone : fallback;
+}
+
+} // namespace detail
+
+// Keeps the entries the filter selects. `dropped` (optional) receives how many were
+// removed, so a front-end can report it instead of quietly packing less than expected.
+inline std::vector<Entry> apply_tag_filter(const std::vector<Entry>& entries,
+                                           const TagFilter& filter,
+                                           size_t* dropped = nullptr) {
+    std::vector<Entry> kept;
+    kept.reserve(entries.size());
+    size_t removed = 0;
+    for (const auto& entry : entries) {
+        const auto& tags = detail::effective_tags(entry.tags, filter.default_tag);
+        bool include = filter.tags.empty() && filter.prefixes.empty();
+        for (const auto& tag : tags) {
+            if (include) break;
+            for (const auto& want : filter.tags) {
+                if (tag == want) { include = true; break; }
+            }
+            if (include) break;
+            for (const auto& prefix : filter.prefixes) {
+                if (tag.rfind(prefix, 0) == 0) { include = true; break; }
+            }
+        }
+        bool exclude = false;
+        for (const auto& tag : tags) {
+            for (const auto& pattern : filter.excludes) {
+                if (detail::glob_match(pattern.c_str(), tag.c_str())) { exclude = true; break; }
+            }
+            if (exclude) break;
+        }
+        if (include && !exclude) {
+            kept.push_back(entry);
+        } else {
+            ++removed;
+        }
+    }
+    if (dropped != nullptr) *dropped = removed;
+    return kept;
+}
+
 } // namespace file_list

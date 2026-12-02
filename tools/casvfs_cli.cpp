@@ -186,6 +186,8 @@ int cmd_pack(int argc, char** argv) {
     bool has_salt = false;
     bool has_pack_id = false;
     std::string file_list_path;
+    // Tag selection applied to the file list: only the entries whose tags match are packed.
+    file_list::TagFilter tag_filter{};
     std::vector<std::string> prev_manifest_paths;
 
     for (int i = 2; i < argc; ++i) {
@@ -274,6 +276,15 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--file-list") {
             const char* v = need_val(); if (!v) return 1;
             file_list_path = v;
+        } else if (a == "--tags") {
+            const char* v = need_val(); if (!v) return 1;
+            tag_filter.tags = file_list::detail::split_csv(v);
+        } else if (a == "--tag-prefix") {
+            const char* v = need_val(); if (!v) return 1;
+            for (auto& p : file_list::detail::split_csv(v)) tag_filter.prefixes.push_back(p);
+        } else if (a == "--exclude-tags") {
+            const char* v = need_val(); if (!v) return 1;
+            for (auto& p : file_list::detail::split_csv(v)) tag_filter.excludes.push_back(p);
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -296,6 +307,18 @@ int cmd_pack(int argc, char** argv) {
             std::cerr << err << "\n";
             return 1;
         }
+        const size_t before_filter = listed.size();
+        if (!tag_filter.empty()) {
+            tag_filter.default_tag = opts.default_tag;
+            listed = file_list::apply_tag_filter(listed, tag_filter);
+            if (listed.empty()) {
+                std::cerr << "No entry in " << file_list_path
+                          << " matches the tag filter (kept 0 of " << before_filter << ")\n";
+                return 1;
+            }
+            std::cout << "Tag filter kept " << listed.size() << " of " << before_filter
+                      << " listed file(s)\n";
+        }
         auto tags_by_path = std::make_shared<std::map<std::string, std::vector<std::string>>>();
         for (const auto& entry : listed) {
             opts.include_files.push_back(entry.path);
@@ -308,6 +331,13 @@ int cmd_pack(int argc, char** argv) {
             out_tags = it->second;
             return true;
         };
+    } else if (!tag_filter.empty()) {
+        // Without a file list every file gets default_tag, so there is nothing to select
+        // on; refusing beats packing the whole tree under a filter that did nothing.
+        std::cerr << "--tags / --tag-prefix / --exclude-tags need --file-list: tags come\n"
+                     "  from the '<path> = tag,tag' entries, and without it every file is\n"
+                     "  packed under the default tag.\n";
+        return 1;
     }
 
     // Resolve the version chain starting from the earliest base version: a

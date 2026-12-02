@@ -5,6 +5,7 @@
 // std::filesystem behaviour of this platform is involved, which keeps the suite
 // portable across the Windows and Linux CI jobs.
 #include "../tools/cli_config.hpp"
+#include "../tools/file_list.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -397,6 +398,82 @@ int main() {
             check(line.find("skipped") == std::string::npos,
                   ("pack accepts both keys, nothing should be skipped: " + line).c_str());
         }
+    }
+
+    // 5d. The pack tag filter selects entries of a file list by their tags, and each option
+    //     reaches the parser from a config file as well.
+    {
+        auto entry = [](const char* path, std::vector<std::string> tags) {
+            file_list::Entry e;
+            e.path = path;
+            e.tags = std::move(tags);
+            return e;
+        };
+        const std::vector<file_list::Entry> entries = {
+            entry("core/a.bin", {}),                              // untagged -> core
+            entry("hd/b.bin", {"hd"}),
+            entry("ch3/c.bin", {"chapter_3", "hd"}),
+            entry("dyn/d.bin", {"dynamic"}),
+        };
+
+        auto kept_paths = [&](const file_list::TagFilter& f) {
+            std::vector<std::string> paths;
+            for (const auto& e : file_list::apply_tag_filter(entries, f)) paths.push_back(e.path);
+            return paths;
+        };
+        auto filter = [](std::vector<std::string> tags, std::vector<std::string> prefixes,
+                         std::vector<std::string> excludes) {
+            file_list::TagFilter f;
+            f.tags = std::move(tags);
+            f.prefixes = std::move(prefixes);
+            f.excludes = std::move(excludes);
+            return f;
+        };
+
+        check(file_list::apply_tag_filter(entries, file_list::TagFilter{}).size() == 4,
+              "an empty filter must keep everything");
+
+        // An untagged line belongs to the default tag, so --tags core has to catch it.
+        const auto core = kept_paths(filter({"core"}, {}, {}));
+        check(core.size() == 1 && core[0] == "core/a.bin",
+              "--tags core should match the untagged entry");
+
+        // "any tag matches" for include, and prefixes and names combine with or.
+        const auto hd = kept_paths(filter({"hd"}, {}, {}));
+        check(hd.size() == 2, "--tags hd should match both files tagged hd");
+        const auto prefix = kept_paths(filter({}, {"chapter"}, {}));
+        check(prefix.size() == 1 && prefix[0] == "ch3/c.bin",
+              "--tag-prefix should match by prefix");
+        const auto either = kept_paths(filter({"core"}, {"chapter"}, {}));
+        check(either.size() == 2, "tags and prefixes should combine with or");
+
+        // Exclusion is a glob, and it wins over inclusion.
+        const auto no_hd = kept_paths(filter({}, {}, {"hd"}));
+        check(no_hd.size() == 2, "--exclude-tags hd should drop both hd files");
+        const auto no_glob = kept_paths(filter({}, {}, {"dyn*"}));
+        check(no_glob.size() == 3, "exclusion globs should match by pattern");
+        const auto both = kept_paths(filter({"hd"}, {}, {"chapter*"}));
+        check(both.size() == 1 && both[0] == "hd/b.bin",
+              "an excluded tag must drop a file that would otherwise be kept");
+
+        // The comma form is what the command line and the config file both carry.
+        const auto csv = file_list::detail::split_csv(" core , hd ,,chapter_3 ");
+        check(csv.size() == 3 && csv[0] == "core" && csv[2] == "chapter_3",
+              "a comma separated list should be trimmed and skip empty entries");
+
+        // And they survive the config parser as ordinary values.
+        const fs::path conf = root / "tag-filter.conf";
+        write_file(conf, "[pack]\nfile-list = ./tag.txt\ntags = core,hd\n"
+                         "tag-prefix = chapter\nexclude-tags = dynamic,anniv*\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("tag filter expansion failed: ") + err).c_str());
+        check(last_token_value(out, "--tags") == "core,hd", "tags should reach the parser");
+        check(last_token_value(out, "--tag-prefix") == "chapter",
+              "tag-prefix should reach the parser");
+        check(last_token_value(out, "--exclude-tags") == "dynamic,anniv*",
+              "exclude-tags should reach the parser");
     }
 
     // 6. No --config on the command line is a pure pass-through.

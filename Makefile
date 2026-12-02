@@ -81,7 +81,7 @@ $(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB)
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
-$(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp $(STATIC_LIB)
+$(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.hpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) -Itools -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 ifneq ($(DURABILITY_TEST_BIN),)

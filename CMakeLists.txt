@@ -36,15 +36,37 @@ set(CASVFS_EXTRA_DEFS "")
 
 if(CASVFS_USE_ZSTD)
     find_package(zstd QUIET)
+    set(CASVFS_ZSTD_INCLUDES "")
     if(TARGET zstd::libzstd_static)
         list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_static)
+        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_static
+                            INTERFACE_INCLUDE_DIRECTORIES)
     elseif(TARGET zstd::libzstd_shared)
         list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_shared)
+        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_shared
+                            INTERFACE_INCLUDE_DIRECTORIES)
     else()
         find_library(ZSTD_LIB NAMES zstd libzstd REQUIRED)
         find_path(ZSTD_INC NAMES zstd.h REQUIRED)
         list(APPEND CASVFS_EXTRA_LIBS ${ZSTD_LIB})
         include_directories(${ZSTD_INC})
+        set(CASVFS_ZSTD_INCLUDES ${ZSTD_INC})
+    endif()
+    # A zstd from a *foreign* toolchain prefix brings that toolchain's C runtime headers
+    # with it. MSVC then takes stdint.h / corecrt.h from that directory instead of its
+    # own and dies inside vcruntime.h with "'uintptr_t': undeclared identifier", which
+    # reads like a library bug. Fail here instead, where the fix is obvious.
+    if(MSVC AND CASVFS_ZSTD_INCLUDES)
+        foreach(dir IN LISTS CASVFS_ZSTD_INCLUDES)
+            if(EXISTS "${dir}/corecrt.h")
+                message(FATAL_ERROR
+                    "zstd resolved to ${dir}, a prefix belonging to another C runtime "
+                    "(it ships corecrt.h). MSVC cannot mix it with its own headers. "
+                    "Use a zstd built for MSVC (e.g. vcpkg install zstd) or point "
+                    "-Dzstd_DIR=<prefix>/lib/cmake/zstd at it; without zstd the "
+                    "built-in LZ77 codec is used and no option is needed.")
+            endif()
+        endforeach()
     endif()
     list(APPEND CASVFS_EXTRA_DEFS CASVFS_USE_ZSTD=1)
 endif()

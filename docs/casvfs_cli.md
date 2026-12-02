@@ -208,6 +208,9 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
 | `--prev-manifest` | | 上一版清单**文件**或**输出目录**；传目录时自动收录所有旧版本并按 `release_*.json` 的 `base_versions` 补齐到最早基线。见下方「full 包尾部聚类」 |
 | `--file-list` | | **严格白名单**：只打包清单里列出的文件，`--in` 退化为解析相对路径的根目录（见下节） |
+| `--tags` | | 只打包 Tag 命中的条目（`--tags a,b`，与文件表里的 Tag 名精确匹配）。**需要 `--file-list`** |
+| `--tag-prefix` | | 只打包 Tag 以指定字符串开头的条目（`--tag-prefix chapter,voice`） |
+| `--exclude-tags` | | 剔除 Tag 命中这些 glob 的条目（`--exclude-tags dynamic,download,anniv*`） |
 | `--min/--avg/--max` | | FastCDC 切块参数 |
 | `--level` | | 压缩级别（内置 LZ77 使用） |
 
@@ -234,6 +237,37 @@ audio/jp/vo_01.ab  = voice_jp
 | 相对路径 | 写在 `.conf` 里时按该 `.conf` 所在目录解析；命令行传入时按当前目录 |
 
 Tag 存在**信封明文**里（`fmt_ver=3` 的 `tag_table`），所以分片/分类名不会泄露给未持密钥的人；打包时同一 Tag 在信封内只存一次，文件侧只存 2 字节下标。
+
+### 3.1.3 `--tags` / `--tag-prefix` / `--exclude-tags`：按 Tag 选一部分打包
+
+文件表里的 Tag 可以直接用来选条目，不必先手工删行：
+
+```bash
+# 只打 core 和 hd 两类
+casvfs_cli pack --in ./assets --out ./cdn --version 201 \
+    --salt "$SALT" --key "0:$PUB" --pack-mode base \
+    --file-list ./tag.txt --tags core,hd
+
+# 剔除单独托管的两类（与 gen_tag_filelist.py 的用法一致）
+casvfs_cli pack ... --file-list ./tag.txt --exclude-tags dynamic,download
+```
+
+| 规则 | 说明 |
+| :--- | :--- |
+| 必须配 `--file-list` | Tag 来自文件表的 `<path> = tag,tag` 行；没有白名单时每个文件都归入默认 Tag，过滤没有意义 → **直接报错** |
+| 组合 | `--tags` 与 `--tag-prefix` 之间是**或**；两项都不写则等于全选。`--exclude-tags` 最后剔除 |
+| 无 Tag 的行 | 按默认 Tag（`core`）参与匹配，所以 `--tags core` 不会漏掉它们 |
+| glob | 仅 `--exclude-tags` 支持，`*` 与 `?`（如 `anniv*`） |
+| 空结果 | 一条都没命中则报错，不会静默产出空版本 |
+| Tag 记录 | 过滤只决定**打哪些文件**，文件在清单里的 Tag 列表维持文件表原样 |
+
+输出会在打包前提示保留了多条：
+
+```
+Tag filter kept 2 of 3 listed file(s)
+```
+
+`casvfs_ingest pack` 同样支持这三个选项。
 
 `casvfs_ingest pack` 同样支持 `--file-list`。
 

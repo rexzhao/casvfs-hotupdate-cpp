@@ -31,7 +31,11 @@ inline uint32_t hash4(uint32_t v) noexcept {
     return (v * 2654435761u) >> (32u - kHashLog);
 }
 
-bool lz77_compress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
+// Only the built-in LZ77 configuration compresses with this; with zstd selected the
+// encoder is dead weight while the *decoder* stays in use, because packs written by an
+// earlier build still contain LZ77 chunks.
+[[maybe_unused]] bool lz77_compress(const uint8_t* src, size_t src_len,
+                                    std::vector<uint8_t>& out) {
     out.clear();
     if (src_len < kMFLimit + 4) return false;
     out.reserve(src_len);

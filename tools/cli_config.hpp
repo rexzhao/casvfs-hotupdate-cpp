@@ -44,7 +44,8 @@ inline const std::vector<OptionSpec>& all_options() {
         {"salt", true},            {"salt-id", true},         {"pack-id", true},
         {"pack-mode", true},       {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
-        {"file-list", true},       {"tag", true},             {"status", false},
+        {"file-list", true},       {"tag", true},             {"tags", true},
+        {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
@@ -64,7 +65,8 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
         "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
         "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
-        "prev-manifest", "file-list", "min", "avg", "max", "level",
+        "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
+        "min", "avg", "max", "level",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
