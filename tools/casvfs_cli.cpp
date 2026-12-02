@@ -2,6 +2,7 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/root_manifest.hpp"
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
 #include "file_list.hpp"
@@ -177,9 +178,112 @@ void print_usage(const char* prog) {
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
         << "  " << prog << " verify  --manifest ./cdn/manifest_v0100.bin [--cdn ./cdn]\n"
+        << "  " << prog << " pack ... --shard main:main:16 --shard package:*:8\n"
         << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
+
+// "shard = <group>:<tags|*>:<buckets>" and "profile = <name>:<group|shard,...>".
+// One parser for both CLIs so a config file cannot mean two things depending on which
+// binary reads it.
+namespace shard_spec {
+
+inline std::vector<std::string> split(const std::string& raw, char sep) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        const size_t at = raw.find(sep, start);
+        std::string piece = raw.substr(start, at == std::string::npos ? std::string::npos
+                                                                      : at - start);
+        const size_t b = piece.find_first_not_of(" \t");
+        const size_t e = piece.find_last_not_of(" \t");
+        piece = b == std::string::npos ? std::string{} : piece.substr(b, e - b + 1);
+        out.push_back(piece);
+        if (at == std::string::npos) break;
+        start = at + 1;
+    }
+    return out;
+}
+
+// "<group>:<tags|*>:<buckets>". A tag list is comma separated; "*" means fallback.
+inline bool parse_group(const std::string& raw, casvfs::ShardGroup& out, std::string& err) {
+    const auto parts = split(raw, ':');
+    if (parts.size() != 3) {
+        err = "--shard expects <group>:<tag,tag|*>:<buckets>, got '" + raw + "'";
+        return false;
+    }
+    if (parts[0].empty()) {
+        err = "--shard needs a group name: '" + raw + "'";
+        return false;
+    }
+    out = casvfs::ShardGroup{};
+    out.name = parts[0];
+    if (parts[1] != "*") {
+        for (const auto& tag : split(parts[1], ',')) {
+            if (tag.empty()) {
+                err = "--shard '" + raw + "' has an empty tag in its list";
+                return false;
+            }
+            out.tags.push_back(tag);
+        }
+        if (out.tags.empty()) {
+            err = "--shard '" + raw + "' needs at least one tag (or *)";
+            return false;
+        }
+    }
+    if (parts[2].empty()) {
+        err = "--shard '" + raw + "' needs a bucket count";
+        return false;
+    }
+    uint64_t buckets = 0;
+    for (char c : parts[2]) {
+        if (c < '0' || c > '9') {
+            err = "--shard '" + raw + "' has a non-numeric bucket count";
+            return false;
+        }
+        buckets = buckets * 10 + static_cast<uint64_t>(c - '0');
+        if (buckets > 4096) {
+            err = "--shard '" + raw + "' asks for more than 4096 buckets";
+            return false;
+        }
+    }
+    if (buckets == 0) {
+        err = "--shard '" + raw + "' needs at least one bucket";
+        return false;
+    }
+    out.buckets = static_cast<uint32_t>(buckets);
+    return true;
+}
+
+// "<name>:<group|shard,...>". Group names are expanded by the packer, which is where the
+// bucket count is known; this only has to keep the order the operator wrote.
+inline bool parse_profile(const std::string& raw, casvfs::ShardProfile& out, std::string& err) {
+    const size_t colon = raw.find(':');
+    if (colon == std::string::npos) {
+        err = "--profile expects <name>:<group|shard,...>, got '" + raw + "'";
+        return false;
+    }
+    out = casvfs::ShardProfile{};
+    out.name = raw.substr(0, colon);
+    if (out.name.empty()) {
+        err = "--profile needs a name: '" + raw + "'";
+        return false;
+    }
+    for (const auto& item : split(raw.substr(colon + 1), ',')) {
+        if (item.empty()) {
+            err = "--profile '" + raw + "' has an empty entry";
+            return false;
+        }
+        out.shards.push_back(item);
+    }
+    if (out.shards.empty()) {
+        err = "--profile '" + raw + "' names no shard";
+        return false;
+    }
+    return true;
+}
+
+} // namespace shard_spec
 
 int cmd_pack(int argc, char** argv) {
     casvfs::IngestOptions opts{};
@@ -285,6 +389,24 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--exclude-tags") {
             const char* v = need_val(); if (!v) return 1;
             for (auto& p : file_list::detail::split_csv(v)) tag_filter.excludes.push_back(p);
+        } else if (a == "--shard") {
+            const char* v = need_val(); if (!v) return 1;
+            casvfs::ShardGroup g{};
+            std::string spec_err;
+            if (!shard_spec::parse_group(v, g, spec_err)) {
+                std::cerr << spec_err << "\n";
+                return 1;
+            }
+            opts.shard_groups.push_back(std::move(g));
+        } else if (a == "--profile") {
+            const char* v = need_val(); if (!v) return 1;
+            casvfs::ShardProfile pr{};
+            std::string spec_err;
+            if (!shard_spec::parse_profile(v, pr, spec_err)) {
+                std::cerr << spec_err << "\n";
+                return 1;
+            }
+            opts.shard_profiles.push_back(std::move(pr));
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -344,7 +466,8 @@ int cmd_pack(int argc, char** argv) {
     // manifest file or the pack output directory both work, and the chain is
     // closed over each release index so the delta pack can reference history.
     for (const auto& p : prev_manifest_paths) {
-        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err)) {
+        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err,
+                                                  &opts.previous_roots)) {
             std::cerr << err << "\n";
             return 1;
         }
@@ -366,15 +489,24 @@ int cmd_pack(int argc, char** argv) {
     if (opts.pack_mode == casvfs::PackMode::Base) {
         std::cout << "  Base Index:      " << rep.base_index_path << "\n";
     }
-    std::cout << "  Manifest:        " << rep.manifest_path << "\n"
-              << "  Pack:            " << rep.pack_path << "\n"
+    std::cout << "  Manifest:        "
+              << (rep.root_path.empty() ? rep.manifest_path : std::string("(sharded: see Root)"))
+              << "\n";
+    if (!rep.root_path.empty()) {
+        std::cout << "  Root:            " << rep.root_path << "\n"
+                  << "  Shards:          " << rep.shard_count << "\n";
+    }
+    std::cout << "  Pack:            " << rep.pack_path << "\n"
               << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
               << "  Total Chunks:    " << rep.total_chunks << "\n"
               << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
               << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
-              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
-              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
+              << "  Pack Bytes:      " << (rep.new_pack_bytes + rep.shard_image_bytes) << "\n";
+    if (rep.shard_image_bytes > 0) {
+        std::cout << "  Shard Bytes:     " << rep.shard_image_bytes << "\n";
+    }
+    std::cout << "  Reused Chunks:   " << rep.reused_chunks << "\n";
 
     // Operational aid: a release is only usable while the packs its manifest still
     // references are on the CDN, so print that set. In Base mode it is just this pack.
@@ -1482,21 +1614,36 @@ bool pack_id_from_name(const std::string& name, uint32_t& out_id) {
     return true;
 }
 
-bool manifest_version_from_name(const std::string& name, uint32_t& out_version) {
+bool manifest_version_from_name(const std::string& name, uint32_t& out_version,
+                               bool* out_is_root = nullptr) {
     constexpr const char* kPrefix = "manifest_v";
     constexpr const char* kExt    = ".bin";
+    constexpr const char* kRoot   = ".root";
     const size_t prefix_len = std::strlen(kPrefix);
     const size_t ext_len    = std::strlen(kExt);
     if (name.size() <= prefix_len + ext_len) return false;
     if (name.compare(0, prefix_len, kPrefix) != 0) return false;
     if (name.compare(name.size() - ext_len, ext_len, kExt) != 0) return false;
+    // "manifest_vNNNN.root.bin" is the Step 3 form. It has to be recognised here or the
+    // directory scan below would skip it while the packs it references still looked
+    // unreferenced.
+    bool is_root = false;
+    size_t digits_end = name.size() - ext_len;
+    const size_t root_len = std::strlen(kRoot);
+    if (digits_end >= prefix_len + root_len &&
+        name.compare(digits_end - root_len, root_len, kRoot) == 0) {
+        is_root = true;
+        digits_end -= root_len;
+    }
     uint64_t parsed = 0;
-    for (size_t i = prefix_len; i < name.size() - ext_len; ++i) {
+    for (size_t i = prefix_len; i < digits_end; ++i) {
         if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
         parsed = parsed * 10 + static_cast<uint64_t>(name[i] - '0');
         if (parsed > std::numeric_limits<uint32_t>::max()) return false;
     }
+    if (digits_end <= prefix_len) return false;
     out_version = static_cast<uint32_t>(parsed);
+    if (out_is_root != nullptr) *out_is_root = is_root;
     return true;
 }
 
@@ -1520,6 +1667,136 @@ std::string human_size(uint64_t bytes) {
 
 // Lists what a CDN directory still needs. Reads only manifests and file headers: nothing is
 // decrypted and nothing is written, so it is safe to run against a live release directory.
+// One pack a release still needs, and what it claims from it.
+struct PackNeed {
+    uint64_t chunks    = 0;   // data chunks referenced (first layer for a root)
+    uint64_t shards    = 0;   // sub-manifest images stored in this pack
+    uint64_t first     = std::numeric_limits<uint64_t>::max();
+    uint64_t end       = 0;   // exclusive
+};
+
+struct ReleaseRefs {
+    // Empty for a monolithic manifest; set when the release is described by a root.
+    bool        sharded = false;
+    uint32_t    version = 0;
+    uint64_t    shard_count = 0;
+    std::map<uint32_t, PackNeed> packs;
+};
+
+// Reads one sub-manifest image out of a pack: the stored bytes and, when decompression
+// succeeds, the plain manifest image.
+bool read_shard_image(const std::string& cdn_dir, const casvfs::RootShard& shard,
+                      std::vector<uint8_t>& stored, std::vector<uint8_t>& plain,
+                      std::string& err) {
+    const std::string path = (fs::path(cdn_dir) / pack_name_for(shard.remote_pack_id)).string();
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        err = "cannot open " + pack_name_for(shard.remote_pack_id);
+        return false;
+    }
+    ifs.seekg(static_cast<std::streamoff>(shard.remote_offset), std::ios::beg);
+    if (!ifs) {
+        err = "cannot seek to " + std::to_string(shard.remote_offset) + " in " +
+              pack_name_for(shard.remote_pack_id);
+        return false;
+    }
+    stored.resize(shard.comp_len);
+    ifs.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
+    if (ifs.gcount() != static_cast<std::streamsize>(stored.size())) {
+        err = pack_name_for(shard.remote_pack_id) + " is shorter than the root claims for shard '" +
+              shard.shard_id + "'";
+        return false;
+    }
+    plain.clear();
+    if (!casvfs::smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len,
+                                  plain)) {
+        // The bytes are there but do not describe a manifest: a truncated write or a
+        // corrupt transfer. Either way the shard is unusable and cannot be promised.
+        err = "shard '" + shard.shard_id + "' cannot be decompressed";
+        return false;
+    }
+    return true;
+}
+
+// Collects every pack a release still needs, following a root one layer down into each
+// sub-manifest so second-layer references (a delta shard pointing at historical packs) are
+// not lost. `check_hash` also verifies BLAKE3(stored image) == shard_chunk_id.
+bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
+                          bool check_hash, ReleaseRefs& out, std::string& err) {
+    std::ifstream probe(manifest_path, std::ios::binary | std::ios::ate);
+    if (!probe) {
+        err = "cannot read " + manifest_path;
+        return false;
+    }
+    const std::streamsize sz = probe.tellg();
+    probe.seekg(0, std::ios::beg);
+    std::vector<uint8_t> head(static_cast<size_t>(std::min<std::streamsize>(sz, 8)), 0);
+    if (!head.empty()) probe.read(reinterpret_cast<char*>(head.data()),
+                                  static_cast<std::streamsize>(head.size()));
+    probe.close();
+
+    uint32_t root_fmt = 0;
+    const bool is_root = casvfs::peek_root_manifest_fmt_ver(head.data(), head.size(), root_fmt);
+
+    auto add = [&out](uint32_t pack_id, uint64_t begin, uint64_t len, bool is_shard) {
+        auto& need = out.packs[pack_id];
+        if (is_shard) ++need.shards; else ++need.chunks;
+        need.first = std::min<uint64_t>(need.first, begin);
+        need.end   = std::max<uint64_t>(need.end, begin + len);
+    };
+
+    if (!is_root) {
+        casvfs::Manifest manifest{};
+        if (!load_manifest_or_explain(manifest_path, manifest)) {
+            err = "cannot load " + manifest_path + " as a manifest";
+            return false;
+        }
+        out.version = manifest.version;
+        for (const auto& dp : manifest.download_plan) {
+            add(dp.remote_pack_id, dp.remote_offset, dp.comp_len, false);
+        }
+        return true;
+    }
+
+    casvfs::RootManifest root{};
+    if (!casvfs::load_root_manifest_file(manifest_path, root)) {
+        err = "cannot load " + manifest_path + " as a root manifest (fmt_ver " +
+              std::to_string(root_fmt) + ")";
+        return false;
+    }
+    out.sharded     = true;
+    out.version     = root.version;
+    out.shard_count = root.shards.size();
+    for (const auto& shard : root.shards) {
+        add(shard.remote_pack_id, shard.remote_offset, shard.comp_len, true);
+
+        std::vector<uint8_t> stored, plain;
+        std::string shard_err;
+        if (!read_shard_image(cdn_dir, shard, stored, plain, shard_err)) {
+            err = shard_err;
+            return false;
+        }
+        if (check_hash) {
+            const auto digest = casvfs::blake3_hash(stored.data(), stored.size());
+            if (digest != shard.shard_chunk_id) {
+                err = "shard '" + shard.shard_id + "' does not match its hash in the root";
+                return false;
+            }
+        }
+        casvfs::Manifest sub{};
+        if (!casvfs::deserialize_manifest(plain.data(), plain.size(), sub)) {
+            err = "shard '" + shard.shard_id + "' is not a valid manifest";
+            return false;
+        }
+        for (const auto& dp : sub.download_plan) {
+            add(dp.remote_pack_id, dp.remote_offset, dp.comp_len, false);
+        }
+    }
+    // A profile naming a shard the root does not carry can only come from a root that
+    // passed validation, so nothing to re-check here.
+    return true;
+}
+
 int cmd_retain(int argc, char** argv) {
     std::string cdn_dir;
     bool verbose = false;
@@ -1557,6 +1834,9 @@ int cmd_retain(int argc, char** argv) {
         std::error_code stat_ec;
         if (!entry.is_regular_file(stat_ec)) continue;
         uint32_t version = 0;
+        // Both the monolithic manifest and the sharded root are entry points: a release
+        // is described by exactly one of them, and the packs behind a root are reached
+        // through it.
         if (!manifest_version_from_name(entry.path().filename().string(), version)) continue;
         manifests.emplace_back(version, entry.path().string());
     }
@@ -1575,28 +1855,35 @@ int cmd_retain(int argc, char** argv) {
 
     std::set<std::string> keep;
     std::unordered_map<std::string, std::vector<uint32_t>> keep_reason; // pack -> versions
+    std::string base_anchor_name; // file the baseline was read from, whichever form it has
 
     // The baseline is the anchor everything else is measured against, so it has to be here
     // and readable. Comparing version numbers is not enough: when base.json names v200 but
     // manifest_v0200.bin is gone, the filter below would skip every manifest in the
     // directory and report all packs except the base one as deletable.
     if (has_base) {
-        const fs::path base_manifest = fs::path(cdn_dir) / base.manifest;
-        if (base.manifest.empty() || !fs::exists(base_manifest, ec) || ec) {
-            std::cerr << "base.json records v" << base.base_version << " (" << base.manifest
-                      << "), but that manifest is not in " << cdn_dir
+        // A sharded baseline anchors on its root; a monolithic one on its manifest.
+        const std::string anchor_name = base.root.empty() ? base.manifest : base.root;
+        const fs::path base_manifest = fs::path(cdn_dir) / anchor_name;
+        if (anchor_name.empty() || !fs::exists(base_manifest, ec) || ec) {
+            std::cerr << "base.json records v" << base.base_version << " (" << anchor_name
+                      << "), but that file is not in " << cdn_dir
                       << "; refusing to classify anything as deletable\n";
             return 1;
         }
-        casvfs::Manifest manifest{};
-        if (!casvfs::load_manifest_file(base_manifest.string(), manifest)) {
-            std::cerr << "Cannot read the base manifest " << base_manifest.string() << "\n";
+        ReleaseRefs refs{};
+        std::string refs_err;
+        if (!collect_release_refs(base_manifest.string(), cdn_dir, false, refs, refs_err)) {
+            // Same policy as an unreadable manifest: without its references the mark set
+            // is incomplete, and an incomplete mark set is what deletes a live pack.
+            std::cerr << "Cannot read the base release " << base_manifest.string() << ": "
+                      << refs_err << "; refusing to classify anything as deletable\n";
             return 1;
         }
         // Taken from base.json rather than from the directory scan, so a renamed base
         // manifest still contributes its references.
-        for (const auto& dp : manifest.download_plan) {
-            const std::string name = pack_name_for(dp.remote_pack_id);
+        for (const auto& kv : refs.packs) {
+            const std::string name = pack_name_for(kv.first);
             keep.insert(name);
             keep_reason[name].push_back(base.base_version);
         }
@@ -1604,20 +1891,23 @@ int cmd_retain(int argc, char** argv) {
             keep.insert(base.pack);
             keep_reason[base.pack].push_back(base.base_version);
         }
+        base_anchor_name = anchor_name;
     }
 
     for (const auto& m : manifests) {
         if (m.first < floor_version) continue;
-        if (has_base && fs::path(m.second).filename().string() == base.manifest) {
+        if (has_base && fs::path(m.second).filename().string() == base_anchor_name) {
             continue; // already counted above
         }
-        casvfs::Manifest manifest{};
-        if (!casvfs::load_manifest_file(m.second, manifest)) {
-            std::cerr << "Failed to load " << m.second << "\n";
+        ReleaseRefs refs{};
+        std::string refs_err;
+        if (!collect_release_refs(m.second, cdn_dir, false, refs, refs_err)) {
+            std::cerr << "Failed to read " << m.second << ": " << refs_err
+                      << "; refusing to classify anything as deletable\n";
             return 1;
         }
-        for (const auto& dp : manifest.download_plan) {
-            const std::string name = pack_name_for(dp.remote_pack_id);
+        for (const auto& kv : refs.packs) {
+            const std::string name = pack_name_for(kv.first);
             keep.insert(name);
             keep_reason[name].push_back(m.first);
         }
@@ -1670,7 +1960,7 @@ int cmd_retain(int argc, char** argv) {
     std::sort(droppable.begin(), droppable.end(), by_id);
 
     if (has_base) {
-        std::cout << "Base: v" << base.base_version << "  (" << base.manifest << " -> "
+        std::cout << "Base: v" << base.base_version << "  (" << base_anchor_name << " -> "
                   << base.pack << ")\n";
     } else {
         std::cout << "Base: none (no base.json); using the oldest manifest, v" << oldest << "\n";
@@ -1752,24 +2042,21 @@ int cmd_verify(int argc, char** argv) {
     if (cdn_dir.empty()) cdn_dir = fs::path(manifest_path).parent_path().string();
     if (cdn_dir.empty()) cdn_dir = ".";
 
-    casvfs::Manifest manifest{};
-    if (!load_manifest_or_explain(manifest_path, manifest)) return 1;
-
-    struct PackUse {
-        uint64_t chunks = 0;
-        uint64_t first  = std::numeric_limits<uint64_t>::max();
-        uint64_t end    = 0;   // exclusive
-    };
-    std::map<uint32_t, PackUse> uses;
-    for (const auto& dp : manifest.download_plan) {
-        auto& use = uses[dp.remote_pack_id];
-        ++use.chunks;
-        use.first = std::min<uint64_t>(use.first, dp.remote_offset);
-        use.end   = std::max<uint64_t>(use.end, dp.remote_offset + dp.comp_len);
+    // A root is followed one layer down: every sub-manifest image is read out of its pack
+    // and hashed, and the packs its plan references join the same set. Checking only the
+    // first layer would call a historical pack deletable while a delta shard still points
+    // into it.
+    ReleaseRefs refs{};
+    std::string refs_err;
+    if (!collect_release_refs(manifest_path, cdn_dir, true, refs, refs_err)) {
+        std::cerr << "verify FAILED: " << refs_err << "\n";
+        return 1;
     }
+    const auto& uses = refs.packs;
 
-    std::cout << "Manifest v" << manifest.version << ": " << manifest.download_plan.size()
-              << " chunks across " << uses.size() << " pack(s) in " << cdn_dir << "\n";
+    std::cout << (refs.sharded ? "Root" : "Manifest") << " v" << refs.version << ": ";
+    if (refs.sharded) std::cout << refs.shard_count << " shard(s), ";
+    std::cout << uses.size() << " pack(s) in " << cdn_dir << "\n";
 
     size_t problems = 0;
     for (const auto& kv : uses) {
@@ -1796,7 +2083,9 @@ int cmd_verify(int argc, char** argv) {
             continue;
         }
         std::cout << "  ok       " << pack_name_for(kv.first) << "  (" << kv.second.chunks
-                  << " chunks, " << human_size(size) << ")\n";
+                  << " chunks";
+        if (kv.second.shards > 0) std::cout << ", " << kv.second.shards << " shard(s)";
+        std::cout << ", " << human_size(size) << ")\n";
     }
 
     if (problems != 0) {

@@ -311,7 +311,8 @@ int cmd_pack(int argc, char** argv) {
 
     for (const auto& p : prev_manifest_paths) {
         std::string chain_err;
-        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, chain_err)) {
+        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, chain_err,
+                                                   &opts.previous_roots)) {
             std::cerr << chain_err << "\n";
             return 1;
         }

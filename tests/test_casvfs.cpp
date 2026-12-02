@@ -2582,6 +2582,253 @@ void test_filtered_sync_pin_protection() {
 
 // peek_manifest_fmt_ver() exists so a tool can say "this is an old format" instead of
 // "this file is broken". Both readings have to stay distinguishable.
+namespace {
+
+void write_random_file(const fs::path& p, size_t n, uint32_t seed) {
+    std::vector<uint8_t> buf(n);
+    std::mt19937 rng(seed);
+    for (auto& b : buf) b = static_cast<uint8_t>(rng() & 0xFFu);
+    write_file(p, buf);
+}
+
+// A sharded IngestOptions: main gets two buckets, hd one, and everything else falls into
+// a catch-all group, which is the shape the 261119 release is built with.
+casvfs::IngestOptions make_sharded_opts(
+    const fs::path& in, const fs::path& out, uint32_t version, casvfs::PackMode mode,
+    const Key32& salt, const Key32& key,
+    const std::vector<std::pair<std::string, std::string>>& files) {
+    casvfs::IngestOptions o{};
+    o.input_dir    = in.string();
+    o.output_dir   = out.string();
+    o.version      = version;
+    o.pack_id      = version;
+    o.pack_mode    = mode;
+    o.global_salt  = salt;
+    o.envelope_keys[0] = key;
+    o.default_tag  = "core";
+
+    auto tags_by_path = std::make_shared<std::map<std::string, std::vector<std::string>>>();
+    for (const auto& f : files) {
+        o.include_files.push_back(f.first);
+        (*tags_by_path)[f.first] = {f.second};
+    }
+    o.tag_resolver = [tags_by_path](const std::string& path, std::vector<std::string>& out) {
+        const auto it = tags_by_path->find(path);
+        if (it == tags_by_path->end()) return false;
+        out = it->second;
+        return true;
+    };
+
+    casvfs::ShardGroup main_g{}; main_g.name = "main"; main_g.tags = {"main"}; main_g.buckets = 2;
+    casvfs::ShardGroup hd_g{};   hd_g.name = "hd";     hd_g.tags = {"hd"};   hd_g.buckets = 1;
+    casvfs::ShardGroup rest_g{}; rest_g.name = "rest";                       rest_g.buckets = 1;
+    o.shard_groups = {main_g, hd_g, rest_g};
+
+    casvfs::ShardProfile p{};
+    p.name   = "standard";
+    p.shards = {"main", "hd"};
+    o.shard_profiles = {p};
+    return o;
+}
+
+} // namespace
+
+// Step 3 (M3): a sharded release publishes a root plus one sub-manifest per shard, and a
+// later delta keeps every untouched shard byte-for-byte where it was.
+void test_sharded_pack_and_root() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_m3";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ShardSalt"), 9);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("ShardKey"), 8);
+
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"a1.bin", "main"}, {"a2.bin", "main"}, {"a3.bin", "main"}, {"a4.bin", "main"},
+        {"b1.bin", "hd"},   {"b2.bin", "hd"},
+        {"c1.bin", "pet"},
+    };
+    for (size_t i = 0; i < files.size(); ++i) {
+        write_random_file(dir / "in" / files[i].first, 6000 + i * 100,
+                          static_cast<uint32_t>(i + 1));
+    }
+
+    const fs::path out = dir / "rel";
+    casvfs::IngestReport rep{};
+    std::string err;
+    casvfs::IngestOptions opts =
+        make_sharded_opts(dir / "in", out, 100, casvfs::PackMode::Base, salt, key, files);
+    check(casvfs::run_ingest(opts, rep, err),
+          (std::string("sharded base pack failed: ") + err).c_str());
+    check(rep.shard_count == 4, "expected main_00, main_01, hd and rest");
+    check(rep.manifest_path.empty(),
+          "a sharded release must not publish a whole-version manifest");
+    check(fs::exists(out / "manifest_v0100.root.bin"), "root manifest was not written");
+    check(!fs::exists(out / "manifest_v0100.bin"), "a whole-version manifest must not be written");
+    check(rep.shard_image_bytes > 0, "shard images were not appended to the pack");
+    check(static_cast<uint64_t>(fs::file_size(out / "cdn_pack_v0100.bin", ec)) ==
+              rep.new_pack_bytes + rep.shard_image_bytes,
+          "pack size does not match data plus shard images");
+
+    casvfs::RootManifest root{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0100.root.bin").string(), root),
+          "root manifest cannot be read back");
+    check(root.version == 100 && root.salt_id == 1, "root header is wrong");
+    check(root.shards.size() == 4 && root.profiles.size() == 1, "root totals are wrong");
+
+    uint32_t file_total = 0;
+    for (const auto& s : root.shards) {
+        check(!s.shard_id.empty() && !s.tags.empty(), "a shard is missing its id or tags");
+        check(s.comp_len > 0 && s.raw_len > 0, "a shard image has no size");
+        check(s.remote_pack_id == 100, "a shard image points at the wrong pack");
+        check(s.remote_offset + s.comp_len <= rep.new_pack_bytes + rep.shard_image_bytes,
+              "a shard image points outside the pack");
+        file_total += s.file_count;
+        if (s.shard_id == "hd") {
+            check(s.tags == std::vector<std::string>{"hd"}, "hd shard tags are wrong");
+            check(s.file_count == 2, "hd shard should hold two files");
+        }
+        if (s.shard_id == "rest") {
+            check(s.tags == std::vector<std::string>{"pet"}, "fallback shard tags are wrong");
+            check(s.file_count == 1, "the fallback shard should hold the long-tail file");
+        }
+        if (s.shard_id.rfind("main_", 0) == 0) {
+            check(s.tags == std::vector<std::string>{"main"}, "main shard tags are wrong");
+        }
+    }
+    check(file_total == files.size(), "shard file counts do not add up");
+    const casvfs::RootProfile* prof = root.find_profile("standard");
+    check(prof != nullptr, "the profile did not survive");
+    check(prof->shard_ids.size() == 3, "a profile must expand a group into all its buckets");
+
+    // Deterministic: the same input produces the same root and pack bytes.
+    const fs::path out2 = dir / "rel2";
+    casvfs::IngestReport rep2{};
+    casvfs::IngestOptions opts2 =
+        make_sharded_opts(dir / "in", out2, 100, casvfs::PackMode::Base, salt, key, files);
+    check(casvfs::run_ingest(opts2, rep2, err),
+          (std::string("second pack failed: ") + err).c_str());
+    check(read_file(out / "manifest_v0100.root.bin") == read_file(out2 / "manifest_v0100.root.bin"),
+          "the root is not deterministic");
+    check(read_file(out / "cdn_pack_v0100.bin") == read_file(out2 / "cdn_pack_v0100.bin"),
+          "the sharded pack is not deterministic");
+
+    // A delta that changes one file must leave every other shard exactly where it was:
+    // same image hash, same pack, same offset. That is what lets a client skip them.
+    const casvfs::RootManifest before = root;
+    write_random_file(dir / "in" / "c1.bin", 7000, 0x5A); // owned by the fallback group
+    casvfs::IngestOptions delta =
+        make_sharded_opts(dir / "in", out, 101, casvfs::PackMode::Delta, salt, key, files);
+    check(casvfs::load_previous_manifest_chain(out.string(), delta.previous_manifests, err,
+                                               &delta.previous_roots),
+          (std::string("previous chain failed: ") + err).c_str());
+    check(delta.previous_roots.size() == 1, "the previous root was not picked up");
+    casvfs::IngestReport drep{};
+    check(casvfs::run_ingest(delta, drep, err),
+          (std::string("delta pack failed: ") + err).c_str());
+
+    casvfs::RootManifest after{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0101.root.bin").string(), after),
+          "delta root cannot be read back");
+    check(after.shards.size() == before.shards.size(), "the shard set changed between versions");
+    for (const auto& old_shard : before.shards) {
+        const casvfs::RootShard* now = after.find_shard(old_shard.shard_id);
+        check(now != nullptr, "a shard disappeared between versions");
+        if (old_shard.shard_id == "rest") {
+            check(now->shard_chunk_id != old_shard.shard_chunk_id,
+                  "the changed shard kept its old image");
+            check(now->remote_pack_id == 101,
+                  "the changed shard should live in the new pack");
+            continue;
+        }
+        check(now->shard_chunk_id == old_shard.shard_chunk_id,
+              "an untouched shard changed its image hash");
+        check(now->remote_pack_id == old_shard.remote_pack_id &&
+                  now->remote_offset == old_shard.remote_offset &&
+                  now->comp_len == old_shard.comp_len,
+              "an untouched shard moved in the pack");
+    }
+
+    // The delta pack holds only the new chunk plus the one changed sub-manifest.
+    const uint64_t delta_pack =
+        static_cast<uint64_t>(fs::file_size(out / "cdn_pack_v0101.bin", ec));
+    check(delta_pack < rep.new_pack_bytes, "the delta pack is not smaller than the base pack");
+    check(drep.shard_image_bytes > 0, "the delta release wrote no shard image");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_sharded_pack_and_root\n";
+}
+
+// A shard image that no longer matches its hash must be refused: reading the previous
+// chain is where a broken release is caught before it can be repacked on top of.
+void test_shard_image_tampering_is_refused() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_tamper";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TamperSalt"), 10);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("TamperKey"), 9);
+    const std::vector<std::pair<std::string, std::string>> files = {{"x.bin", "main"}};
+    write_random_file(dir / "in" / "x.bin", 8000, 7);
+
+    const fs::path out = dir / "rel";
+    casvfs::IngestOptions opts =
+        make_sharded_opts(dir / "in", out, 5, casvfs::PackMode::Base, salt, key, files);
+    casvfs::IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
+
+    casvfs::RootManifest root{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0005.root.bin").string(), root),
+          "root cannot be read");
+    check(root.shards.size() == 1, "expected a single shard");
+
+    // Corrupt one byte of the shard image inside the pack. The root itself still parses:
+    // only the image is damaged, which is exactly the case a hash check exists for.
+    {
+        std::fstream f(out / "cdn_pack_v0005.bin",
+                       std::ios::binary | std::ios::in | std::ios::out);
+        check(static_cast<bool>(f), "cannot reopen the pack");
+        f.seekp(static_cast<std::streamoff>(root.shards[0].remote_offset + 1), std::ios::beg);
+        const char flipped = static_cast<char>(0x7F);
+        f.write(&flipped, 1);
+        f.flush();
+    }
+    casvfs::RootManifest re_read{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0005.root.bin").string(), re_read),
+          "the root must still parse; only the image was damaged");
+
+    std::vector<casvfs::Manifest> chain;
+    std::string chain_err;
+    check(!casvfs::load_previous_manifest_chain(out.string(), chain, chain_err),
+          "a tampered shard image was accepted as a reuse source");
+
+    // The byte flip above is caught while decompressing. The hash is what catches the
+    // other case: an image that is perfectly well-formed but is not the one this root
+    // describes (an old shard replayed, or two releases confused). Pack the release again
+    // cleanly, then corrupt only the hash the root claims.
+    fs::remove_all(out, ec);
+    casvfs::IngestReport rep2{};
+    casvfs::IngestOptions opts2 =
+        make_sharded_opts(dir / "in", out, 5, casvfs::PackMode::Base, salt, key, files);
+    check(casvfs::run_ingest(opts2, rep2, err), (std::string("repack failed: ") + err).c_str());
+    casvfs::RootManifest honest{};
+    const fs::path root_path = out / "manifest_v0005.root.bin";
+    check(casvfs::load_root_manifest_file(root_path.string(), honest), "root cannot be re-read");
+    honest.shards[0].shard_chunk_id[0] ^= 0xFFu; // valid image, wrong hash
+    check(casvfs::save_root_manifest_file(root_path.string(), honest),
+          "cannot write the tampered root");
+    std::vector<casvfs::Manifest> chain2;
+    std::string chain_err2;
+    check(!casvfs::load_previous_manifest_chain(out.string(), chain2, chain_err2),
+          "a shard image that does not match its hash was accepted");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_shard_image_tampering_is_refused\n";
+}
+
 // Builds a root with two public shards and one profile, the shape M3 will produce.
 RootManifest make_test_root() {
     RootManifest root{};
@@ -3935,6 +4182,8 @@ int main() {
     test_subscription_gc();
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
+    test_sharded_pack_and_root();
+    test_shard_image_tampering_is_refused();
     test_root_manifest_wire_format();
     test_root_manifest_rejects_bad_input();
     test_manifest_fmt_probe();

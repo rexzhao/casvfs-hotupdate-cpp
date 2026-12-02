@@ -49,6 +49,15 @@ std::string manifest_file_path(const std::string& output_dir, uint32_t version) 
     return oss.str();
 }
 
+// The root manifest sits next to what used to be the whole-version manifest: same
+// directory, same version number, different suffix.
+std::string root_manifest_file_path(const std::string& output_dir, uint32_t version) {
+    std::ostringstream oss;
+    oss << output_dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
+        << ".root.bin";
+    return oss.str();
+}
+
 std::string release_index_path(const std::string& output_dir, uint32_t version) {
     std::ostringstream oss;
     oss << output_dir << "/release_v" << std::setw(4) << std::setfill('0') << version << ".json";
@@ -102,10 +111,16 @@ std::string build_release_index(const IngestOptions& opts,
        << ", \"avg\": " << opts.cdc_config.avg_size
        << ", \"max\": " << opts.cdc_config.max_size << "},\n"
        << "  \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path)) << "\",\n"
-       << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
-       << "  \"pack_id\": " << opts.pack_id << ",\n"
+       << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n";
+    if (!report.root_path.empty()) {
+        // A sharded release has no whole-version manifest; the root is what a client
+        // fetches first, and naming it explicitly leaves nothing to guess.
+        js << "  \"root\": \"" << json_escape(file_name_of(report.root_path)) << "\",\n"
+           << "  \"shards\": " << report.shard_count << ",\n";
+    }
+    js << "  \"pack_id\": " << opts.pack_id << ",\n"
        << "  \"pack\": \"" << json_escape(file_name_of(report.pack_path)) << "\",\n"
-       << "  \"pack_bytes\": " << report.new_pack_bytes << ",\n"
+       << "  \"pack_bytes\": " << (report.new_pack_bytes + report.shard_image_bytes) << ",\n"
        << "  \"chunks\": " << report.new_unique_chunks;
     if (!base) {
         // Which historical packs this manifest still references: the retention contract,
@@ -166,6 +181,105 @@ bool read_index_base_versions(const std::string& index_path, std::vector<uint32_
     }
     return true;
 }
+
+// Shard assignment for a Step 3 release.
+//
+// A file lands in exactly one shard: the first configured group that names its primary
+// tag (the first of its sorted tags), else the fallback group. Inside the group the
+// bucket comes from the virtual path, so the same file keeps its shard across releases
+// as long as the configuration does not change. Nothing here depends on file counts or
+// input order: a bucket that moved when the tree grew would renumber every shard.
+namespace {
+
+struct ShardAssignment {
+    size_t   group_index = 0;
+    uint32_t bucket      = 0;
+    std::string shard_id;
+};
+
+std::string shard_id_for(const ShardGroup& group, uint32_t bucket) {
+    if (group.buckets <= 1) return group.name;
+    // Two digits until the bucket count needs three: "main_07" reads better than
+    // "main_7" and sorts correctly, which keeps root listings stable.
+    std::ostringstream oss;
+    oss << group.name << "_" << std::setw(group.buckets > 100 ? 3 : 2) << std::setfill('0')
+        << bucket;
+    return oss.str();
+}
+
+bool resolve_shard(const std::vector<ShardGroup>& groups, const std::string& primary_tag,
+                   const std::string& virtual_path, ShardAssignment& out, std::string& err) {
+    const ShardGroup* group = nullptr;
+    size_t group_index = 0;
+    const ShardGroup* fallback = nullptr;
+    size_t fallback_index = 0;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const auto& g = groups[i];
+        if (g.tags.empty()) {
+            if (fallback != nullptr) {
+                err = "More than one fallback shard group (shard = <name>:*:<buckets>)";
+                return false;
+            }
+            fallback = &g;
+            fallback_index = i;
+            continue;
+        }
+        if (group != nullptr) continue;
+        for (const auto& t : g.tags) {
+            if (t == primary_tag) { group = &g; group_index = i; break; }
+        }
+    }
+    if (group == nullptr) {
+        if (fallback == nullptr) {
+            err = "No shard group covers tag '" + primary_tag + "' (file " + virtual_path +
+                  "); add a fallback group such as shard = package:*:8";
+            return false;
+        }
+        group = fallback;
+        group_index = fallback_index;
+    }
+    const auto digest = blake3_hash(reinterpret_cast<const uint8_t*>(virtual_path.data()),
+                               virtual_path.size());
+    uint64_t bucket_key = 0;
+    for (int i = 0; i < 8; ++i) {
+        bucket_key |= static_cast<uint64_t>(digest[i]) << (8 * i);
+    }
+    out.group_index = group_index;
+    out.bucket      = group->buckets <= 1 ? 0u
+                                          : static_cast<uint32_t>(bucket_key % group->buckets);
+    out.shard_id    = shard_id_for(*group, out.bucket);
+    return true;
+}
+
+} // namespace
+
+bool is_valid_shard_name(const std::string& name) {
+    if (name.empty() || name.size() > 128) return false;
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// A chunked file waiting for its envelope. The key id travels with it because the
+// envelope it belongs to is decided per key, and a shard may only carry one.
+struct PendingFile {
+    uint32_t  key_id = 0;
+    FileEntry entry;
+};
+
+// Everything one shard accumulates during the chunk pass.
+struct ShardBuild {
+    size_t      group_index = 0;
+    uint32_t    bucket      = 0;
+    std::string shard_id;
+    // Files in global (sorted) order, so the plan below is deterministic and matches
+    // "file order, then chunk order, first occurrence wins".
+    std::vector<PendingFile> files;
+    std::set<std::string>    tags;
+};
 
 } // namespace
 
@@ -430,11 +544,85 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     // Every file is chunked first; envelopes are sealed afterwards because the v2
     // envelope stores a download_plan index per chunk, so the plans must be complete.
-    struct PendingFile {
-        uint32_t  key_id = 0;
-        FileEntry entry;
-    };
     std::vector<PendingFile> pending_files;
+    // Chunk locations by id for the sharded path: a shard plan is built after the pack is
+    // complete (tail clustering rebases offsets), so the offsets cannot be captured per
+    // shard during the chunk pass.
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> chunk_locations;
+
+    // ---- Sharded release (Step 3) -------------------------------------------------
+    // Validation happens before any output is opened: a configuration error must not
+    // leave a half-written pack behind.
+    const bool sharded = !opts.shard_groups.empty();
+    std::vector<ShardBuild> shard_builds;
+    std::vector<size_t>     shard_offset_by_group;
+    if (sharded) {
+        std::set<std::string> group_names;
+        std::set<std::string> claimed_tags;
+        std::set<std::string> produced_ids;
+        uint32_t fallback_count = 0;
+        for (const auto& g : opts.shard_groups) {
+            if (g.name.empty()) {
+                out_error = "A shard group needs a name (shard = <group>:<tags>:<buckets>)";
+                return false;
+            }
+            if (!is_valid_shard_name(g.name)) {
+                out_error = "Invalid shard group name '" + g.name +
+                            "' (letters, digits, '_', '-', '.' only)";
+                return false;
+            }
+            if (g.buckets == 0) {
+                out_error = "Shard group '" + g.name + "' must have at least one bucket";
+                return false;
+            }
+            if (!group_names.insert(g.name).second) {
+                out_error = "Duplicate shard group name '" + g.name + "'";
+                return false;
+            }
+            // The id ends up in the root and in the envelope AAD, so two groups that can
+            // produce the same id would make shards indistinguishable.
+            for (uint32_t b = 0; b < std::max<uint32_t>(1, g.buckets); ++b) {
+                if (!produced_ids.insert(shard_id_for(g, b)).second) {
+                    out_error = "Shard group '" + g.name + "' collides with another group on "
+                                "shard id '" + shard_id_for(g, b) + "'";
+                    return false;
+                }
+            }
+            if (g.tags.empty()) {
+                ++fallback_count;
+                continue;
+            }
+            for (const auto& t : g.tags) {
+                if (t.empty()) {
+                    out_error = "Shard group '" + g.name + "' lists an empty tag";
+                    return false;
+                }
+                // First configured group wins, so an overlap is ambiguity rather than a
+                // setting: refuse it instead of silently reordering shards later.
+                if (!claimed_tags.insert(t).second) {
+                    out_error = "Tag '" + t + "' is claimed by more than one shard group";
+                    return false;
+                }
+            }
+        }
+        if (fallback_count > 1) {
+            out_error = "More than one fallback shard group (shard = <name>:*:<buckets>)";
+            return false;
+        }
+        // Deterministic shard order: configuration order, then bucket index. A client
+        // that caches by root entry order must not see it reordered between runs.
+        for (size_t gi = 0; gi < opts.shard_groups.size(); ++gi) {
+            const auto& g = opts.shard_groups[gi];
+            shard_offset_by_group.push_back(shard_builds.size());
+            for (uint32_t b = 0; b < std::max<uint32_t>(1, g.buckets); ++b) {
+                ShardBuild sb{};
+                sb.group_index = gi;
+                sb.bucket      = b;
+                sb.shard_id    = shard_id_for(g, b);
+                shard_builds.push_back(std::move(sb));
+            }
+        }
+    }
 
     for (size_t fi = 0; fi < files.size(); ++fi) {
         const std::string& vpath = files[fi].first;
@@ -473,6 +661,20 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (opts.envelope_keys.find(key_id) == opts.envelope_keys.end()) {
             out_error = "Missing envelope key for key_id=" + std::to_string(key_id);
             return false;
+        }
+
+        // Resolved before chunking: a file no shard claims is a configuration error, and
+        // failing after a FastCDC + encryption pass would waste the whole run.
+        size_t shard_index = 0;
+        if (sharded) {
+            ShardAssignment assignment{};
+            // The primary tag is the first of the sorted list, so the assignment does not
+            // depend on the order the resolver produced.
+            if (!resolve_shard(opts.shard_groups, tags.front(), vpath, assignment,
+                               out_error)) {
+                return false;
+            }
+            shard_index = shard_offset_by_group[assignment.group_index] + assignment.bucket;
         }
 
         FileEntry fe{};
@@ -571,7 +773,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
         fe.file_hash = file_hasher.finalize();
-        pending_files.push_back(PendingFile{key_id, std::move(fe)});
+        if (sharded) {
+            ShardBuild& sb = shard_builds[shard_index];
+            for (const auto& tag : fe.tags) sb.tags.insert(tag);
+            sb.files.push_back(PendingFile{key_id, std::move(fe)});
+        } else {
+            pending_files.push_back(PendingFile{key_id, std::move(fe)});
+        }
         out_report.total_files++;
         ++files_done;
         if (!file_bytes.empty()) bytes_done += file_bytes[fi];
@@ -642,64 +850,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         full_ofs.close();
     }
 
-    // Group the chunked files by envelope key_id (ordered map keeps envelope order
-    // deterministic). The v2 envelope addresses chunks by their download_plan index,
-    // so a chunk can only be sealed into a plan that actually contains it.
-    for (auto& pf : pending_files) {
-        env_groups[pf.key_id].push_back(std::move(pf.entry));
-    }
-
-    // Compressing and sealing every envelope is the last long phase; tell the front-end
-    // the ratio is about to stop moving so it can say what is happening.
-    if (opts.on_progress) {
-        files_done  = files.size();
-        bytes_done  = bytes_total;
-        IngestProgress sealing{};
-        sealing.files_done  = files_done;
-        sealing.files_total = files.size();
-        sealing.bytes_done  = bytes_done;
-        sealing.bytes_total = bytes_total;
-        sealing.sealing     = true;
-        opts.on_progress(sealing);
-    }
-
-    // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>").
-    //
-    // The v2 envelope addresses every chunk by its download_plan index, so which plan
-    // to seal against matters: a delta plan may locate a chunk in a historical pack,
-    // while a full plan is self-contained. Neither output can borrow the other's
-    // envelope any more, so each manifest is sealed against its own plan.
-    for (const auto& kv : env_groups) {
-        const uint32_t kid = kv.first;
-        const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
-        const Key32& env_key = opts.envelope_keys.at(kid);
-
-        if (want_delta) {
-            ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                    delta_manifest.download_plan,
-                                                    opts.compression_level);
-            if (sealed.cipher_blob.empty()) {
-                out_error = "Delta manifest cannot describe the files of key_id=" +
-                            std::to_string(kid) +
-                            " (chunk missing from its download plan or payload too large)";
-                return false;
-            }
-            delta_manifest.envelopes.push_back(std::move(sealed));
-        }
-        if (want_base) {
-            ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                    full_manifest.download_plan,
-                                                    opts.compression_level);
-            if (sealed.cipher_blob.empty()) {
-                out_error = "Full manifest cannot describe the files of key_id=" +
-                            std::to_string(kid) +
-                            " (chunk missing from its download plan or payload too large)";
-                return false;
-            }
-            full_manifest.envelopes.push_back(std::move(sealed));
-        }
-    }
-
     if (want_base) {
         // The full manifest must cover the full pack exactly; a mismatch means the
         // published pair is unusable by a fresh install and cannot be recovered by
@@ -730,27 +880,301 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Exactly one manifest is published per run, under the same plain name in both modes:
-    // Base describes the whole version, Delta describes the new chunks plus the historical
-    // packs it still references.
-    if (want_delta) {
-        const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
-        if (!save_manifest_file(man_path, delta_manifest)) {
-            out_error = "Failed to write manifest: " + man_path;
+    if (sharded) {
+        // Where every chunk of this release lives. Both plans are already complete and
+        // rebased onto the final pack, so this is just a lookup table: a shard's plan is
+        // a filtered view of it in the shard's own order (invariant 1).
+        const Manifest& location_plan = want_base ? full_manifest : delta_manifest;
+        for (const auto& dp : location_plan.download_plan) chunk_locations[dp.chunk_id] = dp;
+
+        RootManifest root{};
+        root.version = opts.version;
+        root.salt_id = opts.salt_id;
+
+        const std::string pack_path = want_base ? full_pack_path : delta_pack_path;
+        std::ofstream pack_app(pack_path, std::ios::binary | std::ios::app);
+        if (!pack_app) {
+            out_error = "Failed to reopen the pack to append shard manifests: " + pack_path;
             return false;
         }
-        out_report.manifest_path = man_path;
-        out_report.pack_path     = delta_pack_path;
-    }
-    if (want_base) {
-        const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
-        if (!save_manifest_file(man_path, full_manifest)) {
-            out_error = "Failed to write manifest: " + man_path;
+        uint64_t image_cursor = want_base ? full_cursor : delta_cursor;
+
+        for (auto& sb : shard_builds) {
+            if (sb.files.empty()) continue; // an empty shard is noise in the root
+
+            Manifest sub{};
+            // A sub-manifest is not a version of its own: the root owns the version and
+            // its AAD binds the shard id instead (Step 3 invariant 3).
+            sub.version = 0;
+            sub.salt_id = opts.salt_id;
+
+            uint32_t shard_key = 0;
+            bool have_key = false;
+            uint64_t total_raw = 0;
+            for (const auto& pf : sb.files) {
+                if (!have_key) {
+                    shard_key = pf.key_id;
+                    have_key  = true;
+                } else if (pf.key_id != shard_key) {
+                    // The root has one key per shard, so a shard spanning two keys could
+                    // not describe its own visibility. Splitting is the operator's call.
+                    out_error = "Shard '" + sb.shard_id +
+                                "' would contain files of two envelope keys (" +
+                                std::to_string(shard_key) + " and " +
+                                std::to_string(pf.key_id) +
+                                "); split it by tag or adjust the envelope rules";
+                    return false;
+                }
+                total_raw += pf.entry.raw_size;
+            }
+
+            std::unordered_set<Hash32, Hash32Hash> seen;
+            for (const auto& pf : sb.files) {
+                for (const auto& c : pf.entry.chunks) {
+                    if (!seen.insert(c.chunk_id).second) continue;
+                    const auto it = chunk_locations.find(c.chunk_id);
+                    if (it == chunk_locations.end()) {
+                        out_error = "Shard '" + sb.shard_id + "' references a chunk that this "
+                                    "release does not locate: " + pf.entry.virtual_path;
+                        return false;
+                    }
+                    sub.download_plan.push_back(it->second);
+                }
+            }
+
+            std::vector<FileEntry> entries;
+            entries.reserve(sb.files.size());
+            for (auto& pf : sb.files) entries.push_back(std::move(pf.entry));
+
+            const std::string aad =
+                "shard:" + sb.shard_id + ":key" + std::to_string(shard_key);
+            ManifestEnvelope sealed = seal_envelope(shard_key, aad, opts.envelope_keys.at(shard_key),
+                                                    entries, sub.download_plan,
+                                                    opts.compression_level);
+            if (sealed.cipher_blob.empty()) {
+                out_error = "Shard '" + sb.shard_id + "' cannot be described by one envelope "
+                            "(chunk missing from its plan or payload too large)";
+                return false;
+            }
+            sub.envelopes.push_back(std::move(sealed));
+
+            const auto image = serialize_manifest(sub);
+            CompressResult cr = smart_compress(image.data(), image.size(),
+                                               opts.compression_level);
+            if (cr.payload.empty()) {
+                out_error = "Failed to compress the manifest of shard '" + sb.shard_id + "'";
+                return false;
+            }
+
+            RootShard rs{};
+            rs.shard_id = sb.shard_id;
+            rs.tags.assign(sb.tags.begin(), sb.tags.end());
+            rs.key_id   = shard_key;
+            // A private shard must not describe unreleased content: the counts are what
+            // an outsider would use to size it up.
+            rs.file_count = shard_key == 0 ? static_cast<uint32_t>(sb.files.size()) : 0u;
+            rs.total_raw  = shard_key == 0 ? total_raw : 0u;
+            rs.shard_chunk_id = blake3_hash(cr.payload.data(), cr.payload.size());
+            rs.comp_len = static_cast<uint32_t>(cr.payload.size());
+            rs.raw_len  = static_cast<uint32_t>(image.size());
+            rs.flags    = cr.flags;
+
+            // An unchanged shard keeps its previous location instead of being appended
+            // again: its image bytes are deterministic, so an identical hash means an
+            // identical image, and clients that already have it download nothing.
+            const RootShard* prev = nullptr;
+            for (const auto& prev_root : opts.previous_roots) {
+                if (prev_root.version == opts.version) continue;
+                const RootShard* candidate = prev_root.find_shard(sb.shard_id);
+                if (candidate != nullptr && candidate->shard_chunk_id == rs.shard_chunk_id) {
+                    prev = candidate;
+                    break;
+                }
+            }
+            if (prev != nullptr) {
+                rs.remote_pack_id = prev->remote_pack_id;
+                rs.remote_offset  = prev->remote_offset;
+                rs.comp_len       = prev->comp_len;
+                rs.raw_len        = prev->raw_len;
+                rs.flags          = prev->flags;
+                out_report.reused_chunks += 0; // shard images are not data chunks
+            } else {
+                rs.remote_pack_id = opts.pack_id;
+                rs.remote_offset  = image_cursor;
+                pack_app.write(reinterpret_cast<const char*>(cr.payload.data()),
+                               static_cast<std::streamsize>(cr.payload.size()));
+                if (!pack_app) {
+                    out_error = "Failed to append the manifest of shard '" + sb.shard_id + "'";
+                    return false;
+                }
+                image_cursor += cr.payload.size();
+                out_report.shard_image_bytes += cr.payload.size();
+            }
+            root.shards.push_back(std::move(rs));
+        }
+
+        pack_app.flush();
+        if (!pack_app) {
+            out_error = "Failed to flush the pack after appending shard manifests: " + pack_path;
             return false;
         }
-        out_report.manifest_path = man_path;
-        out_report.pack_path     = full_pack_path;
+        pack_app.close();
+
+        // The data section was checked before the images were appended; now the whole
+        // file has to hold exactly the data plus the images that were actually written.
+        const uint64_t final_size = static_cast<uint64_t>(fs::file_size(pack_path, ec));
+        if (ec || final_size != out_report.new_pack_bytes + out_report.shard_image_bytes) {
+            out_error = "Sharded pack self-check failed: pack holds " +
+                        std::to_string(final_size) + " bytes but the release describes " +
+                        std::to_string(out_report.new_pack_bytes) +
+                        " data bytes and " + std::to_string(out_report.shard_image_bytes) +
+                        " shard bytes";
+            return false;
+        }
+
+        // Profiles are expanded last: they may only name shards this release published.
+        for (const auto& prof : opts.shard_profiles) {
+            if (prof.name.empty()) {
+                out_error = "A shard profile needs a name (profile = <name>:<shard,...>)";
+                return false;
+            }
+            RootProfile rp{};
+            rp.name = prof.name;
+            std::set<std::string> seen_ids;
+            for (const auto& item : prof.shards) {
+                std::vector<std::string> expanded;
+                bool from_group = false;
+                const auto group = std::find_if(
+                    opts.shard_groups.begin(), opts.shard_groups.end(),
+                    [&](const ShardGroup& g) { return g.name == item; });
+                if (group != opts.shard_groups.end()) {
+                    from_group = true;
+                    for (uint32_t b = 0; b < std::max<uint32_t>(1, group->buckets); ++b) {
+                        expanded.push_back(shard_id_for(*group, b));
+                    }
+                } else {
+                    expanded.push_back(item);
+                }
+                for (const auto& id : expanded) {
+                    if (root.find_shard(id) == nullptr) {
+                        // A group covers every bucket it is configured with, and a bucket
+                        // that received no files publishes no shard - that is normal for
+                        // a small release, so expanding a group simply skips it. An id
+                        // written out by hand is different: there it can only be a typo,
+                        // and subscribing to nothing while looking covered is worse than
+                        // failing.
+                        if (from_group) continue;
+                        out_error = "Profile '" + prof.name + "' names shard '" + id +
+                                    "', which this release did not publish";
+                        return false;
+                    }
+                    if (seen_ids.insert(id).second) rp.shard_ids.push_back(id);
+                }
+            }
+            if (rp.shard_ids.empty()) {
+                out_error = "Profile '" + prof.name + "' expands to no shards";
+                return false;
+            }
+            root.profiles.push_back(std::move(rp));
+        }
+
+        if (root.shards.empty()) {
+            out_error = "Sharded release produced no shards (every file was filtered out)";
+            return false;
+        }
+
+        const std::string root_path = root_manifest_file_path(opts.output_dir, opts.version);
+        if (!save_root_manifest_file(root_path, root)) {
+            out_error = "Failed to write root manifest: " + root_path;
+            return false;
+        }
+        out_report.root_path  = root_path;
+        out_report.manifest_path.clear();
+        out_report.pack_path  = pack_path;
+        out_report.shard_count = root.shards.size();
     }
+    if (!sharded) {
+        // Group the chunked files by envelope key_id (ordered map keeps envelope order
+        // deterministic). The v2 envelope addresses chunks by their download_plan index,
+        // so a chunk can only be sealed into a plan that actually contains it.
+        for (auto& pf : pending_files) {
+            env_groups[pf.key_id].push_back(std::move(pf.entry));
+        }
+
+        // Compressing and sealing every envelope is the last long phase; tell the front-end
+        // the ratio is about to stop moving so it can say what is happening.
+        if (opts.on_progress) {
+            files_done  = files.size();
+            bytes_done  = bytes_total;
+            IngestProgress sealing{};
+            sealing.files_done  = files_done;
+            sealing.files_total = files.size();
+            sealing.bytes_done  = bytes_done;
+            sealing.bytes_total = bytes_total;
+            sealing.sealing     = true;
+            opts.on_progress(sealing);
+        }
+
+        // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>").
+        //
+        // The v2 envelope addresses every chunk by its download_plan index, so which plan
+        // to seal against matters: a delta plan may locate a chunk in a historical pack,
+        // while a full plan is self-contained. Neither output can borrow the other's
+        // envelope any more, so each manifest is sealed against its own plan.
+        for (const auto& kv : env_groups) {
+            const uint32_t kid = kv.first;
+            const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
+            const Key32& env_key = opts.envelope_keys.at(kid);
+
+            if (want_delta) {
+                ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
+                                                        delta_manifest.download_plan,
+                                                        opts.compression_level);
+                if (sealed.cipher_blob.empty()) {
+                    out_error = "Delta manifest cannot describe the files of key_id=" +
+                                std::to_string(kid) +
+                                " (chunk missing from its download plan or payload too large)";
+                    return false;
+                }
+                delta_manifest.envelopes.push_back(std::move(sealed));
+            }
+            if (want_base) {
+                ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
+                                                        full_manifest.download_plan,
+                                                        opts.compression_level);
+                if (sealed.cipher_blob.empty()) {
+                    out_error = "Full manifest cannot describe the files of key_id=" +
+                                std::to_string(kid) +
+                                " (chunk missing from its download plan or payload too large)";
+                    return false;
+                }
+                full_manifest.envelopes.push_back(std::move(sealed));
+            }
+        }
+
+        // Exactly one manifest is published per run, under the same plain name in both modes:
+        // Base describes the whole version, Delta describes the new chunks plus the historical
+        // packs it still references.
+        if (want_delta) {
+            const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
+            if (!save_manifest_file(man_path, delta_manifest)) {
+                out_error = "Failed to write manifest: " + man_path;
+                return false;
+            }
+            out_report.manifest_path = man_path;
+            out_report.pack_path     = delta_pack_path;
+        }
+        if (want_base) {
+            const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
+            if (!save_manifest_file(man_path, full_manifest)) {
+                out_error = "Failed to write manifest: " + man_path;
+                return false;
+            }
+            out_report.manifest_path = man_path;
+            out_report.pack_path     = full_pack_path;
+        }
+    }
+
 
     // A base release records itself as the baseline so later "delta only" builds and the
     // retention tooling have one place to read it from.
@@ -765,8 +1189,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
            << "  \"manifest\": \"" << json_escape(file_name_of(out_report.manifest_path)) << "\",\n"
            << "  \"pack_id\": " << opts.pack_id << ",\n"
            << "  \"pack\": \"" << json_escape(file_name_of(out_report.pack_path)) << "\",\n"
-           << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n"
-           << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
+           << "  \"pack_bytes\": " << (out_report.new_pack_bytes + out_report.shard_image_bytes) << ",\n";
+        if (!out_report.root_path.empty()) {
+            bj << "  \"root\": \"" << json_escape(file_name_of(out_report.root_path)) << "\",\n"
+               << "  \"shards\": " << out_report.shard_count << ",\n";
+        }
+        bj << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
            << "}\n";
         const std::string base_path = opts.output_dir + "/base.json";
         const std::string body = bj.str();
@@ -854,7 +1282,13 @@ bool read_base_record(const std::string& dir, BaseRecord& out) {
     // pack_id and the file names are what retention needs; a record without them is
     // unusable, so treat the whole file as unreadable rather than guessing.
     if (!json_number_field(text, "pack_id", record.pack_id)) return false;
-    if (!json_string_field(text, "manifest", record.manifest)) return false;
+    // Exactly one of the two describes the baseline: `root` for a sharded release,
+    // `manifest` for a monolithic one. A record with neither cannot anchor retention.
+    const bool has_manifest = json_string_field(text, "manifest", record.manifest) &&
+                              !record.manifest.empty();
+    const bool has_root = json_string_field(text, "root", record.root) && !record.root.empty();
+    if (!has_manifest && !has_root) return false;
+    if (has_manifest && has_root) return false; // ambiguous: refuse rather than pick one
     if (!json_string_field(text, "pack", record.pack)) return false;
     out = std::move(record);
     return true;
@@ -872,12 +1306,76 @@ bool read_base_version(const std::string& dir, uint32_t& out_version) {
 
 } // namespace
 
+// "manifest_vNNNN.root.bin" -> version. Kept next to parse_manifest_filename so the two
+// names a release directory can hold are recognised in one place.
+bool parse_root_filename(const std::string& name, uint32_t& version) {
+    static const std::string kPrefix = "manifest_v";
+    static const std::string kSuffix = ".root.bin";
+    if (name.rfind(kPrefix, 0) != 0) return false;
+    if (name.size() <= kPrefix.size() + kSuffix.size()) return false;
+    if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) return false;
+    const size_t digits_begin = kPrefix.size();
+    const size_t digits_end   = name.size() - kSuffix.size();
+    uint64_t parsed = 0;
+    for (size_t i = digits_begin; i < digits_end; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+        parsed = parsed * 10 + static_cast<uint64_t>(name[i] - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+    }
+    version = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+// Reads one sub-manifest image back out of the pack the root points at. Reuse decisions
+// are only safe if the bytes are really there: publishing a root entry that points into a
+// deleted pack would break every client that already has the old one.
+bool load_shard_manifest(const std::string& dir, const RootShard& shard,
+                         const std::string& root_name, Manifest& out, std::string& err) {
+    const std::string pack = pack_file_path(dir, shard.remote_pack_id);
+    std::ifstream ifs(pack, std::ios::binary);
+    if (!ifs) {
+        err = "Cannot read " + file_name_of(pack) + ", which holds the sub-manifest of shard '" +
+              shard.shard_id + "' referenced by " + root_name;
+        return false;
+    }
+    ifs.seekg(static_cast<std::streamoff>(shard.remote_offset), std::ios::beg);
+    if (!ifs) {
+        err = "Cannot seek to offset " + std::to_string(shard.remote_offset) + " in " +
+              file_name_of(pack);
+        return false;
+    }
+    std::vector<uint8_t> stored(shard.comp_len);
+    ifs.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
+    if (ifs.gcount() != static_cast<std::streamsize>(stored.size())) {
+        err = file_name_of(pack) + " is shorter than " + root_name + " claims for shard '" +
+              shard.shard_id + "'";
+        return false;
+    }
+    if (blake3_hash(stored.data(), stored.size()) != shard.shard_chunk_id) {
+        err = "The sub-manifest of shard '" + shard.shard_id + "' in " + file_name_of(pack) +
+              " does not match its hash in " + root_name;
+        return false;
+    }
+    std::vector<uint8_t> plain;
+    if (!smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len, plain)) {
+        err = "The sub-manifest of shard '" + shard.shard_id + "' cannot be decompressed";
+        return false;
+    }
+    if (!deserialize_manifest(plain.data(), plain.size(), out)) {
+        err = "The sub-manifest of shard '" + shard.shard_id + "' is not a valid manifest";
+        return false;
+    }
+    return true;
+}
+
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
-                                  std::string& out_error) {
+                                  std::string& out_error,
+                                  std::vector<RootManifest>* out_roots) {
     std::error_code ec;
     std::map<uint32_t, std::string> manifests; // version -> manifest path
     std::map<uint32_t, bool> manifest_is_full;
+    std::map<uint32_t, std::string> roots;     // version -> root manifest path
 
     if (fs::is_directory(path_or_dir, ec)) {
         for (const auto& entry : fs::directory_iterator(path_or_dir, ec)) {
@@ -886,6 +1384,10 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             const std::string name = entry.path().filename().string();
             uint32_t version = 0;
             bool full = false;
+            if (parse_root_filename(name, version)) {
+                roots[version] = entry.path().string();
+                continue;
+            }
             if (parse_manifest_filename(name, version, full)) {
                 // Both manifests describe the same version; load only one to avoid
                 // duplicating every chunk lookup. Prefer the delta (its locations
@@ -898,7 +1400,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 }
             }
         }
-        if (manifests.empty()) {
+        if (manifests.empty() && roots.empty()) {
             out_error = "No manifest_v*.bin found in " + path_or_dir;
             return false;
         }
@@ -912,7 +1414,11 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 if (it->first < base_version) it = manifests.erase(it);
                 else ++it;
             }
-            if (manifests.empty()) {
+            for (auto it = roots.begin(); it != roots.end();) {
+                if (it->first < base_version) it = roots.erase(it);
+                else ++it;
+            }
+            if (manifests.empty() && roots.empty()) {
                 out_error = "No manifest at or after base v" + std::to_string(base_version) +
                             " found in " + path_or_dir;
                 return false;
@@ -929,6 +1435,34 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 return false;
             }
             push_unique_manifest(out_chain, std::move(m));
+        }
+
+        // A sharded release publishes no whole-version manifest, so its chunk locations
+        // live in the sub-manifests: expanding them here is what keeps chunk reuse (and
+        // so the delta pack) working across a sharded release.
+        for (const auto& kv : roots) {
+            RootManifest root{};
+            if (!load_root_manifest_file(kv.second, root)) {
+                out_error = "Failed to load previous root manifest: " + kv.second;
+                return false;
+            }
+            for (const auto& shard : root.shards) {
+                Manifest sub{};
+                std::string shard_err;
+                if (!load_shard_manifest(path_or_dir, shard, file_name_of(kv.second), sub,
+                                         shard_err)) {
+                    out_error = shard_err;
+                    return false;
+                }
+                // The sub-manifest carries no version of its own; tag it with the release
+                // so "do not reuse the version being repacked" still works. Note the
+                // direct push: every shard of one release shares that version, and
+                // push_unique_manifest() would keep only the first of them, silently
+                // shrinking the reuse set to a single shard.
+                sub.version = kv.first;
+                out_chain.push_back(std::move(sub));
+            }
+            if (out_roots != nullptr) out_roots->push_back(std::move(root));
         }
     } else {
         Manifest m{};

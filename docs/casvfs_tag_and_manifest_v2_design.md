@@ -351,10 +351,23 @@ struct MountedRelease { RootManifest root; std::vector<MountedShard> shards; };
 
 不经 `[phase:N]` 配置语法：配置保持单 `[pack]` 节 + 重复键 `shard = ...` / `profile = ...`。
 
-**实装状态**：M1（容器恒等重构，`MountedRelease`，产物字节等价）与 M2（`"CRMN"` Root 线格式）
-已完成，见 `include/casvfs/root_manifest.hpp`、`src/root_manifest.cpp` 与
-`tests/test_casvfs.cpp` 的 `test_root_manifest_wire_format` /
-`test_root_manifest_rejects_bad_input`。
+**实装状态**：
+
+| 里程碑 | 状态 | 落点 |
+| :--- | :--- | :--- |
+| M1 容器恒等重构 | ✅ | `MountedShard`/`MountedRelease`（`include/casvfs/vfs.hpp`）、`src/vfs.cpp` |
+| M2 Root 线格式 | ✅ | `include/casvfs/root_manifest.hpp`、`src/root_manifest.cpp` |
+| M3 ingest 分片产出 + verify/retain 两层穿透 | ✅ | `IngestOptions::shard_groups`/`shard_profiles`、`src/ingest.cpp`、`tools/casvfs_cli.cpp` |
+| M4 客户端加载 Root | 待做 | — |
+| M5 profile / prefetch / GC / C ABI | 待做 | — |
+
+M3 的两个细节与本文档原写法不同，以实装为准：
+
+1. **同一版本的多份子清单不能按版本号去重**：`load_previous_manifest_chain` 展开 root 时，一个版本的
+   每个分片都是一份 `Manifest`，而 `push_unique_manifest` 按 `version` 去重——直接复用会让复用集合
+   只剩第一个分片，delta 于是静默退化成全量重打。展开时必须直接 `push_back`。
+2. **profile 里的组名展开只取已发布的分片**：桶没有文件时不产出分片，这是小版本发布的常态；
+   但**直接写死的 `shard_id`** 必须存在，拼错要报错，否则订阅会静默落空。
 
 #### 3.4.6 新增测试矩阵
 

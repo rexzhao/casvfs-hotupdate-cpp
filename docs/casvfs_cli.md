@@ -271,6 +271,53 @@ Tag filter kept 2 of 3 listed file(s)
 
 `casvfs_ingest pack` 同样支持 `--file-list`。
 
+### 3.1.4 `--shard` / `--profile`：按 tag 组分片出 Root + Sub-Manifest
+
+分片模式把一版内容拆成一份**根清单**加多份**分片清单**。数据块**不拆**：同一条块只写一次，多个分片的计划可以指向同一个偏移。客户端先拿根清单（通常几 KB），再只拉自己订阅的分片清单。
+
+```bash
+casvfs_cli pack --in ./assets --out ./cdn --version 261119 --pack-mode base \
+    --salt "$SALT" --key "0:$PUB" --file-list ./tag.txt \
+    --shard main:main:16 \
+    --shard download:download:8 \
+    --shard dynamic:dynamic:4 \
+    --shard package:*:8 \
+    --profile standard:main,download \
+    --profile full:main,download,dynamic,package
+```
+
+`--shard <group>:<tag,tag|*>:<buckets>`（可重复）：
+
+| 项 | 说明 |
+| :--- | :--- |
+| `group` | 分片组名，进入 `shard_id` 与信封 AAD，只允许字母、数字、`_ - .` |
+| `tag,tag` / `*` | 该组拥有的 tag；`*` 是兜底组（吸收未被前面组命名的所有 tag），**最多一个** |
+| `buckets` | 组内桶数，**必须显式固定**：`K == 1` 时 `shard_id` 就是组名，`K > 1` 时为 `<group>_00 .. <group>_(K-1)` |
+
+| 行为 | 说明 |
+| :--- | :--- |
+| 归属 | 按 `out_tags[0]`（排序后首 tag）匹配**第一个**配置组；同一 tag 被两组声明直接报错 |
+| 桶内定位 | `u64_le(BLAKE3(虚拟路径)[0..8]) % K`，与文件内容、文件数无关 |
+| 产物体名 | `manifest_vNNNN.root.bin` + `cdn_pack_vNNNN.bin`；**不再写** `manifest_vNNNN.bin` |
+| 分片清单位置 | 序列化 → `smart_compress` → **裸字节追加**在 pack 尾部，`shard_chunk_id = BLAKE3(压缩后镜像)` |
+| 信封 AAD | `shard:<shard_id>:key<key_id>`，一个（分片, key）一份信封 |
+| 私有分片 | `key_id != 0` 的分片在根里强制 `file_count = 0`、`total_raw = 0` |
+| 空分片 | 没有文件的桶不出现在根里；`--profile` 展开组时自动跳过它们 |
+| delta 复用 | 新算出的 `shard_chunk_id` 与上一版相同时，**直接沿用旧位置**，不重复写入本次 pack |
+| 确定性 | 同输入同配置两次打包，根清单与 pack **字节一致** |
+
+`--profile <name>:<group|shard,...>`（可重复）：把分片打包成一个可整体订阅的集合。组名展开成该组的所有已发布分片；**直接写 `shard_id` 时该分片必须存在**（拼错即报错）。
+
+汇总会多两行：
+
+```
+  Root:            ./cdn/manifest_v261119.root.bin
+  Shards:          4
+  Shard Bytes:     1968
+```
+
+`verify` 与 `retain` 都支持根清单，并穿透两层（根里的分片位置 + 分片内计划的 pack 引用）；详见 §3.13 / §3.14。
+
 `pack` 会在 **stderr** 上实时显示进度，结束后再打印汇总：
 
 ```
@@ -719,7 +766,19 @@ verify OK
 | `TRUNCATED` | pack 存在但比计划指向的末尾短（上传被截断、或清单与包不配套） |
 | `UNREADABLE` | `stat` 失败（权限 / 文件被占用） |
 
-只读，不解密不校验块哈希（那是 `dump` 的事），可以放心在发版流水线里跑。
+只读，不解密数据块（那是 `dump` 的事），可以放心在发版流水线里跑。
+
+**分片 release（`manifest_vNNNN.root.bin`）会穿透两层**：先按 `root.shards[].remote_pack_id` 记录第一层，
+再把每个分片镜像从 pack 里读出来、校验 `BLAKE3(镜像) == shard_chunk_id`、解压后按其 `download_plan`
+记录第二层。所以 delta 版里“未改动分片仍指向历史 pack”这种情况不会被误判成可删。任何一个分片
+读不出或哈希不对，`verify` 直接失败而不是只报第一层。
+
+```
+Root v101: 4 shard(s), 2 pack(s) in ./cdn
+  ok       cdn_pack_v0100.bin  (11 chunks, 3 shard(s), 60.7 KB)
+  ok       cdn_pack_v0101.bin  (1 chunks, 1 shard(s), 5.5 KB)
+verify OK
+```
 
 ### 3.14 `retain` — 列出可安全删除的历史 pack
 
@@ -727,7 +786,7 @@ verify OK
 casvfs_cli retain --cdn ./cdn [--verbose]
 ```
 
-读取 `base.json` 与目录里所有 `manifest_v*.bin`，算出**还被引用**的 pack 集合，剩下的即可删。
+读取 `base.json` 与目录里所有 `manifest_v*.bin`（含分片的 `manifest_vNNNN.root.bin`），算出**还被引用**的 pack 集合，剩下的即可删。
 
 ```
 Base: v200  (manifest_v0200.bin -> cdn_pack_v0200.bin)
@@ -735,7 +794,6 @@ Base: v200  (manifest_v0200.bin -> cdn_pack_v0200.bin)
 Must keep (2, 750.1 KB):
   cdn_pack_v0200.bin   (base pack)  600.1 KB
   cdn_pack_v0201.bin  150.0 KB
-
 Deletable, nothing references them (2, 750.1 KB):
   cdn_pack_v0100.bin .. cdn_pack_v0101.bin
 ```
@@ -744,7 +802,10 @@ Deletable, nothing references them (2, 750.1 KB):
 
 1. 起点是 `base.json` 的 `base_version`；没有 `base.json` 时退回目录里最老的清单；
 2. 只统计 `version >= 起点` 的清单——base 之前的历史已经折进 base 包，不再单独需要它们的 pack；
-3. 并上 `base.json` 的 `pack`（base 包既是 delta 客户端取基线块的地方，也是全新安装的入口）。
+3. 并上 `base.json` 的 `pack`（base 包既是 delta 客户端取基线块的地方，也是全新安装的入口）；
+4. 分片 release 会穿透到每个子清单里的 `download_plan`，所以“只在第二层被引用的历史 pack”也会进 Must keep；
+5. `base.json` 里分片基线用 `root` 而不是 `manifest`（`manifest` 在分片模式下为空）。只要它指的
+   文件不存在或读不出，`retain` 就拒绝分类，不会误报“全可删”。
 
 `--verbose` 展开范围、并给每个 pack 标注「被哪些版本用到」。引用中的 pack 缺失同样返回 `1`
 （并打印 `MISSING`），所以 `retain` 也能当一道健康检查。
