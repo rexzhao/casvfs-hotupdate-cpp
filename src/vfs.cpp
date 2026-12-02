@@ -1582,6 +1582,35 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     // runtime mount stays visible until the process exits.
     std::vector<MountedRelease> disk_roots;
     if (runtime_mount_diverged_ && !read_persisted_live_roots(disk_roots)) return {};
+    // The prefetched shards have to be read from the store, and a private shard's manifest
+    // can be a few hundred KB. Reading it under the exclusive state_mu_ would block every
+    // open() for the duration of that I/O, so the plans are collected here first: a short
+    // shared lock to snapshot what to read, then the reads with no lock held at all.
+    struct PrefetchMark {
+        Hash32 shard_chunk_id{};
+        std::vector<Hash32> plan_chunks;
+    };
+    std::vector<PrefetchMark> prefetch_marks;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (has_current_release_ && !subscriptions_.prefetch_shards.empty()) {
+            for (const auto& shard_id : subscriptions_.prefetch_shards) {
+                const RootShard* shard = current_release_.root.find_shard(shard_id);
+                if (shard == nullptr) continue;
+                PrefetchMark mark{};
+                mark.shard_chunk_id = shard->shard_chunk_id;
+                MountedShard prefetched{};
+                if (load_mounted_shard(*shard, prefetched, nullptr)) {
+                    mark.plan_chunks.reserve(prefetched.manifest.download_plan.size());
+                    for (const auto& dp : prefetched.manifest.download_plan) {
+                        mark.plan_chunks.push_back(dp.chunk_id);
+                    }
+                }
+                prefetch_marks.push_back(std::move(mark));
+            }
+        }
+    }
+
     // Joint Mark phase. The mounted manifest is marked selectively so an unsubscribed
     // package can actually be reclaimed; every other root is marked wholesale, because
     // it is not what the client is currently playing from.
@@ -1617,17 +1646,11 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
             // delivered yet - so nothing below accounts for them: their image is not in
             // shards, and their plan is not readable from any mounted envelope. A prefetch
             // that GC could collect before the key arrives would have been wasted.
-            for (const auto& shard_id : subscriptions_.prefetch_shards) {
-                const RootShard* shard = current_release_.root.find_shard(shard_id);
-                if (shard == nullptr) continue;
-                live_set.insert(shard->shard_chunk_id);
-                MountedShard prefetched{};
-                if (!load_mounted_shard(*shard, prefetched, nullptr)) continue;
-                // Whole-shard prefetch: the design deliberately does not filter inside a
-                // private shard, because an unopened envelope exposes no per-file tags.
-                for (const auto& dp : prefetched.manifest.download_plan) {
-                    live_set.insert(dp.chunk_id);
-                }
+            // Prefetched shards, already read outside the lock: image plus whole plan (an
+            // unopened envelope exposes no per-file tags, so there is nothing to narrow by).
+            for (const auto& mark : prefetch_marks) {
+                live_set.insert(mark.shard_chunk_id);
+                live_set.insert(mark.plan_chunks.begin(), mark.plan_chunks.end());
             }
             std::unordered_set<const FileEntry*> current_entries;
             std::unordered_set<Hash32, Hash32Hash> visible;
