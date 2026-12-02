@@ -24,8 +24,17 @@
 
 ### 1. Android（生成 `libcasvfs.so`，含 Android 15 16KB 页对齐）
 
+> **NDK 要求：r22 或更高。** 库用到 `std::filesystem`，而 NDK 的预编译 libc++ 直到 r22
+> （LLVM 11）才提供它；r19c / r21e 在链接期报 `undefined reference to
+> std::__ndk1::__fs::filesystem::...`。r22 同时把最低 API 抬到 21（随附工具链不含
+> android19 的目标），与下面的 `android-21` 预设一致。
+>
+> 这与 Unity 2019 并不冲突：Unity 的 IL2CPP 可以继续用它自带的 r19/r21，本库是预编译
+> `.so`，静态链接自己的 libc++（`readelf -d` 里没有 `libc++_shared.so`），运行时混用安全。
+> 代价是宿主 App 的 minSdk 需要 ≥ 21。
+
 ```bash
-export ANDROID_NDK_HOME=/path/to/android-ndk
+export ANDROID_NDK_HOME=/path/to/android-ndk   # r22+
 ./scripts/build_android.sh
 # 产物位置：dist/android/jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libcasvfs.so
 ```
