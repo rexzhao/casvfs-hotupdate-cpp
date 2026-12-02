@@ -227,15 +227,30 @@ void test_end_to_end_lifecycle() {
         check(deserialize_manifest(mbytes.data(), mbytes.size(), m), "Deserialize manifest failed");
 
         size_t total_ranges = 0;
-        check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(),
-                                 64 * 1024, 4 * 1024 * 1024, nullptr, 0, &total_ranges) == CASVFS_OK,
+        size_t total_chunks = 0;
+        check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), 64 * 1024,
+                                 4 * 1024 * 1024, nullptr, 0, &total_ranges, &total_chunks) ==
+                  CASVFS_OK,
               "casvfs_plan_ranges count failed");
         std::vector<casvfs_range_request_t> reqs(total_ranges);
+        // Per-chunk detail: without it a host cannot map a downloaded slice back to the
+        // chunk ids commit needs, so the sizing pass must report it too.
+        std::vector<casvfs_range_chunk_t> chunks(total_chunks);
+        size_t offset = 0;
+        for (auto& r : reqs) {
+            r.chunks           = chunks.empty() ? nullptr : chunks.data() + offset;
+            r.chunks_capacity  = static_cast<uint32_t>(chunks.size() - offset);
+            offset            += r.chunks_capacity;
+        }
         if (total_ranges > 0) {
-            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(),
-                                     64 * 1024, 4 * 1024 * 1024,
-                                     reqs.data(), reqs.size(), &total_ranges) == CASVFS_OK,
+            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), 64 * 1024,
+                                     4 * 1024 * 1024, reqs.data(), reqs.size(), &total_ranges,
+                                     &total_chunks) == CASVFS_OK,
                   "casvfs_plan_ranges fill failed");
+            for (const auto& r : reqs) {
+                check(r.chunk_count > 0 && r.chunks != nullptr,
+                      "a planned range carries no chunk detail");
+            }
         }
 
         // Pull missing chunks from simulated CDN packs
@@ -3207,6 +3222,7 @@ void test_sharded_release_abi() {
     check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, buf.data(),
                                    buf.size(), &needed) == CASVFS_OK,
           "second shard-plan read failed");
+
     const std::string plan(buf.data(), needed);
     check(plan.find("main") != std::string::npos && plan.find("hd") != std::string::npos,
           "the plan after applying standard does not name both shards");
@@ -3214,18 +3230,68 @@ void test_sharded_release_abi() {
 
     // A malformed root is an argument error and must not be mistaken for an I/O problem.
     const std::vector<uint8_t> junk = {'N', 'O', 'P', 'E', 1, 0, 0, 0};
-    check(casvfs_activate_root_bytes(engine, junk.data(), junk.size(), 1) ==
-              CASVFS_ERR_INVALID_ARG,
-          "a non-root image must be INVALID_ARG");
+    // A payload that does not parse is corrupt, not a bad argument: the host switches on the
+    // difference between "you passed the wrong thing" and "the bytes are damaged".
+    check(casvfs_activate_root_bytes(engine, junk.data(), junk.size(), 1) == CASVFS_ERR_CORRUPT,
+          "a non-root image must be CORRUPT for activation");
     check(casvfs_set_download_profile(engine, junk.data(), junk.size(), "standard") ==
-              CASVFS_ERR_INVALID_ARG,
-          "a non-root image must be INVALID_ARG for a profile too");
+              CASVFS_ERR_CORRUPT,
+          "a non-root image must be CORRUPT for a profile too");
 
     // The payloads are not downloaded, so mounting has to fail rather than publish a
     // version with an empty file table.
     check(casvfs_activate_root_bytes(engine, root_bytes.data(), root_bytes.size(), 1) ==
               CASVFS_ERR_IO,
           "activating without the shard payloads must fail as I/O, not succeed");
+
+    // The shard plan now carries the image location and hash, so a host can fetch the
+    // sub-manifest without a second lookup.
+    {
+        std::vector<std::string> lines;
+        std::string current;
+        const std::string text(buf.data(), needed);
+        for (char c : text) {
+            if (c == '\n') {
+                lines.push_back(current);
+                current.clear();
+            } else {
+                current.push_back(c);
+            }
+        }
+        if (!current.empty()) lines.push_back(current);
+        check(!lines.empty() && lines.size() <= root.shards.size(),
+              "the shard plan line count is wrong");
+        for (const auto& line : lines) {
+            std::vector<std::string> fields;
+            std::string field;
+            for (char c : line) {
+                if (c == '\t') {
+                    fields.push_back(field);
+                    field.clear();
+                } else {
+                    field.push_back(c);
+                }
+            }
+            fields.push_back(field);
+            check(fields.size() == 6, "a shard plan line does not have six fields");
+            check(fields[5].size() == 64, "shard_chunk_id is not 32 bytes of hex");
+            const casvfs::RootShard* entry = root.find_shard(fields[0]);
+            check(entry != nullptr, "the plan names a shard the root does not carry");
+            check(std::stoul(fields[2]) == entry->remote_pack_id &&
+                      std::stoull(fields[3]) == entry->remote_offset &&
+                      std::stoul(fields[4]) == entry->comp_len,
+                  "the shard plan does not report the image location");
+            check(std::stoul(fields[1]) == entry->key_id,
+                  "the shard plan does not report the key id");
+        }
+    }
+
+    // A prefetch plan answers with the private shards only; this fixture has none.
+    needed = 0;
+    check(casvfs_plan_prefetch_shards_bytes(engine, root_bytes.data(), root_bytes.size(), nullptr,
+                                            0, &needed) == CASVFS_OK,
+          "prefetch shard plan sizing failed");
+    check(needed == 0, "the fixture has no private shard, so the plan must be empty");
 
     // Prefetch bookkeeping round-trips through subscriptions.bin.
     check(casvfs_subscribe_prefetch_shard(engine, "event_201") == CASVFS_OK,

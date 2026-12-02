@@ -20,11 +20,28 @@ typedef struct casvfs_gc_stats {
     uint64_t bytes_relocated;
 } casvfs_gc_stats_t;
 
+/* Range plan entry: one contiguous HTTP range plus the chunks inside it.
+ *
+ * The caller sets `chunks` (may be NULL) and `chunks_capacity` on every entry of
+ * out_requests; the call fills up to that many chunks and always reports the real count in
+ * `chunk_count`, so a host can size its arrays first with max_requests == 0 and read
+ * *out_total_chunks. Without the per-chunk list a host cannot map a downloaded slice back to
+ * chunk ids, which is what commit needs.
+ */
+typedef struct casvfs_range_chunk {
+    uint8_t  chunk_id[32];
+    uint32_t remote_pack_id;
+    uint64_t remote_offset;
+    uint32_t comp_len;
+} casvfs_range_chunk_t;
+
 typedef struct casvfs_range_request {
     uint32_t remote_pack_id;
     uint64_t start_offset;
     uint64_t end_offset;
     uint32_t chunk_count;
+    casvfs_range_chunk_t* chunks;
+    uint32_t chunks_capacity;
 } casvfs_range_request_t;
 
 typedef struct casvfs_chunk_input {
@@ -100,6 +117,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
 CASVFS_API void CASVFS_CALL casvfs_clear_pending_manifests(casvfs_engine_t* engine);
 
 /* Sync planning & 3-phase crash-safe chunk commit */
+/* max_gap_bytes is taken literally: 0 merges only byte-adjacent chunks (no hole at all),
+ * and UINT64_MAX disables the limit entirely. An earlier version treated 0 as "use the
+ * default", which made "never merge across a hole" impossible to express.
+ *
+ * Pass max_requests == 0 for the sizing pass: out_total_requests and out_total_chunks are
+ * always written, so the host can allocate both arrays in one go. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
@@ -108,7 +131,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     uint64_t max_range_bytes,
     casvfs_range_request_t* out_requests,
     size_t max_requests,
-    size_t* out_total_requests);
+    size_t* out_total_requests,
+    size_t* out_total_chunks);
 
 /* Tag/path filtered planning (fmt_ver 3 subscriptions).
  *
@@ -130,7 +154,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
     uint64_t max_range_bytes,
     casvfs_range_request_t* out_requests,
     size_t max_requests,
-    size_t* out_total_requests);
+    size_t* out_total_requests,
+    size_t* out_total_chunks);
 
 CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
     casvfs_engine_t* engine,
@@ -198,6 +223,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
  * casvfs_activate_root_* mounts the release; every planned shard's payload must already be
  * in the store (it is a chunk, committed through the normal verified path), otherwise the
  * call fails and publishes nothing. */
+/* Lines of "shard_id	key_id	remote_pack_id	remote_offset	comp_len	shard_chunk_id_hex":
+ * everything a host needs to fetch the sub-manifest image itself, without a second lookup. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
     casvfs_engine_t* engine,
     const uint8_t* root_bytes,
@@ -206,6 +233,47 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
     char* buf,
     size_t cap,
     size_t* out_len);
+
+/* The same line format for the shards this install asked to prefetch. Only private shards
+ * are returned; a public one is covered by the subscription instead. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_prefetch_shards_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* root_bytes,
+    size_t root_len,
+    char* buf,
+    size_t cap,
+    size_t* out_len);
+
+/* Data range plan of one shard, with the shard-bound envelope AAD applied. The shard's
+ * sub-manifest must already be in the store (it is a chunk, committed like any other). */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_shard_ranges_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* root_bytes,
+    size_t root_len,
+    const char* shard_id,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
+    uint64_t max_gap_bytes,
+    uint64_t max_range_bytes,
+    casvfs_range_request_t* out_requests,
+    size_t max_requests,
+    size_t* out_total_requests,
+    size_t* out_total_chunks);
+
+/* Registers a sharded release as pending, naming the shards this run staged ('
+'-separated
+ * ids). Nothing is mounted; GC protects those shards until activation. */
+CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_root_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* root_bytes,
+    size_t root_len,
+    const char* shard_ids_nl);
+
+/* The mounted release's root, serialized as published, so a host can persist or inspect it.
+ * Zero length means the mounted release is monolithic. */
+CASVFS_API int32_t CASVFS_CALL casvfs_current_root_bytes(
+    casvfs_engine_t* engine, uint8_t* buf, size_t cap, size_t* out_len);
 
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_bytes(
     casvfs_engine_t* engine,

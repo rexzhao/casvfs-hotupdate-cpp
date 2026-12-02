@@ -5,6 +5,7 @@
 #include "casvfs/vfs.hpp"
 #include <algorithm>
 #include <cstring>
+#include <sstream>
 #include <memory>
 
 struct casvfs_engine {
@@ -19,20 +20,6 @@ namespace {
 
 // '\n'-separated UTF-8 list -> vector. Empty entries are dropped, so a trailing
 // newline (the natural output of a shell variable) does not become an empty tag.
-void split_lines(const char* text, std::vector<std::string>& out) {
-    out.clear();
-    if (!text) return;
-    std::string current;
-    for (const char* p = text; ; ++p) {
-        if (*p == '\n' || *p == '\0') {
-            if (!current.empty()) out.push_back(current);
-            current.clear();
-            if (*p == '\0') break;
-            continue;
-        }
-        current.push_back(*p);
-    }
-}
 
 // Renders a list as '\n'-separated text. The buffer contract is shared by every list
 // accessor here: *out_len always receives the required size (without the NUL), and a
@@ -52,23 +39,98 @@ int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap,
     return CASVFS_OK;
 }
 
-// Root manifests cross the C boundary as raw bytes, so this helper is the single place that
-// turns them into a RootManifest; "not a root" is an argument error, not a failure to read.
+// Root manifests cross the C boundary as raw bytes, so this is the single place that turns
+// them into a RootManifest. A payload that does not parse is a corrupt argument, not an I/O
+// failure, and that distinction is what hosts switch on.
 bool load_root_from_bytes(const uint8_t* bytes, size_t len, casvfs::RootManifest& out) {
     if (!bytes || len == 0) return false;
     return casvfs::deserialize_root_manifest(bytes, len, out);
+}
+
+// Shared by the monolithic and sharded range planners: copy a plan into the C structs and
+// always report the true totals, so a host can size both arrays in one sizing pass.
+int32_t fill_range_plan(const std::vector<casvfs::MergedRangeRequest>& plan,
+                        casvfs_range_request_t* out, size_t max_requests,
+                        size_t* out_total_requests, size_t* out_total_chunks) {
+    if (!out_total_requests) return CASVFS_ERR_INVALID_ARG;
+    size_t total_chunks = 0;
+    for (const auto& r : plan) total_chunks += r.chunks.size();
+    *out_total_requests = plan.size();
+    if (out_total_chunks) *out_total_chunks = total_chunks;
+    if (!out || max_requests == 0) return CASVFS_OK;
+
+    const size_t n = std::min(max_requests, plan.size());
+    for (size_t i = 0; i < n; ++i) {
+        out[i].remote_pack_id = plan[i].remote_pack_id;
+        out[i].start_offset   = plan[i].start_offset;
+        out[i].end_offset     = plan[i].end_offset;
+        out[i].chunk_count    = static_cast<uint32_t>(plan[i].chunks.size());
+        if (out[i].chunks == nullptr) continue;
+        const size_t fit = std::min(static_cast<size_t>(out[i].chunks_capacity),
+                                    plan[i].chunks.size());
+        for (size_t c = 0; c < fit; ++c) {
+            const auto& src = plan[i].chunks[c];
+            casvfs_range_chunk_t& dst = out[i].chunks[c];
+            std::memcpy(dst.chunk_id, src.chunk_id.data(), src.chunk_id.size());
+            dst.remote_pack_id = src.remote_pack_id;
+            dst.remote_offset  = src.remote_offset;
+            dst.comp_len       = src.comp_len;
+        }
+    }
+    return CASVFS_OK;
+}
+
+// "--max-gap 0" has to mean "do not merge across a hole": the option value is applied
+// literally, and UINT64_MAX is how a caller asks for no limit at all.
+void apply_range_options(uint64_t max_gap_bytes, uint64_t max_range_bytes,
+                         casvfs::SyncPlanOptions& opts) {
+    opts.max_gap_bytes   = max_gap_bytes;
+    opts.max_range_bytes = max_range_bytes;
+}
+
+casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
+                               int32_t include_all_when_empty) {
+    casvfs::SyncFilter filter{};
+    if (tags_nl != nullptr && tags_nl[0] != '\0') {
+        std::stringstream ss(tags_nl);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty()) filter.tags.push_back(line);
+        }
+    }
+    if (files_nl != nullptr && files_nl[0] != '\0') {
+        std::stringstream ss(files_nl);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty()) filter.virtual_paths.push_back(line);
+        }
+    }
+    filter.include_all_when_empty = include_all_when_empty != 0;
+    return filter;
+}
+
+// One shard line, in the format the header documents.
+std::string shard_plan_line(const casvfs::RootShard& shard) {
+    static const char* kHex = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(shard.shard_chunk_id.size() * 2);
+    for (uint8_t b : shard.shard_chunk_id) {
+        hex.push_back(kHex[b >> 4]);
+        hex.push_back(kHex[b & 0x0Fu]);
+    }
+    return shard.shard_id + "\t" + std::to_string(shard.key_id) + "\t" +
+           std::to_string(shard.remote_pack_id) + "\t" + std::to_string(shard.remote_offset) +
+           "\t" + std::to_string(shard.comp_len) + "\t" + hex;
 }
 
 int32_t write_shard_plan(const std::vector<casvfs::RootShard>& shards, char* buf, size_t cap,
                          size_t* out_len) {
     std::vector<std::string> lines;
     lines.reserve(shards.size());
-    for (const auto& shard : shards) {
-        lines.push_back(shard.shard_id + "\t" + std::to_string(shard.key_id) + "\t" +
-                        std::to_string(shard.comp_len));
-    }
+    for (const auto& shard : shards) lines.push_back(shard_plan_line(shard));
     return write_list(lines, buf, cap, out_len);
 }
+
 } // namespace
 
 extern "C" {
@@ -229,8 +291,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     uint64_t max_range_bytes,
     casvfs_range_request_t* out_requests,
     size_t max_requests,
-    size_t* out_total_requests) {
-    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0 || !out_total_requests) {
+    size_t* out_total_requests,
+    size_t* out_total_chunks) {
+    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0 ||
+        !out_total_requests) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {
@@ -239,21 +303,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
             return CASVFS_ERR_CORRUPT;
         }
         casvfs::SyncPlanOptions opts{};
-        if (max_gap_bytes > 0) opts.max_gap_bytes = max_gap_bytes;
-        if (max_range_bytes > 0) opts.max_range_bytes = max_range_bytes;
-
-        auto plan = engine->impl->build_range_sync_plan(m, opts);
-        *out_total_requests = plan.size();
-        if (out_requests && max_requests > 0) {
-            const size_t n = std::min(max_requests, plan.size());
-            for (size_t i = 0; i < n; ++i) {
-                out_requests[i].remote_pack_id = plan[i].remote_pack_id;
-                out_requests[i].start_offset   = plan[i].start_offset;
-                out_requests[i].end_offset     = plan[i].end_offset;
-                out_requests[i].chunk_count    = static_cast<uint32_t>(plan[i].chunks.size());
-            }
-        }
-        return CASVFS_OK;
+        apply_range_options(max_gap_bytes, max_range_bytes, opts);
+        const auto plan = engine->impl->build_range_sync_plan(m, opts);
+        return fill_range_plan(plan, out_requests, max_requests, out_total_requests,
+                               out_total_chunks);
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -270,7 +323,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
     uint64_t max_range_bytes,
     casvfs_range_request_t* out_requests,
     size_t max_requests,
-    size_t* out_total_requests) {
+    size_t* out_total_requests,
+    size_t* out_total_chunks) {
     if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0 || !out_total_requests) {
         return CASVFS_ERR_INVALID_ARG;
     }
@@ -279,27 +333,13 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
         if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
             return CASVFS_ERR_CORRUPT;
         }
-        casvfs::SyncFilter filter{};
-        filter.include_all_when_empty = include_all_when_empty != 0;
-        split_lines(tags_nl, filter.tags);
-        split_lines(files_nl, filter.virtual_paths);
-
+        const casvfs::SyncFilter filter =
+            make_filter(tags_nl, files_nl, include_all_when_empty);
         casvfs::SyncPlanOptions opts{};
-        if (max_gap_bytes > 0) opts.max_gap_bytes = max_gap_bytes;
-        if (max_range_bytes > 0) opts.max_range_bytes = max_range_bytes;
-
-        auto plan = engine->impl->build_range_sync_plan(m, filter, opts);
-        *out_total_requests = plan.size();
-        if (out_requests && max_requests > 0) {
-            const size_t n = std::min(max_requests, plan.size());
-            for (size_t i = 0; i < n; ++i) {
-                out_requests[i].remote_pack_id = plan[i].remote_pack_id;
-                out_requests[i].start_offset   = plan[i].start_offset;
-                out_requests[i].end_offset     = plan[i].end_offset;
-                out_requests[i].chunk_count    = static_cast<uint32_t>(plan[i].chunks.size());
-            }
-        }
-        return CASVFS_OK;
+        apply_range_options(max_gap_bytes, max_range_bytes, opts);
+        const auto plan = engine->impl->build_range_sync_plan(m, filter, opts);
+        return fill_range_plan(plan, out_requests, max_requests, out_total_requests,
+                               out_total_chunks);
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -469,10 +509,99 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
         casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_INVALID_ARG;
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
         casvfs::ShardPlanOptions opts{};
         opts.include_all = include_all != 0;
         return write_shard_plan(engine->impl->plan_shards(root, opts), buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_prefetch_shards_bytes(
+    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, char* buf, size_t cap,
+    size_t* out_len) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::RootManifest root{};
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
+        return write_shard_plan(engine->impl->plan_prefetch_shards(root), buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_shard_ranges_bytes(
+    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, const char* shard_id,
+    const char* tags_nl, const char* files_nl, int32_t include_all_when_empty,
+    uint64_t max_gap_bytes, uint64_t max_range_bytes, casvfs_range_request_t* out_requests,
+    size_t max_requests, size_t* out_total_requests, size_t* out_total_chunks) {
+    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0' || !out_total_requests) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        casvfs::RootManifest root{};
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
+        const casvfs::RootShard* entry = root.find_shard(shard_id);
+        if (entry == nullptr) return CASVFS_ERR_NOT_FOUND;
+
+        // The sub-manifest has to be local already: it is a chunk, fetched and verified like
+        // data, and planning against the root alone cannot see a shard's files.
+        std::vector<casvfs::MountedShard> shards;
+        if (!engine->impl->load_shard_manifests({*entry}, shards)) return CASVFS_ERR_NOT_FOUND;
+
+        const casvfs::SyncFilter filter =
+            make_filter(tags_nl, files_nl, include_all_when_empty);
+        casvfs::SyncPlanOptions opts{};
+        apply_range_options(max_gap_bytes, max_range_bytes, opts);
+        // MountedShard overload: the envelope AAD is bound to the shard id, so planning with
+        // the bare manifest would read every envelope as locked and report nothing missing.
+        const auto plan = engine->impl->build_range_sync_plan(shards.front(), filter, opts);
+        return fill_range_plan(plan, out_requests, max_requests, out_total_requests,
+                               out_total_chunks);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_root_bytes(
+    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
+    const char* shard_ids_nl) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::RootManifest root{};
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
+        std::vector<std::string> ids;
+        if (shard_ids_nl != nullptr && shard_ids_nl[0] != '\0') {
+            std::stringstream ss(shard_ids_nl);
+            std::string line;
+            while (std::getline(ss, line)) {
+                if (!line.empty()) ids.push_back(line);
+            }
+        }
+        return engine->impl->register_pending_root(root, ids) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_current_root_bytes(
+    casvfs_engine_t* engine, uint8_t* buf, size_t cap, size_t* out_len) {
+    if (!engine || !engine->impl || !out_len) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::RootManifest root{};
+        if (!engine->impl->current_root(root)) {
+            // Monolithic release: an empty answer, not an error.
+            *out_len = 0;
+            if (buf && cap > 0) buf[0] = 0;
+            return CASVFS_OK;
+        }
+        const auto bytes = casvfs::serialize_root_manifest(root);
+        *out_len = bytes.size();
+        if (!buf) return CASVFS_OK; // sizing call
+        if (cap < bytes.size()) return CASVFS_ERR_INVALID_ARG;
+        std::memcpy(buf, bytes.data(), bytes.size());
+        return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -484,7 +613,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_bytes(
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
         casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_INVALID_ARG;
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
         // A refused mount says nothing about I/O: a shard payload or its data is missing,
         // which the host fixes by finishing the download.
         return engine->impl->activate_root(root, persist_atomic != 0) ? CASVFS_OK
@@ -517,7 +646,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
     }
     try {
         casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_INVALID_ARG;
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
         // Unknown profile and failed publish are different answers: the first is a bad
         // argument, the second means the subscription did not change.
         if (root.find_profile(profile_name) == nullptr) return CASVFS_ERR_INVALID_ARG;

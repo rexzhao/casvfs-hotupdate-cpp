@@ -3,6 +3,7 @@
 // with zero plaintext disk materialization and thread-safe native streaming.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 
@@ -19,12 +20,35 @@ namespace CasVfs.Unity
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct CasVfsRangeRequest
+    public struct CasVfsRangeChunk
+    {
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+        public byte[] ChunkId;
+        public uint RemotePackId;
+        public ulong RemoteOffset;
+        public uint CompLen;
+    }
+
+    // The native side writes into a caller-allocated array per range, so the two-pass read
+    // (sizing, then fill) has to pin both arrays. Marshal.AllocHGlobal is used rather than a
+    // managed [Out] array because the chunk pointer lives inside each range entry.
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CasVfsRangeRequestNative
     {
         public uint RemotePackId;
         public ulong StartOffset;
         public ulong EndOffset;
         public uint ChunkCount;
+        public IntPtr Chunks;
+        public uint ChunksCapacity;
+    }
+
+    public sealed class CasVfsRange
+    {
+        public uint RemotePackId;
+        public ulong StartOffset;
+        public ulong EndOffset;
+        public CasVfsRangeChunk[] Chunks = Array.Empty<CasVfsRangeChunk>();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -99,9 +123,46 @@ namespace CasVfs.Unity
             UIntPtr manifestLen,
             ulong maxGapBytes,
             ulong maxRangeBytes,
-            [Out] CasVfsRangeRequest[] outRequests,
+            IntPtr outRequests,
             UIntPtr maxRequests,
-            out UIntPtr outTotalRequests);
+            out UIntPtr outTotalRequests,
+            out UIntPtr outTotalChunks);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_shard_ranges_bytes(
+            IntPtr engine,
+            byte[] rootBytes,
+            UIntPtr rootLen,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string shardId,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string tagsNl,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string filesNl,
+            int includeAllWhenEmpty,
+            ulong maxGapBytes,
+            ulong maxRangeBytes,
+            IntPtr outRequests,
+            UIntPtr maxRequests,
+            out UIntPtr outTotalRequests,
+            out UIntPtr outTotalChunks);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_prefetch_shards_bytes(
+            IntPtr engine,
+            byte[] rootBytes,
+            UIntPtr rootLen,
+            byte[] outList,
+            UIntPtr outCap,
+            out UIntPtr outLen);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_register_pending_root_bytes(
+            IntPtr engine,
+            byte[] rootBytes,
+            UIntPtr rootLen,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string shardIdsNl);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_current_root_bytes(
+            IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
 
         // Tag/path filtered planning. tagsNl / filesNl are '\n'-separated lists; null or
         // "" means "none". They are a union. With both empty, includeAllWhenEmpty decides
@@ -118,9 +179,10 @@ namespace CasVfs.Unity
             int includeAllWhenEmpty,
             ulong maxGapBytes,
             ulong maxRangeBytes,
-            [Out] CasVfsRangeRequest[] outRequests,
+            IntPtr outRequests,
             UIntPtr maxRequests,
-            out UIntPtr outTotalRequests);
+            out UIntPtr outTotalRequests,
+            out UIntPtr outTotalChunks);
 
         // 1 = ready, 0 = not ready or not visible (locked envelope / unknown path),
         // negative = CASVFS_ERR_*.
@@ -257,6 +319,99 @@ namespace CasVfs.Unity
     /// </summary>
     public static class CasVfsLists
     {
+        private delegate int RangePlanCall(IntPtr requests, UIntPtr maxRequests,
+                                           out UIntPtr totalRequests, out UIntPtr totalChunks);
+
+        // The two-pass pinned-buffer dance, shared by the monolithic and per-shard planners:
+        // sizing pass, allocate both native arrays, fill, then copy into managed objects.
+        // maxGapBytes is literal - 0 merges only byte-adjacent chunks, ulong.MaxValue removes
+        // the limit - and it is the native side that applies it.
+        private static CasVfsRange[] PlanRangesCore(RangePlanCall call)
+        {
+            Check(call(IntPtr.Zero, UIntPtr.Zero, out UIntPtr totalRanges, out UIntPtr totalChunks));
+            ulong rangeCount = totalRanges.ToUInt64();
+            ulong chunkCount = totalChunks.ToUInt64();
+            if (rangeCount == 0) return Array.Empty<CasVfsRange>();
+
+            int rangeSize = Marshal.SizeOf<CasVfsRangeRequestNative>();
+            int chunkSize = Marshal.SizeOf<CasVfsRangeChunk>();
+            IntPtr ranges = Marshal.AllocHGlobal(rangeSize * (int)rangeCount);
+            IntPtr chunks = chunkCount > 0
+                ? Marshal.AllocHGlobal(chunkSize * (int)chunkCount)
+                : IntPtr.Zero;
+            try
+            {
+                // Every range gets the whole chunk buffer with the same capacity; the native
+                // side fills them in plan order and always reports the true ChunkCount.
+                for (int i = 0; i < (int)rangeCount; i++)
+                {
+                    var seed = new CasVfsRangeRequestNative
+                    {
+                        Chunks = chunks,
+                        ChunksCapacity = (uint)chunkCount,
+                    };
+                    Marshal.StructureToPtr(seed, ranges + i * rangeSize, false);
+                }
+
+                Check(call(ranges, (UIntPtr)rangeCount, out totalRanges, out totalChunks));
+
+                var result = new CasVfsRange[rangeCount];
+                int cursor = 0;
+                for (int i = 0; i < (int)rangeCount; i++)
+                {
+                    var native = Marshal.PtrToStructure<CasVfsRangeRequestNative>(
+                        ranges + i * rangeSize);
+                    var chunksOut = new CasVfsRangeChunk[native.ChunkCount];
+                    for (int c = 0; c < (int)native.ChunkCount; c++)
+                    {
+                        chunksOut[c] = Marshal.PtrToStructure<CasVfsRangeChunk>(
+                            native.Chunks + cursor * chunkSize);
+                        cursor++;
+                    }
+                    result[i] = new CasVfsRange
+                    {
+                        RemotePackId = native.RemotePackId,
+                        StartOffset = native.StartOffset,
+                        EndOffset = native.EndOffset,
+                        Chunks = chunksOut,
+                    };
+                }
+                return result;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ranges);
+                if (chunks != IntPtr.Zero) Marshal.FreeHGlobal(chunks);
+            }
+        }
+
+        public static CasVfsRange[] PlanRanges(IntPtr engine, byte[] manifestBytes,
+                                               ulong maxGapBytes = 64UL * 1024UL,
+                                               ulong maxRangeBytes = 4UL * 1024UL * 1024UL)
+        {
+            return PlanRangesCore((IntPtr reqs, UIntPtr cap, out UIntPtr totalRanges, out UIntPtr totalChunks) =>
+                NativeMethods.casvfs_plan_ranges(engine, manifestBytes,
+                                                 (UIntPtr)manifestBytes.Length, maxGapBytes,
+                                                 maxRangeBytes, reqs, cap, out totalRanges,
+                                                 out totalChunks));
+        }
+
+        // Data plan of one shard: the shard id is what lets the native side apply the
+        // shard-bound envelope AAD, so this is not interchangeable with PlanRanges().
+        public static CasVfsRange[] PlanShardRanges(IntPtr engine, byte[] rootBytes,
+                                                    string shardId, string tagsNl = null,
+                                                    string filesNl = null,
+                                                    bool includeAllWhenEmpty = true,
+                                                    ulong maxGapBytes = 64UL * 1024UL,
+                                                    ulong maxRangeBytes = 4UL * 1024UL * 1024UL)
+        {
+            return PlanRangesCore((IntPtr reqs, UIntPtr cap, out UIntPtr totalRanges, out UIntPtr totalChunks) =>
+                NativeMethods.casvfs_plan_shard_ranges_bytes(
+                    engine, rootBytes, (UIntPtr)rootBytes.Length, shardId, tagsNl, filesNl,
+                    includeAllWhenEmpty ? 1 : 0, maxGapBytes, maxRangeBytes, reqs, cap,
+                    out totalRanges, out totalChunks));
+        }
+
         private static string[] Decode(byte[] buffer, UIntPtr length)
         {
             int n = checked((int)length.ToUInt64());
@@ -296,43 +451,105 @@ namespace CasVfs.Unity
             return Decode(buf, len);
         }
 
-        // One shard this install needs. The native side answers with tab-separated lines, so
+        // One shard this install needs. The native side answers with tab-separated lines so
         // the parse stays here instead of leaking a struct layout across the ABI.
         public sealed class ShardPlanEntry
         {
             public string ShardId = string.Empty;
             public uint KeyId;
+            public uint RemotePackId;
+            public ulong RemoteOffset;
             public uint CompressedLen;
+            public byte[] ChunkId = Array.Empty<byte>();
             public override string ToString() =>
-                $"{ShardId} (key {KeyId}, {CompressedLen} B)";
+                $"{ShardId} (key {KeyId}, pack {RemotePackId}@{RemoteOffset}, {CompressedLen} B)";
+        }
+
+        private delegate int ShardPlanCall(byte[] buf, UIntPtr cap, out UIntPtr len);
+
+        // Two-pass read of any shard list. Sized first, then filled, and retried once if the
+        // fill racing a concurrent change reports a bigger size than the buffer.
+        private static ShardPlanEntry[] ReadShardPlan(ShardPlanCall call)
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                Check(call(null, UIntPtr.Zero, out UIntPtr len));
+                var buf = new byte[(int)len.ToUInt64() + 1];
+                int code = call(buf, (UIntPtr)buf.Length, out len);
+                // -1 is CASVFS_ERR_INVALID_ARG: the buffer shrank under us, so retry once.
+                if (code == -1 && attempt == 0) continue;
+                Check(code);
+                var lines = Decode(buf, len);
+                if (lines.Length == 1 && lines[0].Length == 0) return Array.Empty<ShardPlanEntry>();
+                var entries = new ShardPlanEntry[lines.Length];
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    var parts = lines[i].Split('\t');
+                    // id, key_id, pack_id, offset, comp_len, blake3 hex
+                    if (parts.Length != 6)
+                        throw new InvalidOperationException($"Malformed shard plan line: {lines[i]}");
+                    var ci = System.Globalization.CultureInfo.InvariantCulture;
+                    entries[i] = new ShardPlanEntry
+                    {
+                        ShardId = parts[0],
+                        KeyId = uint.Parse(parts[1], ci),
+                        RemotePackId = uint.Parse(parts[2], ci),
+                        RemoteOffset = ulong.Parse(parts[3], ci),
+                        CompressedLen = uint.Parse(parts[4], ci),
+                        ChunkId = HexToBytes(parts[5]),
+                    };
+                }
+                return entries;
+            }
+            throw new InvalidOperationException("shard plan changed while being read");
+        }
+
+        private static byte[] HexToBytes(string hex)
+        {
+            if (hex.Length % 2 != 0)
+                throw new InvalidOperationException($"Malformed hex: {hex}");
+            var bytes = new byte[hex.Length / 2];
+            for (int i = 0; i < bytes.Length; i++)
+                bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            return bytes;
         }
 
         public static ShardPlanEntry[] PlanShards(IntPtr engine, byte[] rootBytes, bool includeAll)
         {
-            Check(NativeMethods.casvfs_plan_shards_bytes(
-                engine, rootBytes, (UIntPtr)rootBytes.Length, includeAll ? 1 : 0,
-                null, UIntPtr.Zero, out UIntPtr len));
-            var buf = new byte[(int)len.ToUInt64() + 1];
-            Check(NativeMethods.casvfs_plan_shards_bytes(
-                engine, rootBytes, (UIntPtr)rootBytes.Length, includeAll ? 1 : 0,
-                buf, (UIntPtr)buf.Length, out len));
-            var lines = Decode(buf, len);
-            if (lines.Length == 1 && lines[0].Length == 0) return Array.Empty<ShardPlanEntry>();
-            var entries = new ShardPlanEntry[lines.Length];
-            for (int i = 0; i < lines.Length; i++)
-            {
-                var parts = lines[i].Split('\t');
-                if (parts.Length != 3)
-                    throw new InvalidOperationException($"Malformed shard plan line: {lines[i]}");
-                entries[i] = new ShardPlanEntry
-                {
-                    ShardId = parts[0],
-                    KeyId = uint.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
-                    CompressedLen = uint.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture),
-                };
-            }
-            return entries;
+            return ReadShardPlan((byte[] buf, UIntPtr cap, out UIntPtr len) =>
+                NativeMethods.casvfs_plan_shards_bytes(
+                    engine, rootBytes, (UIntPtr)rootBytes.Length, includeAll ? 1 : 0, buf, cap,
+                    out len));
         }
+
+        public static ShardPlanEntry[] PlanPrefetchShards(IntPtr engine, byte[] rootBytes)
+        {
+            return ReadShardPlan((byte[] buf, UIntPtr cap, out UIntPtr len) =>
+                NativeMethods.casvfs_plan_prefetch_shards_bytes(
+                    engine, rootBytes, (UIntPtr)rootBytes.Length, buf, cap, out len));
+        }
+
+        public static void RegisterPendingRoot(IntPtr engine, byte[] rootBytes,
+                                               string[] shardIds)
+        {
+            Check(NativeMethods.casvfs_register_pending_root_bytes(
+                engine, rootBytes, (UIntPtr)rootBytes.Length,
+                shardIds == null ? string.Empty : string.Join("\n", shardIds)));
+        }
+
+        // Root of the mounted release, or null when it is monolithic.
+        public static byte[] GetCurrentRoot(IntPtr engine)
+        {
+            Check(NativeMethods.casvfs_current_root_bytes(engine, null, UIntPtr.Zero,
+                                                          out UIntPtr len));
+            int n = checked((int)len.ToUInt64());
+            if (n == 0) return null;
+            var buf = new byte[n];
+            Check(NativeMethods.casvfs_current_root_bytes(engine, buf, (UIntPtr)buf.Length,
+                                                          out len));
+            return buf;
+        }
+
 
         // Mounts a sharded release. Every planned shard's payload must already be committed
         // as a chunk; otherwise this throws instead of publishing a version with no files.
