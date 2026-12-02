@@ -26,8 +26,14 @@ Examples
   python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tags.txt \\
       -t pet -t fitness --tag-prefix anniversary
 
+  # the list a pack run consumes, without the separately-managed packages
+  python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt       --exclude-tag dynamic --exclude-tag download
+
   # review the selection without writing anything
   python3 scripts/gen_tag_filelist.py -i packagelist.txt --tags-file build/tags.txt --list-tags
+
+Output defaults to `path = tag` lines, which is what `pack --file-list` reads (use
+--emit path for bare paths, --emit tags for the tag names).
 """
 
 import argparse
@@ -262,7 +268,9 @@ def main(argv=None) -> int:
     parser.add_argument("--tag-glob", action="append", default=[],
                         help="include tags matching this glob, e.g. 'anniversary*' (repeatable)")
     parser.add_argument("--exclude-tag", action="append", default=[],
-                        help="drop tags matching this glob after selection (repeatable)")
+                        help="drop tags matching this glob (repeatable); also applies to the "
+                             "synthesized --dynamic-tag / --download-tag tags, so excluding "
+                             "`dynamic` or `download` really removes them")
     parser.add_argument("--tags-file", type=Path,
                         help="read tag names from a file (one per line, '#' comments)")
     parser.add_argument("--download-list", type=Path, metavar="PATH", default=_AUTO,
@@ -288,10 +296,10 @@ def main(argv=None) -> int:
     dynamic.add_argument("--no-dynamic-tag", dest="dynamic_tag", action="store_const",
                          const=None,
                          help="keep flag-1 files inside their original tags")
-    parser.add_argument("--emit", choices=["paths", "tagged", "tags", "packagelist"],
-                        default="paths",
-                        help="write plain paths (default), 'path = tag' lines, the selected "
-                             "tag names, or a rewritten packagelist JSON (honours "
+    parser.add_argument("--emit", choices=["path", "paths", "tagged", "tags", "packagelist"],
+                        default="tagged",
+                        help="'path = tag' lines (default), plain paths (--emit path), the "
+                             "selected tag names, or a rewritten packagelist JSON (honours "
                              "--dynamic-tag)")
     parser.add_argument("--list-tags", action="store_true",
                         help="print the selected tags with file/byte counts instead of paths")
@@ -369,6 +377,20 @@ def main(argv=None) -> int:
             if args.download_tag not in selected:
                 selected = list(selected) + [args.download_tag]
 
+        # --exclude-tag also has to run *after* the download merge and the dynamic retag:
+        # both synthesize tags with fixed names (`download`, `dynamic`), so an exclusion
+        # matched only against the input table let them reappear. A file whose only owner
+        # is an excluded tag drops out, which is what excluding a tag means.
+        if args.exclude_tag:
+            before = len(selected)
+            selected = [t for t in selected
+                        if not any(fnmatch.fnmatchcase(t, p) for p in args.exclude_tag)]
+            if len(selected) != before:
+                tags = {t: tags[t] for t in selected}
+                if not selected:
+                    raise PackagelistError("every tag was excluded; check --exclude-tag")
+
+
         paths, stats, owners, duplicates = collect_files(tags, selected)
 
         if args.dedupe:
@@ -398,6 +420,8 @@ def main(argv=None) -> int:
         # --emit tags writes the selection itself, so the file can be committed and
         # reused with --tags-file without re-deciding which tags the project needs.
         # --emit packagelist writes the (optionally re-tagged) JSON structure.
+        if args.emit == "path":
+            args.emit = "paths"
         lines = selected if args.emit == "tags" else paths
         if args.emit == "packagelist":
             if download_paths:
@@ -458,9 +482,15 @@ def main(argv=None) -> int:
             print(f"tags:            {len(stats)}", file=sink)
             print(f"unique files:    {len(paths)}", file=sink)
             print(f"bytes (per-tag): {total_bytes}", file=sink)
-            if args.dynamic_tag:
-                print(f"moved to {args.dynamic_tag}: {moved_files} files, {moved_bytes} B",
-                      file=sink)
+            if args.dynamic_tag and moved_files:
+                if any(stat[0] == args.dynamic_tag for stat in stats):
+                    print(f"moved to {args.dynamic_tag}: {moved_files} files, {moved_bytes} B",
+                          file=sink)
+                else:
+                    # The retag ran but --exclude-tag removed its target, so those files
+                    # are gone from the output. Say so instead of implying they survived.
+                    print(f"dropped with {args.dynamic_tag}: {moved_files} files, "
+                          f"{moved_bytes} B (tag excluded)", file=sink)
             if args.report == "duplicates" and duplicates:
                 print(f"files claimed by >1 tag: {len(duplicates)}", file=sink)
                 for path, owners in list(duplicates.items())[:20]:
