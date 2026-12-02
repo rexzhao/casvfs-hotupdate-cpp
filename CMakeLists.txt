@@ -138,6 +138,12 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
 
     add_executable(casvfs_cli tools/casvfs_cli.cpp)
     target_link_libraries(casvfs_cli PRIVATE casvfs_static)
+    if(WIN32)
+        # CommandLineToArgvW (tools/utf8_argv.hpp): the tools read the command line as
+        # UTF-16 so paths the ANSI code page cannot represent still arrive intact.
+        target_link_libraries(casvfs_ingest PRIVATE shell32)
+        target_link_libraries(casvfs_cli PRIVATE shell32)
+    endif()
 endif()
 
 # Tests

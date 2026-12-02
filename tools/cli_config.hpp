@@ -171,7 +171,9 @@ inline bool load_with_includes(const std::string& path, std::vector<Entry>& out,
     }
     std::error_code ec;
     const std::string absolute =
-        casvfs::fsutf8::utf8_from_path(std::filesystem::absolute(path, ec).lexically_normal());
+        casvfs::fsutf8::utf8_from_path(
+            std::filesystem::absolute(casvfs::fsutf8::path_from_utf8(path), ec)
+                .lexically_normal());
     if (!visited.insert(absolute).second) return true; // already loaded
     bool ok = false;
     const std::string text = read_whole_file(absolute, ok);
@@ -183,15 +185,18 @@ inline bool load_with_includes(const std::string& path, std::vector<Entry>& out,
     if (!parse_lines(text, absolute, entries, err)) return false;
 
     const std::string base_dir =
-        casvfs::fsutf8::utf8_from_path(std::filesystem::path(absolute).parent_path());
+        casvfs::fsutf8::utf8_from_path(
+            casvfs::fsutf8::path_from_utf8(absolute).parent_path());
     for (auto& e : entries) {
         if (e.key != "include") {
             out.push_back(std::move(e));
             continue;
         }
         std::string include_path = e.value;
-        if (!include_path.empty() && !std::filesystem::path(include_path).is_absolute()) {
-            include_path = casvfs::fsutf8::utf8_from_path(std::filesystem::path(base_dir) / include_path);
+        if (!include_path.empty() &&
+            !casvfs::fsutf8::path_from_utf8(include_path).is_absolute()) {
+            include_path = casvfs::fsutf8::utf8_from_path(
+                casvfs::fsutf8::path_from_utf8(base_dir) / casvfs::fsutf8::path_from_utf8(include_path));
         }
         if (!load_with_includes(include_path, out, visited, depth + 1, err)) return false;
     }
@@ -273,8 +278,9 @@ inline bool resolve_secret(const std::string& raw, const std::string& base_dir,
     if (raw.rfind("file:", 0) == 0) {
         std::string path = raw.substr(5);
         if (!path.empty() && !base_dir.empty() &&
-            !std::filesystem::path(path).is_absolute()) {
-            path = casvfs::fsutf8::utf8_from_path(std::filesystem::path(base_dir) / path);
+            !casvfs::fsutf8::path_from_utf8(path).is_absolute()) {
+            path = casvfs::fsutf8::utf8_from_path(
+                casvfs::fsutf8::path_from_utf8(base_dir) / casvfs::fsutf8::path_from_utf8(path));
         }
         bool ok = false;
         const std::string contents = trim(read_whole_file(path, ok));
@@ -316,7 +322,7 @@ inline bool is_path_option(const std::string& command, const std::string& key) {
 }
 
 inline bool is_absolute_path(const std::string& raw) {
-    const std::filesystem::path p(raw);
+    const std::filesystem::path p = casvfs::fsutf8::path_from_utf8(raw);
     // has_root_name()/has_root_directory() also catch Windows forms like "D:x" and "\\x"
     // as well as a bare root-relative "/x", none of which should be prefixed.
     return p.is_absolute() || p.has_root_name() || p.has_root_directory();
@@ -327,7 +333,9 @@ inline bool is_absolute_path(const std::string& raw) {
 // no matter where the tool is started.
 inline std::string rebase_path(const std::string& raw, const std::string& base_dir) {
     if (raw.empty() || base_dir.empty() || is_absolute_path(raw)) return raw;
-    return casvfs::fsutf8::utf8_from_path((std::filesystem::path(base_dir) / raw).lexically_normal());
+    return casvfs::fsutf8::utf8_from_path(
+        (casvfs::fsutf8::path_from_utf8(base_dir) / casvfs::fsutf8::path_from_utf8(raw))
+            .lexically_normal());
 }
 
 // A secret written as env:NAME / file:PATH only says where the real value comes
@@ -387,7 +395,8 @@ inline bool tokens_for(const std::string& command, const Entry& entry,
     // Secrets written as file:./... are relative to the file that declared them,
     // not to the caller's working directory.
     const std::string entry_base_dir =
-        casvfs::fsutf8::utf8_from_path(std::filesystem::path(entry.source).parent_path());
+        casvfs::fsutf8::utf8_from_path(
+            casvfs::fsutf8::path_from_utf8(entry.source).parent_path());
     if (spec->takes_value) {
         if (value.empty()) {
             err = entry.source + ":" + std::to_string(entry.line) +

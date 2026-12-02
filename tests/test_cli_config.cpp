@@ -151,6 +151,37 @@ int main() {
               "a file: secret must stay redacted in the trace");
     }
 
+    // 1c. A config file reached through a non-ASCII directory, including its own `include`.
+    //     The path arrives as UTF-8, and every path taken from the file has to be turned into
+    //     a native path the same way; constructing fs::path from the raw string would decode
+    //     it as the ANSI code page on Windows and fail to find a file that is right there.
+    {
+        const fs::path dir = root / fs::u8path("配置目录");
+        std::error_code mk_ec;
+        fs::create_directories(dir, mk_ec);
+        if (mk_ec) {
+            std::cout << "[SKIP] non-ASCII config directory (filesystem refused the name)" << '\n';
+        } else {
+            write_file(dir / "common.conf", "salt = " + hex64('f') + "\n");
+            const fs::path conf = dir / "v.conf";
+            write_file(conf, "include = common.conf\n[pack]\nout = ../" +
+                             std::string("输出") + "/cdn\n");
+            const std::string conf_u8 = casvfs::fsutf8::utf8_from_path(conf);
+            std::vector<std::string> out, trace;
+            std::string err;
+            check(expand_args({"casvfs_cli", "pack", "--config", conf_u8}, out, trace, err),
+                  (std::string("non-ASCII config expansion failed: ") + err).c_str());
+            check(last_token_value(out, "--salt") == hex64('f'),
+                  "an include in a non-ASCII directory was not loaded");
+            const std::string expected = casvfs::fsutf8::utf8_from_path(
+                (fs::absolute(dir) / fs::u8path("../" + std::string("输出") + "/cdn"))
+                    .lexically_normal());
+            check(last_token_value(out, "--out") == expected,
+                  ("a relative out in a non-ASCII config resolved wrongly: got '" +
+                   last_token_value(out, "--out") + "' want '" + expected + "'").c_str());
+        }
+    }
+
     // 2. Command line wins over the file; list options merge instead of replacing.
     {
         const fs::path conf = root / "override.conf";

@@ -73,6 +73,9 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     if (artifact.stage_path.empty()) return true;
     std::error_code ec;
     const auto final_path = fsutf8::path_from_utf8(artifact.final_path);
+#if defined(_WIN32)
+    // Windows refuses to rename onto an existing file, so the old artifact has to go first.
+    // POSIX rename() replaces atomically and needs no such window.
     if (fs::exists(final_path, ec)) {
         ec.clear();
         fs::remove(final_path, ec);
@@ -81,6 +84,7 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
             return false;
         }
     }
+#endif
     ec.clear();
     fs::rename(fsutf8::path_from_utf8(artifact.stage_path), final_path, ec);
     if (ec) {
@@ -1590,7 +1594,7 @@ bool load_release_manifests(const std::string& dir, const std::string& explicit_
         return true;
     }
     // A version published only as a full kit is still a valid reuse base.
-    const fs::path p(explicit_path);
+    const fs::path p = fsutf8::path_from_utf8(explicit_path);
     if (p.extension() == ".bin") {
         const std::string stem = explicit_path.substr(0, explicit_path.size() - 4);
         const std::string name = fsutf8::utf8_from_path(p.stem());

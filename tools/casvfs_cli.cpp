@@ -1788,7 +1788,7 @@ int cmd_activate(int argc, char** argv) {
     if (has_version) {
         manifest_path = casvfs::CasVfs::pending_manifest_file(store_dir, from_version);
         std::error_code ec;
-        if (!fs::exists(manifest_path, ec)) {
+        if (!fs::exists(casvfs::fsutf8::path_from_utf8(manifest_path), ec)) {
             // Activation consumes the pending file, so --version can only move to a
             // pre-downloaded version. Going back to an older one needs its path.
             std::cerr << "No pending manifest for v" << from_version << " (expected "
@@ -2256,7 +2256,7 @@ int cmd_retain(int argc, char** argv) {
     }
 
     std::error_code ec;
-    if (!fs::is_directory(cdn_dir, ec)) {
+    if (!fs::is_directory(casvfs::fsutf8::path_from_utf8(cdn_dir), ec)) {
         std::cerr << "Not a directory: " << cdn_dir << "\n";
         return 1;
     }
@@ -2268,7 +2268,8 @@ int cmd_retain(int argc, char** argv) {
     // anything older than base.json is already folded into the base pack and must not be
     // counted as still needed.
     std::vector<std::pair<uint32_t, std::string>> manifests; // version, path
-    for (fs::directory_iterator it(cdn_dir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn_dir), ec), end;
+         !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
         std::error_code stat_ec;
         if (!entry.is_regular_file(stat_ec)) continue;
@@ -2364,7 +2365,8 @@ int cmd_retain(int argc, char** argv) {
     };
     std::vector<PackFile> kept, droppable;
     uint64_t keep_bytes = 0, drop_bytes = 0;
-    for (fs::directory_iterator it(cdn_dir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn_dir), ec), end;
+         !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
         std::error_code stat_ec;
         if (!entry.is_regular_file(stat_ec)) continue;
@@ -2501,8 +2503,10 @@ int cmd_verify(int argc, char** argv) {
 
     size_t problems = 0;
     for (const auto& kv : uses) {
-        const std::string path =
-                casvfs::fsutf8::utf8_from_path(casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(kv.first));
+        // Kept as an fs::path: converting to UTF-8 here and back would be a round trip through
+        // two encodings for no reason, and passing the std::string to fs::exists() directly
+        // would decode it as ANSI on Windows.
+        const fs::path path = casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(kv.first);
         std::error_code ec;
         const bool exists = fs::exists(path, ec) && !ec;
         std::cout.flush();

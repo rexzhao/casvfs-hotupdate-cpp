@@ -3,6 +3,13 @@ AR       ?= ar
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -fPIC -fvisibility=hidden -Iinclude
 LDFLAGS  ?= -pthread
 
+# The tools read the process command line with GetCommandLineW + CommandLineToArgvW
+# (tools/utf8_argv.hpp) so non-ANSI paths survive. MinGW links shell32 by default, but naming
+# it keeps that independent of the toolchain's default library list.
+ifeq ($(OS),Windows_NT)
+LDFLAGS += -lshell32
+endif
+
 BUILD_DIR := build/make
 LIB_SRCS  := src/crypto.cpp src/fastcdc.cpp src/codec.cpp src/manifest.cpp \
              src/root_manifest.cpp src/subscriptions.cpp src/volume_store.cpp \
