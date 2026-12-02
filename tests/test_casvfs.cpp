@@ -3048,6 +3048,13 @@ void test_sharded_pack_and_root() {
     check(fs::exists(out / "manifest_v0100.root.bin"), "root manifest was not written");
     check(!fs::exists(out / "manifest_v0100.bin"), "a whole-version manifest must not be written");
     check(rep.shard_image_bytes > 0, "shard images were not appended to the pack");
+    // The reported path is written into base.json and the release index, so it must name the
+    // published file. Reporting the staging name left those indexes pointing at a ".tmp" that
+    // no longer exists once the pack is committed.
+    check(rep.pack_path.size() > 4 && rep.pack_path.compare(rep.pack_path.size() - 4, 4, ".tmp") != 0,
+          "the report names the staging file instead of the published pack");
+    check(fs::exists(casvfs::fsutf8::path_from_utf8(rep.pack_path)),
+          "the reported pack path does not exist after a successful run");
     check(static_cast<uint64_t>(fs::file_size(out / "cdn_pack_v0100.bin", ec)) ==
               rep.new_pack_bytes + rep.shard_image_bytes,
           "pack size does not match data plus shard images");

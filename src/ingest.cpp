@@ -1274,7 +1274,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         out_report.root_path  = root_path;
         out_report.manifest_path.clear();
-        out_report.pack_path  = pack_path;
+        // The published name, not the staging one: this string goes into base.json and the
+        // release index, where a ".tmp" suffix would name a file that no longer exists once
+        // commit_artifact() has renamed it.
+        out_report.pack_path  = want_base ? full_pack_path : delta_pack_path;
         out_report.shard_count = root.shards.size();
     }
     if (!sharded) {
