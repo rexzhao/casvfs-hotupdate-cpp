@@ -276,6 +276,65 @@ RootManifest (Magic = "CRMN", fmt_ver = 1):
 * **展开规则（唯一真值）**：调用 `set_download_profile(root, profile_name)` 时，在 `root.profiles[]` 中找到目标模式，遍历其 `shard_ids`，从 `root.shards[]` 反查并收集对应分片 `shard.tags` 的并集（强制包含 `"core"`），原子写入 `subscriptions.bin`（`subscribed_tags`）。此后运行期、激活预检与 GC 统一以 `subscriptions.bin` 为唯一真值，用户可在此基础上继续 `subscribe_tag` / `unsubscribe_tag` 微调。
 * **增量清单同步与 GC 协同**：拉取 `< 32KB` 的 `RootManifest` → 按 `subscribed_tags`（及私有预下载分片）筛出目标 `shards` → 查 `store_.has_chunk(shard.shard_chunk_id)`，未变分片零下载；GC 联合标记额外标活当前/回滚/pending `RootManifest` 中对应分片的 `shard.chunk_id`。
 
+### 3.4 实装清单（读代码后的收口，`main` 分支实况）
+
+#### 3.4.1 三条必须先纠正的口径
+
+1. **CDN pack 没有帧头，`remote_offset`/`comp_len` 指向载荷本身。** `run_ingest` 是裸密文拼接（`ingest.cpp:526`），44B 帧头只存在于本地 `vol_XXXX.dat`。所以分片镜像作为“pack 里的一个片段”时，偏移口径与 `DownloadPlanEntry` 完全一致，不需要额外跳过 44B。
+2. **`shard_chunk_id` 必须是 `BLAKE3(压缩后的分片镜像)`**，不是明文的。理由：客户端 `commit_downloaded_chunks(verify_hash=true)` 校验 `chunk_id == BLAKE3(落入 store 的字节)`，CAS 去重也以存储字节为准。§3.1 写的 `BLAKE3(sub_manifest_payload)` 按此解释（“payload”＝压缩镜像）。
+3. **AAD 必须由分片自己提供，而不是由版本号推导。** `open_envelope(env, key, expected_aad, ...)` 已经把 AAD 做成必传参，但 `expected_envelope_aad()` 只有 `v<ver>:key<kid>` 一种拼法，且 `activate_manifest_locked()` 目前用它算。分片要用 `shard:<id>:key<kid>`，所以激活路径不能再自行拼 AAD，而要从 Root 里的 `shard_id` 得到——即每个挂载的分片必须带着自己的 `shard_id`。
+
+#### 3.4.2 确定性与尾部聚类的关系（新发现，必须遵守）
+
+分片清单里每条 chunk 都携带 `(remote_pack_id, remote_offset)`。因此**未改动分片的 `shard_chunk_id` 不变**除了要求§3.2 的四条不变量，还额外要求：**其它分片的块不能把它们引用到的块挤到新偏移**。
+
+这正是 `--prev-manifest` 的尾部聚类（上一版已有块排前段、新增块排尾段）提供的性质——没有它，一个无关文件的改动会让所有分片重算 `shard_chunk_id`，分片缓存全部失效。实装时结论：**分片模式必须与尾部聚类绑定**，`shard_mode` 不搭配 `prev-manifest` 时要么强制、要么在文档里明确写“首次建基线后分片才会稳定”。
+
+#### 3.4.3 客户端容器（原规格未覆盖的最大空白）
+
+`current_manifest_` 是单个 `Manifest`，而分片后一次挂载是“一个 Root + 若干分片清单”。新增：
+
+```cpp
+struct MountedShard { std::string shard_id; Manifest manifest; };  // manifest.version 恒为 0
+struct MountedRelease { RootManifest root; std::vector<MountedShard> shards; };
+```
+
+`manifest_ready_locked`、`compute_missing_chunks`、`build_range_sync_plan`、`rebuild_file_table_locked`、GC、`file_tags`、`is_file_ready` 全部改成“遍历 `shards`”；按不变量 3，`current_version()` 返回 `root.version`。**N=1 的退化情形必须与今天字节级等价**（每份旧清单都能当“只有一个分片”的 release）——这条是第一个里程碑的验收标准。
+
+持久化：`current_manifest.bin` / `rollback_manifest.bin` 换成 `current_root.bin` = Root 序列化 + 已激活 `shard_id[]`；分片清单**不单独存盘**，靠 `store_.has_chunk(shard_chunk_id)` + 读回解压重建（它已经是普通 CAS 块）。
+
+#### 3.4.4 里程碑（每步都要 `make clean && make all && make test`，并验证 MSVC Release 与 `-DCASVFS_USE_ZSTD=1`）
+
+| # | 内容 | 依赖 | 验收 |
+| :--- | :--- | :--- | :--- |
+| 1 | `MountedRelease` 恒等重构：内部容器化 N=1，线格式与行为零变化 | 无 | 现有 37 项测试全绿，同一输入的清单与包**字节一致** |
+| 2 | `RootManifest` 线格式（`"CRMN"`）+ 序列化/反序列化 + 单测 | 无 | `fmt_ver != 1`、截断、`shard_id` 重复、`profiles` 越界引用均拒绝 |
+| 3 | `run_ingest` 分片产出（`shard_mode = by-tag`）+ 分片载荷入 pack + `release_*.json`/`base.json` 识别 + `verify` 校验分片载荷 | 1、2 | 同输入两次打包字节一致；未改动分片 `shard_chunk_id` 不变 |
+| 4 | 客户端加载 Root：选分片 → 取载荷 → 验哈希 → 建表 → 激活 | 1、2、3 | 只订阅 `core` 的实例不拉其它分片；`current_version() == root.version` |
+| 5 | `profile` 归一化、`prefetch-shard`、GC 标活、C ABI/Unity、文档 | 4 | 未变分片零下载；GC 不回收已激活分片 |
+
+#### 3.4.5 待拍板的五个问题
+
+1. **根清单存哪里**：独立小文件 `manifest_vNNNN.root.bin`（§3.1 原方案，客户端能只拉 `<32KB` 就决策），还是也塞进 pack？我倾向原方案。
+2. **`shard_id` 用 tag 名还是哈希**：原方案允许公开 tag 名，未来可哈希加固。先 tag 名。
+3. **单文件多 tag 的归属**：`out_tags[0]`（简单、确定）还是引入 `shard_resolver` 回调（灵活、多一个 API）？
+4. **分片粒度**：一个 tag 一个分片，还是允许 tag 分组（`core+main` 共用一个分片）？261119 有 709 个 tag，一 tag 一分片意味着根清单 700+ 项、且大量 1～2 文件的迷你分片；分组能把分片数压到十几。**这条直接决定 ingest 的产物形态，必须先定。**
+5. **`pack-mode delta` 与分片能不能同用**：能的话 Root 里未变分片要指向历史 pack（`remote_pack_id` 跨包引用，格式已支持），需要额外保证 `retain` 不把被 root 引用的旧包判为可删。
+
+#### 3.4.6 新增测试矩阵
+
+| 用例 | 断言 |
+| :--- | :--- |
+| Root 线格式往返 | 序列化→反序列化逐字段相等；`"CRMN"` 与 `fmt_ver=1` 固定 |
+| Root 坏数据 | 截断 / `shard_id` 重复 / `profiles` 引用不存在的分片 → 均拒绝且不崩 |
+| 恒等重构 | N=1 release 与重构前的清单、包、文件表读取结果完全一致 |
+| 分片确定性 | 同输入两次打包，每个分片镜像与其 `shard_chunk_id` 字节一致 |
+| 分片稳定性 | 只改 A 分片的一个文件，B 分片 `shard_chunk_id` 不变 |
+| 分片隔离 | 只订阅 `core` 的实例 `compute_missing_chunks` 不含其它分片的块 |
+| 载荷校验 | 篡改分片载荷一个字节 → 客户端拒绝并把该分片当未就绪（不崩、不误激活） |
+| 跨包引用 | delta 版未变分片指向旧 pack；`retain` 保留被 root 引用的旧包 |
+
+
 ---
 
 ## 演进路线总览
