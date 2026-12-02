@@ -85,7 +85,7 @@ include = common.conf
 in            = ../../assets_v201
 delta-out     = ../../cdn
 version       = 201
-pack-mode     = both
+pack-mode     = delta
 key           = 20101:env:CASVFS_KEY_EVENT   # 版本专属密钥：放这里，common 不用改
 rule          = event/:20101
 prev-manifest = ../../cdn          # 传目录：自动收录所有旧版本并补齐到最早基线
@@ -99,7 +99,7 @@ manifest = ../../cdn/manifest_v0201.bin
 | 规则 | 说明 |
 | :--- | :--- |
 | 语法 | `key = value`；`#` / `;` 整行注释；`[section]` 分节，无节或 `[global]` 对所有命令生效 |
-| 键名 | 就是命令行参数去掉 `--`（`pack-mode`、`delta-out`、`full-out`、`prev-manifest`、`max-gap`…）。`pack` 的增量目录用 `delta-out`；`out` 只属于 `dump`（导出文件路径），写错会提示改名 |
+| 键名 | 就是命令行参数去掉 `--`（`pack-mode`、`out`、`prev-manifest`、`max-gap`…）。`pack` 与 `dump` 都用 `out`，但含义不同：`pack --out` 是输出目录，`dump --out` 是导出文件路径 |
 | 优先级 | **内置默认 < 配置文件 < 命令行**；标量后者覆盖前者，列表（`key`/`rule`/`prev-manifest`）合并，**同一 `key_id` 以最后出现的为准** |
 | 分层建议 | `common.conf` 只放**跨版本不变**的东西（`salt`/`salt-id`/公共 `key` 0/切块参数）；版本专属 `key`、`rule`、`prev-manifest`、`version` 写进 `vNNNN.conf` 的 `[pack]` 段，**加版本时不用改 common** |
 | 分节 | 只应用当前命令的节；其它节直接跳过（因此一个文件可同时服务 `pack` 和 `sync`） |
@@ -184,8 +184,6 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 `base` 模式另写 `base.json`（`base_version` / `salt_id` / `chunking` / `manifest` / `pack` /
 `pack_bytes` / `chunks`），后续 `delta` 构建与保留期清理都以它为准。
 
-> `--pack-mode full|both` 是旧拼写，仍可用：`full` 等价自包含包但保留旧的 `.full.bin` 命名，
-> `both` 同时发 delta 与 full 两份（需 `--full-out` 分开存）。新脚本请用 `base`/`delta`。
 > `--delta-out` 仍作为 `--out` 的别名。
 
 | 参数 | 必填 | 说明 |
@@ -198,9 +196,7 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--salt-id` | | 盐 ID，写入清单头（默认 0） |
 | `--pack-id` | | CDN 包编号，默认等于 `--version` |
 | `--out` | ✔ | 输出目录（base 与 delta 都是这一个）。清单、包、`release_vNNNN.json`、（base 模式下的）`base.json` 都在这里。`--delta-out` 是旧别名 |
-| `--pack-mode` | ✔ | `base`（自包含 + 记录基线）或 `delta`（增量）。旧的 `full` / `both` 仍可用 |
-| `--full-pack-id` | | 仅用于 legacy `both`：覆盖 full 侧包编号（默认 `1000000 + pack-id`） |
-| `--full-out` | | 仅用于 legacy `both`：full 侧的输出目录。**`--pack-mode base` 使用它会报错** |
+| `--pack-mode` | ✔ | `base`（自包含 + 记录基线）或 `delta`（增量） |
 | `--allow-salt-change` | | 允许 `--prev-manifest` 的 `salt_id` 与本次不一致（默认直接报错） |
 | `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |
@@ -253,7 +249,7 @@ Tag 存在**信封明文**里（`fmt_ver=3` 的 `tag_table`），所以分片/�
 
 **full 包尾部聚类（配合 `--prev-manifest`）**：
 
-`--pack-mode full`（或 `both` 的 full 侧）传入 `--prev-manifest` 时，`pack` 会把
+`--pack-mode base` 传入 `--prev-manifest` 时，`pack` 会把
 **上一版已有的块排在前段、相对上一版新增的块集中排到文件尾段**。这样同一份自包含全量包同时兼顾两种客户端：
 
 * 新安装：从头到尾顺序拉取单文件，零碎片；
@@ -265,78 +261,99 @@ Tag 存在**信封明文**里（`fmt_ver=3` 的 `tag_table`），所以分片/�
 ```bash
 # 新 Epoch 基线：把相对上一版的新块聚到尾部
 casvfs_cli pack --in ./assets_v200 --delta-out ./cdn/v200 --version 200 \
-                --pack-mode full --salt "$SALT" --key "0:$PUB" \
+                --pack-mode base --salt "$SALT" --key "0:$PUB" \
                 --prev-manifest ./cdn/history
 ```
 
-### 3.1.1 双产物：full / delta 与发布索引
+### 3.1.1 两种模式与发布索引
 
-`--pack-mode both`（默认）一次产出三件套，解决"全新安装"与"增量更新"两种客户端的矛盾：
+一次 `pack` 只产出一份清单 + 一个包，全部落在 `--out`：
 
-| 文件 | 内容 | 谁用 |
-| :--- | :--- | :--- |
-| `manifest_v0201.bin` | delta 清单：新块 + 从历史清单复用的块（指向历史 pack） | 已有资源的客户端（增量下载） |
-| `cdn_pack_v0201.bin` | delta 包：只有本版新块 | 同上 |
-| `manifest_v0201.full.bin` | full 清单：本版**全部**块 | 全新安装 / delta 基座缺失时的回退 |
-| `cdn_pack_v0201.bin` | full 包：自包含，一版一文件（与 delta 同名，靠目录区分） | 同上 |
-| `release_v0201.json` | 发布索引：`full` / `delta` 的文件名、目录、字节数、`base_versions` | 宿主决定下载哪份的**唯一依据** |
+| 模式 | 清单的 `download_plan` | 包的体积 | 客户端 | 额外产物 |
+| :--- | :--- | :--- | :--- | :--- |
+| `base` | 本版**全部**块，只引用自己的包 | ≈ 整个项目 | 全新安装；也是老客户端遇到窗口被裁剪时的兜底 | `base.json`（记录基线） |
+| `delta` | 本版块 + 从 `--prev-manifest` 复用的历史块（指向历史 pack） | 只有本版新块 | 已有任意版本内容的客户端 | — |
+
+两种模式的产物**同名同结构**（`manifest_vNNNN.bin` + `cdn_pack_vNNNN.bin`），区别只在
+`download_plan` 是否引用历史 pack，所以客户端代码完全一样。
 
 关键性质：
 
-- 两份清单的**信封完全相同**（同版本同 key），只有 `download_plan`/pack 不同，可互相替换激活。
-- 客户端增量**不依赖清单是 delta**：`plan`/`sync` 用本地 chunk 索引过滤，所以 full 清单对老客户端也只下缺失块（但 Range 会比 delta 更碎）。
-- **salt 必须稳定**：salt 变 → `enc_key`/`chunk_id` 全变 → 复用归零。`--prev-manifest` 的 `salt_id` 与本次不符时默认报错，确需轮换加 `--allow-salt-change`。
-- **历史 pack 的保留窗口**只由 delta 客户端决定：全量走 full 的客户端不再需要老 pack，因此可以"保留最近 N 版 delta 基座，更早的 pack 退役"。
-- 发布顺序：**先传 pack → 再传两份 manifest → 最后传 `release_v*.json`**（索引即上线开关）。
-- **full 与 delta 共用 `pack_id`，靠目录区分**：`--full-out ../cdn_bulk` 时 full 清单/包进该目录，delta 与 `release_v*.json` 仍在 `--delta-out`。默认（不传 `--full-out`）full 落进 `<delta-out>/full/`；把两者指到同一目录会直接报错，确需同目录时用 `--full-pack-id` 显式错开。
-- 共用 `pack_id` 的好处：**同一份内容的两份清单字节完全相同**（基线版本 delta 与 full 清单 md5 一致），便于校验与比对。索引里每一侧都有 `"dir"`（相对索引文件），宿主拼 URL 时用它。客户端侧无需改：解 full 清单时把 `--cdn` 指向 full 目录即可（full 清单只引用 full 包 id）。
+- **salt 必须稳定**：salt 变 → `enc_key`/`chunk_id` 全变 → 复用归零。`--prev-manifest` 的
+  `salt_id` 与本次不符时默认报错，确需轮换加 `--allow-salt-change`。
+- **老客户端不需要特殊路由**：`plan`/`sync` 用本地 chunk 索引过滤，delta 清单对任何版本都完整
+  —— 缺的块要么在 base 包里，要么在窗口内某个 pack 里。只有去下载**已删除的 pack** 才会失败。
+- **清理依据**：`base.json` + `release_vNNNN.json` 的 `base_versions` 列出「本清单还依赖哪些历史
+  pack」。保留这些、删掉更早的；被删的 pack 对应的客户端版本需要走 `base` 包。
+- 发布顺序：**先传 pack → 再传 manifest → 最后传 `release_vNNNN.json`**（索引即上线开关）。
+  切 `base` 时 `base.json` 随 `release_vNNNN.json` 一起最后传。
 
-输出样例：
+输出样例（`base`）：
 
 ```
-Pack succeeded (codec=builtin-lz77, mode=both)
-  Release Index:   ./cdn/release_v0101.json
-  Files:           1
-  Raw Bytes:       378880
-  Total Chunks:    3
-  Raw Fallbacks:   3
-  Delta Manifest:  ./cdn/manifest_v0101.bin
-  Delta Pack:      ./cdn/cdn_pack_v0101.bin
-  Delta New Chunks:2
-  Delta Pack Bytes:240473
-  Reused Chunks:   1
-  Full Manifest:   ./cdn/full/manifest_v0101.full.bin
-  Full Pack:       ./cdn/full/cdn_pack_v0101.bin
-  Full Chunks:     3
-  Full Pack Bytes: 378928
-  Delta Pack Refs: v100 v101
+Pack succeeded (codec=builtin-lz77, mode=base)
+  Release Index:   ./cdn/release_v261119.json
+  Base Index:      ./cdn/base.json
+  Manifest:        ./cdn/manifest_v261119.bin
+  Pack:            ./cdn/cdn_pack_v261119.bin
+  Files:           6
+  Raw Bytes:       1228800
+  Total Chunks:    11
+  Raw Fallbacks:   11
+  Pack Chunks:     11
+  Pack Bytes:      1228976
+  Reused Chunks:   0
 ```
 
-`Delta Pack Refs` 列出 delta 清单还依赖的历史 pack —— 这份列表就是判断"哪些 CDN 文件还不能删"的依据。
+输出样例（`delta`）：
 
-发布索引样例（`--full-out` 不在同一目录时 `"dir"` 分别为 `"."` 与 `"../cdn_bulk"`；默认布局下 full 是 `"./full"`）：
+```
+Pack succeeded (codec=builtin-lz77, mode=delta)
+  Release Index:   ./cdn/release_v261204.json
+  Manifest:        ./cdn/manifest_v261204.bin
+  Pack:            ./cdn/cdn_pack_v261204.bin
+  Files:           7
+  Raw Bytes:       1433600
+  Total Chunks:    13
+  Raw Fallbacks:   13
+  Pack Chunks:     4
+  Pack Bytes:      409664
+  Reused Chunks:   9
+  Delta Pack Refs: v261119 v261204
+```
+
+`Delta Pack Refs` 列出这份清单还依赖的历史 pack —— 判断「哪些 CDN 文件还不能删」的直接依据。
+
+发布索引：
 
 ```json
 {
-  "version": 201,
-  "salt_id": 2,
+  "version": 261204,
+  "mode": "delta",
+  "salt_id": 1,
   "chunking": {"min": 32768, "avg": 131072, "max": 524288},
-  "full": {
-    "dir": "../cdn_bulk",
-    "manifest": "manifest_v0201.full.bin",
-    "pack_id": 201,
-    "pack": "cdn_pack_v0201.bin",
-    "pack_bytes": 378928,
-    "chunks": 3
-  },
-  "delta": {
-    "dir": ".",
-    "manifest": "manifest_v0201.bin",
-    "pack_id": 201,
-    "pack": "cdn_pack_v0201.bin",
-    "pack_bytes": 240473,
-    "base_versions": [100]
-  }
+  "dir": ".",
+  "manifest": "manifest_v261204.bin",
+  "pack_id": 261204,
+  "pack": "cdn_pack_v261204.bin",
+  "pack_bytes": 409664,
+  "chunks": 4,
+  "base_versions": [261119]
+}
+```
+
+`base` 模式的索引没有 `base_versions`（它不依赖任何历史），并额外产出 `base.json`：
+
+```json
+{
+  "base_version": 261119,
+  "salt_id": 1,
+  "chunking": {"min": 32768, "avg": 131072, "max": 524288},
+  "manifest": "manifest_v261119.bin",
+  "pack_id": 261119,
+  "pack": "cdn_pack_v261119.bin",
+  "pack_bytes": 1228976,
+  "chunks": 11
 }
 ```
 
@@ -697,9 +714,6 @@ $CLI pack --in ./assets_v201 --out ./cdn_out --version 201 --salt "$SALT" \
   --prev-manifest ./cdn_out
 $CLI inspect --manifest ./cdn_out/manifest_v0201.bin --key "0:$PUB" --key "20101:$EVT"
 
-# ⑤b 全新安装走 full（单包、无需历史 pack），更新走 delta
-$CLI sync --store ./client_new --cdn ./cdn_out \
-  --manifest ./cdn_out/manifest_v0201.full.bin --key "0:$PUB"
 $CLI plan --store ./client_store --manifest ./cdn_out/manifest_v0201.bin
 $CLI sync --store ./client_store --cdn ./cdn_out \
   --manifest ./cdn_out/manifest_v0201.bin          # 只下载，不切版本

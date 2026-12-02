@@ -79,9 +79,9 @@ base 之后的块在各自己的 pack 里。所以「客户端版本 < base」�
   "base_version": 201,
   "salt_id": 1,
   "chunking": {"min": 32768, "avg": 131072, "max": 524288},
-  "manifest": "manifest_v0201.full.bin",
-  "pack_id": 1201,
-  "pack": "cdn_pack_v1201.bin",
+  "manifest": "manifest_v0201.bin",
+  "pack_id": 201,
+  "pack": "cdn_pack_v0201.bin",
   "pack_bytes": 41950241,
   "chunks": 305,
   "self_contained": true
@@ -108,47 +108,45 @@ base 之后的块在各自己的 pack 里。所以「客户端版本 < base」�
 
 ---
 
-## 4. `pack` 的 rebase 交互
+## 4. `pack` 的 base / delta 交互
 
-### 4.1 建立新 base：`pack --rebase`
+> **状态**：`--pack-mode base|delta` 与 `base.json` 已实现（`pack` 的两种模式、单 `--out`）。
+> 本章其余小节（§4.3 回填、§4.4 物化、§5.3 `verify`、§6 `retain`）仍是待实现部分。
+
+### 4.1 建立新 base：`pack --pack-mode base`
 
 ```bash
 # 一次 rebase 发布：本次版本成为新 base
-casvfs_cli pack --in ./assets_v201 --delta-out ./cdn --version 201 \
-                --salt "$SALT" --key "0:$PUB" --rebase
+casvfs_cli pack --in ./assets_v201 --out ./cdn --version 201 \
+                --salt "$SALT" --key "0:$PUB" --pack-mode base
 ```
 
 行为：
 
-1. 隐式等于 `--pack-mode full`——rebase 版本没有「更新版本」可作为 delta 目标，只产出自包含包；
-   （显式指定 `--pack-mode delta` 与 `--rebase` 同时出现时**报错**。）
-2. 校验产出的 full 清单**自包含**（所有 `remote_pack_id` == 本次 pack id）；
-3. 写入 `base.json`；
-4. 输出保留提示：本次之前的 pack 中，除新 base 外均已不可达，可删除（见 §6）；
-5. `--prev-manifest` 在 rebase 模式下可选；传入时仅用于统计复用率，**不影响产出的包**
-   （full 恒自包含）。传入早于旧 base 的清单不报错，但会在摘要里标注「未参与」。
+1. 产出自包含包（所有块的 `remote_pack_id` == 本次 pack id），清单与包都落在 `--out`，文件名不带后缀；
+2. 写入 `base.json`（`base_version` / `salt_id` / `chunking` / `manifest` / `pack` / `pack_bytes` / `chunks`）；
+3. `release_vNNNN.json` 写 `"mode": "base"`，且**不写** `base_versions`（它不依赖历史）；
+4. `--prev-manifest` 可选，只影响复用统计（base 包恒自包含）。
 
-### 4.2 后续版本：自动读 `base.json`
+### 4.2 后续版本：`pack --pack-mode delta`
 
 ```bash
-casvfs_cli pack --in ./assets_v202 --delta-out ./cdn --version 202 \
-                --salt "$SALT" --key "0:$PUB" --prev-manifest ./cdn
+casvfs_cli pack --in ./assets_v202 --out ./cdn --version 202 \
+                --salt "$SALT" --key "0:$PUB" --pack-mode delta --prev-manifest ./cdn
 ```
 
-行为变化：
+行为：
 
-1. `--prev-manifest` 目录扫描结果**按 `base_version` 过滤**，早于 base 的清单静默丢弃
-   （并在摘要里列出被丢弃的版本，避免「以为复用了其实没复用」）；
-2. 显式指定**单个**早于 base 的清单 → **报错**（这是操作失误，不应静默）；
-3. 产出后校验 Inv：若任何 `dp.remote_pack_id ∉ 保留集合`，报错并指出违规的块数与 pack id；
-4. `release_v*.json` 写入 `base_version`。
+1. 只把「历史清单里没有的块」写进包，其余在 `download_plan` 里指向历史 pack；
+2. `release_vNNNN.json` 写 `"mode": "delta"` 与 `base_versions`（本清单还依赖的历史版本）；
+3. 校验：任何 `dp.remote_pack_id` 必须落在 `{base pack} ∪ {本次传入的 prev 版本 pack 集合}`。
 
-### 4.3 不改清单、只改元数据：`pack --rebase=<version>`（可选，Phase 2）
+### 4.3 不改清单、只改元数据：回填 base（可选，Phase 2）
 
 历史 CDN 里**已经存在**某版本的 full 时，不必重新打包：
 
 ```bash
-casvfs_cli pack --rebase=201 --delta-out ./cdn     # 复用已发布的 manifest_v0201.full.bin
+casvfs_cli pack --out ./cdn --rebase-version 201     # 复用已发布的 base 清单（待实现）
 ```
 
 校验该清单自包含后写 `base.json`。适用于「回填 base」或在已有发布线上启用本模型。
@@ -158,7 +156,7 @@ casvfs_cli pack --rebase=201 --delta-out ./cdn     # 复用已发布的 manifest
 若历史只有 delta（没有对应 full），可用块拷贝生成自包含包，**不需要资源目录**：
 
 ```bash
-casvfs_cli pack --rebase=201 --delta-out ./cdn --materialize --from ./cdn
+casvfs_cli pack --out ./cdn --rebase-version 201 --materialize --from ./cdn   # 待实现
 ```
 
 实现要点：按 `M_201.download_plan` 逐块从各历史 pack 读取密文并写入新 pack，**不改
@@ -221,17 +219,16 @@ casvfs_cli retain --cdn ./cdn --serve-from 201
 输出「必须保留 / 可删除」两段：
 
 ```
-Base: v201  (manifest_v0201.full.bin -> cdn_pack_v1201.bin, 40.0 MB)
+Base: v201  (manifest_v0201.bin -> cdn_pack_v0201.bin, 40.0 MB)
 
 Must keep:
-  cdn_pack_v1201.bin   base pack (delta clients fetch base-era chunks from it,
+  cdn_pack_v0201.bin   base pack (delta clients fetch base-era chunks from it,
                        and new installs fetch everything from it)
   cdn_pack_v0202.bin   delta v202
   cdn_pack_v0203.bin   delta v203
 
 Deletable (no retained manifest references them):
   cdn_pack_v0001.bin .. cdn_pack_v0200.bin
-  cdn_pack_v0201.bin   the pre-rebase delta pack of v201, superseded by the base pack
 ```
 
 规则：取 `[base_version, now]` 内每份清单（含 base 的 full 清单）的 `remote_pack_id` 并集，
@@ -245,7 +242,7 @@ Deletable (no retained manifest references them):
 ### 7.1 从现状启用
 
 1. 选一个**已发布且自包含**的版本作为首个 base（`--pack-mode both` 的产物都满足）；
-2. `pack --rebase=<version> --delta-out ./cdn` 写 `base.json`；
+2. 选中后直接 `pack --pack-mode base`（或后续的回填能力）写 `base.json`；
 3. 之后按 §4.2 打包；
 4. 执行一次 `retain`，核对要删的包与「仍在服务期的客户端版本」不冲突后再删；
    按期保留集合删除不需要任何客户端路由配合——旧客户端用最新 delta 照样能更新。
@@ -306,9 +303,9 @@ Deletable (no retained manifest references them):
 
 ## 10. 实施顺序
 
-1. **Phase 1（元数据 + 校验）**：`base.json`、`release_v*.json.base_version`、`pack --rebase`、
+1. **Phase 1（元数据 + 校验）**：`base.json`、`release_v*.json` 的 `mode`/`base_versions`、`--pack-mode base|delta`、
    `--prev-manifest` 过滤与 Inv 校验、`retain`。**不涉及块拷贝与格式变更**，可独立上线。
-2. **Phase 2（回填）**：`pack --rebase=<version>` 复用已有 full。
+2. **Phase 2（回填）**：复用已发布的 base 清单，不重新打包。
 3. **Phase 3（物化）**：`--materialize` 从历史 pack 拷贝块生成 base。
 4. **Phase 4（客户端）**：`plan/sync` 的 base 提示、`verify` 门禁。
 

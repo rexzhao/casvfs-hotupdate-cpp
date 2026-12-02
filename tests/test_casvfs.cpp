@@ -398,282 +398,6 @@ void test_end_to_end_lifecycle() {
     std::cout << "[PASS] test_end_to_end_lifecycle (Ingest + Sync + C ABI + Pending Restart GC + Envelope Unlock + Rebuild + GC)\n";
 }
 
-// 4. Regression tests for security, crash-safety, and deserialization hardening
-void test_release_full_and_delta_outputs() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_release_modes";
-    fs::remove_all(root);
-    const Key32 base_key = blake3_hash(reinterpret_cast<const uint8_t*>("ReleaseBaseKey_0"), 17);
-    const std::string cdn = (root / "cdn").string();
-    std::error_code ec;
-
-    // Two versions share most of their content so the delta pack can be much
-    // smaller than the full pack. Pseudo-random data keeps FastCDC boundaries
-    // meaningful and stops the codec from collapsing whole files into one chunk.
-    std::mt19937 release_rng(777);
-    std::vector<uint8_t> shared(400 * 1024);
-    for (auto& b : shared) b = static_cast<uint8_t>(release_rng() & 0xFF);
-    std::vector<uint8_t> tail_v1(64 * 1024), tail_v2(96 * 1024);
-    for (auto& b : tail_v1) b = static_cast<uint8_t>(release_rng() & 0xFF);
-    for (auto& b : tail_v2) b = static_cast<uint8_t>(release_rng() & 0xFF);
-    std::vector<uint8_t> only_v1 = shared, only_v2 = shared;
-    only_v1.insert(only_v1.end(), tail_v1.begin(), tail_v1.end());
-    only_v2.insert(only_v2.end(), tail_v2.begin(), tail_v2.end());
-    write_file(root / "src_v1/ab/scene.ab", only_v1);
-    write_file(root / "src_v2/ab/scene.ab", only_v2);
-
-    IngestOptions opts{};
-    opts.output_dir  = cdn;
-    opts.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("ReleaseSalt_v1"), 14);
-    opts.salt_id     = 3;
-    opts.envelope_keys[0] = base_key;
-    opts.pack_mode   = PackMode::Both;
-
-    IngestOptions v1 = opts;
-    v1.input_dir = (root / "src_v1").string();
-    v1.version   = 1;
-    IngestReport r1{};
-    std::string err;
-    // Call first, then build the message: evaluation order is unspecified, so
-    // ("..." + err) may be built before run_ingest fills err (MSVC does exactly
-    // that and the real reason gets hidden behind an empty message).
-    const bool v1_ok = run_ingest(v1, r1, err);
-    check(v1_ok, ("Pack v1 failed: " + err).c_str());
-
-    // Every output of the contract exists and the full pair is self-contained.
-    check(!r1.manifest_path.empty() && !r1.cdn_pack_path.empty(), "Delta outputs missing");
-    check(!r1.full_manifest_path.empty() && !r1.full_pack_path.empty(), "Full outputs missing");
-    check(fs::exists(r1.release_index_path), "Release index missing");
-    // Shared pack_id => the full kit defaults into "<delta-out>/full" instead of
-    // colliding with the delta pack in the same directory.
-    check(fs::path(r1.full_pack_path).parent_path() == fs::path(cdn) / "full",
-          "Full pack should default into <delta-out>/full");
-    check(fs::file_size(r1.cdn_pack_path) == fs::file_size(r1.full_pack_path),
-          "Baseline versions publish identical delta and full payloads");
-    // A baseline shares the id; an incremental version must not, otherwise the
-    // delta pack (a strict subset) and the full pack would collide on one name.
-    check(r1.full_pack_path.find("cdn_pack_v0001.bin") != std::string::npos,
-          "Baseline full pack should share the delta pack id");
-    check(r1.full_pack_bytes >= r1.new_pack_bytes, "Full pack should not be smaller than the first delta pack");
-
-    Manifest full1{};
-    check(load_manifest_file(r1.full_manifest_path, full1), "Load full manifest v1 failed");
-    const uint64_t full_pack_size = fs::file_size(r1.full_pack_path, ec);
-    uint64_t covered = 0;
-    for (const auto& dp : full1.download_plan) {
-        check(dp.remote_pack_id == v1.pack_id, "Full plan should reuse the same pack_id as the delta set");
-        check(dp.remote_offset == covered, "Full plan has a hole or reordering");
-        covered += dp.comp_len;
-    }
-    check(covered == full_pack_size, "Full plan does not exactly cover the full pack");
-
-    IngestOptions v2 = v1;
-    v2.input_dir = (root / "src_v2").string();
-    v2.version   = 2;
-    v2.pack_id   = 2; // distinct from v1: a shared pack_id would truncate v1's pack
-    check(load_previous_manifest_chain(cdn, v2.previous_manifests, err),
-          ("Manifest chain discovery failed: " + err).c_str());
-    check(v2.previous_manifests.size() == 1 && v2.previous_manifests[0].version == 1,
-          "Chain discovery did not resolve the earliest base version");
-
-    IngestReport r2{};
-    // Call first, then build the message: argument evaluation order is unspecified,
-    // so ("..." + err) may be built before run_ingest fills err (MSVC does exactly
-    // that, hiding the real reason behind an empty message).
-    const bool v2_ok = run_ingest(v2, r2, err);
-    check(v2_ok, ("Pack v2 failed: " + err).c_str());
-    check(r2.new_pack_bytes < r2.full_pack_bytes, "Delta pack should be smaller than the full pack");
-    check(r2.full_pack_path.find("cdn_pack_v1000002.bin") != std::string::npos,
-          "Incremental full pack must get its own id space");
-
-    Manifest delta2{}, full2{};
-    check(load_manifest_file(r2.manifest_path, delta2), "Load delta v2 failed");
-    check(load_manifest_file(r2.full_manifest_path, full2), "Load full v2 failed");
-
-    std::unordered_set<Hash32, Hash32Hash> delta_ids, full_ids;
-    for (const auto& dp : delta2.download_plan) delta_ids.insert(dp.chunk_id);
-    for (const auto& dp : full2.download_plan) full_ids.insert(dp.chunk_id);
-    check(delta_ids.size() == full_ids.size(), "Delta and full plans should describe the same version");
-    for (const auto& id : delta_ids) check(full_ids.count(id) == 1, "Delta plan has a chunk missing from full");
-
-    // Both manifests must expose the identical file table: they are the same version.
-    auto file_table_of = [&](const Manifest& m) {
-        std::map<std::string, Hash32> table;
-        for (const auto& env : m.envelopes) {
-            std::vector<FileEntry> entries;
-            if (!open_envelope(env, base_key, env.aad, m.download_plan, entries)) continue;
-            for (const auto& fe : entries) table[fe.virtual_path] = fe.file_hash;
-        }
-        return table;
-    };
-    check(file_table_of(delta2) == file_table_of(full2), "Full and delta manifests disagree on files");
-
-    // A fresh install can activate the full manifest using only its own pack.
-    const fs::path store_dir = root / "client_fresh";
-    CasVfs client({store_dir.string(), 16 * 1024 * 1024, 0});
-    check(client.init(), "Fresh install init failed");
-    client.add_key(0, base_key);
-    // Nothing is downloaded yet, so activation must be refused rather than
-    // publishing a version whose chunks are missing (it would read back as -1).
-    check(!client.activate_manifest(full2), "Activation accepted a manifest with missing chunks");
-    // The unlocked file table appears once the chunks are committed and activated.
-    const auto full_bytes = read_file(r2.full_pack_path);
-    std::vector<VolumeStore::PendingChunk> chunks;
-    for (const auto& dp : full2.download_plan) {
-        VolumeStore::PendingChunk pc{};
-        pc.chunk_id = dp.chunk_id;
-        pc.ciphertext.assign(full_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
-                             full_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
-        chunks.push_back(std::move(pc));
-    }
-    check(client.commit_downloaded_chunks(chunks, &full2), "Fresh install commit from full pack failed");
-    auto h = client.open("ab/scene.ab");
-    check(h != nullptr, "Full manifest did not unlock files");
-    std::vector<uint8_t> got(only_v2.size());
-    check(client.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) && got == only_v2,
-          "Fresh install from full pack produced wrong content");
-
-    // Sharing a pack_id while sharing a directory must be refused instead of
-    // silently letting one pack truncate the other.
-    {
-        IngestOptions clash = v1;
-        clash.version         = 4;
-        clash.output_dir      = (root / "clash").string();
-        clash.full_output_dir = clash.output_dir; // explicitly the same directory
-        IngestReport rc{};
-        const bool clash_ok = run_ingest(clash, rc, err);
-        check(!clash_ok && err.find("share") != std::string::npos,
-              ("Same-directory pack_id clash was not rejected: " + err).c_str());
-        // An explicit distinct id is the documented escape hatch.
-        clash.full_pack_id = 900;
-        clash.version      = 5;
-        const bool escape_ok = run_ingest(clash, rc, err);
-        check(escape_ok, ("Explicit full_pack_id escape hatch failed: " + err).c_str());
-        check(fs::exists(fs::path(clash.output_dir) / "cdn_pack_v0900.bin"),
-              "Explicit full_pack_id was ignored");
-        fs::remove_all(root / "clash");
-    }
-
-    // A salt change against a previous manifest must be rejected unless forced.
-    IngestOptions v3 = v2;
-    v3.version   = 3;
-    v3.salt_id   = 4;
-    IngestReport r3{};
-    check(!run_ingest(v3, r3, err) && err.find("salt_id mismatch") != std::string::npos,
-          "Salt change was not rejected");
-    v3.allow_salt_change = true;
-    check(run_ingest(v3, r3, err), "Explicit salt change override failed");
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_release_full_and_delta_outputs\n";
-}
-
-void test_release_output_directories_can_differ() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_split_release_dirs";
-    fs::remove_all(root);
-    std::error_code ec;
-
-    const fs::path delta_dir = root / "cdn";
-    const fs::path full_dir  = root / "cdn_bulk";
-    write_file(root / "src/ab/scene.ab", std::vector<uint8_t>(64 * 1024, 0x5A));
-
-    IngestOptions opts{};
-    opts.input_dir       = (root / "src").string();
-    opts.output_dir      = delta_dir.string();
-    opts.full_output_dir = full_dir.string();
-    opts.version         = 11;
-    opts.pack_id         = 11;
-    opts.salt_id         = 1;
-    opts.global_salt     = blake3_hash(reinterpret_cast<const uint8_t*>("SplitSalt"), 9);
-    opts.envelope_keys[0] = Key32{};
-    opts.pack_mode       = PackMode::Both;
-
-    IngestReport rep{};
-    std::string err;
-    check(run_ingest(opts, rep, err), ("Split-directory pack failed: " + err).c_str());
-
-    // Delta stays in --out, full lands in --full-out, index stays at the release root.
-    check(fs::exists(delta_dir / "manifest_v0011.bin"), "delta manifest not in --out");
-    check(fs::exists(delta_dir / "cdn_pack_v0011.bin"), "delta pack not in --out");
-    check(fs::exists(full_dir / "manifest_v0011.full.bin"), "full manifest not in --full-out");
-    check(fs::exists(full_dir / "cdn_pack_v0011.bin"), "full pack not in --full-out");
-    check(fs::exists(delta_dir / "release_v0011.json"), "release index left the release root");
-    check(!fs::exists(full_dir / "manifest_v0011.bin"), "delta artifacts leaked into --full-out");
-
-    // The index must record where each side lives, relative to itself.
-    const auto index_text = read_file(delta_dir / "release_v0011.json");
-    const std::string index(reinterpret_cast<const char*>(index_text.data()), index_text.size());
-    check(index.find("\"dir\": \".\"") != std::string::npos,
-          "delta section should resolve to the index directory");
-    check(index.find("\"dir\": \"../cdn_bulk\"") != std::string::npos,
-          "full section must point at the separate directory");
-    // Full and delta share pack_id 11; only the directory keeps them apart.
-    check(index.find("\"pack_id\": 11") != std::string::npos,
-          "both sides should report the shared pack_id");
-    // This version has no base, so both kits carry identical bytes - including the
-    // manifests, which is the point of sharing the pack_id.
-    check(read_file(delta_dir / "manifest_v0011.bin") ==
-          read_file(full_dir / "manifest_v0011.full.bin"),
-          "identical content should produce byte-identical delta and full manifests");
-
-    // A fresh install still works from the moved full pair.
-    const fs::path store_dir = root / "client";
-    Manifest full{};
-    check(load_manifest_file((full_dir / "manifest_v0011.full.bin").string(), full),
-          "load full manifest from split dir failed");
-    CasVfs client({store_dir.string(), 8 * 1024 * 1024, 0});
-    check(client.init(), "split-dir client init failed");
-    client.add_key(0, Key32{});
-    const auto pack_bytes = read_file(full_dir / "cdn_pack_v0011.bin");
-    std::vector<VolumeStore::PendingChunk> chunks;
-    for (const auto& dp : full.download_plan) {
-        VolumeStore::PendingChunk pc{};
-        pc.chunk_id = dp.chunk_id;
-        pc.ciphertext.assign(pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
-                             pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
-        chunks.push_back(std::move(pc));
-    }
-    check(client.commit_downloaded_chunks(chunks, &full), "split-dir full install failed");
-    check(client.open("ab/scene.ab") != nullptr, "split-dir full install did not unlock files");
-
-    // Chain discovery must still work when only the delta directory is scanned.
-    IngestOptions v2 = opts;
-    v2.version = 12;
-    v2.pack_id = 12;
-    check(load_previous_manifest_chain(delta_dir.string(), v2.previous_manifests, err),
-          ("split-dir chain discovery failed: " + err).c_str());
-    check(v2.previous_manifests.size() == 1 && v2.previous_manifests[0].version == 11,
-          "split-dir chain discovery lost the base version");
-
-    // Re-packing v12 with a directory that already holds its own manifest must not
-    // list v12 as its own base: the reuse table skips that entry, and an index
-    // pointing at the artifact this run overwrites would break a delta client.
-    IngestOptions repack = opts;
-    repack.version = 12;
-    repack.pack_id = 12;
-    repack.previous_manifests.clear();
-    check(load_previous_manifest_chain(delta_dir.string(), repack.previous_manifests, err),
-          ("re-pack chain discovery failed: " + err).c_str());
-    check(run_ingest(repack, rep, err), ("first v12 pack failed: " + err).c_str());
-    check(load_previous_manifest_chain(delta_dir.string(), repack.previous_manifests, err),
-          ("re-pack chain refresh failed: " + err).c_str());
-    check(run_ingest(repack, rep, err), ("re-pack v12 failed: " + err).c_str());
-    const auto repack_index = read_file(delta_dir / "release_v0012.json");
-    const std::string repack_text(reinterpret_cast<const char*>(repack_index.data()),
-                                  repack_index.size());
-    const auto base_at = repack_text.find("\"base_versions\"");
-    check(base_at != std::string::npos, "re-pack index is missing base_versions");
-    const auto base_end = repack_text.find(']', base_at);
-    check(base_end != std::string::npos, "re-pack base_versions is unterminated");
-    const std::string base_list = repack_text.substr(base_at, base_end - base_at);
-    check(base_list.find("12") == std::string::npos,
-          ("re-pack listed itself as a base: " + base_list).c_str());
-    check(base_list.find("11") != std::string::npos,
-          ("re-pack dropped its real base: " + base_list).c_str());
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_release_output_directories_can_differ\n";
-}
-
 void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     const fs::path root = fs::temp_directory_path() / "casvfs_test_chain_tip";
     fs::remove_all(root);
@@ -740,51 +464,6 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
           ("file chain discovery failed: " + err).c_str());
     check(chain.size() == 2 && chain.front().version == 10 && chain.back().version == 20,
           "single-file discovery must include the base version from the release index");
-
-    // A base published only as a full kit still has to be reachable from a single
-    // file argument: the directory scan falls back to manifest_vNNNN.full.bin, so
-    // the index walk must too, otherwise the ancestor is silently dropped and the
-    // next delta re-publishes chunks it could have reused.
-    {
-        const fs::path full_only_dir = root / "full_only";
-        IngestOptions base = v1;
-        base.input_dir = (root / "v2").string();
-        base.output_dir = full_only_dir.string();
-        base.version = 40;
-        base.pack_id = 40;
-        base.full_pack_id = 40;
-        base.pack_mode = PackMode::Full;
-        base.previous_manifests.clear();
-        IngestReport rb{};
-        check(run_ingest(base, rb, err), ("full-only base failed: " + err).c_str());
-        check(!fs::exists(full_only_dir / "manifest_v0040.bin") &&
-              fs::exists(full_only_dir / "manifest_v0040.full.bin"),
-              "full-only pack should publish only the full manifest");
-
-        IngestOptions next = base;
-        next.version = 50;
-        next.pack_id = 50;
-        // An incremental Both pack must not reuse the delta id for its full kit;
-        // 0 lets the ingest pick the incremental id base automatically.
-        next.full_pack_id = 0;
-        next.pack_mode = PackMode::Both;
-        next.previous_manifests.clear();
-        check(load_previous_manifest_chain(full_only_dir.string(), next.previous_manifests, err),
-              ("full-only chain discovery failed: " + err).c_str());
-        IngestReport rn{};
-        check(run_ingest(next, rn, err), ("pack after a full-only base failed: " + err).c_str());
-
-        std::vector<Manifest> file_chain;
-        check(load_previous_manifest_chain((full_only_dir / "manifest_v0050.bin").string(),
-                                           file_chain, err),
-              ("full-only file chain discovery failed: " + err).c_str());
-        bool saw_full_only_base = false;
-        for (const auto& m : file_chain) {
-            if (m.version == 40) saw_full_only_base = true;
-        }
-        check(saw_full_only_base,
-              "single-file discovery dropped a base published only as a full kit");
-    }
 
     fs::remove_all(root);
     std::cout << "[PASS] test_prev_chain_reuses_the_newest_manifest_in_a_directory\n";
@@ -1555,7 +1234,7 @@ void test_review_regressions() {
         CasVfs vfs({(root / "store").string()});
         check(vfs.init(), "cache regression init failed");
         vfs.add_key(0, Key32{});
-        const auto pack = read_file(rep.cdn_pack_path);
+        const auto pack = read_file(rep.pack_path);
         std::vector<VolumeStore::PendingChunk> chunks;
         for (const auto& dp : m.download_plan) {
             VolumeStore::PendingChunk pc{};
@@ -3383,8 +3062,7 @@ void test_full_pack_tail_clustering() {
     v1.output_dir = (root / "cdn").string();
     v1.version    = 71;
     v1.pack_id    = 71;
-    v1.full_pack_id = 71;
-    v1.pack_mode  = PackMode::Full;
+    v1.pack_mode  = PackMode::Base;
     v1.global_salt = salt;
     v1.envelope_keys[0] = key0;
     IngestReport v1_report{};
@@ -3392,7 +3070,7 @@ void test_full_pack_tail_clustering() {
     check(run_ingest(v1, v1_report, err), ("tail-cluster v1 failed: " + err).c_str());
 
     Manifest v1_manifest{};
-    check(load_manifest_file(v1_report.full_manifest_path, v1_manifest),
+    check(load_manifest_file(v1_report.manifest_path, v1_manifest),
           "tail-cluster v1 manifest did not load");
     std::unordered_set<Hash32, Hash32Hash> v1_chunks;
     for (const auto& dp : v1_manifest.download_plan) v1_chunks.insert(dp.chunk_id);
@@ -3414,14 +3092,13 @@ void test_full_pack_tail_clustering() {
     IngestOptions v2 = v1;
     v2.version = 72;
     v2.pack_id = 72;
-    v2.full_pack_id = 72;
-    v2.previous_manifests = {v1_manifest};
+        v2.previous_manifests = {v1_manifest};
 
     IngestReport v2_report{};
     check(run_ingest(v2, v2_report, err), ("tail-cluster v2 failed: " + err).c_str());
 
     Manifest v2_manifest{};
-    check(load_manifest_file(v2_report.full_manifest_path, v2_manifest),
+    check(load_manifest_file(v2_report.manifest_path, v2_manifest),
           "tail-cluster v2 manifest did not load");
 
     // 1. Layout: previous-version chunks in front, everything new strictly after them and
@@ -3441,7 +3118,7 @@ void test_full_pack_tail_clustering() {
     const uint64_t front_end = front.back().remote_offset + front.back().comp_len;
     check(tail.front().remote_offset == front_end,
           "the tail must start immediately after the front section");
-    check(tail.back().remote_offset + tail.back().comp_len == v2_report.full_pack_bytes,
+    check(tail.back().remote_offset + tail.back().comp_len == v2_report.new_pack_bytes,
           "the tail must run to the end of the pack/");
     for (size_t i = 1; i < tail.size(); ++i) {
         check(tail[i].remote_offset == tail[i - 1].remote_offset + tail[i - 1].comp_len,
@@ -3461,7 +3138,7 @@ void test_full_pack_tail_clustering() {
         check(vfs.init(), "tail-cluster client init failed");
         check(vfs.add_key_and_save(0, key0), "tail-cluster client key failed");
         // A real v1 install: commit v1's own chunks, then activate it.
-        const auto v1_bytes = read_file(v1_report.full_pack_path);
+        const auto v1_bytes = read_file(v1_report.pack_path);
         std::vector<VolumeStore::PendingChunk> v1_data;
         for (const auto& dp : v1_manifest.download_plan) {
             v1_data.push_back({dp.chunk_id,
@@ -3480,7 +3157,7 @@ void test_full_pack_tail_clustering() {
         // Perform the update the way sync would: read the one range out of the full pack,
         // commit those chunks and activate. A v1 install must end up able to read every
         // file, including the ones it already had.
-        const auto v2_bytes = read_file(v2_report.full_pack_path);
+        const auto v2_bytes = read_file(v2_report.pack_path);
         std::vector<VolumeStore::PendingChunk> update;
         for (const auto& range : ranges) {
             for (const auto& dp : range.chunks) {
@@ -3513,7 +3190,7 @@ void test_full_pack_tail_clustering() {
         CasVfs vfs({fresh, 8 * 1024 * 1024, 0});
         check(vfs.init(), "tail-cluster fresh init failed");
         vfs.add_key(0, key0);
-        const auto pack_bytes = read_file(v2_report.full_pack_path);
+        const auto pack_bytes = read_file(v2_report.pack_path);
         std::vector<VolumeStore::PendingChunk> chunks;
         for (const auto& dp : v2_manifest.download_plan) {
             chunks.push_back({dp.chunk_id,
@@ -3545,9 +3222,9 @@ void test_full_pack_tail_clustering() {
         again.output_dir = (root / "cdn_again").string();
         IngestReport again_report{};
         check(run_ingest(again, again_report, err), ("tail-cluster repack failed: " + err).c_str());
-        check(read_file(again_report.full_pack_path) == read_file(v2_report.full_pack_path),
+        check(read_file(again_report.pack_path) == read_file(v2_report.pack_path),
               "tail clustering is not deterministic (pack bytes differ)");
-        check(read_file(again_report.full_manifest_path) == read_file(v2_report.full_manifest_path),
+        check(read_file(again_report.manifest_path) == read_file(v2_report.manifest_path),
               "tail clustering is not deterministic (manifest bytes differ)");
     }
     for (const auto& dir : {root / "cdn", root / "cdn_again"}) {
@@ -3606,12 +3283,12 @@ void test_base_and_delta_modes() {
     check(fs::exists(out / "base.json"), "base must record itself as the baseline");
     check(fs::equivalent(base_report.base_index_path, out / "base.json"),
           "the report should locate base.json");
-    check(base_report.manifest_path.empty(),
-          "base publishes a single manifest, not a delta side");
+    check(!base_report.manifest_path.empty() && !base_report.pack_path.empty(),
+          "base should report the pair it published");
 
     // The base manifest is self-contained: every chunk lives in its own pack.
     Manifest base_manifest{};
-    check(load_manifest_file(base_report.full_manifest_path, base_manifest),
+    check(load_manifest_file(base_report.manifest_path, base_manifest),
           "base manifest did not load");
     check(!base_manifest.download_plan.empty(), "base manifest has no chunks");
     for (const auto& dp : base_manifest.download_plan) {
@@ -3645,7 +3322,7 @@ void test_base_and_delta_modes() {
     check(fs::exists(out / "manifest_v0082.bin"), "delta must publish manifest_vNNNN.bin");
     check(fs::exists(out / "cdn_pack_v0082.bin"), "delta must publish its own pack");
     check(delta_report.new_unique_chunks > 0, "delta should carry the changed chunks");
-    check(delta_report.new_unique_chunks < base_report.full_plan_chunks,
+    check(delta_report.new_unique_chunks < base_report.new_unique_chunks,
           "delta should carry fewer chunks than the base");
 
     Manifest delta_manifest{};
@@ -3675,7 +3352,7 @@ void test_base_and_delta_modes() {
         check(vfs.init(), "base/delta client init failed");
         check(vfs.add_key_and_save(0, key0), "base/delta client key failed");
 
-        const auto base_pack = read_file(base_report.full_pack_path);
+        const auto base_pack = read_file(base_report.pack_path);
         std::vector<VolumeStore::PendingChunk> boot;
         for (const auto& dp : base_manifest.download_plan) {
             boot.push_back({dp.chunk_id,
@@ -3691,7 +3368,7 @@ void test_base_and_delta_modes() {
                   "every range should come from the delta pack, not the base pack");
         }
 
-        const auto delta_pack = read_file(delta_report.cdn_pack_path);
+        const auto delta_pack = read_file(delta_report.pack_path);
         std::vector<VolumeStore::PendingChunk> update;
         for (const auto& r : ranges) {
             for (const auto& dp : r.chunks) {
@@ -3718,16 +3395,6 @@ void test_base_and_delta_modes() {
         }
     }
 
-    // A base build must refuse a second output directory: one --out is the whole point.
-    {
-        IngestOptions bad = base;
-        bad.full_output_dir = (root / "elsewhere").string();
-        IngestReport rep{};
-        check(!run_ingest(bad, rep, err), "base mode accepted --full-out");
-        check(err.find("--out") != std::string::npos,
-              ("the refusal should mention --out: " + err).c_str());
-    }
-
     fs::remove_all(root);
     std::cout << "[PASS] test_base_and_delta_modes\n";
 }
@@ -3736,8 +3403,6 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
-    test_release_full_and_delta_outputs();
-    test_release_output_directories_can_differ();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();
     test_gc_multiple_compaction_candidates();
