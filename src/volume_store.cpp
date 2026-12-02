@@ -291,8 +291,10 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
     for (;;) {
         const auto status = fs::status(dir, ec);
         if (ec && ec != std::errc::no_such_file_or_directory) return false;
-        if (fs::exists(fsutf8::path_from_utf8(status))) {
-            if (!fs::is_directory(fsutf8::path_from_utf8(status))) return false;
+        // `status` is a file_status, not a path: it is already the result of the lookup,
+        // so it must not be run through the UTF-8 converter (which only accepts strings).
+        if (fs::exists(status)) {
+            if (!fs::is_directory(status)) return false;
             break;
         }
         missing.push_back(dir);
@@ -596,7 +598,7 @@ bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cip
             // resize a file that still has an open handle.
             close_write_stream_locked();
             std::error_code ec;
-            fs::resize_file(vpath, offset, ec);
+            fs::resize_file(fsutf8::path_from_utf8(vpath), offset, ec);
             return false;
         }
     }
@@ -915,7 +917,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
 
         // Physically remove old volume only after index commit succeeded
         std::error_code ec;
-        fs::remove(volume_path(cand.vid), ec);
+        fs::remove(fsutf8::path_from_utf8(volume_path(cand.vid)), ec);
         stats.volumes_compacted++;
         stats.bytes_relocated += cand_relocated_bytes;
         // Reclaimed only if the file is really gone. A failed unlink leaves the bytes on

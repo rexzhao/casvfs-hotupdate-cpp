@@ -75,11 +75,16 @@ endif()
 # Shared library (.so on Linux/Android, .dll on Windows, .dylib on macOS)
 if(CASVFS_BUILD_SHARED AND NOT IOS)
     add_library(casvfs_shared SHARED ${CASVFS_SOURCES})
-    set_target_properties(casvfs_shared PROPERTIES
-        OUTPUT_NAME "casvfs"
-        VERSION ${PROJECT_VERSION}
-        SOVERSION 1
-    )
+    set_target_properties(casvfs_shared PROPERTIES OUTPUT_NAME "casvfs")
+    # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.1 and create symlinks.
+    # Android loads the file straight from jniLibs by its exact name, so a versioned soname
+    # does not resolve there - keep the plain libcasvfs.so.
+    if(NOT ANDROID)
+        set_target_properties(casvfs_shared PROPERTIES
+            VERSION ${PROJECT_VERSION}
+            SOVERSION 1
+        )
+    endif()
     target_include_directories(casvfs_shared
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

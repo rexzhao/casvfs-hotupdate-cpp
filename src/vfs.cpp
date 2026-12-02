@@ -250,7 +250,8 @@ bool CasVfs::init() {
     if (fs::exists(fsutf8::path_from_utf8(pdir), ec)) {
         // Bind the iterator so an unreadable directory surfaces instead of ending
         // the walk like a completed scan (which would drop every pending chunk).
-        for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
+        for (fs::directory_iterator it(fsutf8::path_from_utf8(pdir), ec), end;
+         !ec && it != end; it.increment(ec)) {
             const auto& entry = *it;
             std::error_code stat_ec;
             if (!entry.is_regular_file(stat_ec)) {
@@ -263,7 +264,7 @@ bool CasVfs::init() {
             // "CVLS" container a sharded release writes. Either way a record that is
             // present but unreadable must fail init, because the chunks it protects would
             // otherwise look unreferenced to the next GC.
-            if (!load_release_file(entry.path().string(), pm)) return fail();
+            if (!load_release_file(fsutf8::utf8_from_path(entry.path()), pm)) return fail();
             next_pending.push_back(std::move(pm));
         }
         if (ec) return fail();
@@ -953,7 +954,8 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
     if (!fs::exists(fsutf8::path_from_utf8(pdir), ec)) return !ec;
-    for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(fsutf8::path_from_utf8(pdir), ec), end;
+         !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
         std::error_code stat_ec;
         if (!entry.is_regular_file(stat_ec)) {
@@ -965,7 +967,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
         // A manifest that is present but unreadable hides the chunks it protects, so the
         // caller's mark set would be incomplete. Report failure instead of silently
         // collecting those chunks as dead.
-        if (!load_release_file(entry.path().string(), pending)) return false;
+        if (!load_release_file(fsutf8::utf8_from_path(entry.path()), pending)) return false;
         out.push_back(std::move(pending));
     }
     return !ec;
@@ -1023,7 +1025,8 @@ void CasVfs::clear_pending_manifests() {
     // Bind the iterator explicitly so a failure to open the directory (EC in the
     // constructor) or to advance it surfaces here instead of silently ending
     // the loop like a completed walk.
-    for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(fsutf8::path_from_utf8(pdir), ec), end;
+         !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
         // Keep the walk's error_code clean: a per-entry stat failure is its own
         // unconfirmed state, not the end of the directory walk.
@@ -1516,7 +1519,11 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     auto parent = fsutf8::path_from_utf8(dest_path).parent_path();
     if (!parent.empty()) {
         // Persist the new destination directory the same way the store does.
-        if (!VolumeStore::create_directories_durable(parent.string())) return false;
+        // create_directories_durable() takes a UTF-8 path; path::string() would hand it the
+        // local ANSI form on Windows and mangle a non-ASCII destination.
+        if (!VolumeStore::create_directories_durable(fsutf8::utf8_from_path(parent))) {
+            return false;
+        }
     }
 
     // Per-writer staging name: concurrent exports to the same destination must
@@ -1583,32 +1590,37 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     std::vector<MountedRelease> disk_roots;
     if (runtime_mount_diverged_ && !read_persisted_live_roots(disk_roots)) return {};
     // The prefetched shards have to be read from the store, and a private shard's manifest
-    // can be a few hundred KB. Reading it under the exclusive state_mu_ would block every
-    // open() for the duration of that I/O, so the plans are collected here first: a short
-    // shared lock to snapshot what to read, then the reads with no lock held at all.
+    // can be a few hundred KB. Reading it while holding a lock would stall every open() - and
+    // even a shared lock blocks add_key(), which needs it exclusively. So the lock only
+    // copies the shard descriptors; the store reads happen after it is released.
     struct PrefetchMark {
         Hash32 shard_chunk_id{};
         std::vector<Hash32> plan_chunks;
     };
-    std::vector<PrefetchMark> prefetch_marks;
+    std::vector<RootShard> prefetch_to_read;
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
-        if (has_current_release_ && !subscriptions_.prefetch_shards.empty()) {
+        if (has_current_release_) {
             for (const auto& shard_id : subscriptions_.prefetch_shards) {
                 const RootShard* shard = current_release_.root.find_shard(shard_id);
-                if (shard == nullptr) continue;
-                PrefetchMark mark{};
-                mark.shard_chunk_id = shard->shard_chunk_id;
-                MountedShard prefetched{};
-                if (load_mounted_shard(*shard, prefetched, nullptr)) {
-                    mark.plan_chunks.reserve(prefetched.manifest.download_plan.size());
-                    for (const auto& dp : prefetched.manifest.download_plan) {
-                        mark.plan_chunks.push_back(dp.chunk_id);
-                    }
-                }
-                prefetch_marks.push_back(std::move(mark));
+                if (shard != nullptr) prefetch_to_read.push_back(*shard);
             }
         }
+    }
+
+    std::vector<PrefetchMark> prefetch_marks;
+    prefetch_marks.reserve(prefetch_to_read.size());
+    for (const auto& shard : prefetch_to_read) {
+        PrefetchMark mark{};
+        mark.shard_chunk_id = shard.shard_chunk_id;
+        MountedShard prefetched{};
+        if (load_mounted_shard(shard, prefetched, nullptr)) {
+            mark.plan_chunks.reserve(prefetched.manifest.download_plan.size());
+            for (const auto& dp : prefetched.manifest.download_plan) {
+                mark.plan_chunks.push_back(dp.chunk_id);
+            }
+        }
+        prefetch_marks.push_back(std::move(mark));
     }
 
     // Joint Mark phase. The mounted manifest is marked selectively so an unsubscribed
