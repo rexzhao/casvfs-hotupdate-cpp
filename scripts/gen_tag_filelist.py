@@ -24,7 +24,10 @@ Examples
 
   # only what this project ships
   python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tags.txt \\
-      -t pet -t fitness --tag-prefix anniversary
+      --tags pet,fitness --tag-prefix anniversary
+
+  # just the two synthesized packages
+  python3 scripts/gen_tag_filelist.py -i packagelist.txt --tags dynamic,download
 
   # the list a pack run consumes, without the separately-managed packages
   python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
@@ -266,8 +269,13 @@ def main(argv=None) -> int:
     parser.add_argument("-o", "--output", type=Path,
                         help="file list to write (default: stdout). "
                              "Each line is one game-relative path.")
-    parser.add_argument("-t", "--tag", action="append", default=[],
-                        help="tag name to include (repeatable)")
+    # Rejected on purpose, like --exclude-tag: argparse would otherwise take it as a
+    # prefix of --tags and keep old command lines working silently.
+    parser.add_argument("--tag", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("-t", "--tags", default="", metavar="NAME[,NAME...]",
+                        help="tags to include, comma separated (e.g. `--tags pet,fitness`); "
+                             "without it every tag is selected. Synthesized tags such as "
+                             "`dynamic` and `download` are selectable too")
     parser.add_argument("--tag-prefix", action="append", default=[],
                         help="include every tag starting with this text (repeatable)")
     parser.add_argument("--tag-glob", action="append", default=[],
@@ -314,7 +322,8 @@ def main(argv=None) -> int:
     parser.add_argument("--list-tags", action="store_true",
                         help="print the selected tags with file/byte counts instead of paths")
     parser.add_argument("--list-all-tags", action="store_true",
-                        help="print every tag in the packagelist and exit")
+                        help="print every selectable tag and exit (includes the "
+                             "synthesized download/dynamic packages)")
     parser.add_argument("--dedupe", action="store_true",
                         help="keep a file only under the first tag that claims it "
                              "(combine with --emit tagged to see the surviving owner)")
@@ -333,30 +342,22 @@ def main(argv=None) -> int:
             candidate = args.input.parent / "downloadlist.txt.txt"
             args.download_list = candidate if candidate.is_file() else None
 
-        if args.list_all_tags:
-            for tag in sorted(tags):
-                print(tag)
-            return 0
-
-        names = list(args.tag)
-        if args.tags_file:
-            names.extend(read_tag_names(args.tags_file))
-
         if args.exclude_tag:
             raise PackagelistError(
                 "--exclude-tag is gone; use --exclude-tags aaa,bbb "
                 "(comma separated instead of repeated)")
+        if args.tag:
+            raise PackagelistError(
+                "--tag is gone; use --tags aaa,bbb (comma separated instead of repeated)")
+        names = split_globs(args.tags)
+        if args.tags_file:
+            names.extend(read_tag_names(args.tags_file))
         exclude_patterns = split_globs(args.exclude_tags)
-        selected = select_tags(tags, names, args.tag_prefix, args.tag_glob,
-                               exclude_patterns)
-        if not selected:
-            raise PackagelistError("the selection is empty; check --tag/--tag-prefix")
-        moved_files = moved_bytes = 0
-        if args.dynamic_tag:
-            retagged, moved_files, moved_bytes = retag_dynamic(tags, selected, args.dynamic_tag)
-            selected = list(retagged.keys())
-            tags = {t: retagged[t] for t in selected}   # keep later stages unchanged
 
+        # Synthesize both extra packages *before* selecting. `download` (from the download
+        # list) and `dynamic` (from the flag-1 retag) do not exist in the input table, so
+        # selecting first made them unreachable: `--tags dynamic` reported an unknown tag
+        # and `--tag-prefix dyn` found nothing.
         download_paths = set()
         if args.download_list:
             listed = load_download_list(args.download_list)
@@ -387,24 +388,34 @@ def main(argv=None) -> int:
                 entry = merged
             tags = dict(tags)
             tags[args.download_tag] = entry
-            # The selection may already name this tag; appending it again would
-            # double every count and print it twice.
-            if args.download_tag not in selected:
-                selected = list(selected) + [args.download_tag]
 
-        # --exclude-tags also has to run *after* the download merge and the dynamic retag:
-        # both synthesize tags with fixed names (`download`, `dynamic`), so an exclusion
-        # matched only against the input table let them reappear. A file whose only owner
-        # is an excluded tag drops out, which is what excluding a tag means.
-        if exclude_patterns:
-            before = len(selected)
-            selected = [t for t in selected
-                        if not any(fnmatch.fnmatchcase(t, p) for p in exclude_patterns)]
-            if len(selected) != before:
-                tags = {t: tags[t] for t in selected}
-                if not selected:
-                    raise PackagelistError("every tag was excluded; check --exclude-tags")
+        moved_files = moved_bytes = 0
+        if args.dynamic_tag:
+            # Retag over the whole table: the dynamic package is a tag of its own, so it has
+            # to exist before selection can name it.
+            retagged, moved_files, moved_bytes = retag_dynamic(
+                tags, list(tags.keys()), args.dynamic_tag)
+            tags = retagged
 
+        # --list-all-tags is the discovery aid for --tags, so it lists the tags that can
+        # actually be selected: the synthesized `download` and `dynamic` included.
+        if args.list_all_tags:
+            for tag in sorted(tags):
+                print(tag)
+            return 0
+
+        selected = select_tags(tags, names, args.tag_prefix, args.tag_glob,
+                               exclude_patterns)
+        # The download package belongs to every build unless it was excluded: it is the only
+        # place those on-demand files are listed. An explicit selection does not have to
+        # remember to include it.
+        if (args.download_list and args.download_tag in tags
+                and args.download_tag not in selected
+                and not any(fnmatch.fnmatchcase(args.download_tag, p)
+                            for p in exclude_patterns)):
+            selected = sorted(selected + [args.download_tag])
+        if not selected:
+            raise PackagelistError("the selection is empty; check --tags/--tag-prefix")
 
         paths, stats, owners, duplicates = collect_files(tags, selected)
 
