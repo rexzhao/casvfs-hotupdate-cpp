@@ -4,6 +4,7 @@
 #include "casvfs/fastcdc.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/root_manifest.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
 #include <atomic>
@@ -2581,6 +2582,198 @@ void test_filtered_sync_pin_protection() {
 
 // peek_manifest_fmt_ver() exists so a tool can say "this is an old format" instead of
 // "this file is broken". Both readings have to stay distinguishable.
+// Builds a root with two public shards and one profile, the shape M3 will produce.
+RootManifest make_test_root() {
+    RootManifest root{};
+    root.version = 261119;
+    root.salt_id = 1;
+    for (uint32_t i = 0; i < 2; ++i) {
+        RootShard s{};
+        s.shard_id   = "main_0" + std::to_string(i);
+        s.tags       = {"main"};
+        s.key_id     = 0;
+        s.file_count = 100 + i;
+        s.total_raw  = 5000 + i;
+        for (size_t b = 0; b < s.shard_chunk_id.size(); ++b) {
+            s.shard_chunk_id[b] = static_cast<uint8_t>((i * 31 + b) & 0xFFu);
+        }
+        s.remote_pack_id = 261119;
+        s.remote_offset  = 1024 * (i + 1);
+        s.comp_len       = 4096 + i;
+        s.raw_len        = 12000 + i;
+        s.flags          = 0;
+        root.shards.push_back(std::move(s));
+    }
+    RootProfile p{};
+    p.name      = "standard";
+    p.shard_ids = {"main_00", "main_01"};
+    root.profiles.push_back(std::move(p));
+    return root;
+}
+
+void test_root_manifest_wire_format() {
+    const RootManifest root = make_test_root();
+
+    const auto bytes = serialize_root_manifest(root);
+    check(bytes.size() >= 12, "serialized root is too short");
+    // The format must not drift silently: magic and version are fixed for fmt_ver 1.
+    check(bytes[0] == 'C' && bytes[1] == 'R' && bytes[2] == 'M' && bytes[3] == 'N',
+          "root magic is not CRMN");
+
+    uint32_t fmt = 0;
+    check(peek_root_manifest_fmt_ver(bytes.data(), bytes.size(), fmt) && fmt == 1,
+          "peek did not report root fmt_ver 1");
+
+    RootManifest parsed{};
+    check(deserialize_root_manifest(bytes.data(), bytes.size(), parsed),
+          "root round-trip failed");
+    check(parsed.version == root.version && parsed.salt_id == root.salt_id,
+          "root header changed in the round-trip");
+    check(parsed.shards.size() == 2 && parsed.profiles.size() == 1,
+          "root counts changed in the round-trip");
+    for (size_t i = 0; i < root.shards.size(); ++i) {
+        const auto& a = root.shards[i];
+        const auto& b = parsed.shards[i];
+        check(a.shard_id == b.shard_id && a.tags == b.tags && a.key_id == b.key_id,
+              "shard identity changed in the round-trip");
+        check(a.file_count == b.file_count && a.total_raw == b.total_raw,
+              "shard size summary changed in the round-trip");
+        check(a.shard_chunk_id == b.shard_chunk_id,
+              "shard image hash changed in the round-trip");
+        check(a.remote_pack_id == b.remote_pack_id && a.remote_offset == b.remote_offset,
+              "shard location changed in the round-trip");
+        check(a.comp_len == b.comp_len && a.raw_len == b.raw_len && a.flags == b.flags,
+              "shard compression fields changed in the round-trip");
+    }
+    check(parsed.profiles[0].name == "standard" &&
+              parsed.profiles[0].shard_ids == root.profiles[0].shard_ids,
+          "profile changed in the round-trip");
+    check(parsed.find_shard("main_01") != nullptr, "find_shard missed an existing id");
+    check(parsed.find_shard("nope") == nullptr, "find_shard invented an id");
+
+    // Deterministic: two serializations of the same root are identical bytes.
+    check(serialize_root_manifest(parsed) == bytes, "root serialization is not deterministic");
+
+    // File round-trip, and a missing file is a plain false rather than a crash.
+    const fs::path dir = fs::temp_directory_path() / "casvfs_root_test";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const std::string path = (dir / "manifest_v261119.root.bin").string();
+    check(save_root_manifest_file(path, root), "save_root_manifest_file failed");
+    RootManifest from_file{};
+    check(load_root_manifest_file(path, from_file) && from_file.shards.size() == 2,
+          "load_root_manifest_file failed");
+    RootManifest missing{};
+    check(!load_root_manifest_file((dir / "absent.bin").string(), missing),
+          "load_root_manifest_file accepted a missing file");
+    fs::remove_all(dir, ec);
+
+    std::cout << "[PASS] test_root_manifest_wire_format\n";
+}
+
+void test_root_manifest_rejects_bad_input() {
+    const RootManifest good = make_test_root();
+    const auto good_bytes = serialize_root_manifest(good);
+
+    auto expect_reject = [&](const std::vector<uint8_t>& bytes, const char* what) {
+        RootManifest parsed{};
+        check(!deserialize_root_manifest(bytes.data(), bytes.size(), parsed), what);
+    };
+
+    RootManifest parsed{};
+    check(!deserialize_root_manifest(nullptr, 0, parsed), "accepted an empty buffer");
+    check(!deserialize_root_manifest(good_bytes.data(), 11, parsed),
+          "accepted a truncated header");
+    expect_reject(std::vector<uint8_t>(good_bytes.begin(), good_bytes.end() - 1),
+                  "accepted a truncated body");
+
+    // Trailing bytes mean the writer grew a field this reader does not understand.
+    auto extended = good_bytes;
+    extended.push_back(0);
+    expect_reject(extended, "accepted trailing bytes");
+
+    // Wrong magic / other format version.
+    auto relabelled = good_bytes;
+    relabelled[0] = 'X';
+    expect_reject(relabelled, "accepted a foreign magic");
+    auto v2 = good_bytes;
+    v2[4] = 2;
+    v2[5] = 0;
+    v2[6] = 0;
+    v2[7] = 0;
+    expect_reject(v2, "accepted a root fmt_ver it does not know");
+    uint32_t fmt = 0;
+    check(peek_root_manifest_fmt_ver(v2.data(), v2.size(), fmt) && fmt == 2,
+          "peek did not report the unknown root fmt_ver");
+
+    // A private shard must not describe unreleased content.
+    {
+        RootManifest bad = make_test_root();
+        bad.shards[0].key_id     = 7;
+        bad.shards[0].file_count = 42; // should have been zeroed for a private shard
+        expect_reject(serialize_root_manifest(bad),
+                      "accepted a private shard that leaks its file count");
+    }
+    {
+        RootManifest bad = make_test_root();
+        bad.shards[0].key_id    = 7;
+        bad.shards[0].total_raw = 999; // same rule for the plaintext size
+        expect_reject(serialize_root_manifest(bad),
+                      "accepted a private shard that leaks its plaintext size");
+    }
+    {
+        // ...while a properly zeroed private shard is fine.
+        RootManifest ok = make_test_root();
+        ok.shards[0].key_id     = 7;
+        ok.shards[0].file_count = 0;
+        ok.shards[0].total_raw  = 0;
+        const auto ok_bytes = serialize_root_manifest(ok);
+        RootManifest rt{};
+        check(deserialize_root_manifest(ok_bytes.data(), ok_bytes.size(), rt),
+              "rejected a well-formed private shard");
+    }
+
+    // Duplicate ids would make two shards indistinguishable, including inside the AAD.
+    {
+        RootManifest bad = make_test_root();
+        bad.shards[1].shard_id = bad.shards[0].shard_id;
+        expect_reject(serialize_root_manifest(bad), "accepted a duplicate shard id");
+    }
+    // An id ends up in the AAD string, so separators and whitespace are refused.
+    {
+        RootManifest bad = make_test_root();
+        bad.shards[0].shard_id = "main:0";
+        expect_reject(serialize_root_manifest(bad), "accepted a shard id with ':'");
+    }
+    // A profile naming a shard that is not there would subscribe to nothing.
+    {
+        RootManifest bad = make_test_root();
+        bad.profiles[0].shard_ids.push_back("ghost");
+        expect_reject(serialize_root_manifest(bad),
+                      "accepted a profile that references a missing shard");
+    }
+    {
+        RootManifest bad = make_test_root();
+        bad.profiles[0].shard_ids.clear();
+        expect_reject(serialize_root_manifest(bad), "accepted an empty profile");
+    }
+    // Nothing can be fetched from a zero-length image.
+    {
+        RootManifest bad = make_test_root();
+        bad.shards[0].comp_len = 0;
+        expect_reject(serialize_root_manifest(bad), "accepted a zero-length shard image");
+    }
+    // A root without shards has nothing to route to.
+    {
+        RootManifest bad = make_test_root();
+        bad.shards.clear();
+        bad.profiles.clear();
+        expect_reject(serialize_root_manifest(bad), "accepted a root with no shards");
+    }
+
+    std::cout << "[PASS] test_root_manifest_rejects_bad_input\n";
+}
+
 void test_manifest_fmt_probe() {
     // A v3 image from the real serializer, then the same bytes relabelled as v1/v2.
     Manifest m{};
@@ -3728,6 +3921,8 @@ int main() {
     test_subscription_gc();
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
+    test_root_manifest_wire_format();
+    test_root_manifest_rejects_bad_input();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();
     std::cout << "ALL CASVFS TESTS PASSED!\n";

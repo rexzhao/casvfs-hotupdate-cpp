@@ -313,13 +313,48 @@ struct MountedRelease { RootManifest root; std::vector<MountedShard> shards; };
 | 4 | 客户端加载 Root：选分片 → 取载荷 → 验哈希 → 建表 → 激活 | 1、2、3 | 只订阅 `core` 的实例不拉其它分片；`current_version() == root.version` |
 | 5 | `profile` 归一化、`prefetch-shard`、GC 标活、C ABI/Unity、文档 | 4 | 未变分片零下载；GC 不回收已激活分片 |
 
-#### 3.4.5 待拍板的五个问题
+#### 3.4.5 已锁定的六项决策（取代原「待拍板」清单）
 
-1. **根清单存哪里**：独立小文件 `manifest_vNNNN.root.bin`（§3.1 原方案，客户端能只拉 `<32KB` 就决策），还是也塞进 pack？我倾向原方案。
-2. **`shard_id` 用 tag 名还是哈希**：原方案允许公开 tag 名，未来可哈希加固。先 tag 名。
-3. **单文件多 tag 的归属**：`out_tags[0]`（简单、确定）还是引入 `shard_resolver` 回调（灵活、多一个 API）？
-4. **分片粒度**：一个 tag 一个分片，还是允许 tag 分组（`core+main` 共用一个分片）？261119 有 709 个 tag，一 tag 一分片意味着根清单 700+ 项、且大量 1～2 文件的迷你分片；分组能把分片数压到十几。**这条直接决定 ingest 的产物形态，必须先定。**
-5. **`pack-mode delta` 与分片能不能同用**：能的话 Root 里未变分片要指向历史 pack（`remote_pack_id` 跨包引用，格式已支持），需要额外保证 `retain` 不把被 root 引用的旧包判为可删。
+1. **根清单形式**：独立小文件 `manifest_vNNNN.root.bin`（Magic `"CRMN"`，`fmt_ver = 1`，通常
+   `< 32 KB`），不塞进 pack；客户端一次 GET 就能完成离线路由与缓存比对。
+2. **分片归属规则（业务大组 + 组内固定桶数）**：不做「一 tag 一片」，也不做全库盲分桶，不引入
+   `shard_resolver` 回调；多 tag 文件按 `out_tags[0]`（排序后首 tag）定主 tag。配置用重复键
+   `shard = <group>:<tag_spec>:<buckets>`：
+   * `<tag_spec>` 为逗号分隔 tag 列表或 `*`（兜底组，吸收未显式命名的长尾 tag）；
+   * 组内 `bucket = u64_le(BLAKE3(virtual_path)[0..8]) % K`；`K == 1` 时 `shard_id = <group>`，
+     `K > 1` 时 `shard_id = <group>_00 .. <group>_(K-1)`（两位十进制补零，超过 100 用三位）；
+   * **`K` 必须显式固定**，不随文件数变化，否则文件数跨阈值会让整组重排；
+   * 261119 参考配置：`shard = main:main:16` / `shard = download:download:8` /
+     `shard = dynamic:dynamic:4` / `shard = package:*:8`；
+   * `FileEntry.tags` 仍保留完整精确 tag；`RootManifest.shards[i].tags` 记录该分片实际包含的
+     去重排序 tag 集合，客户端按 `shard.tags ∩ subscribed_tags != ∅` 路由。
+3. **Sub-Manifest 格式与 AAD**：每个分片是一份标准 `fmt_ver = 3` `Manifest`，固定 `version = 0`，
+   信封 AAD 为 `"shard:<shard_id>:key<key_id>"`（一个 `(shard_id, key_id)` 一份信封）。私有分片
+   `key_id != 0` 在 Root 中强制 `file_count = 0, total_raw = 0`；公开分片填真实值。
+   分片序列化后经 `smart_compress` **裸字节追加**到 `cdn_pack_vNNNN.bin`；`shard_chunk_id =
+   BLAKE3(压缩后的分片镜像)`（与 `VolumeStore` 落盘校验一致）。
+4. **delta 复用与稳定性口径（修正 §3.4.2）**：`delta` 模式下未改动块继承历史
+   `(remote_pack_id, remote_offset)`，所以未改动分片的 `shard_chunk_id` 天然不变，**不依赖尾部
+   聚类**；若新算出的 `shard_chunk_id` 与上一版 Root 相同，直接复用旧 Root 的
+   `(pack_id, offset, comp_len, raw_len, flags)`，不重复写入本次 pack。`base` 模式下所有块切到新
+   base pack、全部分片刷新一次是正常行为 —— **不要把分片模式与尾部聚类做强制绑定**。
+5. **客户端容器与持久化**：`MountedRelease { RootManifest root; std::vector<MountedShard> shards; }`，
+   `MountedShard { shard_id, shard_chunk_id, Manifest }`；单体 `"CMNF"` 清单作为 `N = 1` 退化情形
+   无缝兼容，`current_version()` 恒返回 `root.version`。持久化 `current_root.bin` /
+   `rollback_root.bin` / `pending_manifests/pending_vNNNN.root.bin`；分片清单本身作为普通 CAS 块
+   存在 `VolumeStore`，按 `shard_chunk_id` 读回并 `smart_decompress` 重建。**GC 必须额外标活所有
+   存活 Root 中相关分片的 `shard_chunk_id`**，否则重启 `init()` 无法重建。
+6. **`retain` / `verify` 两层穿透**：识别 `manifest_vNNNN.root.bin` 及 `release_vNNNN.json` /
+   `base.json`，同时追踪第一层（`root.shards[].remote_pack_id`）与第二层（解压每个分片后其
+   `download_plan[].remote_pack_id`）；`verify` 还要校验 `BLAKE3(payload) == shard_chunk_id`
+   以及两层偏移都不越界。
+
+不经 `[phase:N]` 配置语法：配置保持单 `[pack]` 节 + 重复键 `shard = ...` / `profile = ...`。
+
+**实装状态**：M1（容器恒等重构，`MountedRelease`，产物字节等价）与 M2（`"CRMN"` Root 线格式）
+已完成，见 `include/casvfs/root_manifest.hpp`、`src/root_manifest.cpp` 与
+`tests/test_casvfs.cpp` 的 `test_root_manifest_wire_format` /
+`test_root_manifest_rejects_bad_input`。
 
 #### 3.4.6 新增测试矩阵
 

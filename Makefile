@@ -5,7 +5,8 @@ LDFLAGS  ?= -pthread
 
 BUILD_DIR := build/make
 LIB_SRCS  := src/crypto.cpp src/fastcdc.cpp src/codec.cpp src/manifest.cpp \
-             src/subscriptions.cpp src/volume_store.cpp src/vfs.cpp src/ingest.cpp \
+             src/root_manifest.cpp src/subscriptions.cpp src/volume_store.cpp \
+             src/vfs.cpp src/ingest.cpp \
              src/casvfs_c.cpp
 LIB_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 

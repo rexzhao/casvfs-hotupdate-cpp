@@ -47,6 +47,31 @@ struct VirtualFileHandle {
     std::shared_ptr<const FileEntry> entry;
 };
 
+// One manifest of a release, together with the identity its envelopes are bound to.
+// A monolithic release (everything produced before Step 3) is a single shard with an
+// empty id, so every existing store keeps loading unchanged.
+struct MountedShard {
+    // Empty => monolithic. Its envelope AAD stays "v<version>:key<key_id>", which is
+    // what every manifest on disk today was sealed with.
+    std::string shard_id;
+    // BLAKE3 of the compressed sub-manifest image, which is how this shard's bytes are
+    // stored in VolumeStore and referenced from the root. Zero for a monolithic shard,
+    // whose manifest is kept in its own file instead.
+    Hash32 shard_chunk_id{};
+    // The sub-manifest itself. Its own version field carries no meaning for a real
+    // shard: the release version lives in MountedRelease::version.
+    Manifest manifest;
+};
+
+// One activated version: the set of manifests it is made of. Today that is always one
+// shard; Step 3 makes it several, and the operations around it stay the same either way.
+struct MountedRelease {
+    uint32_t version = 0;
+    std::vector<MountedShard> shards;
+
+    bool empty() const { return shards.empty(); }
+};
+
 class CasVfs {
 public:
     explicit CasVfs(const VfsConfig& cfg);
@@ -176,6 +201,8 @@ public:
 private:
     // Requires update_mu_; acquires state_mu_ internally.
     bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
+    bool activate_release_locked(const MountedRelease& release, bool persist_atomic);
+    bool register_pending_release(const MountedRelease& release);
     // Caller holds update_mu_; takes state_mu_ internally.
     bool read_persisted_live_roots(std::vector<Manifest>& out) const;
     void rebuild_file_table_locked();
@@ -183,8 +210,8 @@ private:
 
     // Activation preflight: every chunk of a subscribed or pinned file in an envelope
     // the keyring can open must already be here. Files of unsubscribed tags and chunks
-    // behind still-locked envelopes are allowed to be missing.
-    bool manifest_ready_locked(const Manifest& manifest) const;
+    // behind still-locked envelopes are allowed to be missing. Every shard must pass.
+    bool release_ready_locked(const MountedRelease& release) const;
     // Requires state_mu_. True when the file is subscribed by tag or pinned by path.
     bool file_wanted_locked(const FileEntry& entry) const;
     // Read-modify-write of the subscription record under update_mu_: the mutation, the
@@ -222,11 +249,11 @@ private:
     Keyring keyring_;
     // Key ids that must never be written to keyring.bin (add_key_session).
     std::unordered_set<uint32_t> session_keys_; // guarded by state_mu_
-    Manifest current_manifest_;
-    bool has_current_manifest_ = false;
-    Manifest rollback_manifest_;
-    bool has_rollback_manifest_ = false;
-    std::vector<Manifest> pending_manifests_;
+    MountedRelease current_release_;
+    bool has_current_release_ = false;
+    MountedRelease rollback_release_;
+    bool has_rollback_release_ = false;
+    std::vector<MountedRelease> pending_releases_;
     // What this install asked to keep on disk. Sorted, and never without kDefaultTag.
     SubscriptionState subscriptions_;           // guarded by state_mu_
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
