@@ -490,8 +490,9 @@ int cmd_diff_dedup(int argc, char** argv) {
 int main(int argc, char** argv) {
     // Every path in this program is UTF-8 from here on: on Windows main() receives the ANSI
     // code page, which the library cannot decode back into the path the user typed.
-    std::vector<std::string> argv_storage;
-    argv = cli_utf8::to_utf8(argc, argv, argv_storage);
+    cli_utf8::Args args = cli_utf8::from_process(argc, argv);
+    argc = args.argc();
+    argv = args.argv();
     if (argc < 2) {
         print_usage(argv[0]);
         return 1;

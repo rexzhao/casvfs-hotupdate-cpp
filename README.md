@@ -33,8 +33,10 @@
 > `.so`，静态链接自己的 libc++（`readelf -d` 里没有 `libc++_shared.so`），运行时混用安全。
 > 代价是宿主 App 的 minSdk 需要 ≥ 21。
 >
-> Windows 侧的路径处理：库的每一条路径都是 UTF-8，两个 CLI 在 `main()` 入口把 argv 从 ANSI
-> 转成 UTF-8（`tools/utf8_argv.hpp`），所以 `--in D:\中文ssets` 这类参数现在可用。
+> Windows 侧的路径处理：库的每一条路径都是 UTF-8，两个 CLI 在 `main()` 入口用
+> `GetCommandLineW` 取回 UTF-16 命令行再转成 UTF-8（`tools/utf8_argv.hpp`）。不走「把
+> ANSI argv 转回 UTF-8」那条路：系统代码页之外的字符（emoji、西里尔字母……）在 `main()`
+> 之前就已经被替换成 `?`，事后无法还原。所以 `--in D:\中文\assets\😀` 这类参数可用。
 
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk   # r22+

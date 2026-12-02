@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("CasVfs.Unity.NetStandard20Check")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+a106ee122799f4b8682ed0883369848cf6778319")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+eb2d435376abd2717b9513abd857aa6e66f54343")]
 [assembly: System.Reflection.AssemblyProductAttribute("CasVfs.Unity.NetStandard20Check")]
 [assembly: System.Reflection.AssemblyTitleAttribute("CasVfs.Unity.NetStandard20Check")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
