@@ -56,62 +56,6 @@ inline uint64_t get_le64(const uint8_t* p) noexcept {
            (static_cast<uint64_t>(get_le32(p + 4)) << 32);
 }
 
-bool pread_exact(const std::string& path, uint64_t offset, uint8_t* dst, size_t len) {
-    if (len == 0) return true;
-#if defined(_WIN32)
-    // UTF-8 path -> UTF-16: a narrow CreateFileA would read a Chinese user directory as
-    // the ANSI code page and fail with "file not found" on a path that exists.
-    const std::wstring wide_path = fsutf8::wide_from_utf8(path);
-    if (wide_path.empty()) return false;
-    HANDLE h = CreateFileW(wide_path.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    size_t done = 0;
-    while (done < len) {
-        OVERLAPPED ov{};
-        uint64_t cur = offset + done;
-        ov.Offset     = static_cast<DWORD>(cur & 0xFFFFFFFFull);
-        ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFull);
-        DWORD to_read = static_cast<DWORD>(std::min<size_t>(len - done, 0x40000000u));
-        DWORD got = 0;
-        if (!ReadFile(h, dst + done, to_read, &got, &ov) || got == 0) {
-            CloseHandle(h);
-            return false;
-        }
-        done += got;
-    }
-    CloseHandle(h);
-    return true;
-#else
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    size_t done = 0;
-    while (done < len) {
-        // 64-bit offset explicitly: a 32-bit target (Android armeabi-v7a) has a 32-bit off_t
-        // by default, which truncates a volume larger than 2 GB instead of failing.
-        const uint64_t position = offset + done;
-#if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
-        ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
-#else
-        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(position));
-#endif
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
-        if (n == 0) {
-            ::close(fd);
-            return false;
-        }
-        done += static_cast<size_t>(n);
-    }
-    ::close(fd);
-    return true;
-#endif
-}
-
 bool fsync_file_path(const std::string& path) {
 #if defined(_WIN32)
     const std::wstring wide_path = fsutf8::wide_from_utf8(path);
@@ -209,6 +153,97 @@ bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
 
 } // namespace
 
+bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
+                               size_t len) const {
+    if (len == 0) return true;
+    const uint32_t generation = volume_generation_.load(std::memory_order_acquire);
+
+    std::lock_guard<std::mutex> guard(read_handles_mu_);
+#if defined(_WIN32)
+    CachedReadHandle& slot = read_handles_[vol_id];
+    if (slot.handle == nullptr || slot.generation != generation) {
+        if (slot.handle != nullptr) CloseHandle(static_cast<HANDLE>(slot.handle));
+        slot.handle = nullptr;
+        // FILE_SHARE_DELETE matters: GC may delete a volume while a reader is between
+        // chunks, and refusing the open would turn that into a read error.
+        const std::wstring wide = fsutf8::wide_from_utf8(volume_path(vol_id));
+        if (wide.empty()) return false;
+        HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        slot.handle = h;
+        slot.generation = generation;
+    }
+    HANDLE h = static_cast<HANDLE>(slot.handle);
+    size_t done = 0;
+    while (done < len) {
+        OVERLAPPED ov{};
+        const uint64_t cur = offset + done;
+        ov.Offset     = static_cast<DWORD>(cur & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFull);
+        DWORD to_read = static_cast<DWORD>(std::min<size_t>(len - done, 0x40000000u));
+        DWORD got = 0;
+        if (!ReadFile(h, dst + done, to_read, &got, &ov) || got == 0) {
+            // Drop the handle so the next attempt reopens; a stale one would keep failing.
+            CloseHandle(h);
+            slot.handle = nullptr;
+            return false;
+        }
+        done += got;
+    }
+    return true;
+#else
+    CachedReadHandle& slot = read_handles_[vol_id];
+    if (slot.fd < 0 || slot.generation != generation) {
+        if (slot.fd >= 0) ::close(slot.fd);
+        slot.fd = ::open(volume_path(vol_id).c_str(), O_RDONLY);
+        if (slot.fd < 0) return false;
+        slot.generation = generation;
+    }
+    size_t done = 0;
+    while (done < len) {
+        const uint64_t position = offset + done;
+#if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
+        ssize_t n = ::pread64(slot.fd, dst + done, len - done, static_cast<off64_t>(position));
+#else
+        ssize_t n = ::pread(slot.fd, dst + done, len - done, static_cast<off_t>(position));
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(slot.fd);
+            slot.fd = -1;
+            return false;
+        }
+        if (n == 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+#endif
+}
+
+void VolumeStore::invalidate_read_handles() const {
+    // Bumping the generation is enough: each cached handle compares against it on use and
+    // closes itself. No lock is taken here, so a caller may do this while holding mu_
+    // exclusively without creating a lock-order edge.
+    volume_generation_.fetch_add(1, std::memory_order_release);
+}
+
+void VolumeStore::close_read_handles() {
+    std::lock_guard<std::mutex> guard(read_handles_mu_);
+    for (auto& kv : read_handles_) {
+#if defined(_WIN32)
+        if (kv.second.handle != nullptr) CloseHandle(static_cast<HANDLE>(kv.second.handle));
+        kv.second.handle = nullptr;
+#else
+        if (kv.second.fd >= 0) ::close(kv.second.fd);
+        kv.second.fd = -1;
+#endif
+    }
+    read_handles_.clear();
+}
+
+
 VolumeStore::VolumeStore(const VolumeStoreConfig& cfg) : cfg_(cfg) {
     if (cfg_.max_volume_size < 4096) {
         cfg_.max_volume_size = kDefaultMaxVolumeSize;
@@ -217,6 +252,7 @@ VolumeStore::VolumeStore(const VolumeStoreConfig& cfg) : cfg_(cfg) {
 
 VolumeStore::~VolumeStore() {
     if (write_stream_.is_open()) write_stream_.close();
+    close_read_handles();
 }
 
 std::string VolumeStore::volume_path(uint32_t vol_id) const {
@@ -480,10 +516,9 @@ bool VolumeStore::read_chunk_by_record(const IndexRecord& rec, std::vector<uint8
 }
 
 bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
-    const std::string vpath = volume_path(rec.vol_id);
     out_cipher.resize(rec.comp_len);
     const uint64_t payload_offset = rec.offset + kVolumeFrameHeaderSize;
-    return pread_exact(vpath, payload_offset, out_cipher.data(), rec.comp_len);
+    return pread_volume(rec.vol_id, payload_offset, out_cipher.data(), rec.comp_len);
 }
 
 bool VolumeStore::read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const {
@@ -641,7 +676,8 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
 
 bool VolumeStore::rebuild_index_from_volumes() {
     std::unique_lock<std::shared_mutex> lock(mu_);
-    // This path truncates a partial tail, which needs the handle gone.
+    // This path truncates a partial tail, which needs the handles gone.
+    invalidate_read_handles();
     close_write_stream_locked();
     index_.clear();
     const auto vols = list_volume_ids_locked();
@@ -714,6 +750,9 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                             uint32_t max_volumes_to_compact) {
     GcStats stats{};
     std::unique_lock<std::shared_mutex> lock(mu_);
+    // Every cached read handle dies here: the volumes below are deleted, compacted and
+    // truncated, and on Windows a handle to a deleted file still hands out its bytes.
+    invalidate_read_handles();
     // Nothing below may run with the append handle open: a delete fails and a compaction
     // renames its candidate. Compaction appends (relocating live chunks), which reopens the
     // stream, so it is closed again on every exit path by this guard.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "casvfs/types.hpp"
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -92,6 +93,12 @@ public:
 private:
     // Requires mu_ (shared for readers, exclusive for GC).
     bool read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
+    // Reads through a cached per-volume read handle. The handle is invalidated by
+    // volume_generation_, which any operation that deletes, compacts or truncates a volume
+    // must bump first: on Windows a deleted file keeps serving bytes through an open handle.
+    bool pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const;
+    void invalidate_read_handles() const;
+    void close_read_handles();
     bool load_index_file();
     bool index_matches_volumes_locked() const;
     bool save_index_file_locked();
@@ -111,6 +118,19 @@ private:
 
     VolumeStoreConfig cfg_;
     mutable std::shared_mutex mu_;
+    // Read path only. Its own mutex because the read path holds mu_ shared, and this is a
+    // leaf lock: nothing else is acquired while it is held.
+    struct CachedReadHandle {
+#if defined(_WIN32)
+        void* handle = nullptr; // HANDLE, INVALID_HANDLE_VALUE when closed
+#else
+        int fd = -1;
+#endif
+        uint32_t generation = 0;
+    };
+    mutable std::mutex read_handles_mu_;
+    mutable std::unordered_map<uint32_t, CachedReadHandle> read_handles_;
+    mutable std::atomic<uint32_t> volume_generation_{0};
     std::unordered_map<Hash32, IndexRecord, Hash32Hash> index_;
     uint32_t active_vol_id_   = 0;
     uint64_t active_vol_size_ = 0;
