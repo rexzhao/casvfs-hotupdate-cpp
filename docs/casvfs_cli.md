@@ -660,7 +660,64 @@ casvfs_cli genkey "ProdGlobalSalt_v1"
 
 BLAKE3(seed)，同 seed 恒定输出。
 
+### 3.13 `verify` — 发布前确认清单可用
+
+```bash
+casvfs_cli verify --manifest ./cdn/manifest_v0201.bin [--cdn ./cdn]
+```
+
+对清单 `download_plan` 里出现的每个 `remote_pack_id`，检查对应 `cdn_pack_vXXXX.bin` 是否存在、
+是否覆盖计划指向的字节区间（`offset + comp_len <= 文件大小`）。`--cdn` 缺省为该清单所在目录。
+
+```
+Manifest v201: 5 chunks across 2 pack(s) in ./cdn
+  ok       cdn_pack_v0201.bin  (4 chunks, 600.1 KB)
+  ok       cdn_pack_v0202.bin  (1 chunks, 150.0 KB)
+verify OK
+```
+
+三类问题都会让退出码变成 `1`：
+
+| 标记 | 含义 |
+| :--- | :--- |
+| `MISSING` | 清单引用的 pack 不在目录里（最常见：裁保留期时删多了） |
+| `TRUNCATED` | pack 存在但比计划指向的末尾短（上传被截断、或清单与包不配套） |
+| `UNREADABLE` | `stat` 失败（权限 / 文件被占用） |
+
+只读，不解密不校验块哈希（那是 `dump` 的事），可以放心在发版流水线里跑。
+
+### 3.14 `retain` — 列出可安全删除的历史 pack
+
+```bash
+casvfs_cli retain --cdn ./cdn [--verbose]
+```
+
+读取 `base.json` 与目录里所有 `manifest_v*.bin`，算出**还被引用**的 pack 集合，剩下的即可删。
+
+```
+Base: v200  (manifest_v0200.bin -> cdn_pack_v0200.bin)
+
+Must keep (2, 750.1 KB):
+  cdn_pack_v0200.bin   (base pack)  600.1 KB
+  cdn_pack_v0201.bin  150.0 KB
+
+Deletable, nothing references them (2, 750.1 KB):
+  cdn_pack_v0100.bin .. cdn_pack_v0101.bin
+```
+
+规则：
+
+1. 起点是 `base.json` 的 `base_version`；没有 `base.json` 时退回目录里最老的清单；
+2. 只统计 `version >= 起点` 的清单——base 之前的历史已经折进 base 包，不再单独需要它们的 pack；
+3. 并上 `base.json` 的 `pack`（base 包既是 delta 客户端取基线块的地方，也是全新安装的入口）。
+
+`--verbose` 展开范围、并给每个 pack 标注「被哪些版本用到」。引用中的 pack 缺失同样返回 `1`
+（并打印 `MISSING`），所以 `retain` 也能当一道健康检查。
+
+**只读**：不会删除任何文件，输出供人工或发布脚本核对后执行。
+
 ---
+
 
 ## 4. 端到端实战脚本
 

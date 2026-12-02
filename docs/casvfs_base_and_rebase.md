@@ -111,8 +111,7 @@ base 之后的块在各自己的 pack 里。所以「客户端版本 < base」�
 ## 4. `pack` 的 base / delta 交互
 
 > **状态**：`--pack-mode base|delta`、`base.json`、以及**按 `base.json` 截断历史链**已实现。
-> 待实现：§6 `retain`（列出可安全删除的历史 pack）。可选的配套是发版门禁 `verify`
-> （确认清单引用的每个 `remote_pack_id` 都在 CDN 目录里），见 §10。
+> `retain`（§6）与 `verify` 也已实现，见 `docs/casvfs_cli.md` 的 3.13 / 3.14。
 
 ### 4.1 建立新 base：`pack --pack-mode base`
 
@@ -195,15 +194,20 @@ Ranges Fetched: 3 (786528 B)；activate 后 6 个文件全部哈希一致
 3. **在窗口内提前裁剪**：若为了省空间把 `(base, now]` 里的某些 pack 也删了，那么缺这些块的
    客户端只能走 `full`——这是**裁剪**造成的，不是 base 本身造成的。
 
-### 5.3 消息措辞（不需要新代码）
+### 5.3 `verify`：把「pack 缺失」提前到发版时
 
-`plan` / `sync` 已有足够信息，不要因为本地版本低于 `base_version` 就提示「改用 full」——按
-§5.1，那个提示是错的。真正不可用时（清单或 pack 缺失）`Failed to open ... pack` 已经把
-文件名说清楚了。
+`casvfs_cli verify --manifest <path> [--cdn <dir>]` 逐 pack 检查存在性与字节区间覆盖，三类问题
+（`MISSING` / `TRUNCATED` / `UNREADABLE`）返回非零。它把客户端那句
+`Failed to open local CDN pack` 提前到发布环节。
+
+与 `retain` 的分工：`retain` 决定「留哪些」，`verify` 证明「留下的够用」。
+
+另外，`plan` / `sync` 不要因为本地版本低于 `base_version` 就提示「改用 full」——按 §5.1，
+那个提示是错的；真正不可用时 `Failed to open ... pack` 已经把文件名说清楚了。
 
 ---
 
-## 6. `retain`：列出可安全删除的历史 pack（待实现）
+## 6. `retain`：列出可安全删除的历史 pack
 
 **为什么需要**：删包目前靠人读 `base_versions` 和继承关系推理，而这条链很长（一份 delta 清单
 可能引用好几代之前的 pack）。算错一次就是客户端 404。
@@ -306,11 +310,11 @@ Deletable (no retained manifest references them):
 
 ## 10. 实施顺序
 
-1. **已完成**：`--pack-mode base|delta`、`base.json`、`release_v*.json` 的 `mode`/`base_versions`、
-   `--prev-manifest` 按 `base.json` 截断。
-2. **下一步：`retain`**（§6）——只读，扫一遍 CDN 目录 + `base.json` 列出零引用的历史 pack。
-   这是整个模型的运维收益所在，没有它删包仍要靠推理。
-3. **可选：`verify`**——只读，发版 CI 确认清单引用的每个 `remote_pack_id` 都在 CDN 目录里
-   且字节区间合法，把「客户端报 pack 缺失」提前到发版时发现。
+全部完成：
 
-两项都是只读逻辑，不涉及格式变更、不写任何产物。
+1. `--pack-mode base|delta`、`base.json`、`release_v*.json` 的 `mode`/`base_versions`；
+2. `--prev-manifest` 按 `base.json` 截断历史链；
+3. `retain`（§6）与 `verify`（§5.3）两个只读运维命令。
+
+模型本身不再有待实现的项。如果将来需要，唯一值得考虑的增强是让 `retain` 直接输出可执行的
+删除脚本，或在 `verify` 里加 `--hash` 逐块校验密文——两者都不改变现有行为。
