@@ -4,6 +4,7 @@
 #include "casvfs/manifest.hpp"
 #include "file_list.hpp"
 #include "progress.hpp"
+#include "root_manifest_util.hpp"
 #include "shard_spec.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -91,6 +92,8 @@ void print_usage(const char* prog) {
         << "      --tags <a,b>             Pack only entries whose tags match (needs --file-list)\n"
         << "      --tag-prefix <p[,p...]>  Pack only entries with a tag starting with one of these\n"
         << "      --exclude-tags <g[,g...]>  Drop entries whose tags match these globs\n"
+        << "      --shard <group>:<tag,tag|*>:<buckets>  Publish one shard per bucket (repeatable)"
+        << "      --profile <name>:<group|shard,...>     Named subscription set (repeatable)"
         << "      --pack-mode <mode>       base|delta (default: delta)\n"
         << "      --allow-salt-change      Permit --prev-manifest with a different salt_id\n"
         << "      --min <bytes>            FastCDC MinSize (default: 32768)\n"
@@ -354,15 +357,28 @@ int cmd_pack(int argc, char** argv) {
     if (opts.pack_mode == casvfs::PackMode::Base) {
         std::cout << "  Base Index:      " << rep.base_index_path << "\n";
     }
-    std::cout << "  Manifest:        " << rep.manifest_path << "\n"
-              << "  Pack:            " << rep.pack_path << "\n"
+    // A sharded release publishes no whole-version manifest, and the pack holds the shard
+    // images too, so both lines have to say what actually happened instead of printing an
+    // empty path and a size that ignores the images.
+    std::cout << "  Manifest:        "
+              << (rep.root_path.empty() ? rep.manifest_path
+                                        : std::string("(sharded: see Root)"))
+              << "\n";
+    if (!rep.root_path.empty()) {
+        std::cout << "  Root:            " << rep.root_path << "\n"
+                  << "  Shards:          " << rep.shard_count << "\n";
+    }
+    std::cout << "  Pack:            " << rep.pack_path << "\n"
               << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
               << "  Total Chunks:    " << rep.total_chunks << "\n"
               << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
               << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
-              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
-              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
+              << "  Pack Bytes:      " << (rep.new_pack_bytes + rep.shard_image_bytes) << "\n";
+    if (rep.shard_image_bytes > 0) {
+        std::cout << "  Shard Bytes:     " << rep.shard_image_bytes << "\n";
+    }
+    std::cout << "  Reused Chunks:   " << rep.reused_chunks << "\n";
     return 0;
 }
 
@@ -386,6 +402,15 @@ int cmd_inspect(int argc, char** argv) {
     if (mpath.empty()) {
         std::cerr << "Usage: casvfs_ingest inspect --manifest <path> [--key id:64hex]...\n";
         return 1;
+    }
+    if (root_manifest_util::looks_like_root(mpath)) {
+        casvfs::RootManifest root{};
+        if (!casvfs::load_root_manifest_file(mpath, root)) {
+            std::cerr << "Failed to load root manifest: " << mpath << "\n";
+            return 1;
+        }
+        root_manifest_util::print(std::cout, root);
+        return 0;
     }
     if (!load_manifest_or_explain(mpath, m)) {
         return 1;

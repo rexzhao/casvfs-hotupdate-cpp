@@ -7,6 +7,7 @@
 #include "cli_config.hpp"
 #include "file_list.hpp"
 #include "progress.hpp"
+#include "root_manifest_util.hpp"
 #include "shard_spec.hpp"
 #include <algorithm>
 #include <chrono>
@@ -1781,14 +1782,20 @@ int cmd_activate(int argc, char** argv) {
         }
     }
 
+    // One store for the whole command: a sharded pending record is a container that has to
+    // be resolved through it, and a second CasVfs just to peek would open every file twice
+    // (and could disagree with the first if the store changed in between).
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+
     ReleaseTarget release{};
-    // A sharded pending record is a container, not a manifest file: it has to be resolved
-    // through the store, which is also what re-reads the staged shard payloads.
     if (has_version && !file_is_root_manifest(manifest_path)) {
-        casvfs::VfsConfig probe_cfg{};
-        probe_cfg.storage_dir = store_dir;
-        casvfs::CasVfs probe(probe_cfg);
-        if (probe.init() && probe.pending_root(from_version, release.root)) {
+        if (vfs.pending_root(from_version, release.root)) {
             release.sharded = true;
             release.path    = manifest_path;
         }
@@ -1800,14 +1807,6 @@ int cmd_activate(int argc, char** argv) {
     if (has_version && release.version() != from_version) {
         std::cerr << "Pending manifest holds v" << release.version() << ", not v"
                   << from_version << "\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
     if (release.sharded) {
@@ -1932,41 +1931,13 @@ int cmd_inspect(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli inspect --manifest <path> [--key id:64hex]...\n";
         return 1;
     }
-    if (file_is_root_manifest(mpath)) {
+    if (root_manifest_util::looks_like_root(mpath)) {
         casvfs::RootManifest root{};
         if (!casvfs::load_root_manifest_file(mpath, root)) {
-            std::cerr << "Failed to load root manifest: " << mpath << char(10);
+            std::cerr << "Failed to load root manifest: " << mpath << "\n";
             return 1;
         }
-        std::cout << "Root v" << root.version << " (salt_id=" << root.salt_id
-                  << ", shards=" << root.shards.size()
-                  << ", profiles=" << root.profiles.size() << ")" << char(10);
-        for (const auto& p : root.profiles) {
-            std::cout << "  Profile \"" << p.name << "\": " << p.shard_ids.size()
-                      << " shard(s)";
-            for (const auto& id : p.shard_ids) std::cout << ' ' << id;
-            std::cout << char(10);
-        }
-        for (const auto& s : root.shards) {
-            std::cout << "  Shard \"" << s.shard_id << "\" key_id=" << s.key_id
-                      << " tags=";
-            for (const auto& t : s.tags) std::cout << t << ' ';
-            std::cout << char(10) << "    size: ";
-            if (s.key_id == 0) {
-                std::cout << s.file_count << " files, " << human_size(s.total_raw);
-            } else {
-                // The root zeroes these for a private shard; printing 0 without saying why
-                // would look like a packing bug.
-                std::cout << "hidden (private shard)";
-            }
-            std::cout << char(10) << "    image: pack v" << s.remote_pack_id << " @ " << s.remote_offset
-                      << " + " << human_size(s.comp_len) << " -> "
-                      << human_size(s.raw_len) << ", blake3=";
-            for (int i = 0; i < 8; ++i) {
-                std::printf("%02x", s.shard_chunk_id[static_cast<size_t>(i)]);
-            }
-            std::cout << "..." << char(10);
-        }
+        root_manifest_util::print(std::cout, root);
         return 0;
     }
     casvfs::Manifest m{};
