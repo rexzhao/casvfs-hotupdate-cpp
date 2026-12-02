@@ -555,7 +555,14 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
         } else {
             stale_paths.push_back(root_state_path(cfg_.storage_dir, false));
         }
-        if (has_current_release_ && current_release_.version != release.version) {
+        // Also when memory diverged from disk: a runtime-only mount moved current_release_
+        // (and rollback_release_) on without writing anything, so the disk's rollback still
+        // names an older version than the one this activation is about to replace. Comparing
+        // versions alone would skip the write and leave the two out of step.
+        const bool rollback_needed =
+            has_current_release_ &&
+            (current_release_.version != release.version || runtime_mount_diverged_);
+        if (rollback_needed) {
             const std::string rollback_path =
                 current_release_.sharded() ? root_state_path(cfg_.storage_dir, true)
                                            : cfg_.storage_dir + "/rollback_manifest.bin";
@@ -603,31 +610,42 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
     // does not fail: the caller asked for a runtime-only mount and got it.
     if (!persist_atomic) {
         runtime_mount_diverged_ = true;
+    } else if (manifest_persistence_uncertain_) {
+        // The write above failed part-way, so disk and memory may still disagree; leave the
+        // GC pause in place for the next init() to clear.
+        runtime_mount_diverged_ = true;
     } else {
-        // A persisted switch rewrote current_manifest.bin (and rollback_manifest.bin)
-        // to match memory, so the extra GC roots the divergence needed are no longer
-        // required.
         runtime_mount_diverged_ = false;
     }
 
-    // Remove activated version from pending manifests if present
+    // Drop this version from the pending set. The on-disk record is checked as well, not
+    // only the in-memory list: an earlier runtime-only activation already removed it from
+    // memory while leaving pending_vNNNN.bin behind, so relying on the list would keep that
+    // file forever and it would go on pinning the version's chunks across restarts.
     auto it = std::remove_if(pending_releases_.begin(), pending_releases_.end(),
                              [&](const MountedRelease& pm) { return pm.version == release.version; });
-    if (it != pending_releases_.end()) {
-        pending_releases_.erase(it, pending_releases_.end());
-        if (persist_atomic) {
-            // An unpersisted unlink can resurrect the file after a crash and
-            // point it at chunks GC has already reclaimed, so confirm the
-            // directory entry too. The memory state above is already committed,
-            // hence the persistence flag rather than a failure return.
-            std::error_code ec;
-            const std::string ppath = pending_manifest_path(cfg_.storage_dir, release.version);
+    const bool was_pending_in_memory = it != pending_releases_.end();
+    pending_releases_.erase(it, pending_releases_.end());
+    if (persist_atomic) {
+        // An unpersisted unlink can resurrect the file after a crash and point it at chunks
+        // GC has already reclaimed, so confirm the directory entry too.
+        std::error_code ec;
+        const std::string ppath = pending_manifest_path(cfg_.storage_dir, release.version);
+        const bool exists = fs::exists(fsutf8::path_from_utf8(ppath), ec) && !ec;
+        if (exists) {
             if (!fs::remove(fsutf8::path_from_utf8(ppath), ec) || ec) {
                 manifest_persistence_uncertain_ = true;
             } else if (!VolumeStore::fsync_directory(pending_manifest_dir(cfg_.storage_dir))) {
                 manifest_persistence_uncertain_ = true;
             }
+        } else if (ec) {
+            manifest_persistence_uncertain_ = true;
         }
+    } else if (was_pending_in_memory) {
+        // Runtime-only: the version is mounted but its pending record still describes it on
+        // disk. That is harmless (the record is a protection list, not a mount request) and
+        // removing it now would be an unpersisted unlink, so leave it and let the next
+        // persisted activation clean it up.
     }
 
     rebuild_file_table_locked();
@@ -755,11 +773,14 @@ bool CasVfs::register_pending_root(const RootManifest& root,
     MountedRelease release{};
     release.version = root.version;
     release.root    = root;
+    std::set<std::string> seen_ids;
     for (const auto& shard_id : shard_ids) {
         const RootShard* shard = root.find_shard(shard_id);
         // An id that the root does not carry is a caller bug, not a best-effort case: the
         // pending record and the root would disagree from the start.
         if (shard == nullptr) return false;
+        // Listing a shard twice would stage it twice; the record is a set of ids.
+        if (!seen_ids.insert(shard_id).second) continue;
         // A shard whose payload never landed is not recorded: there is nothing to protect.
         stage_shard_locked(*shard, release);
     }
@@ -886,11 +907,17 @@ bool CasVfs::load_release_file(const std::string& path, MountedRelease& out) con
     release.root    = root;
     uint16_t mounted = 0;
     if (!r.read_u16(mounted)) return false;
+    // A record that mounts nothing describes no version; mounting it would publish a version
+    // whose file table is empty while the version looks current.
+    if (mounted == 0) return false;
+    std::set<std::string> seen_ids;
     for (uint16_t i = 0; i < mounted; ++i) {
         std::string shard_id;
         if (!r.read_string(shard_id)) return false;
         const RootShard* entry = root.find_shard(shard_id);
         if (entry == nullptr) return false; // the id list and the root disagree
+        // Duplicates would load the same shard twice and hide a corrupted id list.
+        if (!seen_ids.insert(shard_id).second) return false;
         MountedShard shard{};
         std::string why;
         if (!load_mounted_shard(*entry, shard, &why)) return false;
@@ -1187,12 +1214,22 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_for(
     std::vector<MergedRangeRequest> ranges;
     for (const auto& c : missing) {
         if (c.comp_len == 0) continue;
+        // A corrupt plan can carry offsets whose end wraps around, which would make the
+        // merged range cover the whole file (or nothing). Reject the pair instead of
+        // merging it into a bogus request.
+        if (c.comp_len == 0) continue;
+        if (c.remote_offset > std::numeric_limits<uint64_t>::max() - c.comp_len) return {};
         const uint64_t c_start = c.remote_offset;
         const uint64_t c_end   = c.remote_offset + c.comp_len - 1;
 
         if (!ranges.empty() && ranges.back().remote_pack_id == c.remote_pack_id) {
             auto& cur = ranges.back();
-            const uint64_t gap = (c_start > cur.end_offset + 1) ? (c_start - (cur.end_offset + 1)) : 0;
+            // cur.end_offset + 1 would wrap when it is UINT64_MAX; such a range already
+            // covers everything after the chunk, so treat the gap as zero.
+            const uint64_t gap =
+                (cur.end_offset == std::numeric_limits<uint64_t>::max() || c_start <= cur.end_offset + 1)
+                    ? 0
+                    : (c_start - (cur.end_offset + 1));
             const uint64_t merged_end = std::max(cur.end_offset, c_end);
             const uint64_t merged_len = merged_end - cur.start_offset + 1;
             if (gap <= opts.max_gap_bytes && merged_len <= opts.max_range_bytes) {
@@ -1263,8 +1300,12 @@ uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     const auto it = file_table_.find(virtual_path);
     if (it == file_table_.end()) return 0;
+    // Count each distinct chunk once: a file may reference the same chunk twice, and the
+    // download only pays for it once.
     uint64_t missing = 0;
+    std::unordered_set<Hash32, Hash32Hash> seen;
     for (const auto& c : it->second->chunks) {
+        if (!seen.insert(c.chunk_id).second) continue;
         if (!store_.has_chunk(c.chunk_id)) missing += c.comp_len;
     }
     return missing;
@@ -1474,7 +1515,11 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
     if (pos >= fe.raw_size || len == 0) {
         return 0;
     }
-    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(len, fe.raw_size - pos));
+    // Clamp to INT64_MAX as well: the return value is the byte count as int64_t, and a
+    // caller passing SIZE_MAX would otherwise make it negative, which reads as an error.
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(
+        std::min<uint64_t>(len, fe.raw_size - pos),
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
     if (fe.chunks.empty()) return 0;
 
     // Binary search for the first chunk containing `pos`
@@ -1603,7 +1648,10 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
         if (has_current_release_) {
             for (const auto& shard_id : subscriptions_.prefetch_shards) {
                 const RootShard* shard = current_release_.root.find_shard(shard_id);
-                if (shard != nullptr) prefetch_to_read.push_back(*shard);
+                // A public shard in the prefetch list is not a prefetch: its content belongs
+                // to the subscription, and protecting it here would quietly defeat an
+                // unsubscribe. Same rule as shard_is_prefetched_locked()/plan_prefetch_shards.
+                if (shard != nullptr && shard->key_id != 0) prefetch_to_read.push_back(*shard);
             }
         }
     }
@@ -1675,18 +1723,28 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                     if (wanted) live_set.insert(c.chunk_id);
                 }
             }
-            // Chunks no visible file accounts for belong to a still-locked (or
-            // unreadable) envelope. The release key may arrive later, so they must
-            // survive: reclaiming them would break a pre-release unlock that has
-            // already been paid for by a download.
+            // Chunks of a still-locked envelope have to survive: its release key may arrive
+            // later, and the download that paid for those bytes already happened.
+            //
+            // "Not visible" is not a sound test on its own. With CAS dedup a chunk can be
+            // shared by a *visible but unwanted* file (its tag was unsubscribed) and a file
+            // inside a locked envelope - same plaintext, same salt, same chunk id. The
+            // visible file puts it in `visible` without putting it in `live_set`, and a
+            // "not visible" filter would then skip it as already explained, deleting bytes
+            // the locked envelope still needs. So: as soon as one envelope of a shard cannot
+            // be opened, keep that shard's whole plan. Only a shard whose envelopes are all
+            // openable can be trimmed to what the subscription actually wants.
             for (const auto& shard : current_release_.shards) {
-                // The shard image itself is a CAS chunk in this store (Step 3), so the
-                // currently mounted release has to keep its own images alive exactly
-                // like rollback and pending releases do. Without this the first gc
-                // after mounting a sharded release would collect the very payloads
-                // the next init() needs to rebuild the file table.
+                bool any_locked = false;
+                for (const auto& env : shard.manifest.envelopes) {
+                    Key32 key{};
+                    if (!keyring_.get_key(env.key_id, key)) {
+                        any_locked = true;
+                        break;
+                    }
+                }
                 for (const auto& dp : shard.manifest.download_plan) {
-                    if (visible.find(dp.chunk_id) == visible.end()) {
+                    if (any_locked || visible.find(dp.chunk_id) == visible.end()) {
                         live_set.insert(dp.chunk_id);
                     }
                 }
@@ -1730,8 +1788,14 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
         for (const auto& r : disk_roots) {
             mark_release(r);
         }
+
+        // Sweep while still holding the state lock. Releasing it here leaves a window where
+        // open() can publish a handle for a file that was not marked (an unsubscribed tag is
+        // the everyday case): the handle is legitimate, the sweep then deletes its chunks,
+        // and the read fails mid-stream. GC is exclusive by definition, so readers wait for
+        // it instead of racing it.
+        return store_.run_gc(live_set, compaction_threshold, max_volumes);
     }
-    return store_.run_gc(live_set, compaction_threshold, max_volumes);
 }
 
 bool CasVfs::rebuild_index() {

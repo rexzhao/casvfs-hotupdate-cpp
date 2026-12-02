@@ -21,7 +21,14 @@ namespace casvfs {
 namespace {
 
 std::string normalize_vpath(const fs::path& rel) {
-    std::string s = rel.generic_string();
+    // UTF-8, not path::generic_string(): on Windows that returns the ANSI code page, so a
+    // file named with non-ASCII characters would get a virtual path that no client, tag or
+    // whitelist entry can ever match. fsutf8::utf8_from_path() goes through UTF-16, and the
+    // backslashes it leaves are folded to '/' below.
+    std::string s = fsutf8::utf8_from_path(rel);
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+    }
     while (!s.empty() && s[0] == '/') s.erase(s.begin());
     return s;
 }
@@ -370,7 +377,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 out_error = "Whitelist lists the same path twice: " + vpath;
                 return false;
             }
-            const fs::path full = fs::path(opts.input_dir) / as_path;
+            const fs::path full = fsutf8::path_from_utf8(opts.input_dir) / as_path;
             if (!fs::is_regular_file(fsutf8::path_from_utf8(full), ec)) {
                 out_error = "Whitelisted file does not exist: " + vpath;
                 return false;
@@ -382,7 +389,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // resolves volume information, which fails on a WinFsp/FUSE-style mount with
         // ERROR_UNRECOGNIZED_VOLUME and made every scanned file drop out; the virtual
         // path only needs component arithmetic.
-        fs::path root = fs::path(opts.input_dir).lexically_normal();
+        fs::path root = fsutf8::path_from_utf8(opts.input_dir).lexically_normal();
         if (root.filename().empty()) root = root.parent_path();
 
         // Bind the iterator and check every step. A virtual or network filesystem can fail
@@ -390,7 +397,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // ignored, quietly produce zero files: the pack then succeeds with an empty release
         // that only shows up as "Files: 0" in the summary. Each step gets its own
         // error_code so one failure cannot be mistaken for a successful stat.
-        fs::recursive_directory_iterator it(opts.input_dir, ec), end;
+        fs::recursive_directory_iterator it(fsutf8::path_from_utf8(opts.input_dir), ec), end;
         if (ec) {
             out_error = "Cannot scan input directory " + opts.input_dir + ": " + ec.message();
             return false;
@@ -538,6 +545,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 return false;
             }
         }
+        // Keep the release inside the limits its own reader enforces (root_manifest.cpp):
+        // producing a root that deserialize_root_manifest() then refuses would ship an
+        // unreadable version.
+        if (opts.shard_profiles.size() > 256) {
+            out_error = "Too many shard profiles (" +
+                        std::to_string(opts.shard_profiles.size()) + ", limit 256)";
+            return false;
+        }
+        {
+            size_t total_shards = 0;
+            for (const auto& g : opts.shard_groups) {
+                total_shards += std::max<uint32_t>(1, g.buckets);
+            }
+            if (total_shards > 4096) {
+                out_error = "Too many shards (" + std::to_string(total_shards) +
+                            ", limit 4096); reduce the bucket counts";
+                return false;
+            }
+        }
         // Deterministic shard order: configuration order, then bucket index. A client
         // that caches by root entry order must not see it reordered between runs.
         for (size_t gi = 0; gi < opts.shard_groups.size(); ++gi) {
@@ -617,20 +643,23 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::ofstream full_ofs;
     std::ofstream full_tail_ofs;
     if (want_delta) {
-        delta_ofs.open(delta_pack_path, std::ios::binary | std::ios::trunc);
+        delta_ofs.open(fsutf8::path_from_utf8(delta_pack_path),
+                       std::ios::binary | std::ios::trunc);
         if (!delta_ofs) {
             out_error = "Failed to open CDN pack for writing: " + delta_pack_path;
             return false;
         }
     }
     if (want_base) {
-        full_ofs.open(full_pack_path, std::ios::binary | std::ios::trunc);
+        full_ofs.open(fsutf8::path_from_utf8(full_pack_path),
+                      std::ios::binary | std::ios::trunc);
         if (!full_ofs) {
             out_error = "Failed to open full CDN pack for writing: " + full_pack_path;
             return false;
         }
         if (tail_clustering) {
-            full_tail_ofs.open(full_tail_path, std::ios::binary | std::ios::trunc);
+            full_tail_ofs.open(fsutf8::path_from_utf8(full_tail_path),
+                               std::ios::binary | std::ios::trunc);
             if (!full_tail_ofs) {
                 out_error = "Failed to open the full pack staging file: " + full_tail_path;
                 return false;
@@ -725,7 +754,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         fe.tags = std::move(tags);
         Blake3Hasher file_hasher;
 
-        bool chunk_ok = chunker.chunk_file(full_path.string(),
+        bool chunk_ok = chunker.chunk_file(fsutf8::utf8_from_path(full_path),
             [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
                 file_hasher.update(data, len);
                 fe.raw_size += len;
@@ -1350,7 +1379,15 @@ bool read_base_record(const std::string& dir, BaseRecord& out) {
 namespace {
 
 // The chain only needs the version; it shares the record reader so both stay in step.
-bool read_base_version(const std::string& dir, uint32_t& out_version) {
+//
+// "no base.json" and "base.json is corrupt" must not look the same. The first means the
+// directory predates the base model and its whole history is a valid reuse source; the second
+// means the baseline is unknown, so reusing anything older than it would publish a manifest
+// pointing at a retired pack. `out_present` tells the caller which case it is.
+bool read_base_version(const std::string& dir, uint32_t& out_version, bool* out_present) {
+    std::error_code ec;
+    const bool exists = fs::exists(fsutf8::path_from_utf8(dir + "/base.json"), ec);
+    if (out_present != nullptr) *out_present = exists && !ec;
     BaseRecord record{};
     if (!read_base_record(dir, record)) return false;
     out_version = record.base_version;
@@ -1552,7 +1589,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         // through a retired pack. When the directory records a base, nothing before it is
         // a valid reuse source.
         uint32_t base_version = 0;
-        if (read_base_version(path_or_dir, base_version)) {
+        bool base_present = false;
+        if (read_base_version(path_or_dir, base_version, &base_present)) {
             for (auto it = manifests.begin(); it != manifests.end();) {
                 if (it->first < base_version) it = manifests.erase(it);
                 else ++it;
@@ -1566,6 +1604,13 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                             " found in " + path_or_dir;
                 return false;
             }
+        } else if (base_present) {
+            // base.json exists but does not parse: the baseline is unknown, so any manifest
+            // older than it could be reused and would publish a reference to a released pack.
+            out_error = "base.json in " + path_or_dir +
+                        " is unreadable; refusing to pick a reuse source without knowing the "
+                        "baseline (repair or remove it)";
+            return false;
         }
         // Every manifest in the directory is a valid reuse base, including the
         // newest one. Filtering by the release indexes' base_versions would drop
@@ -1610,7 +1655,15 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     } else {
         // A single file argument, which may just as well be a sharded root: both describe
         // one release, and both have a release index that names the ancestors.
-        const std::string dir = fsutf8::path_from_utf8(path_or_dir).parent_path().string();
+        // A bare file name ("manifest_v0100.root.bin", no "./") has an empty parent, and
+        // every path below is built by concatenation: "" + "/base.json" would read the root
+        // directory, and pack_file_path("") would look for /cdn_pack_v0001.bin. Fall back to
+        // the current directory.
+        const std::string dir = [&] {
+            const std::string parent =
+                fsutf8::utf8_from_path(fsutf8::path_from_utf8(path_or_dir).parent_path());
+            return parent.empty() ? std::string(".") : parent;
+        }();
         uint32_t self_version = 0;
         std::vector<Manifest> from_file;
         std::string load_err;
@@ -1635,7 +1688,14 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         // Follow this release's own index back through base_versions so a single file
         // argument still brings the whole ancestor chain.
         uint32_t base_version = 0;
-        const bool base_bounded = read_base_version(dir, base_version);
+        bool base_present = false;
+        const bool base_bounded = read_base_version(dir, base_version, &base_present);
+        if (!base_bounded && base_present) {
+            out_error = "base.json in " + dir +
+                        " is unreadable; refusing to pick a reuse source without knowing the "
+                        "baseline (repair or remove it)";
+            return false;
+        }
         if (base_bounded && self_version < base_version) {
             out_error = "Manifest v" + std::to_string(self_version) + " in " + path_or_dir +
                         " is older than the base v" + std::to_string(base_version) +

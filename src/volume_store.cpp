@@ -143,12 +143,16 @@ bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
     for (char c : num) {
         if (c < '0' || c > '9') return false;
     }
-    try {
-        out_id = static_cast<uint32_t>(std::stoul(num));
-        return true;
-    } catch (...) {
-        return false;
+    // Parse by hand into uint64_t and range-check: std::stoul returns unsigned long, and on
+    // LP64 that silently truncates a 10-digit name to a value that can collide with an
+    // existing volume id.
+    uint64_t parsed = 0;
+    for (char c : num) {
+        parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
     }
+    out_id = static_cast<uint32_t>(parsed);
+    return true;
 }
 
 } // namespace
@@ -223,10 +227,25 @@ bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
 }
 
 void VolumeStore::invalidate_read_handles() const {
-    // Bumping the generation is enough: each cached handle compares against it on use and
-    // closes itself. No lock is taken here, so a caller may do this while holding mu_
-    // exclusively without creating a lock-order edge.
+    // Close, do not merely bump the generation: a volume that is deleted or compacted is
+    // never read again, so a handle left for "the next read to notice" would leak for the
+    // lifetime of the store. On POSIX the fd also keeps the unlinked file's blocks, so
+    // bytes_reclaimed would be a lie; on Windows the file stays in DELETE_PENDING and a
+    // later reopen of the same volume id fails with ERROR_ACCESS_DENIED.
     volume_generation_.fetch_add(1, std::memory_order_release);
+    // read_handles_mu_ is a leaf lock also taken from the shared read path, so taking it
+    // here while mu_ is held exclusively cannot invert an order.
+    std::lock_guard<std::mutex> guard(read_handles_mu_);
+    for (auto& kv : read_handles_) {
+#if defined(_WIN32)
+        if (kv.second.handle != nullptr) CloseHandle(static_cast<HANDLE>(kv.second.handle));
+        kv.second.handle = nullptr;
+#else
+        if (kv.second.fd >= 0) ::close(kv.second.fd);
+        kv.second.fd = -1;
+#endif
+    }
+    read_handles_.clear();
 }
 
 void VolumeStore::close_read_handles() {
@@ -540,8 +559,10 @@ bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
     if (active_vol_size_ > 0 && active_vol_size_ + incoming_frame_bytes > cfg_.max_volume_size) {
         // Rotate to a new volume file; never wrap around and reuse an existing ID.
         if (active_vol_id_ == std::numeric_limits<uint32_t>::max()) return false;
-        if (!fsync_volume_locked(active_vol_id_)) return false;
+        // Close before fsync: fsync_volume_locked() opens its own write handle, which fails
+        // on Windows while ours is still open (no FILE_SHARE_WRITE).
         close_write_stream_locked();
+        if (!fsync_volume_locked(active_vol_id_)) return false;
         ++active_vol_id_;
         active_vol_size_ = 0;
     }
@@ -669,11 +690,24 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         if (!fsync_volume_locked(vid)) return false;
     }
 
-    // Phase 2: Batch-update local index & persist atomically
+    // Phase 2: Batch-update local index & persist atomically.
+    //
+    // The in-memory update is rolled back if the durable write fails: the caller is told the
+    // commit failed, so has_chunk() must not start reporting the chunk as present - the next
+    // index load would not have it, and a restart would look like data loss.
+    std::vector<std::pair<Hash32, IndexRecord>> previous;
+    previous.reserve(new_entries.size());
     for (const auto& kv : new_entries) {
+        const auto it = index_.find(kv.first);
+        if (it != index_.end()) previous.emplace_back(kv.first, it->second);
         index_[kv.first] = kv.second;
     }
-    return save_index_file_locked();
+    if (!save_index_file_locked()) {
+        for (const auto& kv : new_entries) index_.erase(kv.first);
+        for (const auto& kv : previous) index_[kv.first] = kv.second;
+        return false;
+    }
+    return true;
 }
 
 bool VolumeStore::rebuild_index_from_volumes() {
@@ -681,7 +715,10 @@ bool VolumeStore::rebuild_index_from_volumes() {
     // This path truncates a partial tail, which needs the handles gone.
     invalidate_read_handles();
     close_write_stream_locked();
-    index_.clear();
+    // Build into a fresh map and swap at the end: clearing in place would leave the store
+    // with a partial index if a volume fails to read halfway through, which reads back as
+    // "everything on disk after this point was lost".
+    std::unordered_map<Hash32, IndexRecord, Hash32Hash> rebuilt;
     const auto vols = list_volume_ids_locked();
     for (uint32_t vid : vols) {
         const std::string vpath = volume_path(vid);
@@ -725,7 +762,7 @@ bool VolumeStore::rebuild_index_from_volumes() {
                     break; // Corrupt tail
                 }
                 IndexRecord rec{vid, offset, comp_len};
-                index_[cid] = rec;
+                rebuilt[cid] = rec;
                 offset += kVolumeFrameHeaderSize + comp_len;
             }
         }
@@ -737,6 +774,8 @@ bool VolumeStore::rebuild_index_from_volumes() {
             if (ec || !fsync_file_path(vpath)) return false;
         }
     }
+    // Only now is the scan known to be complete; publish it.
+    index_ = std::move(rebuilt);
     if (!vols.empty()) {
         active_vol_id_   = vols.back();
         active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
@@ -829,6 +868,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
             }
         }
         if (save_index_file_locked()) {
+            invalidate_read_handles();
             for (const auto& dv : dead_vols) {
                 std::error_code ec;
                 fs::remove(fsutf8::path_from_utf8(volume_path(dv.vid)), ec);
@@ -838,6 +878,9 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                     }
                     stats.volumes_deleted++;
                     stats.bytes_reclaimed += dv.vol_file_size;
+                } else {
+                    // The index no longer lists it, but the file is still there.
+                    ++stats.volumes_undeleted;
                 }
             }
         } else {
@@ -892,6 +935,9 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         if (!ok) continue;
 
         bool fsync_ok = true;
+        // Same rule as the rotation path: our append handle is still open for the volume the
+        // chunks were just written to, so close it before fsync opens its own.
+        close_write_stream_locked();
         for (uint32_t tv : touched_vols) {
             if (!fsync_volume_locked(tv)) {
                 fsync_ok = false;
@@ -915,7 +961,10 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
             continue;
         }
 
-        // Physically remove old volume only after index commit succeeded
+        // Physically remove old volume only after index commit succeeded. Relocating its
+        // live chunks just opened (or reused) a cached read handle for cand.vid, and the file
+        // cannot go away while that is open.
+        invalidate_read_handles();
         std::error_code ec;
         fs::remove(fsutf8::path_from_utf8(volume_path(cand.vid)), ec);
         stats.volumes_compacted++;

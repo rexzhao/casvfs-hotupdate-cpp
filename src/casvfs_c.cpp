@@ -448,8 +448,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     try {
         double thr = (compaction_threshold > 0.0 && compaction_threshold <= 1.0)
             ? compaction_threshold : 0.35;
-        uint32_t mv = max_volumes > 0 ? max_volumes : 3u;
-        auto s = engine->impl->run_gc(thr, mv);
+        // max_volumes is taken literally: 0 means "delete 100% dead volumes but do not
+        // compact anything", which a host that wants the cheapest possible pass cannot
+        // express otherwise. It used to be replaced with 3.
+        auto s = engine->impl->run_gc(thr, max_volumes);
         if (out_stats) {
             out_stats->volumes_scanned   = s.volumes_scanned;
             out_stats->volumes_deleted   = s.volumes_deleted;

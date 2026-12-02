@@ -18,6 +18,10 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <limits>
 #include <map>
 #include <memory>
@@ -676,10 +680,15 @@ int cmd_plan(int argc, char** argv) {
         uint64_t total_missing = payload_missing;
         uint64_t total_ranges  = 0;
         std::vector<casvfs::MergedRangeRequest> all_ranges;
+        // Two shards can reference the same chunk (CAS dedup across a release), so the bytes
+        // are counted once even though both plans list them.
+        std::unordered_set<casvfs::Hash32, casvfs::Hash32Hash> counted_chunks;
         for (const auto& sub : shard_manifests) {
             const auto missing = vfs.compute_missing_chunks(sub, filter);
             const auto ranges  = vfs.build_range_sync_plan(sub, filter, opts);
-            for (const auto& c : missing) total_missing += c.comp_len;
+            for (const auto& c : missing) {
+                if (counted_chunks.insert(c.chunk_id).second) total_missing += c.comp_len;
+            }
             total_ranges += ranges.size();
             all_ranges.insert(all_ranges.end(), ranges.begin(), ranges.end());
             if (verbose && !json_out) {
@@ -1285,6 +1294,11 @@ int cmd_dump(int argc, char** argv) {
     }
 
     if (out_path == "-") {
+#if defined(_WIN32)
+        // stdout is a text stream by default, which rewrites every 0x0A as 0x0D 0x0A and
+        // silently corrupts the asset being piped out.
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
         constexpr size_t kBuf = 128 * 1024;
         std::vector<uint8_t> buf(kBuf);
         casvfs::Blake3Hasher hasher;

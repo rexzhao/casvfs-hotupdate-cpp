@@ -35,13 +35,17 @@ namespace fsutf8 {
 #if defined(_WIN32)
 // UTF-8 -> UTF-16 for the W APIs. An empty result means the input was not valid UTF-8,
 // which callers treat as "cannot open", never as "empty path".
+//
+// MB_ERR_INVALID_CHARS is essential: without it MultiByteToWideChar silently substitutes
+// U+FFFD for malformed bytes, so a corrupted path would be "converted" into a different,
+// valid-looking path and the caller would open the wrong file instead of failing.
 inline std::wstring wide_from_utf8(const std::string& utf8) {
     if (utf8.empty()) return std::wstring{};
-    const int needed = ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+    const int needed = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
                                              static_cast<int>(utf8.size()), nullptr, 0);
     if (needed <= 0) return std::wstring{};
     std::wstring wide(static_cast<size_t>(needed), L'\0');
-    const int written = ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+    const int written = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
                                               static_cast<int>(utf8.size()), wide.data(),
                                               needed);
     if (written != needed) return std::wstring{};

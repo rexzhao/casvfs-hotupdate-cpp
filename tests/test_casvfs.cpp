@@ -236,16 +236,24 @@ void test_end_to_end_lifecycle() {
                   CASVFS_OK,
               "casvfs_plan_ranges count failed");
         std::vector<casvfs_range_request_t> reqs(total_ranges);
-        // Per-chunk detail: without it a host cannot map a downloaded slice back to the
-        // chunk ids commit needs, so the sizing pass must report it too.
-        std::vector<casvfs_range_chunk_t> chunks(total_chunks);
-        size_t offset = 0;
-        for (auto& r : reqs) {
-            r.chunks           = chunks.empty() ? nullptr : chunks.data() + offset;
-            r.chunks_capacity  = static_cast<uint32_t>(chunks.size() - offset);
-            offset            += r.chunks_capacity;
-        }
+        // Two passes over the same protocol a host has to use: the native side writes each
+        // range's chunks at *that range's* pointer, so the buffer must be sliced by the
+        // per-range counts first. Handing every range the same base (which this test used to
+        // do) hides the bug it is meant to catch, because range 0 then reads range N's data.
         if (total_ranges > 0) {
+            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), 64 * 1024,
+                                     4 * 1024 * 1024, reqs.data(), reqs.size(), &total_ranges,
+                                     &total_chunks) == CASVFS_OK,
+                  "casvfs_plan_ranges header pass failed");
+            std::vector<casvfs_range_chunk_t> chunks(total_chunks);
+            size_t offset = 0;
+            for (auto& r : reqs) {
+                const size_t fit = std::min<size_t>(r.chunk_count, total_chunks - offset);
+                r.chunks          = fit > 0 ? chunks.data() + offset : nullptr;
+                r.chunks_capacity = static_cast<uint32_t>(fit);
+                offset           += fit;
+            }
+            check(offset == total_chunks, "the per-range counts do not add up");
             check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), 64 * 1024,
                                      4 * 1024 * 1024, reqs.data(), reqs.size(), &total_ranges,
                                      &total_chunks) == CASVFS_OK,
@@ -253,6 +261,18 @@ void test_end_to_end_lifecycle() {
             for (const auto& r : reqs) {
                 check(r.chunk_count > 0 && r.chunks != nullptr,
                       "a planned range carries no chunk detail");
+            }
+            // Every reported chunk must belong to its own range and lie inside it. That is
+            // what the aliased-buffer version could not satisfy.
+            for (const auto& r : reqs) {
+                for (uint32_t c = 0; c < r.chunk_count; ++c) {
+                    const auto& ch = r.chunks[c];
+                    check(ch.remote_pack_id == r.remote_pack_id,
+                          "a chunk is reported under a foreign pack id");
+                    check(ch.remote_offset >= r.start_offset &&
+                              ch.remote_offset + ch.comp_len - 1 <= r.end_offset,
+                          "a chunk lies outside the range that reports it");
+                }
             }
         }
 

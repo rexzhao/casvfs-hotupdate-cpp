@@ -326,62 +326,111 @@ namespace CasVfs.Unity
         // sizing pass, allocate both native arrays, fill, then copy into managed objects.
         // maxGapBytes is literal - 0 merges only byte-adjacent chunks, ulong.MaxValue removes
         // the limit - and it is the native side that applies it.
+        // Three passes, because the native side writes each range's chunks at *that range's*
+        // Chunks pointer:
+        //   1. sizing: totals only.
+        //   2. headers and per-range chunk counts, with no chunk buffer attached.
+        //   3. each range gets its own slice of one flat buffer (prefix sums of the counts
+        //      from pass 2), and the data is filled into it.
+        // Handing every range the same base pointer - which this used to do - makes range i
+        // overwrite range 0's chunks, and reading them back with a single running cursor then
+        // mixes ranges together.
         private static CasVfsRange[] PlanRangesCore(RangePlanCall call)
         {
             Check(call(IntPtr.Zero, UIntPtr.Zero, out UIntPtr totalRanges, out UIntPtr totalChunks));
-            ulong rangeCount = totalRanges.ToUInt64();
-            ulong chunkCount = totalChunks.ToUInt64();
+            int rangeCount = checked((int)totalRanges.ToUInt64());
             if (rangeCount == 0) return Array.Empty<CasVfsRange>();
 
             int rangeSize = Marshal.SizeOf<CasVfsRangeRequestNative>();
             int chunkSize = Marshal.SizeOf<CasVfsRangeChunk>();
-            IntPtr ranges = Marshal.AllocHGlobal(rangeSize * (int)rangeCount);
-            IntPtr chunks = chunkCount > 0
-                ? Marshal.AllocHGlobal(chunkSize * (int)chunkCount)
-                : IntPtr.Zero;
+            IntPtr ranges = Marshal.AllocHGlobal(rangeSize * rangeCount);
             try
             {
-                // Every range gets the whole chunk buffer with the same capacity; the native
-                // side fills them in plan order and always reports the true ChunkCount.
-                for (int i = 0; i < (int)rangeCount; i++)
-                {
-                    var seed = new CasVfsRangeRequestNative
-                    {
-                        Chunks = chunks,
-                        ChunksCapacity = (uint)chunkCount,
-                    };
-                    Marshal.StructureToPtr(seed, ranges + i * rangeSize, false);
-                }
-
+                SeedRanges(ranges, rangeCount, rangeSize, IntPtr.Zero, 0u);
                 Check(call(ranges, (UIntPtr)rangeCount, out totalRanges, out totalChunks));
 
-                var result = new CasVfsRange[rangeCount];
-                int cursor = 0;
-                for (int i = 0; i < (int)rangeCount; i++)
+                int chunkCount = checked((int)totalChunks.ToUInt64());
+                IntPtr chunks = chunkCount > 0
+                    ? Marshal.AllocHGlobal(chunkSize * chunkCount)
+                    : IntPtr.Zero;
+                try
                 {
-                    var native = Marshal.PtrToStructure<CasVfsRangeRequestNative>(
-                        ranges + i * rangeSize);
-                    var chunksOut = new CasVfsRangeChunk[native.ChunkCount];
-                    for (int c = 0; c < (int)native.ChunkCount; c++)
+                    // Slice the buffer by the counts just reported, so every range owns a
+                    // disjoint region and its ChunksCapacity is exactly what it may write.
+                    var counts = new int[rangeCount];
+                    int offset = 0;
+                    for (int i = 0; i < rangeCount; i++)
                     {
-                        chunksOut[c] = Marshal.PtrToStructure<CasVfsRangeChunk>(
-                            native.Chunks + cursor * chunkSize);
-                        cursor++;
+                        var native = Marshal.PtrToStructure<CasVfsRangeRequestNative>(
+                            ranges + i * rangeSize);
+                        counts[i] = checked((int)native.ChunkCount);
+                        if (offset + counts[i] > chunkCount)
+                        {
+                            throw new InvalidOperationException(
+                                "range plan grew between the sizing and fill passes");
+                        }
+                        var seeded = native;
+                        seeded.Chunks = counts[i] > 0
+                            ? chunks + offset * chunkSize
+                            : IntPtr.Zero;
+                        seeded.ChunksCapacity = (uint)counts[i];
+                        Marshal.StructureToPtr(seeded, ranges + i * rangeSize, false);
+                        offset += counts[i];
                     }
-                    result[i] = new CasVfsRange
+
+                    Check(call(ranges, (UIntPtr)rangeCount, out totalRanges, out totalChunks));
+
+                    var result = new CasVfsRange[rangeCount];
+                    for (int i = 0; i < rangeCount; i++)
                     {
-                        RemotePackId = native.RemotePackId,
-                        StartOffset = native.StartOffset,
-                        EndOffset = native.EndOffset,
-                        Chunks = chunksOut,
-                    };
+                        var native = Marshal.PtrToStructure<CasVfsRangeRequestNative>(
+                            ranges + i * rangeSize);
+                        // A concurrent change could have grown this range since pass 2; never
+                        // read past the slice that was allocated for it.
+                        int count = (int)native.ChunkCount;
+                        if (count > counts[i])
+                        {
+                            throw new InvalidOperationException(
+                                "range plan changed while being filled; retry the plan");
+                        }
+                        var chunksOut = new CasVfsRangeChunk[count];
+                        for (int c = 0; c < count; c++)
+                        {
+                            chunksOut[c] = Marshal.PtrToStructure<CasVfsRangeChunk>(
+                                native.Chunks + c * chunkSize);
+                        }
+                        result[i] = new CasVfsRange
+                        {
+                            RemotePackId = native.RemotePackId,
+                            StartOffset = native.StartOffset,
+                            EndOffset = native.EndOffset,
+                            Chunks = chunksOut,
+                        };
+                    }
+                    return result;
                 }
-                return result;
+                finally
+                {
+                    if (chunks != IntPtr.Zero) Marshal.FreeHGlobal(chunks);
+                }
             }
             finally
             {
                 Marshal.FreeHGlobal(ranges);
-                if (chunks != IntPtr.Zero) Marshal.FreeHGlobal(chunks);
+            }
+        }
+
+        private static void SeedRanges(IntPtr ranges, int count, int rangeSize, IntPtr chunks,
+                                       uint chunksCapacity)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var seed = new CasVfsRangeRequestNative
+                {
+                    Chunks = chunks,
+                    ChunksCapacity = chunksCapacity,
+                };
+                Marshal.StructureToPtr(seed, ranges + i * rangeSize, false);
             }
         }
 

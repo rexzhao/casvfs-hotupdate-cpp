@@ -255,6 +255,10 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             // The wire format is self-describing only through the plan, so an index
             // past the end (or one paired with the wrong manifest) is a hard error.
             if (static_cast<size_t>(plan_pos) >= download_plan.size()) return false;
+            // A zero-length chunk would leave read_at() with nothing to serve while the file
+            // still claims to cover that range - the read succeeds and returns -1 for the
+            // whole file. No encoder emits one, so it can only be corruption.
+            if (c.raw_len == 0) return false;
             const DownloadPlanEntry& dp = download_plan[plan_pos];
             c.chunk_id   = dp.chunk_id;
             c.comp_len   = dp.comp_len;
