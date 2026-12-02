@@ -364,7 +364,10 @@ def main(argv=None) -> int:
                 entry = merged
             tags = dict(tags)
             tags[args.download_tag] = entry
-            selected = list(selected) + [args.download_tag]
+            # The selection may already name this tag; appending it again would
+            # double every count and print it twice.
+            if args.download_tag not in selected:
+                selected = list(selected) + [args.download_tag]
 
         paths, stats, owners, duplicates = collect_files(tags, selected)
 
@@ -403,9 +406,21 @@ def main(argv=None) -> int:
             emit_tags = {}
             for tag in selected:
                 entry = tags[tag]
-                if tag == args.download_tag:
+                if tag != args.download_tag:
+                    emit_tags[tag] = {k: v for k, v in entry.items() if k not in download_paths}
                     continue
-                emit_tags[tag] = {k: v for k, v in entry.items() if k not in download_paths}
+                # The download tag mixes manifest members with download-list entries that
+                # carry no md5. Only the manifest members can go back into a packagelist,
+                # so filter them out and keep the tag if anything survives instead of
+                # dropping the whole tag (which would lose its legitimate members).
+                kept = {k: v for k, v in entry.items() if k not in download_paths}
+                if SIZE_KEY in kept:
+                    kept[SIZE_KEY] = sum(
+                        m[1] for k, m in kept.items()
+                        if k != SIZE_KEY and isinstance(m, list) and len(m) >= 2
+                        and isinstance(m[1], int))
+                if any(not is_meta_key(k) for k in kept):
+                    emit_tags[tag] = kept
             payload = json.dumps(emit_tags, indent=2, ensure_ascii=False)
             if args.output:
                 args.output.parent.mkdir(parents=True, exist_ok=True)
