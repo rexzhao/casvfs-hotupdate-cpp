@@ -341,19 +341,19 @@ int cmd_pack(int argc, char** argv) {
               << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
               << "  Reused Chunks:   " << rep.reused_chunks << "\n";
 
-    // Operational aid: the delta chain is only as long as the packs it still
-    // references, so publish the set of historical packs a client may need.
+    // Operational aid: a release is only usable while the packs its manifest still
+    // references are on the CDN, so print that set. In Base mode it is just this pack.
     if (!rep.manifest_path.empty()) {
-        casvfs::Manifest delta{};
-        if (casvfs::load_manifest_file(rep.manifest_path, delta)) {
+        casvfs::Manifest published{};
+        if (casvfs::load_manifest_file(rep.manifest_path, published)) {
             std::vector<uint32_t> packs;
-            for (const auto& dp : delta.download_plan) {
+            for (const auto& dp : published.download_plan) {
                 if (std::find(packs.begin(), packs.end(), dp.remote_pack_id) == packs.end()) {
                     packs.push_back(dp.remote_pack_id);
                 }
             }
             std::sort(packs.begin(), packs.end());
-            std::cout << "  Delta Pack Refs: ";
+            std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);
             for (size_t i = 0; i < listed; ++i) std::cout << "v" << packs[i] << ' ';
             if (packs.size() > listed) std::cout << "... (" << packs.size() << " total)";

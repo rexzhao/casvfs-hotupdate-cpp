@@ -87,7 +87,7 @@ void print_usage(const char* prog) {
         << "                               High-security domain salt rule (repeatable)\n"
         << "      --prev-manifest <path>   Previous manifest file or pack output directory (repeatable)\n"
         << "      --file-list <path>       Strict whitelist: <virtual_path> [= tag,tag,...] per line\n"
-        << "      --pack-mode <mode>       base|delta (required)\n"
+        << "      --pack-mode <mode>       base|delta (default: delta)\n"
         << "      --allow-salt-change      Permit --prev-manifest with a different salt_id\n"
         << "      --min <bytes>            FastCDC MinSize (default: 32768)\n"
         << "      --avg <bytes>            FastCDC AvgSize (default: 131072)\n"

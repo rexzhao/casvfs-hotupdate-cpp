@@ -110,8 +110,8 @@ base 之后的块在各自己的 pack 里。所以「客户端版本 < base」�
 
 ## 4. `pack` 的 base / delta 交互
 
-> **状态**：`--pack-mode base|delta` 与 `base.json` 已实现（`pack` 的两种模式、单 `--out`）。
-> 本章其余小节（§4.3 回填、§4.4 物化、§5.3 `verify`、§6 `retain`）仍是待实现部分。
+> **状态**：`--pack-mode base|delta`、`base.json`、以及**按 `base.json` 截断历史链**已实现。
+> 仍待实现：§4.3 回填、§4.4 物化、§5.3 `verify`、§6 `retain`。
 
 ### 4.1 建立新 base：`pack --pack-mode base`
 
@@ -139,7 +139,8 @@ casvfs_cli pack --in ./assets_v202 --out ./cdn --version 202 \
 
 1. 只把「历史清单里没有的块」写进包，其余在 `download_plan` 里指向历史 pack；
 2. `release_vNNNN.json` 写 `"mode": "delta"` 与 `base_versions`（本清单还依赖的历史版本）；
-3. 校验：任何 `dp.remote_pack_id` 必须落在 `{base pack} ∪ {本次传入的 prev 版本 pack 集合}`。
+3. 截断：`--prev-manifest <dir>` 会读该目录的 `base.json`，只收录 `version >= base_version` 的
+   清单；显式传早于基线的清单文件直接报错。这正是 Inv 条件 (2)「只从 base 之后继承」的落地。
 
 ### 4.3 不改清单、只改元数据：回填 base（可选，Phase 2）
 

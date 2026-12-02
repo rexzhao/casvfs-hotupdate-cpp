@@ -184,6 +184,11 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 `base` 模式另写 `base.json`（`base_version` / `salt_id` / `chunking` / `manifest` / `pack` /
 `pack_bytes` / `chunks`），后续 `delta` 构建与保留期清理都以它为准。
 
+**`base.json` 会截断历史**：目录里存在 `base.json` 时，`--prev-manifest <dir>` 只收录
+`version >= base_version` 的历史清单，早于基线的清单被忽略（`base_versions` 也不再列出它们）；
+如果显式传一个早于基线的清单文件，会直接报错。这保证「基线删掉的内容」不会被旧 pack 带回来。
+没有 `base.json` 的目录行为不变。
+
 > `--delta-out` 仍作为 `--out` 的别名。
 
 | 参数 | 必填 | 说明 |

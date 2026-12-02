@@ -3399,6 +3399,120 @@ void test_base_and_delta_modes() {
     std::cout << "[PASS] test_base_and_delta_modes\n";
 }
 
+// A base release resets history: what it dropped must not come back through an older
+// manifest. load_previous_manifest_chain therefore stops at the version recorded in the
+// directory's base.json, both when scanning a directory and when walking a single
+// file's ancestors.
+void test_chain_stops_at_the_base() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_base_cut";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BaseCutSalt"), 9);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("BaseCutKey0"), 9);
+
+    const fs::path src = root / "src";
+    std::vector<uint8_t> block(120 * 1024);
+    auto write_version = [&](uint8_t seed) {
+        for (size_t i = 0; i < block.size(); ++i) {
+            block[i] = static_cast<uint8_t>(seed * 53 + i * 7);
+        }
+        write_file(src / "ab/f0.bin", block);
+    };
+    write_version(1);
+
+    IngestOptions opts{};
+    opts.input_dir   = src.string();
+    opts.output_dir  = (root / "cdn").string();
+    opts.pack_mode   = PackMode::Base;
+    opts.global_salt = salt;
+    opts.envelope_keys[0] = key0;
+
+    std::string err;
+    IngestOptions v100 = opts;
+    v100.version = 100;
+    v100.pack_id = 100;
+    IngestReport r100{};
+    check(run_ingest(v100, r100, err), ("base v100 failed: " + err).c_str());
+
+    write_version(2);
+    IngestOptions v101 = opts;
+    v101.version = 101;
+    v101.pack_id = 101;
+    v101.pack_mode = PackMode::Delta;
+    check(load_previous_manifest_chain(opts.output_dir, v101.previous_manifests, err),
+          ("chain before the second base failed: " + err).c_str());
+    IngestReport r101{};
+    check(run_ingest(v101, r101, err), ("delta v101 failed: " + err).c_str());
+
+    // A second base from the same content tree: this one becomes the cut point.
+    write_version(3);
+    IngestOptions v200 = opts;
+    v200.version = 200;
+    v200.pack_id = 200;
+    IngestReport r200{};
+    check(run_ingest(v200, r200, err), ("base v200 failed: " + err).c_str());
+    check(fs::exists(root / "cdn" / "base.json"), "the second base should record itself");
+
+    // Scanning the directory must now ignore everything before v200.
+    IngestOptions v201 = opts;
+    v201.version = 201;
+    v201.pack_id = 201;
+    v201.pack_mode = PackMode::Delta;
+    check(load_previous_manifest_chain(opts.output_dir, v201.previous_manifests, err),
+          ("chain after the second base failed: " + err).c_str());
+    const auto versions = v201.previous_manifests;
+    check(!versions.empty(), "the chain should still contain the base");
+    for (const auto& m : versions) {
+        check(m.version >= 200u,
+              ("the chain must stop at the base, but holds v" + std::to_string(m.version)).c_str());
+    }
+
+    IngestReport r201{};
+    check(run_ingest(v201, r201, err), ("delta v201 failed: " + err).c_str());
+    const auto index_text = read_file(r201.release_index_path);
+    const std::string index(reinterpret_cast<const char*>(index_text.data()), index_text.size());
+    check(index.find("\"base_versions\": [200]") != std::string::npos,
+          ("base_versions must list only the surviving base: " + index).c_str());
+
+    // A single pre-base file argument is a mistake, not something to silently reuse.
+    {
+        std::vector<Manifest> chain;
+        check(!load_previous_manifest_chain((root / "cdn" / "manifest_v0100.bin").string(),
+                                            chain, err),
+              "a manifest older than the base was accepted");
+        check(err.find("older than the base") != std::string::npos,
+              ("the refusal should name the base: " + err).c_str());
+    }
+
+    // Walking back from the newest delta must not cross the base either.
+    {
+        std::vector<Manifest> chain;
+        check(load_previous_manifest_chain(r201.manifest_path, chain, err),
+              ("single-file chain after the base failed: " + err).c_str());
+        for (const auto& m : chain) {
+            check(m.version >= 200u,
+                  ("single-file walk crossed the base: v" + std::to_string(m.version)).c_str());
+        }
+    }
+
+    // Without base.json nothing changes: an unbounded directory still yields every version.
+    {
+        fs::path plain = root / "plain";
+        fs::create_directories(plain);
+        check(fs::copy_file(root / "cdn" / "manifest_v0100.bin", plain / "manifest_v0100.bin"),
+              "copy of the v100 manifest failed");
+        check(fs::copy_file(root / "cdn" / "manifest_v0200.bin", plain / "manifest_v0200.bin"),
+              "copy of the v200 manifest failed");
+        std::vector<Manifest> chain;
+        check(load_previous_manifest_chain(plain.string(), chain, err),
+              ("an unbounded directory should still load: " + err).c_str());
+        check(chain.size() == 2, "an unbounded directory should keep both versions");
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_chain_stops_at_the_base\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -3431,6 +3545,7 @@ int main() {
     test_input_scan_robustness();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_chain_stops_at_the_base();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();

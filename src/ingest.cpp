@@ -802,6 +802,33 @@ void push_unique_manifest(std::vector<Manifest>& chain, Manifest manifest) {
     chain.push_back(std::move(manifest));
 }
 
+// Reads "base_version" from a directory's base.json. Returns false when the file is
+// absent (the base model is simply not in use) or cannot be parsed, so a directory that
+// predates base.json keeps its old behaviour.
+bool read_base_version(const std::string& dir, uint32_t& out_version) {
+    std::ifstream ifs(dir + "/base.json", std::ios::binary);
+    if (!ifs) return false;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto key_pos = text.find("\"base_version\"");
+    if (key_pos == std::string::npos) return false;
+    const auto colon = text.find(':', key_pos);
+    if (colon == std::string::npos) return false;
+    size_t i = colon + 1;
+    while (i < text.size() && !std::isdigit(static_cast<unsigned char>(text[i]))) {
+        if (text[i] == ',' || text[i] == '}') return false;
+        ++i;
+    }
+    if (i >= text.size()) return false;
+    uint64_t parsed = 0;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+        parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+        ++i;
+    }
+    out_version = static_cast<uint32_t>(parsed);
+    return true;
+}
+
 } // namespace
 
 bool load_previous_manifest_chain(const std::string& path_or_dir,
@@ -834,6 +861,22 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             out_error = "No manifest_v*.bin found in " + path_or_dir;
             return false;
         }
+        // A base release resets history: everything older than it lives inside the base
+        // pack, so reusing an older manifest would let a chunk the base dropped come back
+        // through a retired pack. When the directory records a base, nothing before it is
+        // a valid reuse source.
+        uint32_t base_version = 0;
+        if (read_base_version(path_or_dir, base_version)) {
+            for (auto it = manifests.begin(); it != manifests.end();) {
+                if (it->first < base_version) it = manifests.erase(it);
+                else ++it;
+            }
+            if (manifests.empty()) {
+                out_error = "No manifest at or after base v" + std::to_string(base_version) +
+                            " found in " + path_or_dir;
+                return false;
+            }
+        }
         // Every manifest in the directory is a valid reuse base, including the
         // newest one. Filtering by the release indexes' base_versions would drop
         // the current tip (it is nobody's base yet), which silently turns the next
@@ -855,6 +898,14 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         // Follow this manifest's own release index back through base_versions so a
         // single file argument still brings the whole ancestor chain.
         const std::string dir = fs::path(path_or_dir).parent_path().string();
+        uint32_t base_version = 0;
+        const bool base_bounded = read_base_version(dir, base_version);
+        if (base_bounded && m.version < base_version) {
+            out_error = "Manifest v" + std::to_string(m.version) + " in " + path_or_dir +
+                        " is older than the base v" + std::to_string(base_version) +
+                        " recorded next to it; pass the base manifest or a descendant";
+            return false;
+        }
         std::vector<uint32_t> pending;
         std::vector<uint32_t> visited{m.version};
         push_unique_manifest(out_chain, std::move(m));
@@ -870,6 +921,9 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             const uint32_t version = pending.back();
             pending.pop_back();
             if (std::find(visited.begin(), visited.end(), version) != visited.end()) continue;
+            // Same base truncation as the directory scan: an ancestor older than the base
+            // is already folded into the base pack.
+            if (base_bounded && version < base_version) continue;
             visited.push_back(version);
             std::ostringstream man_name;
             man_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
