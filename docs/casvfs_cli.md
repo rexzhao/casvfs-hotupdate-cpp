@@ -155,14 +155,38 @@ Effective configuration for 'pack' (lowest -> highest precedence):
 
 ```
 casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<64hex>...
-               [--salt-id N] [--pack-id N] [--delta-out <dir>] [--full-out <dir>]
+               --pack-mode base|delta
+               [--salt-id N] [--pack-id N]
                [--rule <prefix>:<key_id>]...
                [--domain-rule <prefix>:<key_id>:<64hex>]...
-               [--prev-manifest <path|dir>]... [--pack-mode delta|full|both]
-               [--full-pack-id N] [--allow-salt-change]
+               [--prev-manifest <path|dir>]...
                [--file-list <path>]
                [--min N] [--avg N] [--max N] [--level N]
 ```
+
+**两种模式，一个输出目录：**
+
+| 模式 | 产出（均在 `--out`） | 用途 |
+| :--- | :--- | :--- |
+| `base` | `manifest_vNNNN.bin` + `cdn_pack_vNNNN.bin` + `base.json` | 自包含全量包，同时把自己记为基线（rebase） |
+| `delta` | `manifest_vNNNN.bin` + `cdn_pack_vNNNN.bin` | 只装本版新块，清单引用 `--prev-manifest` 里的历史 pack |
+
+两者都输出到同一个 `--out`，不再区分 full/delta 目录。`release_vNNNN.json` 描述的就是
+这一份清单 + 一个包：
+
+```json
+{ "version": 261204, "mode": "delta", "dir": ".",
+  "manifest": "manifest_v261204.bin", "pack_id": 261204,
+  "pack": "cdn_pack_v261204.bin", "pack_bytes": 409664, "chunks": 4,
+  "base_versions": [261119] }
+```
+
+`base` 模式另写 `base.json`（`base_version` / `salt_id` / `chunking` / `manifest` / `pack` /
+`pack_bytes` / `chunks`），后续 `delta` 构建与保留期清理都以它为准。
+
+> `--pack-mode full|both` 是旧拼写，仍可用：`full` 等价自包含包但保留旧的 `.full.bin` 命名，
+> `both` 同时发 delta 与 full 两份（需 `--full-out` 分开存）。新脚本请用 `base`/`delta`。
+> `--delta-out` 仍作为 `--out` 的别名。
 
 | 参数 | 必填 | 说明 |
 | :--- | :--- | :--- |
@@ -173,9 +197,10 @@ casvfs_cli pack --in <dir> --out <dir> --version <N> --salt <64hex> --key <id>:<
 | `--key` | ✔ | 信封密钥，至少一个 |
 | `--salt-id` | | 盐 ID，写入清单头（默认 0） |
 | `--pack-id` | | CDN 包编号，默认等于 `--version` |
-| `--pack-mode` | | `delta` / `full` / `both`，**默认 `both`**（见下节） |
-| `--full-pack-id` | | 覆盖 full 包编号，默认与 `--pack-id` 相同（靠目录区分；同目录时必须显式错开） |
-| `--full-out` | | full 清单/包的输出目录。默认 `<delta-out>/full`（`pack-mode=both` 时），也可指向另一个 CDN 路径/桶。**与 `--delta-out` 指同一目录会报错**（两者共用 `pack_id`） |
+| `--out` | ✔ | 输出目录（base 与 delta 都是这一个）。清单、包、`release_vNNNN.json`、（base 模式下的）`base.json` 都在这里。`--delta-out` 是旧别名 |
+| `--pack-mode` | ✔ | `base`（自包含 + 记录基线）或 `delta`（增量）。旧的 `full` / `both` 仍可用 |
+| `--full-pack-id` | | 仅用于 legacy `both`：覆盖 full 侧包编号（默认 `1000000 + pack-id`） |
+| `--full-out` | | 仅用于 legacy `both`：full 侧的输出目录。**`--pack-mode base` 使用它会报错** |
 | `--allow-salt-change` | | 允许 `--prev-manifest` 的 `salt_id` 与本次不一致（默认直接报错） |
 | `--rule` | | 路径前缀 → 信封密钥 ID；未匹配的走不含 rule 的公共信封 |
 | `--domain-rule` | | 同上但启用 DomainSalt 域隔离 |

@@ -3562,6 +3562,176 @@ void test_full_pack_tail_clustering() {
     std::cout << "[PASS] test_full_pack_tail_clustering\n";
 }
 
+// Base and Delta are the two release modes: one output directory, one manifest, one pack.
+// Base is self-contained and records the baseline; Delta references history and reports the
+// packs a client may still need. Both must be usable by exactly the same client code.
+void test_base_and_delta_modes() {
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_base_delta";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BaseDeltaSalt"), 12);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("BaseDeltaKey0"), 12);
+
+    const fs::path src = root / "src";
+    std::vector<uint8_t> block(160 * 1024);
+    auto fill = [&](uint8_t seed) {
+        for (size_t i = 0; i < block.size(); ++i) {
+            block[i] = static_cast<uint8_t>(seed * 37 + i * 11);
+        }
+    };
+    for (int i = 0; i < 6; ++i) {
+        fill(static_cast<uint8_t>(i + 1));
+        write_file(src / ("ab/f" + std::to_string(i) + ".bin"), block);
+    }
+
+    IngestOptions base{};
+    base.input_dir  = src.string();
+    base.output_dir = (root / "cdn").string();
+    base.version    = 81;
+    base.pack_id    = 81;
+    base.pack_mode  = PackMode::Base;
+    base.global_salt = salt;
+    base.envelope_keys[0] = key0;
+
+    IngestReport base_report{};
+    std::string err;
+    check(run_ingest(base, base_report, err), ("base pack failed: " + err).c_str());
+
+    // One directory, plain names, and a baseline record.
+    const fs::path out = root / "cdn";
+    check(fs::exists(out / "manifest_v0081.bin"), "base must publish manifest_vNNNN.bin");
+    check(fs::exists(out / "cdn_pack_v0081.bin"), "base must publish cdn_pack_vNNNN.bin");
+    check(!fs::exists(out / "manifest_v0081.full.bin"),
+          "base must not use the legacy .full suffix");
+    check(fs::exists(out / "base.json"), "base must record itself as the baseline");
+    check(fs::equivalent(base_report.base_index_path, out / "base.json"),
+          "the report should locate base.json");
+    check(base_report.manifest_path.empty(),
+          "base publishes a single manifest, not a delta side");
+
+    // The base manifest is self-contained: every chunk lives in its own pack.
+    Manifest base_manifest{};
+    check(load_manifest_file(base_report.full_manifest_path, base_manifest),
+          "base manifest did not load");
+    check(!base_manifest.download_plan.empty(), "base manifest has no chunks");
+    for (const auto& dp : base_manifest.download_plan) {
+        check(dp.remote_pack_id == 81u,
+              "a base manifest must not reference any other pack");
+    }
+
+    // The release index describes that single pair and names the mode.
+    const auto index_text = read_file(base_report.release_index_path);
+    const std::string index(reinterpret_cast<const char*>(index_text.data()), index_text.size());
+    check(index.find("\"mode\": \"base\"") != std::string::npos, "index should name the mode");
+    check(index.find("\"manifest\": \"manifest_v0081.bin\"") != std::string::npos,
+          "index should point at the plain manifest name");
+    check(index.find("\"delta\"") == std::string::npos,
+          "a base index must not advertise a delta side");
+
+    // Delta on top of it: same directory, same naming, references the base pack.
+    fill(200);
+    write_file(src / "ab/f0.bin", block);
+    fill(201);
+    write_file(src / "ab/added.bin", block);
+
+    IngestOptions delta = base;
+    delta.version = 82;
+    delta.pack_id = 82;
+    delta.pack_mode = PackMode::Delta;
+    delta.previous_manifests = {base_manifest};
+
+    IngestReport delta_report{};
+    check(run_ingest(delta, delta_report, err), ("delta pack failed: " + err).c_str());
+    check(fs::exists(out / "manifest_v0082.bin"), "delta must publish manifest_vNNNN.bin");
+    check(fs::exists(out / "cdn_pack_v0082.bin"), "delta must publish its own pack");
+    check(delta_report.new_unique_chunks > 0, "delta should carry the changed chunks");
+    check(delta_report.new_unique_chunks < base_report.full_plan_chunks,
+          "delta should carry fewer chunks than the base");
+
+    Manifest delta_manifest{};
+    check(load_manifest_file(delta_report.manifest_path, delta_manifest),
+          "delta manifest did not load");
+    bool references_base = false;
+    bool references_missing_pack = false;
+    for (const auto& dp : delta_manifest.download_plan) {
+        if (dp.remote_pack_id == 81u) references_base = true;
+        if (dp.remote_pack_id != 81u && dp.remote_pack_id != 82u) references_missing_pack = true;
+    }
+    check(references_base, "delta should reuse chunks from the base pack");
+    check(!references_missing_pack, "delta must not reference a pack outside {base, own}");
+
+    const auto delta_index_text = read_file(delta_report.release_index_path);
+    const std::string delta_index(reinterpret_cast<const char*>(delta_index_text.data()),
+                                 delta_index_text.size());
+    check(delta_index.find("\"mode\": \"delta\"") != std::string::npos,
+          "delta index should name the mode");
+    check(delta_index.find("\"base_versions\": [81]") != std::string::npos,
+          "delta index should list the base version");
+
+    // A client that installed the base can move to the delta using only those two packs.
+    const std::string store = (root / "client").string();
+    {
+        CasVfs vfs({store, 8 * 1024 * 1024, 0});
+        check(vfs.init(), "base/delta client init failed");
+        check(vfs.add_key_and_save(0, key0), "base/delta client key failed");
+
+        const auto base_pack = read_file(base_report.full_pack_path);
+        std::vector<VolumeStore::PendingChunk> boot;
+        for (const auto& dp : base_manifest.download_plan) {
+            boot.push_back({dp.chunk_id,
+                            std::vector<uint8_t>(base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                                 base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+        }
+        check(vfs.commit_downloaded_chunks(boot, &base_manifest), "base install failed");
+
+        const auto ranges = vfs.build_range_sync_plan(delta_manifest);
+        check(!ranges.empty(), "the update should need at least one range");
+        for (const auto& r : ranges) {
+            check(r.remote_pack_id == 82u,
+                  "every range should come from the delta pack, not the base pack");
+        }
+
+        const auto delta_pack = read_file(delta_report.cdn_pack_path);
+        std::vector<VolumeStore::PendingChunk> update;
+        for (const auto& r : ranges) {
+            for (const auto& dp : r.chunks) {
+                update.push_back({dp.chunk_id,
+                                  std::vector<uint8_t>(delta_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                                       delta_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+            }
+        }
+        check(vfs.commit_downloaded_chunks(update, &delta_manifest), "delta update failed");
+
+        std::vector<FileEntry> entries;
+        check(open_envelope(delta_manifest.envelopes[0], key0, "v82:key0",
+                            delta_manifest.download_plan, entries),
+              "delta envelope did not open");
+        check(entries.size() == 7, "the updated version should hold 7 files");
+        for (const auto& fe : entries) {
+            auto handle = vfs.open(fe.virtual_path);
+            check(handle != nullptr, ("cannot open " + fe.virtual_path).c_str());
+            std::vector<uint8_t> out(fe.raw_size);
+            check(vfs.read_at(*handle, 0, out.data(), out.size()) == static_cast<int64_t>(out.size()),
+                  ("cannot read " + fe.virtual_path).c_str());
+            check(blake3_hash(out.data(), out.size()) == fe.file_hash,
+                  ("wrong bytes for " + fe.virtual_path).c_str());
+        }
+    }
+
+    // A base build must refuse a second output directory: one --out is the whole point.
+    {
+        IngestOptions bad = base;
+        bad.full_output_dir = (root / "elsewhere").string();
+        IngestReport rep{};
+        check(!run_ingest(bad, rep, err), "base mode accepted --full-out");
+        check(err.find("--out") != std::string::npos,
+              ("the refusal should mention --out: " + err).c_str());
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_base_and_delta_modes\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -3595,6 +3765,7 @@ int main() {
     test_ingest_progress_reporting();
     test_input_scan_robustness();
     test_full_pack_tail_clustering();
+    test_base_and_delta_modes();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();

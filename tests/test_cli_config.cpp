@@ -294,20 +294,29 @@ int main() {
         }
     }
 
-    // 5b. Legacy pack key 'out' is ignored in favour of 'delta-out'.
+    // 5b. 'out' is the canonical pack output key again, and still merges with the older
+    //     'delta-out' spelling: the command parser takes the last occurrence of a scalar.
     {
-        const fs::path conf = root / "legacy-out.conf";
-        write_file(conf, "[pack]\nout = ./legacy\ndelta-out = ./cdn\n");
+        const fs::path conf = root / "pack-out.conf";
+        write_file(conf, "[pack]\nout = ./cdn\n");
         std::vector<std::string> out, trace;
         std::string err;
         check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
-              (std::string("legacy out expansion failed: ") + err).c_str());
-        check(last_token_value(out, "--delta-out") == "./cdn", "delta-out should win");
-        check(!has_token(out, "--out"), "legacy 'out' must not reach the pack parser");
-        check(trace.size() == 2 && trace[0].find("skipped") != std::string::npos &&
-              trace[0].find("out = ./legacy") != std::string::npos,
-              ("the skipped legacy 'out' should still be visible: " +
-               (trace.empty() ? std::string("(no trace)") : trace[0])).c_str());
+              (std::string("pack out expansion failed: ") + err).c_str());
+        check(last_token_value(out, "--out") == "./cdn", "pack should accept 'out'");
+
+        // Both spellings in one file: each expands, and the parser sees two scalars.
+        const fs::path both = root / "pack-out-both.conf";
+        write_file(both, "[pack]\nout = ./legacy\ndelta-out = ./cdn\n");
+        std::vector<std::string> out2, trace2;
+        check(expand_args({"casvfs_cli", "pack", "--config", both.string()}, out2, trace2, err),
+              (std::string("pack out/delta-out expansion failed: ") + err).c_str());
+        check(last_token_value(out2, "--out") == "./legacy", "the 'out' entry must expand");
+        check(last_token_value(out2, "--delta-out") == "./cdn", "the 'delta-out' entry must expand");
+        for (const auto& line : trace2) {
+            check(line.find("skipped") == std::string::npos,
+                  ("pack accepts both keys, nothing should be skipped: " + line).c_str());
+        }
     }
 
     // 6. No --config on the command line is a pure pass-through.
