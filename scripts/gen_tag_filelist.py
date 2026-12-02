@@ -38,6 +38,7 @@ import sys
 from pathlib import Path
 
 SIZE_KEY = ".size"  # per-tag metadata entries (".size", ".tag", ...) are not files
+_AUTO = "__auto__"  # sentinel: resolve the download list next to --input
 
 
 def is_meta_key(key: str) -> bool:
@@ -185,6 +186,44 @@ def collect_files(tags: dict, selected) -> tuple:
     return sorted(owners.keys()), stats, owners, {p: t for p, t in owners.items() if len(t) > 1}
 
 
+def load_download_list(path: Path) -> dict:
+    """Loads a download list: JSON object {path: size} or one path per line.
+
+    The files are on-demand assets that are *not* part of the tag manifest, so they
+    are tagged here to keep them in their own package.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise PackagelistError(f"download list not found: {path}")
+    except UnicodeDecodeError as exc:
+        raise PackagelistError(f"download list is not UTF-8 ({path}): {exc}")
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise PackagelistError(f"download list is not valid JSON ({path}): {exc}")
+        if not isinstance(data, dict):
+            raise PackagelistError(f"download list must map path -> size ({path})")
+        out = {}
+        for key, value in data.items():
+            size = 0
+            if isinstance(value, int):
+                size = value
+            elif isinstance(value, list) and len(value) >= 2 and isinstance(value[1], int):
+                size = value[1]
+            out[key] = size
+        return out
+    # Plain text: one path per line, '#' comments.
+    out = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out[line] = 0
+    return out
+
+
 def read_tag_names(path: Path) -> list:
     """Reads one tag per line; '#' comments and blank lines are ignored."""
     names = []
@@ -226,6 +265,21 @@ def main(argv=None) -> int:
                         help="drop tags matching this glob after selection (repeatable)")
     parser.add_argument("--tags-file", type=Path,
                         help="read tag names from a file (one per line, '#' comments)")
+    parser.add_argument("--download-list", type=Path, metavar="PATH", default=_AUTO,
+                        help="on-demand download list to merge (default: downloadlist.txt.txt "
+                             "next to --input when present)")
+    parser.add_argument("--no-download-list", dest="download_list",
+                        action="store_const", const=None,
+                        help="ignore any download list")
+    parser.add_argument("--download-root", default="download", metavar="DIR",
+                        help="prefix added to each download-list path, since those files "
+                             "live under <root>/download/ (default: download; '' to disable)")
+    parser.add_argument("--download-tag", default="download", metavar="NAME",
+                        help="tag assigned to download-list files (default: download)")
+    parser.add_argument("--verify", action="store_true",
+                        help="check that every selected path exists under --verify-root")
+    parser.add_argument("--verify-root", metavar="DIR",
+                        help="root used by --verify (default: the directory of --input)")
     dynamic = parser.add_mutually_exclusive_group()
     dynamic.add_argument("--dynamic-tag", metavar="NAME", default="dynamic",
                          help="tag that receives every file whose packagelist flag is 1 "
@@ -255,6 +309,12 @@ def main(argv=None) -> int:
 
     try:
         tags = load_packagelist(args.input)
+        # Default: the on-demand list that ships next to packagelist.txt. argparse
+        # converts the string default into a Path, hence the string comparison.
+        if str(args.download_list) == _AUTO:
+            candidate = args.input.parent / "downloadlist.txt.txt"
+            args.download_list = candidate if candidate.is_file() else None
+
         if args.list_all_tags:
             for tag in sorted(tags):
                 print(tag)
@@ -273,6 +333,38 @@ def main(argv=None) -> int:
             retagged, moved_files, moved_bytes = retag_dynamic(tags, selected, args.dynamic_tag)
             selected = list(retagged.keys())
             tags = {t: retagged[t] for t in selected}   # keep later stages unchanged
+
+        download_paths = set()
+        if args.download_list:
+            listed = load_download_list(args.download_list)
+            prefix = args.download_root.strip("/\\")
+            entry = collections.OrderedDict()
+            total = 0
+            for raw in sorted(listed):
+                path = normalize_relpath(raw)
+                if not path:
+                    continue
+                if prefix:
+                    path = f"{prefix}/{path}"
+                size = listed[raw] or 0
+                entry[path] = [None, size, 0]   # no md5: these never come from a manifest
+                download_paths.add(path)
+                total += size
+            entry[SIZE_KEY] = total
+            existing = tags.get(args.download_tag)
+            if isinstance(existing, dict):      # merge into a real tag of the same name
+                merged = collections.OrderedDict(existing)
+                for path, meta in entry.items():
+                    if path != SIZE_KEY:
+                        merged[path] = meta
+                merged[SIZE_KEY] = sum(
+                    m[1] for k, m in merged.items()
+                    if k != SIZE_KEY and isinstance(m, list) and len(m) >= 2
+                    and isinstance(m[1], int))
+                entry = merged
+            tags = dict(tags)
+            tags[args.download_tag] = entry
+            selected = list(selected) + [args.download_tag]
 
         paths, stats, owners, duplicates = collect_files(tags, selected)
 
@@ -305,7 +397,16 @@ def main(argv=None) -> int:
         # --emit packagelist writes the (optionally re-tagged) JSON structure.
         lines = selected if args.emit == "tags" else paths
         if args.emit == "packagelist":
-            payload = json.dumps({t: tags[t] for t in selected}, indent=2, ensure_ascii=False)
+            if download_paths:
+                print(f"warning: {len(download_paths)} download-list entries omitted from the "
+                      "packagelist output (they carry no md5)", file=sys.stderr)
+            emit_tags = {}
+            for tag in selected:
+                entry = tags[tag]
+                if tag == args.download_tag:
+                    continue
+                emit_tags[tag] = {k: v for k, v in entry.items() if k not in download_paths}
+            payload = json.dumps(emit_tags, indent=2, ensure_ascii=False)
             if args.output:
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 with open(args.output, "w", encoding="utf-8", newline="\n") as handle:
@@ -318,6 +419,16 @@ def main(argv=None) -> int:
         if args.emit == "tagged":
             # "path = tag" lines; --dedupe leaves the single surviving owner.
             lines = [f"{path} = {','.join(owners[path])}" for path in paths]
+
+        if args.verify:
+            root = Path(args.verify_root) if args.verify_root else args.input.parent
+            missing = [p for p in paths if not (root / p).is_file()]
+            print(f"verified {len(paths) - len(missing)}/{len(paths)} paths under {root}",
+                  file=sys.stderr)
+            for p in missing[:10]:
+                print(f"  missing: {p}", file=sys.stderr)
+            if missing:
+                raise PackagelistError(f"{len(missing)} selected paths do not exist")
 
         if args.output:
             write_list(args.output, lines, "\r\n" if args.crlf else "\n")
