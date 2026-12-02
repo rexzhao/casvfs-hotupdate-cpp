@@ -3055,6 +3055,87 @@ bool stage_sharded_release(casvfs::CasVfs& vfs, const casvfs::RootManifest& root
 // GC has to keep the shard images of the release the *disk* still names, not only the ones
 // in memory: a runtime-only mount moves memory ahead of disk on purpose, and collecting
 // those payloads would make the next init() unable to rebuild the previous version.
+// Batch 1 regression: a sharded pending record has to survive a restart, protect its chunks
+// through a GC pass, and be mountable by version afterwards.
+void test_sharded_pending_survives_restart_and_gc() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_pending";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PendSalt"), 8);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("PendKey"), 7);
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"m.bin", "main"}, {"h.bin", "hd"},
+    };
+    write_random_file(dir / "in" / "m.bin", 6400, 61);
+    write_random_file(dir / "in" / "h.bin", 7300, 62);
+
+    const fs::path out = dir / "rel";
+    casvfs::IngestReport rep{};
+    std::string err;
+    casvfs::IngestOptions opts =
+        make_sharded_opts(dir / "in", out, 200, casvfs::PackMode::Base, salt, key, files);
+    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
+
+    casvfs::RootManifest root{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0200.root.bin").string(), root),
+          "root cannot be read");
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = (dir / "store").string();
+    {
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "client store failed to init");
+        check(vfs.add_key_and_save(0, key), "persisting the key failed");
+        // Subscribe so both shards are part of the subscription the staging helper uses,
+        // then register the release as pending without mounting it: the two-phase flow a
+        // host uses to download now and switch later.
+        check(vfs.subscribe_tag("main"), "subscribe_tag(main) failed");
+        check(vfs.subscribe_tag("hd"), "subscribe_tag(hd) failed");
+        std::vector<casvfs::MountedShard> staged;
+        check(stage_sharded_release(vfs, root, out, staged), "staging failed");
+        std::vector<std::string> ids;
+        for (const auto& shard : root.shards) ids.push_back(shard.shard_id);
+        check(vfs.register_pending_root(root, ids), "register_pending_root failed");
+        check(vfs.current_version() == 0, "registering a pending release must not mount it");
+        check(!fs::exists(dir / "store" / "current_root.bin"),
+              "a pending release must not be written as the current one");
+    }
+
+    // Restart: init() has to read the "CVLS" container, or the pending shard list would be
+    // empty and the next GC would consider every staged chunk unreferenced.
+    {
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "restart with a sharded pending record failed");
+
+        vfs.run_gc(0.0, 1);
+        for (const auto& shard : root.shards) {
+            check(vfs.store().has_chunk(shard.shard_chunk_id),
+                  "gc reclaimed a pending shard image after the restart");
+        }
+
+        casvfs::RootManifest pending{};
+        check(vfs.pending_root(200, pending), "the pending root was lost on the restart");
+        check(pending.shards.size() == root.shards.size(), "the pending root lost shards");
+        check(vfs.activate_pending_root(200), "activating the pending release failed");
+        check(vfs.current_version() == 200, "the pending release did not become current");
+        check(vfs.list_files().size() == 2, "the activated release does not show both files");
+    }
+
+    // The pending file is consumed by activation, so a second activation has nothing to do.
+    {
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "second restart failed");
+        check(vfs.current_version() == 200, "the activated version was not persisted");
+        casvfs::RootManifest gone{};
+        check(!vfs.pending_root(200, gone), "the pending record outlived activation");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_sharded_pending_survives_restart_and_gc\n";
+}
+
 // M5: a named profile becomes the subscription, and a prefetched private shard survives GC
 // until its release key arrives.
 // M5 through the C ABI: a root crosses the boundary as bytes, and a host can ask which
@@ -3310,7 +3391,33 @@ void test_profile_and_prefetch() {
         check(vfs.commit_downloaded_chunks(data, nullptr, true),
               "committing the prefetched data failed");
     }
+    // Drop the release key first: the state under test is "prefetched and mounted, key not
+    // delivered yet", which is exactly the window the prefetch exists for.
+    check(!vfs.key_ids().empty(), "the store should hold the public key");
+    vfs.remove_key(7);
     check(vfs.activate_root(root), "activate_root failed");
+
+    // The prefetched shard is mounted but locked, so its file is not visible yet. That is
+    // the state a client is in between "downloaded" and "release key delivered".
+    check(!vfs.file_exists("e.bin"),
+          "a prefetched private shard must stay invisible without its key");
+
+    // Delivering the key has to be enough: the shard was already mounted, so rebuilding the
+    // file table is all that is missing. Without this the operator would have to re-activate
+    // the release, which no host does on a key delivery.
+    vfs.add_key(7, event_key);
+    check(vfs.file_exists("e.bin"), "adding the release key did not unlock the prefetched shard");
+    {
+        auto handle = vfs.open("e.bin");
+        check(handle != nullptr, "open() failed on the unlocked prefetched file");
+        std::ifstream ifs(dir / "in" / "e.bin", std::ios::binary);
+        const std::vector<uint8_t> want((std::istreambuf_iterator<char>(ifs)),
+                                        std::istreambuf_iterator<char>());
+        std::vector<uint8_t> got(want.size());
+        check(vfs.read_at(*handle, 0, got.data(), got.size()) ==
+                  static_cast<int64_t>(got.size()) && got == want,
+              "the unlocked prefetched file does not read back");
+    }
 
     vfs.run_gc(0.0, 1);
     check(vfs.store().has_chunk(event_shard->shard_chunk_id),
@@ -5028,6 +5135,7 @@ int main() {
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
     test_sharded_pack_and_root();
+    test_sharded_pending_survives_restart_and_gc();
     test_profile_and_prefetch();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();

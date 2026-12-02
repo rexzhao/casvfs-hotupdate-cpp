@@ -162,7 +162,10 @@ bool CasVfs::init() {
     // was already serving, and a re-init that follows deleted files really does drop
     // the stale entries instead of merging the new (empty) disk into memory.
     Keyring next_keyring{};
-    std::vector<Manifest> next_pending;
+    // Pending records are releases, not bare manifests: a sharded one is a root plus the
+    // shards it staged, so the container form has to be read here too (or a restart would
+    // silently drop every pending shard and let GC collect it).
+    std::vector<MountedRelease> next_pending;
     SubscriptionState next_subscriptions{};
     next_subscriptions.tags.push_back(kDefaultTag);
 
@@ -254,10 +257,13 @@ bool CasVfs::init() {
                 continue;
             }
             if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
-            Manifest pm{};
-            const ManifestLoad pm_state = read_manifest_file(entry.path().string(), pm);
-            if (pm_state == ManifestLoad::Unreadable) return fail();
-            if (pm_state == ManifestLoad::Loaded) next_pending.push_back(std::move(pm));
+            MountedRelease pm{};
+            // load_release_file() accepts both forms: the bare "CMNF" manifest and the
+            // "CVLS" container a sharded release writes. Either way a record that is
+            // present but unreadable must fail init, because the chunks it protects would
+            // otherwise look unreferenced to the next GC.
+            if (!load_release_file(entry.path().string(), pm)) return fail();
+            next_pending.push_back(std::move(pm));
         }
         if (ec) return fail();
     } else if (ec) {
@@ -294,8 +300,7 @@ bool CasVfs::init() {
         rollback_release_       = std::move(next_rollback_release);
         has_rollback_release_   = has_next_rollback_release;
         pending_releases_.clear();
-        pending_releases_.reserve(next_pending.size());
-        for (auto& pm : next_pending) pending_releases_.push_back(wrap_manifest(std::move(pm)));
+        pending_releases_ = std::move(next_pending);
         subscriptions_          = std::move(next_subscriptions);
         normalize_subscriptions(subscriptions_);
         // The keyring was just re-read, so no session-scoped marking can still apply.
@@ -695,36 +700,94 @@ bool CasVfs::load_mounted_shard(const RootShard& shard, MountedShard& out,
     return true;
 }
 
+bool CasVfs::shard_is_prefetched_locked(const RootShard& shard) const {
+    // Only a private shard: plan_prefetch_shards() makes the same decision when it builds
+    // the download, and the list may name a public shard because the CLI accepts anything.
+    if (shard.key_id == 0) return false;
+    return std::find(subscriptions_.prefetch_shards.begin(), subscriptions_.prefetch_shards.end(),
+                     shard.shard_id) != subscriptions_.prefetch_shards.end();
+}
+
+bool CasVfs::stage_shard_locked(const RootShard& shard, MountedRelease& out) const {
+    MountedShard mounted{};
+    std::string why;
+    if (!load_mounted_shard(shard, mounted, &why)) return false;
+    out.shards.push_back(std::move(mounted));
+    return true;
+}
+
 bool CasVfs::activate_root(const RootManifest& root, bool persist_atomic) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
 
     MountedRelease release{};
     release.version = root.version;
     release.root    = root;
-
-    // Selection and payload validation happen before the lock: reading shard images is the
-    // slow part and must not block readers of the current version.
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         for (const auto& shard : root.shards) {
-            if (!shard_wanted_locked(shard)) continue;
-            MountedShard mounted{};
-            std::string why;
-            if (!load_mounted_shard(shard, mounted, &why)) {
-                // Half a release is worse than none: the missing shard's files would be
-                // invisible while the version looks mounted, and activation preflight
-                // could not tell the difference.
-                return false;
-            }
-            release.shards.push_back(std::move(mounted));
+            const bool wanted = shard_wanted_locked(shard);
+            const bool prefetched = shard_is_prefetched_locked(shard);
+            if (!wanted && !prefetched) continue;
+            if (stage_shard_locked(shard, release)) continue;
+            // A prefetched shard that has not been downloaded yet is simply not staged: it
+            // is best-effort until its release key arrives, and failing activation over it
+            // would block the version the subscription does cover.
+            if (!wanted) continue;
+            // Half a release is worse than none: the missing shard's files would be
+            // invisible while the version looks mounted, and the preflight could not tell
+            // the difference.
+            return false;
         }
     }
     if (release.shards.empty()) {
-        // Nothing the subscription covers. Mounting would publish a version whose files
-        // are all missing; the caller has to widen its subscription or pass include_all.
+        // Nothing the subscription covers. Mounting would publish a version whose files are
+        // all missing; the caller has to widen its subscription.
         return false;
     }
     return activate_release_locked(release, persist_atomic);
+}
+
+bool CasVfs::register_pending_root(const RootManifest& root,
+                                   const std::vector<std::string>& shard_ids) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    MountedRelease release{};
+    release.version = root.version;
+    release.root    = root;
+    for (const auto& shard_id : shard_ids) {
+        const RootShard* shard = root.find_shard(shard_id);
+        // An id that the root does not carry is a caller bug, not a best-effort case: the
+        // pending record and the root would disagree from the start.
+        if (shard == nullptr) return false;
+        // A shard whose payload never landed is not recorded: there is nothing to protect.
+        stage_shard_locked(*shard, release);
+    }
+    if (release.shards.empty()) return false;
+    // Already under update_mu_ (a non-recursive mutex): the locking public entry would
+    // deadlock here, which is exactly what a first version of this function did.
+    return register_pending_release_locked(release);
+}
+
+bool CasVfs::activate_pending_root(uint32_t version, bool persist_atomic) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    MountedRelease release{};
+    if (!load_release_file(pending_manifest_path(cfg_.storage_dir, version), release)) {
+        return false;
+    }
+    if (!release.sharded()) return false;
+    // No subscription re-selection here: the record is the operator's list of shards.
+    return activate_release_locked(release, persist_atomic);
+}
+
+bool CasVfs::pending_root(uint32_t version, RootManifest& out) const {
+    MountedRelease release{};
+    if (!load_release_file(pending_manifest_path(cfg_.storage_dir, version), release)) {
+        return false;
+    }
+    // A monolithic pending manifest is the older form and is handled by activate --version
+    // through load_manifest_or_explain(); only the sharded container is answered here.
+    if (!release.sharded()) return false;
+    out = std::move(release.root);
+    return true;
 }
 
 bool CasVfs::load_shard_manifests(const std::vector<RootShard>& shards,
@@ -908,11 +971,11 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
 }
 
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
-    return register_pending_release(wrap_manifest(manifest));
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    return register_pending_release_locked(wrap_manifest(manifest));
 }
 
-bool CasVfs::register_pending_release(const MountedRelease& release) {
-    std::lock_guard<std::mutex> update_lock(update_mu_);
+bool CasVfs::register_pending_release_locked(const MountedRelease& release) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     if (!VolumeStore::create_directories_durable(pending_manifest_dir(cfg_.storage_dir))) {
         return false;

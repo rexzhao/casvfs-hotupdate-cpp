@@ -140,6 +140,25 @@ public:
     // or does not decompress into a manifest - never a partially mounted version.
     bool activate_root(const RootManifest& root, bool persist_atomic = true);
 
+    // Registers a sharded release as pending, naming exactly the shards this run downloaded
+    // (the caller passes what it fetched - subscribed, filtered with --tag/--file, or
+    // prefetched). Nothing is mounted, which is the point: a client downloads first and
+    // switches later, and until it switches GC has to leave those chunks alone. Returns
+    // false when an id is not in the root, or none of them is in the store yet.
+    bool register_pending_root(const RootManifest& root,
+                               const std::vector<std::string>& shard_ids);
+
+    // Root of a pending sharded release, so `activate` can mount it by version without the
+    // caller keeping a copy. False when there is no pending file, it is unreadable, or it
+    // holds the older monolithic manifest form.
+    bool pending_root(uint32_t version, RootManifest& out) const;
+
+    // Mounts the shards a pending record names, instead of re-selecting by subscription.
+    // That is what makes a filtered pre-download usable: `sync --tag hd --pending` then
+    // `activate --version N` must mount the shard the operator actually downloaded, even
+    // though they never subscribed to its tag.
+    bool activate_pending_root(uint32_t version, bool persist_atomic = true);
+
     // Reads the sub-manifests of `shards` back out of the store, verified against the
     // hashes in the root. A caller needs this between "shard payloads downloaded" and
     // "activate": without the manifests it cannot tell which data chunks to fetch, and
@@ -277,7 +296,13 @@ private:
     // Requires update_mu_; acquires state_mu_ internally.
     bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
     bool activate_release_locked(const MountedRelease& release, bool persist_atomic);
-    bool register_pending_release(const MountedRelease& release);
+    // Reads one shard back out of the store and appends it, or reports why it cannot.
+    bool stage_shard_locked(const RootShard& shard, MountedRelease& out) const;
+    // True when the shard is private and the operator asked to prefetch it.
+    bool shard_is_prefetched_locked(const RootShard& shard) const;
+    // Requires update_mu_: the public entries that call it (register_pending_manifest,
+    // register_pending_root) hold it already, and update_mu_ is not recursive.
+    bool register_pending_release_locked(const MountedRelease& release);
     // True when the shard carries a tag this install subscribes to.
     bool shard_wanted_locked(const RootShard& shard) const;
     // Reads one shard back out of the store and rehydrates it. Used by activate_root() and

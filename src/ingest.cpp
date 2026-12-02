@@ -482,14 +482,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // version, hence absent from its clients, so it belongs in the tail as well.
     std::unordered_set<Hash32, Hash32Hash> prev_tip_chunks;
     if (want_base && !opts.previous_manifests.empty()) {
-        const Manifest* tip = nullptr;
+        // A sharded previous release arrives as one Manifest per shard, all carrying the
+        // same version. Taking "the first manifest with the highest version" would cluster
+        // only that shard's chunks and scatter everything else into the tail, so collect
+        // every manifest of the tip version.
+        uint32_t tip_version = 0;
+        bool have_tip = false;
         for (const auto& pm : opts.previous_manifests) {
             // Re-packing a version cannot use itself as its own predecessor.
             if (pm.version == opts.version) continue;
-            if (tip == nullptr || pm.version > tip->version) tip = &pm;
+            if (!have_tip || pm.version > tip_version) {
+                tip_version = pm.version;
+                have_tip    = true;
+            }
         }
-        if (tip != nullptr) {
-            for (const auto& dp : tip->download_plan) prev_tip_chunks.insert(dp.chunk_id);
+        if (have_tip) {
+            for (const auto& pm : opts.previous_manifests) {
+                if (pm.version != tip_version) continue;
+                for (const auto& dp : pm.download_plan) prev_tip_chunks.insert(dp.chunk_id);
+            }
         }
     }
     const bool tail_clustering = want_base && !prev_tip_chunks.empty();
