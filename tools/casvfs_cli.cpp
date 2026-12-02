@@ -463,6 +463,67 @@ int cmd_pack(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Release targets
+// ---------------------------------------------------------------------------
+//
+// A release on disk is described by one file: manifest_vNNNN.bin (monolithic) or
+// manifest_vNNNN.root.bin (sharded). Every command that takes --manifest has to accept
+// both, so the detection lives here instead of being repeated per command.
+
+bool file_is_root_manifest(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    uint8_t head[8] = {0};
+    ifs.read(reinterpret_cast<char*>(head), sizeof(head));
+    if (ifs.gcount() != static_cast<std::streamsize>(sizeof(head))) return false;
+    uint32_t fmt = 0;
+    return casvfs::peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
+}
+
+struct ReleaseTarget {
+    bool                  sharded = false;
+    casvfs::RootManifest  root{};
+    casvfs::Manifest      manifest{};
+    std::string           path;
+
+    uint32_t version() const { return sharded ? root.version : manifest.version; }
+};
+
+bool load_release_target(const std::string& path, ReleaseTarget& out) {
+    out = ReleaseTarget{};
+    out.path = path;
+    if (file_is_root_manifest(path)) {
+        if (!casvfs::load_root_manifest_file(path, out.root)) {
+            std::cerr << "Failed to load root manifest: " << path << "\n";
+            return false;
+        }
+        out.sharded = true;
+        return true;
+    }
+    return load_manifest_or_explain(path, out.manifest);
+}
+
+// Fetches one (pack, offset, len) slice from the local CDN directory, the way a range GET
+// would. Shared by the monolithic and sharded paths so both see identical bytes.
+bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offset,
+                    uint32_t len, std::vector<uint8_t>& out) {
+    const std::string pack = (fs::path(cdn_dir) / pack_name_for(pack_id)).string();
+    std::ifstream ifs(pack, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "Failed to open local CDN pack: " << pack << "\n";
+        return false;
+    }
+    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    out.resize(len);
+    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(len));
+    if (ifs.gcount() != static_cast<std::streamsize>(len)) {
+        std::cerr << "Short read from " << pack << " at " << offset << " (" << len << " bytes)\n";
+        return false;
+    }
+    return true;
+}
+
 int cmd_plan(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
@@ -521,8 +582,8 @@ int cmd_plan(int argc, char** argv) {
         return 1;
     }
 
-    casvfs::Manifest target{};
-    if (!load_manifest_or_explain(manifest_path, target)) return 1;
+    ReleaseTarget release{};
+    if (!load_release_target(manifest_path, release)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
@@ -533,6 +594,59 @@ int cmd_plan(int argc, char** argv) {
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
+    if (release.sharded) {
+        // A sharded release needs two downloads: the shard manifests, then the data their
+        // plans point at. The second half cannot be planned until the first is in the
+        // store, so this says honestly which half is missing.
+        const auto planned = vfs.plan_shards(release.root);
+        if (planned.empty()) {
+            std::cerr << "No shard of v" << release.root.version
+                      << " matches the subscription; subscribe a tag first\n";
+            return 1;
+        }
+        std::vector<casvfs::Manifest> shard_manifests;
+        const bool have_manifests = vfs.load_shard_manifests(planned, shard_manifests);
+        std::cout << "Root v" << release.root.version << ": " << planned.size() << " of "
+                  << release.root.shards.size() << " shard(s) selected\n";
+        uint64_t payload_missing = 0;
+        for (const auto& shard : planned) {
+            std::cout << "  " << shard.shard_id;
+            if (vfs.store().has_chunk(shard.shard_chunk_id)) {
+                std::cout << "  manifest: present";
+            } else {
+                std::cout << "  manifest: MISSING (" << shard.comp_len << " B)";
+                payload_missing += shard.comp_len;
+            }
+            std::cout << "\n";
+        }
+        if (!have_manifests) {
+            std::cout << "Shard payloads missing: " << human_size(payload_missing)
+                      << " to fetch before the data plan can be computed\n";
+            return 0;
+        }
+        uint64_t total_missing = payload_missing;
+        uint64_t total_ranges  = 0;
+        for (const auto& sub : shard_manifests) {
+            const auto missing = vfs.compute_missing_chunks(sub, filter);
+            const auto ranges  = vfs.build_range_sync_plan(sub, filter, opts);
+            for (const auto& c : missing) total_missing += c.comp_len;
+            for (const auto& r : ranges) total_ranges += (r.end_offset - r.start_offset + 1);
+            if (verbose) {
+                std::cout << "  shard plan: " << missing.size() << " chunk(s) missing, "
+                          << ranges.size() << " range(s)\n";
+            }
+        }
+        std::cout << "Missing: " << human_size(total_missing) << "  in " << total_ranges
+                  << " range(s)\n";
+        if (json_out) {
+            std::cout << "{\"version\": " << release.root.version << ", \"shards\": "
+                      << planned.size() << ", \"missing_bytes\": " << total_missing
+                      << ", \"ranges\": " << total_ranges << "}";
+        }
+        return 0;
+    }
+
+    casvfs::Manifest target = release.manifest;
     const auto missing = vfs.compute_missing_chunks(target, filter);
     const auto ranges  = vfs.build_range_sync_plan(target, filter, opts);
 
@@ -732,8 +846,17 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
-    casvfs::Manifest target{};
-    if (!load_manifest_or_explain(manifest_path, target)) return 1;
+    ReleaseTarget release{};
+    if (!load_release_target(manifest_path, release)) return 1;
+    casvfs::Manifest target = release.manifest;
+    const bool sharded = release.sharded;
+    if (sharded && force_pending) {
+        // A pending record is one file per version, so it cannot describe several shard
+        // manifests; registering only some of them would let GC reclaim the rest.
+        std::cerr << "--pending is not supported for a sharded release yet; "
+                     "run with --activate" << char(10);
+        return 1;
+    }
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
@@ -752,6 +875,46 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
+    std::vector<casvfs::RootShard> planned_shards;
+    std::vector<casvfs::Manifest>  shard_manifests;
+    if (sharded) {
+        // Step A of a sharded sync: the shard manifests are chunks too, so they are fetched
+        // and verified exactly like data. Without them the data plan cannot be computed.
+        planned_shards = vfs.plan_shards(release.root);
+        if (planned_shards.empty()) {
+            std::cerr << "No shard of v" << release.root.version
+                      << " matches the subscription; subscribe a tag first" << char(10);
+            return 1;
+        }
+        std::vector<casvfs::VolumeStore::PendingChunk> payloads;
+        uint64_t payload_bytes = 0;
+        for (const auto& shard : planned_shards) {
+            if (vfs.store().has_chunk(shard.shard_chunk_id)) continue;
+            std::vector<uint8_t> bytes;
+            if (!read_cdn_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset,
+                                shard.comp_len, bytes)) {
+                return 1;
+            }
+            payload_bytes += bytes.size();
+            casvfs::VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = shard.shard_chunk_id;
+            pc.ciphertext = std::move(bytes);
+            payloads.push_back(std::move(pc));
+        }
+        if (!payloads.empty()) {
+            if (!vfs.commit_downloaded_chunks(payloads, nullptr, true)) {
+                std::cerr << "Failed to verify/commit the shard manifests" << char(10);
+                return 1;
+            }
+            std::cout << "Shard manifests: " << payloads.size() << " fetched, "
+                      << human_size(payload_bytes) << char(10);
+        }
+        if (!vfs.load_shard_manifests(planned_shards, shard_manifests)) {
+            std::cerr << "A shard manifest is missing or does not match the root" << char(10);
+            return 1;
+        }
+    }
+
     // A store with no active version has nothing to protect, so a first install
     // activates by default: leaving it on v0 would download every chunk and then
     // serve an empty file table, which looks exactly like a broken install.
@@ -767,7 +930,7 @@ int cmd_sync(int argc, char** argv) {
     // refuse it), and any first install (whose implicit activation can also be refused).
     // A successful activation consumes the pending file, so registering one costs a
     // single atomic write in the happy path and removes the case analysis below.
-    const bool needs_pending_root = !activate_now || filtered || first_install;
+    const bool needs_pending_root = !sharded && (!activate_now || filtered || first_install);
     bool pending_registered = false;
     if (needs_pending_root) {
         if (!vfs.register_pending_manifest(target)) {
@@ -777,7 +940,17 @@ int cmd_sync(int argc, char** argv) {
         pending_registered = true;
     }
 
-    const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
+    std::vector<casvfs::MergedRangeRequest> ranges;
+    if (sharded) {
+        // One plan per shard; a chunk two shards share is fetched twice, which the commit
+        // below collapses by chunk id.
+        for (const auto& sub : shard_manifests) {
+            const auto part = vfs.build_range_sync_plan(sub, filter, plan_opts);
+            ranges.insert(ranges.end(), part.begin(), part.end());
+        }
+    } else {
+        ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
+    }
     std::vector<casvfs::VolumeStore::PendingChunk> downloaded;
     uint64_t bytes_fetched_from_cdn = 0;
     uint64_t chunk_payload_bytes = 0;
@@ -851,10 +1024,12 @@ int cmd_sync(int argc, char** argv) {
     // Step 3: switch, when this run was supposed to.
     bool activated = false;
     if (activate_now) {
-        if (vfs.activate_manifest(target, true)) {
+        const bool switched = sharded ? vfs.activate_root(release.root, true)
+                                      : vfs.activate_manifest(target, true);
+        if (switched) {
             activated = true;
         } else if (explicit_activate) {
-            std::cerr << "Chunks are committed, but v" << target.version
+            std::cerr << "Chunks are committed, but v" << release.version()
                       << " cannot be activated yet: subscribed tag(s)";
             // Print every subscribed tag, including the default one: it is often the
             // tag whose chunks are actually missing, and hiding it left the message
@@ -887,7 +1062,8 @@ int cmd_sync(int argc, char** argv) {
         mode = "pending (pre-download; run activate to switch)";
     }
 
-    std::cout << "Sync succeeded (manifest v" << target.version << ")\n"
+    std::cout << "Sync succeeded (" << (sharded ? "root" : "manifest") << " v"
+              << release.version() << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
@@ -1326,12 +1502,14 @@ int cmd_activate(int argc, char** argv) {
         }
     }
 
-    casvfs::Manifest m{};
-    if (!load_manifest_or_explain(manifest_path, m)) {
+    ReleaseTarget release{};
+    if (!load_release_target(manifest_path, release)) {
         return 1;
     }
-    if (has_version && m.version != from_version) {
-        std::cerr << "Pending manifest holds v" << m.version << ", not v" << from_version << "\n";
+    casvfs::Manifest m = release.manifest;
+    if (has_version && release.version() != from_version) {
+        std::cerr << "Pending manifest holds v" << release.version() << ", not v"
+                  << from_version << "\n";
         return 1;
     }
 
@@ -1341,6 +1519,22 @@ int cmd_activate(int argc, char** argv) {
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
+    }
+    if (release.sharded) {
+        // A root activation checks its own shard payloads and then the data, so it needs
+        // no separate missing-chunk pre-pass: its refusal covers both halves.
+        if (!vfs.activate_root(release.root, true)) {
+            const auto planned = vfs.plan_shards(release.root);
+            std::cerr << "Cannot activate root v" << release.root.version
+                      << ": a shard payload or one of its data chunks is missing.\n"
+                      << "  selected shards: " << planned.size() << " of "
+                      << release.root.shards.size()
+                      << "; re-run sync for this root to finish the download.\n";
+            return 1;
+        }
+        std::cout << "Activated root v" << release.root.version
+                  << " (unlocked files: " << vfs.list_files().size() << ")\n";
+        return 0;
     }
     // Say why the switch was refused: an incomplete pre-download is the common case,
     // and "Failed to activate" alone would hide that the fix is to re-run sync.

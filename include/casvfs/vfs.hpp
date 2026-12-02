@@ -2,6 +2,7 @@
 
 #include "casvfs/lru_cache.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/root_manifest.hpp"
 #include "casvfs/subscriptions.hpp"
 #include "casvfs/types.hpp"
 #include "casvfs/volume_store.hpp"
@@ -68,8 +69,21 @@ struct MountedShard {
 struct MountedRelease {
     uint32_t version = 0;
     std::vector<MountedShard> shards;
+    // The root this release came from, empty for a monolithic one. Kept so the release
+    // can be persisted and reported back exactly as the server published it.
+    RootManifest root;
 
     bool empty() const { return shards.empty(); }
+    bool sharded() const { return !root.shards.empty(); }
+};
+
+// Which shards of a release to download. The default follows the subscription: a client
+// that subscribes to `main` must not be told to fetch `download` or `dynamic`.
+struct ShardPlanOptions {
+    // Take every shard regardless of subscription. For a first install that wants the
+    // whole release, or for a caller holding pinned paths it cannot map to shards without
+    // the envelopes they live in.
+    bool include_all = false;
 };
 
 class CasVfs {
@@ -109,6 +123,33 @@ public:
     // Mounts a manifest as the active version (atomically switches current_manifest.bin)
     // Decrypts all envelopes whose key_id is currently present in Keyring.
     bool activate_manifest(const Manifest& manifest, bool persist_atomic = true);
+
+    // Which shards of a sharded release this install needs. A shard is needed when one of
+    // its routing tags is subscribed (so the default `core` subscription keeps the core
+    // shard), or when `include_all` is set.
+    std::vector<RootShard> plan_shards(const RootManifest& root,
+                                       const ShardPlanOptions& opts = {}) const;
+
+    // Mounts a sharded release (atomically switches current_root.bin).
+    //
+    // Each needed shard's payload has to be in the store already: it is a chunk, so the
+    // caller fetches it with the same range machinery as the data, verifies it with
+    // commit_downloaded_chunks() and only then activates. Shards outside the subscription
+    // are not mounted at all, so their files stay invisible and their tags stay unowned.
+    // Returns false when a needed payload is missing, does not match its hash in the root,
+    // or does not decompress into a manifest - never a partially mounted version.
+    bool activate_root(const RootManifest& root, bool persist_atomic = true);
+
+    // Reads the sub-manifests of `shards` back out of the store, verified against the
+    // hashes in the root. A caller needs this between "shard payloads downloaded" and
+    // "activate": without the manifests it cannot tell which data chunks to fetch, and
+    // activation refuses a release whose subscribed files are still incomplete.
+    bool load_shard_manifests(const std::vector<RootShard>& shards,
+                              std::vector<Manifest>& out) const;
+
+    // Root of the mounted release, when it is sharded. Returns false for a monolithic one,
+    // which is what a caller needs to tell "this install is sharded" from "it is not".
+    bool current_root(RootManifest& out) const;
 
     // Registers a pending (pre-downloaded, not yet unlocked) manifest so GC protects its chunks.
     bool register_pending_manifest(const Manifest& manifest);
@@ -203,6 +244,16 @@ private:
     bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
     bool activate_release_locked(const MountedRelease& release, bool persist_atomic);
     bool register_pending_release(const MountedRelease& release);
+    // True when the shard carries a tag this install subscribes to.
+    bool shard_wanted_locked(const RootShard& shard) const;
+    // Reads one shard back out of the store and rehydrates it. Used by activate_root() and
+    // by the restart path, which has the root but not the manifests.
+    bool load_mounted_shard(const RootShard& shard, MountedShard& out, std::string* why) const;
+    // Restores a release from current_root.bin/rollback_root.bin: root plus the ids that
+    // were mounted, so a client that only subscribed to one shard does not start reading
+    // the others after a restart.
+    bool load_release_file(const std::string& path, MountedRelease& out) const;
+    bool save_release_file(const std::string& path, const MountedRelease& release);
     // Caller holds update_mu_; takes state_mu_ internally.
     bool read_persisted_live_roots(std::vector<Manifest>& out) const;
     void rebuild_file_table_locked();

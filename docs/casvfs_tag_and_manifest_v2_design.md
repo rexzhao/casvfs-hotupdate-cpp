@@ -358,7 +358,7 @@ struct MountedRelease { RootManifest root; std::vector<MountedShard> shards; };
 | M1 容器恒等重构 | ✅ | `MountedShard`/`MountedRelease`（`include/casvfs/vfs.hpp`）、`src/vfs.cpp` |
 | M2 Root 线格式 | ✅ | `include/casvfs/root_manifest.hpp`、`src/root_manifest.cpp` |
 | M3 ingest 分片产出 + verify/retain 两层穿透 | ✅ | `IngestOptions::shard_groups`/`shard_profiles`、`src/ingest.cpp`、`tools/casvfs_cli.cpp` |
-| M4 客户端加载 Root | 待做 | — |
+| M4 客户端加载 Root | ✅ | `CasVfs::plan_shards` / `activate_root` / `load_shard_manifests` / `current_root`、`current_root.bin`、CLI `plan`/`sync`/`activate` |
 | M5 profile / prefetch / GC / C ABI | 待做 | — |
 
 M3 的两个细节与本文档原写法不同，以实装为准：
@@ -368,6 +368,16 @@ M3 的两个细节与本文档原写法不同，以实装为准：
    只剩第一个分片，delta 于是静默退化成全量重打。展开时必须直接 `push_back`。
 2. **profile 里的组名展开只取已发布的分片**：桶没有文件时不产出分片，这是小版本发布的常态；
    但**直接写死的 `shard_id`** 必须存在，拼错要报错，否则订阅会静默落空。
+
+M4 实装时定下的一条口径：**分片清单本身就是块**。`shard_chunk_id = BLAKE3(压缩镜像)`，所以
+客户端用与数据块完全相同的 Range 取字节 + `commit_downloaded_chunks` 校验落盘，再
+`load_shard_manifests` 读回来算数据计划，最后 `activate_root`。激活时预检对两部分都做：
+先逐分片校验载荷（长度 / BLAKE3 / 解压 / 反序列化），再交给原有的「订阅文件块是否齐全」检查，
+任何一步失败都不挂载——不存在“挂上了一半分片”的版本。
+
+`current_root.bin` 与 `current_manifest.bin` 互斥：分片版本写前者（根 + 已挂载分片 id 列表），
+单清单写后者（字节与 M1 前完全一致）。`activate` 写完一个会删掉另一个，`init()` 先试 root 再试
+manifest，所以一个 store 不会出现两份互相矛盾的版本描述。
 
 #### 3.4.6 新增测试矩阵
 

@@ -474,6 +474,23 @@ Download Plan (target v201, local v100)
 1. **必须带 `--key`**（或该 store 的 keyring 里已有对应密钥）。未解锁信封没有可读文件表，按 Tag/路径筛选根本看不到它，会得到"0 块"；CLI 在"筛选为空且没有任何已解锁文件"时会打印显式告警，避免把缺 key 误读成"无需下载"。
 2. 不带 `--tag/--file` 时是**全量**计划：直接读公开的 `download_plan`，**不需要密钥**，也会覆盖仍锁着的私有信封里已预下载的块。
 
+**分片 release（`manifest_vNNNN.root.bin`）**：计划分两半，因为第二半要靠第一半算出来。
+
+```
+Root v500: 2 of 4 shard(s) selected
+  main_00  manifest: MISSING (238 B)
+  main_01  manifest: MISSING (240 B)
+Shard payloads missing: 478 B to fetch before the data plan can be computed
+```
+
+选中哪些分片由**本地订阅**决定（`shard.tags ∩ subscribed_tags`）；没有命中时直接报错而不是给一个空计划：
+
+```
+No shard of v500 matches the subscription; subscribe a tag first
+```
+
+分片清单都到位后，同一命令会按每个分片自己的 `download_plan` 汇总缺失块与 Range，`--json` 输出 `{version, shards, missing_bytes, ranges}`。
+
 ### 3.3 `sync` — 模拟 Range 下载并提交
 
 ```
@@ -515,6 +532,20 @@ activate --store ./s --version 261204                                           
 
 需要一步到位时加 `--activate`。预下载期间 GC 会通过 pending 清单保护这些块，
 重启后也能继续；`gc --clear-pending` 可显式丢弃。
+
+**分片 release**：`sync` 对根清单走三步——拉分片清单 → 算数据计划 → 提交数据——然后才激活。
+分片清单本身也是块（`shard_chunk_id = BLAKE3(压缩镜像)`），所以同样走校验后才落盘：
+
+```
+Shard manifests: 2 fetched, 478 B
+Sync succeeded (root v500)
+  Ranges Fetched:        2 (14032 B read from local CDN)
+  Active Version:        v500
+  Unlocked Files:        2
+```
+
+两个限制：`--pending` 对分片 release 还不支持（一个 pending 文件只能描述一份清单，
+只登记一部分分片会让 GC 回收其余部分）；需要 `--activate` 或全新安装。
 
 **例外：全新安装会自动激活。** store 还没有任何生效版本时（`current_version()==0`），
 没有「旧版本」需要保护，`sync` 会直接切过去并打印 `Mode: activated (first install)`；
