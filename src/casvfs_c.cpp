@@ -420,7 +420,11 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
     uint64_t pos,
     void* dst,
     size_t len) {
-    if (!engine || !engine->impl || !file || !file->handle) return CASVFS_ERR_INVALID_ARG;
+    // A null destination with a non-zero length is a caller bug, not a zero-byte read: the
+    // copy inside read_at would fault the host process instead of returning an error code.
+    if (!engine || !engine->impl || !file || !file->handle || (!dst && len > 0)) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         int64_t n = engine->impl->read_at(*file->handle, pos, dst, len);
         return n >= 0 ? n : CASVFS_ERR_IO;
