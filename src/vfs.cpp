@@ -444,12 +444,18 @@ void CasVfs::rebuild_file_table_locked() {
     file_snapshots_.erase(expired, file_snapshots_.end());
 
     file_table_.clear();
+    // Which shards still have an envelope this process cannot open - no key, or a key that
+    // does not authenticate it. GC needs that per shard, and recomputing it there would mean
+    // decrypting again; remembering it here costs one bool per shard.
+    current_shard_locked_.assign(current_release_.shards.size(), false);
     if (!has_current_release_) return;
-    for (const auto& shard : current_release_.shards) {
+    for (size_t shard_index = 0; shard_index < current_release_.shards.size(); ++shard_index) {
+      const auto& shard = current_release_.shards[shard_index];
       const Manifest& manifest = shard.manifest;
       for (const auto& env : manifest.envelopes) {
         Key32 k{};
         if (!keyring_.get_key(env.key_id, k)) {
+            current_shard_locked_[shard_index] = true;
             continue; // Envelope locked until release key is added
         }
         // open_envelope() itself verifies the shard-bound AAD, so a spliced
@@ -458,6 +464,9 @@ void CasVfs::rebuild_file_table_locked() {
         if (!open_envelope(env, k,
                            shard_envelope_aad(shard, current_release_.version, env.key_id),
                            manifest.download_plan, entries)) {
+            // A key that does not open its envelope leaves the files just as invisible as a
+            // missing one, and their chunks just as unsafe to reclaim.
+            current_shard_locked_[shard_index] = true;
             continue;
         }
         for (auto& fe : entries) {
@@ -555,24 +564,39 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
         } else {
             stale_paths.push_back(root_state_path(cfg_.storage_dir, false));
         }
-        // Also when memory diverged from disk: a runtime-only mount moved current_release_
-        // (and rollback_release_) on without writing anything, so the disk's rollback still
-        // names an older version than the one this activation is about to replace. Comparing
-        // versions alone would skip the write and leave the two out of step.
-        const bool rollback_needed =
-            has_current_release_ &&
-            (current_release_.version != release.version || runtime_mount_diverged_);
-        if (rollback_needed) {
-            const std::string rollback_path =
-                current_release_.sharded() ? root_state_path(cfg_.storage_dir, true)
-                                           : cfg_.storage_dir + "/rollback_manifest.bin";
+        // Which release ends up as the on-disk rollback depends on why the write is needed:
+        //
+        //  * versions differ: the previous current becomes the rollback, as always.
+        //  * same version but memory diverged: a runtime-only switch already moved the
+        //    previous current into rollback_release_ without touching the disk, so *that* is
+        //    what has to be persisted. Writing current_release_ here would store the version
+        //    being activated and lose the real rollback target. With no rollback in memory
+        //    at all (nothing was ever mounted), any rollback file on disk is stale and just
+        //    has to go.
+        const auto rollback_path_for = [&](const MountedRelease& r) {
+            return r.sharded() ? root_state_path(cfg_.storage_dir, true)
+                               : cfg_.storage_dir + "/rollback_manifest.bin";
+        };
+        if (has_current_release_ && current_release_.version != release.version) {
+            const std::string rollback_path = rollback_path_for(current_release_);
             // Serialization happens before anything touches the disk, so a refusal here
-            // leaves the on-disk state untouched: it is a "this release cannot be
-            // persisted" answer, not an uncertain one.
+            // leaves the on-disk state untouched: it is a "this release cannot be persisted"
+            // answer, not an uncertain one.
             if (!save_release_file(rollback_path, current_release_)) return false;
             stale_paths.push_back(current_release_.sharded()
                                       ? cfg_.storage_dir + "/rollback_manifest.bin"
                                       : root_state_path(cfg_.storage_dir, true));
+        } else if (runtime_mount_diverged_) {
+            if (has_rollback_release_) {
+                const std::string rollback_path = rollback_path_for(rollback_release_);
+                if (!save_release_file(rollback_path, rollback_release_)) return false;
+                stale_paths.push_back(rollback_release_.sharded()
+                                          ? cfg_.storage_dir + "/rollback_manifest.bin"
+                                          : root_state_path(cfg_.storage_dir, true));
+            } else {
+                stale_paths.push_back(cfg_.storage_dir + "/rollback_manifest.bin");
+                stale_paths.push_back(root_state_path(cfg_.storage_dir, true));
+            }
         }
         if (!save_release_file(current_path, release)) {
             manifest_persistence_uncertain_ = true;
@@ -1213,10 +1237,9 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_for(
 
     std::vector<MergedRangeRequest> ranges;
     for (const auto& c : missing) {
-        if (c.comp_len == 0) continue;
-        // A corrupt plan can carry offsets whose end wraps around, which would make the
-        // merged range cover the whole file (or nothing). Reject the pair instead of
-        // merging it into a bogus request.
+        // A zero-length chunk cannot be fetched; a corrupt plan can also carry offsets whose
+        // end wraps around, which would make the merged range cover the whole file (or
+        // nothing). Reject the pair instead of merging it into a bogus request.
         if (c.comp_len == 0) continue;
         if (c.remote_offset > std::numeric_limits<uint64_t>::max() - c.comp_len) return {};
         const uint64_t c_start = c.remote_offset;
@@ -1734,15 +1757,15 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
             // the locked envelope still needs. So: as soon as one envelope of a shard cannot
             // be opened, keep that shard's whole plan. Only a shard whose envelopes are all
             // openable can be trimmed to what the subscription actually wants.
-            for (const auto& shard : current_release_.shards) {
-                bool any_locked = false;
-                for (const auto& env : shard.manifest.envelopes) {
-                    Key32 key{};
-                    if (!keyring_.get_key(env.key_id, key)) {
-                        any_locked = true;
-                        break;
-                    }
-                }
+            for (size_t shard_index = 0; shard_index < current_release_.shards.size();
+                 ++shard_index) {
+                const auto& shard = current_release_.shards[shard_index];
+                // "Cannot open" covers both a missing key and a wrong one: rebuild_file_table
+                // recorded which shards are still sealed, so this does not have to decide by
+                // looking at the keyring alone (a key that is present but does not
+                // authenticate the envelope leaves the files just as unreadable).
+                const bool any_locked = shard_index < current_shard_locked_.size() &&
+                                        current_shard_locked_[shard_index];
                 for (const auto& dp : shard.manifest.download_plan) {
                     if (any_locked || visible.find(dp.chunk_id) == visible.end()) {
                         live_set.insert(dp.chunk_id);

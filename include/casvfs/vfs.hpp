@@ -378,6 +378,10 @@ private:
     // What this install asked to keep on disk. Sorted, and never without kDefaultTag.
     SubscriptionState subscriptions_;           // guarded by state_mu_
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
+    // Per shard of current_release_: true while at least one envelope could not be opened
+    // (missing key, or a key that does not authenticate it). Filled by
+    // rebuild_file_table_locked() and read by GC, which must then protect the whole shard.
+    std::vector<bool> current_shard_locked_;
     // Weak references do not prolong handle lifetimes or require callbacks into
     // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
     std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;

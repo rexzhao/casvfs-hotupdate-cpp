@@ -349,6 +349,20 @@ namespace CasVfs.Unity
                 SeedRanges(ranges, rangeCount, rangeSize, IntPtr.Zero, 0u);
                 Check(call(ranges, (UIntPtr)rangeCount, out totalRanges, out totalChunks));
 
+                // The store can change between calls (a concurrent commit or GC). Fewer
+                // ranges would leave the tail of the array holding pass-1 seed entries that
+                // were never written, and reading those back hands out uninitialised heap
+                // memory; more ranges would be silently dropped. Shrink and reject the
+                // growth case rather than returning a plan that does not describe the store.
+                int pass2Ranges = checked((int)totalRanges.ToUInt64());
+                if (pass2Ranges == 0) return Array.Empty<CasVfsRange>();
+                if (pass2Ranges > rangeCount)
+                {
+                    throw new InvalidOperationException(
+                        "range plan grew between the sizing and header passes; retry the plan");
+                }
+                rangeCount = pass2Ranges;
+
                 int chunkCount = checked((int)totalChunks.ToUInt64());
                 IntPtr chunks = chunkCount > 0
                     ? Marshal.AllocHGlobal(chunkSize * chunkCount)
@@ -380,8 +394,14 @@ namespace CasVfs.Unity
 
                     Check(call(ranges, (UIntPtr)rangeCount, out totalRanges, out totalChunks));
 
-                    var result = new CasVfsRange[rangeCount];
-                    for (int i = 0; i < rangeCount; i++)
+                    int filledRanges = checked((int)totalRanges.ToUInt64());
+                    if (filledRanges > rangeCount)
+                    {
+                        throw new InvalidOperationException(
+                            "range plan grew while being filled; retry the plan");
+                    }
+                    var result = new CasVfsRange[filledRanges];
+                    for (int i = 0; i < filledRanges; i++)
                     {
                         var native = Marshal.PtrToStructure<CasVfsRangeRequestNative>(
                             ranges + i * rangeSize);

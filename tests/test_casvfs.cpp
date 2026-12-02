@@ -437,6 +437,75 @@ void test_end_to_end_lifecycle() {
     std::cout << "[PASS] test_end_to_end_lifecycle (Ingest + Sync + C ABI + Pending Restart GC + Envelope Unlock + Rebuild + GC)\n";
 }
 
+// A runtime-only mount followed by a persisted one of the *same* version used to write the
+// version being activated into rollback_manifest.bin, losing the real rollback target and
+// leaving memory and disk disagreeing. The rollback file must name the version the
+// runtime-only switch displaced.
+void test_runtime_then_persisted_activation_keeps_the_rollback() {
+    const fs::path dir = test_temp_root() / "casvfs_runtime_then_persist";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("RollbackKey"), 11);
+    auto make_manifest = [](uint32_t version) {
+        Manifest m{};
+        m.version = version;
+        m.salt_id = 1;
+        return m;
+    };
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = (dir / "store").string();
+    casvfs::CasVfs vfs(cfg);
+    check(vfs.init(), "store init failed");
+    check(vfs.add_key_and_save(0, key), "keyring write failed");
+
+    // Disk ends up as current=v100, rollback=v90.
+    check(vfs.activate_manifest(make_manifest(90), true), "activating v90 failed");
+    check(vfs.activate_manifest(make_manifest(100), true), "activating v100 failed");
+
+    // Runtime-only switch to v110: memory moves ahead, disk still says v100/v90.
+    check(vfs.activate_manifest(make_manifest(110), false), "runtime-only activate failed");
+    // Same version again, this time persisted.
+    check(vfs.activate_manifest(make_manifest(110), true), "persisted activate of v110 failed");
+
+    Manifest rollback{};
+    const std::string rollback_path = (dir / "store" / "rollback_manifest.bin").string();
+    check(casvfs::load_manifest_file(rollback_path, rollback),
+          "no rollback_manifest.bin was written");
+    check(rollback.version == 100,
+          "the rollback must be the version the runtime-only switch displaced (v100)");
+
+    Manifest current{};
+    check(casvfs::load_manifest_file((dir / "store" / "current_manifest.bin").string(), current),
+          "no current_manifest.bin was written");
+    check(current.version == 110, "the current manifest must be v110");
+
+    // Memory and disk agree, so a restart reproduces the same pair.
+    {
+        casvfs::CasVfs again(cfg);
+        check(again.init(), "restart failed");
+        check(again.current_version() == 110, "the restarted store lost v110");
+    }
+
+    // A first mount that was runtime-only and then persisted must not invent a rollback.
+    {
+        casvfs::VfsConfig fresh{};
+        fresh.storage_dir = (dir / "fresh").string();
+        fs::create_directories(dir / "fresh", ec);
+        casvfs::CasVfs store(fresh);
+        check(store.init(), "fresh store init failed");
+        check(store.activate_manifest(make_manifest(5), false), "runtime-only first mount failed");
+        check(store.activate_manifest(make_manifest(5), true), "persisted first mount failed");
+        check(!fs::exists(dir / "fresh" / "rollback_manifest.bin", ec),
+              "a first mount must not write a rollback pointing at itself");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_runtime_then_persisted_activation_keeps_the_rollback\n";
+}
+
 void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     const fs::path root = test_temp_root() / "casvfs_test_chain_tip";
     fs::remove_all(root);
@@ -5295,6 +5364,7 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
+    test_runtime_then_persisted_activation_keeps_the_rollback();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();
     test_non_ascii_storage_path();

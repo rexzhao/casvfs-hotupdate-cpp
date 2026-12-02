@@ -356,7 +356,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             // Validate the path as written, before normalize_vpath() strips a leading
             // '/': doing it afterwards would turn "/etc/passwd" into the harmless
             // relative "etc/passwd" and pack a file the release never meant to ship.
-            const fs::path as_path(raw);
+            const fs::path as_path = fsutf8::path_from_utf8(raw);
             if (as_path.is_absolute()) {
                 out_error = "Whitelist entry escapes the input directory: " + raw;
                 return false;
@@ -1387,7 +1387,9 @@ namespace {
 bool read_base_version(const std::string& dir, uint32_t& out_version, bool* out_present) {
     std::error_code ec;
     const bool exists = fs::exists(fsutf8::path_from_utf8(dir + "/base.json"), ec);
-    if (out_present != nullptr) *out_present = exists && !ec;
+    // A failed stat is not "there is no base.json": it means we cannot tell, which must be
+    // reported as present-but-unreadable so the caller refuses to guess a baseline.
+    if (out_present != nullptr) *out_present = exists || ec;
     BaseRecord record{};
     if (!read_base_record(dir, record)) return false;
     out_version = record.base_version;
@@ -1565,7 +1567,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             uint32_t version = 0;
             bool full = false;
             if (parse_root_filename(name, version)) {
-                roots[version] = entry.path().string();
+                roots[version] = fsutf8::utf8_from_path(entry.path());
                 continue;
             }
             if (parse_manifest_filename(name, version, full)) {
@@ -1575,7 +1577,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 // directory holding only full artifacts is still a valid base.
                 auto it = manifests.find(version);
                 if (it == manifests.end() || (manifest_is_full[version] && !full)) {
-                    manifests[version] = entry.path().string();
+                    manifests[version] = fsutf8::utf8_from_path(entry.path());
                     manifest_is_full[version] = full;
                 }
             }
@@ -1784,7 +1786,7 @@ bool compare_fastcdc_reuse(const std::string& old_path,
         std::error_code ec;
         std::vector<fs::path> list;
         if (fs::is_regular_file(fsutf8::path_from_utf8(p), ec)) {
-            list.push_back(p);
+            list.push_back(fsutf8::path_from_utf8(p));
         } else if (fs::is_directory(fsutf8::path_from_utf8(p), ec)) {
             for (const auto& e : fs::recursive_directory_iterator(fsutf8::path_from_utf8(p), ec)) {
                 if (e.is_regular_file(ec)) list.push_back(e.path());
@@ -1794,7 +1796,8 @@ bool compare_fastcdc_reuse(const std::string& old_path,
             return false;
         }
         for (const auto& f : list) {
-            bool ok = chunker.chunk_file(f.string(), [&](uint64_t, const uint8_t* data, size_t len) {
+            bool ok = chunker.chunk_file(fsutf8::utf8_from_path(f),
+                                         [&](uint64_t, const uint8_t* data, size_t len) {
                 Hash32 h = blake3_hash(data, len);
                 if (is_old) {
                     old_set.insert(h);
