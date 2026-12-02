@@ -26,6 +26,7 @@
 //
 // Header-only so both CLIs and the test suite share one parser.
 #include <algorithm>
+#include "../src/fs_utf8.hpp"
 #include <cctype>
 #include <fstream>
 #include <set>
@@ -92,7 +93,7 @@ inline std::string normalize_path(std::string path) {
 // silently drops or duplicates an entry would publish an incomplete release.
 inline bool load(const std::string& path, std::vector<Entry>& out, std::string& err) {
     out.clear();
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
         err = "cannot read file list: " + path;
         return false;

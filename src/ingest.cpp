@@ -412,15 +412,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             std::error_code stat_ec;
             if (!entry.is_regular_file(stat_ec)) {
                 if (stat_ec) {
-                    out_error = "Cannot stat " + entry.path().string() + ": " + stat_ec.message();
+                    out_error = "Cannot stat " + fsutf8::utf8_from_path(entry.path()) + ": " + stat_ec.message();
                     return false;
                 }
                 continue;
             }
             fs::path rel = entry.path().lexically_normal().lexically_relative(root);
             if (rel.empty() || *rel.begin() == "..") {
-                out_error = "Cannot derive a virtual path for " + entry.path().string() +
-                            " under " + root.string();
+                out_error = "Cannot derive a virtual path for " + fsutf8::utf8_from_path(entry.path()) +
+                            " under " + fsutf8::utf8_from_path(root);
                 return false;
             }
             files.emplace_back(normalize_vpath(rel), entry.path());
@@ -841,7 +841,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             });
 
         if (!chunk_ok) {
-            out_error = "Failed to chunk file: " + full_path.string();
+            out_error = "Failed to chunk file: " + fsutf8::utf8_from_path(full_path);
             return false;
         }
         fe.file_hash = file_hasher.finalize();
@@ -1496,7 +1496,7 @@ bool load_release_manifests(const std::string& dir, const std::string& explicit_
     const fs::path p(explicit_path);
     if (p.extension() == ".bin") {
         const std::string stem = explicit_path.substr(0, explicit_path.size() - 4);
-        const std::string name = p.stem().string();
+        const std::string name = fsutf8::utf8_from_path(p.stem());
         const bool looks_like_manifest = name.rfind("manifest_v", 0) == 0 &&
                                          name.find('.') == std::string::npos;
         if (looks_like_manifest) {
@@ -1563,7 +1563,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         for (const auto& entry : fs::directory_iterator(fsutf8::path_from_utf8(path_or_dir), ec)) {
             if (ec) { out_error = "Cannot scan manifest directory: " + path_or_dir; return false; }
             if (!entry.is_regular_file(ec)) continue;
-            const std::string name = entry.path().filename().string();
+            const std::string name = fsutf8::utf8_from_path(entry.path().filename());
             uint32_t version = 0;
             bool full = false;
             if (parse_root_filename(name, version)) {

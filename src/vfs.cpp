@@ -258,7 +258,7 @@ bool CasVfs::init() {
                 if (stat_ec) return fail();
                 continue;
             }
-            if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
+            if (!is_pending_manifest_filename(fsutf8::utf8_from_path(entry.path().filename()))) continue;
             MountedRelease pm{};
             // load_release_file() accepts both forms: the bare "CMNF" manifest and the
             // "CVLS" container a sharded release writes. Either way a record that is
@@ -1013,7 +1013,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
             if (stat_ec) return false;
             continue;
         }
-        if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
+        if (!is_pending_manifest_filename(fsutf8::utf8_from_path(entry.path().filename()))) continue;
         MountedRelease pending{};
         // A manifest that is present but unreadable hides the chunks it protects, so the
         // caller's mark set would be incomplete. Report failure instead of silently
@@ -1090,7 +1090,7 @@ void CasVfs::clear_pending_manifests() {
         if (!is_file) continue;
         // Only our own manifest files: never delete unrelated data that happens
         // to live in the pending-manifest directory.
-        if (!is_pending_manifest_filename(entry.path().filename().string())) continue;
+        if (!is_pending_manifest_filename(fsutf8::utf8_from_path(entry.path().filename()))) continue;
         std::error_code rm_ec;
         if (fs::remove(entry.path(), rm_ec) && !rm_ec) {
             removed_any = true;

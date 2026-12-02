@@ -402,7 +402,7 @@ std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
     for (const auto& entry : fs::directory_iterator(fsutf8::path_from_utf8(cfg_.root_dir), ec)) {
         if (!entry.is_regular_file(ec)) continue;
         uint32_t vid = 0;
-        if (parse_volume_filename(entry.path().filename().string(), vid)) {
+        if (parse_volume_filename(fsutf8::utf8_from_path(entry.path().filename()), vid)) {
             ids.push_back(vid);
         }
     }

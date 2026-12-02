@@ -44,7 +44,9 @@ internal static class NativeIntegration
         try
         {
             Fixture fx = Fixture.Build(cli, work);
-            DriveStore(fx, Path.Combine(work, "store"));
+            // A non-ASCII store path: the native side takes it as LPUTF8Str, so this also
+            // covers the marshaling of the storage directory itself.
+            DriveStore(fx, Path.Combine(work, "存储"));
             Console.WriteLine("[PASS] native integration: plan -> commit -> activate -> stream -> gc");
         }
         finally
@@ -93,8 +95,11 @@ internal static class NativeIntegration
             }
             using (var p = Process.Start(psi) ?? throw new Exception("cannot start casvfs_cli"))
             {
+                // Read both pipes concurrently. Drained in sequence, a chatty stderr would fill
+                // its buffer while this thread waits on stdout and the two would deadlock.
+                var stderrTask = p.StandardError.ReadToEndAsync();
                 string stdout = p.StandardOutput.ReadToEnd();
-                string stderr = p.StandardError.ReadToEnd();
+                string stderr = stderrTask.GetAwaiter().GetResult();
                 p.WaitForExit();
                 if (p.ExitCode != 0)
                     throw new Exception("casvfs_cli pack failed: " + stderr + stdout);
@@ -208,6 +213,10 @@ internal static class NativeIntegration
             // GC has to leave the mounted release readable.
             rc = NativeMethods.casvfs_run_gc(engine, 0.0, 1, out CasVfsGcStats stats);
             if (rc != 0) throw new Exception("casvfs_run_gc failed: " + rc);
+            // The out-parameter is the one place where a C# struct layout mistake shows up as
+            // garbage rather than an error code: one volume exists, so it must be counted.
+            if (stats.VolumesScanned < 1)
+                throw new Exception("casvfs_gc_stats_t was not marshaled (VolumesScanned=0)");
             using (var stream = new CasChunkStream(engine, "a.bin"))
             {
                 var probe = new byte[64];

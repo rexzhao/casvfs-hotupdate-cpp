@@ -17,6 +17,7 @@
 //
 // Header-only so the CLI tools and the test suite share one parser.
 #include <algorithm>
+#include "../src/fs_utf8.hpp"
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -145,7 +146,7 @@ inline std::string trim(const std::string& s) {
 }
 
 inline std::string read_whole_file(const std::string& path, bool& ok) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) { ok = false; return {}; }
     std::ostringstream oss;
     oss << ifs.rdbuf();

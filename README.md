@@ -32,6 +32,9 @@
 > 这与 Unity 2019 并不冲突：Unity 的 IL2CPP 可以继续用它自带的 r19/r21，本库是预编译
 > `.so`，静态链接自己的 libc++（`readelf -d` 里没有 `libc++_shared.so`），运行时混用安全。
 > 代价是宿主 App 的 minSdk 需要 ≥ 21。
+>
+> Windows 侧的路径处理：库的每一条路径都是 UTF-8，两个 CLI 在 `main()` 入口把 argv 从 ANSI
+> 转成 UTF-8（`tools/utf8_argv.hpp`），所以 `--in D:\中文ssets` 这类参数现在可用。
 
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk   # r22+

@@ -1,4 +1,5 @@
 #include "casvfs/codec.hpp"
+#include "../src/fs_utf8.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
@@ -6,6 +7,7 @@
 #include "progress.hpp"
 #include "root_manifest_util.hpp"
 #include "shard_spec.hpp"
+#include "utf8_argv.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -24,7 +26,7 @@ namespace {
 bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
     if (casvfs::load_manifest_file(path, out)) return true;
 
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
         std::cerr << "Failed to load manifest: " << path << " (cannot open)\n";
         return false;
@@ -486,6 +488,10 @@ int cmd_diff_dedup(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Every path in this program is UTF-8 from here on: on Windows main() receives the ANSI
+    // code page, which the library cannot decode back into the path the user typed.
+    std::vector<std::string> argv_storage;
+    argv = cli_utf8::to_utf8(argc, argv, argv_storage);
     if (argc < 2) {
         print_usage(argv[0]);
         return 1;

@@ -4,6 +4,7 @@
 // Both binaries can inspect a root, and keeping two copies of "peek the magic, print the
 // shards" is how the two tools end up describing the same file differently.
 #include "casvfs/manifest.hpp"
+#include "../src/fs_utf8.hpp"
 #include "casvfs/root_manifest.hpp"
 
 #include <cstdio>
@@ -17,7 +18,7 @@ namespace root_manifest_util {
 // True when the file starts with the "CRMN" magic. Cheap probe: it never parses the body, so
 // an unreadable or truncated file is reported by the caller's loader instead.
 inline bool looks_like_root(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) return false;
     uint8_t head[8] = {0};
     ifs.read(reinterpret_cast<char*>(head), sizeof(head));

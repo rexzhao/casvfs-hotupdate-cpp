@@ -9,6 +9,8 @@
 #include "progress.hpp"
 #include "root_manifest_util.hpp"
 #include "shard_spec.hpp"
+#include "utf8_argv.hpp"
+#include "../src/fs_utf8.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -44,7 +46,7 @@ namespace {
 bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
     if (casvfs::load_manifest_file(path, out)) return true;
 
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
         std::cerr << "Failed to load manifest: " << path << " (cannot open)\n";
         return false;
@@ -456,7 +458,7 @@ int cmd_pack(int argc, char** argv) {
     if (!refs_source.empty()) {
         ReleaseRefs refs{};
         std::string refs_err;
-        if (collect_release_refs(refs_source, fs::path(refs_source).parent_path().string(),
+        if (collect_release_refs(refs_source, casvfs::fsutf8::utf8_from_path(casvfs::fsutf8::path_from_utf8(refs_source).parent_path()),
                                  false, refs, refs_err)) {
             std::vector<uint32_t> packs;
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
@@ -480,7 +482,7 @@ int cmd_pack(int argc, char** argv) {
 // both, so the detection lives here instead of being repeated per command.
 
 bool file_is_root_manifest(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) return false;
     uint8_t head[8] = {0};
     ifs.read(reinterpret_cast<char*>(head), sizeof(head));
@@ -547,8 +549,8 @@ std::vector<casvfs::RootShard> shards_for_run(const casvfs::CasVfs& vfs,
 // would. Shared by the monolithic and sharded paths so both see identical bytes.
 bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offset,
                     uint32_t len, std::vector<uint8_t>& out) {
-    const std::string pack = (fs::path(cdn_dir) / pack_name_for(pack_id)).string();
-    std::ifstream ifs(pack, std::ios::binary);
+    const std::string pack = (casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(pack_id)).string();
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(pack), std::ios::binary);
     if (!ifs) {
         std::cerr << "Failed to open local CDN pack: " << pack << "\n";
         return false;
@@ -1112,7 +1114,7 @@ int cmd_sync(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         }
         const std::string ppath = cdn_pack_path(cdn_dir, r.remote_pack_id);
-        std::ifstream pfs(ppath, std::ios::binary);
+        std::ifstream pfs(casvfs::fsutf8::path_from_utf8(ppath), std::ios::binary);
         if (!pfs) {
             std::cerr << "Failed to open local CDN pack: " << ppath << "\n";
             return 1;
@@ -2117,8 +2119,8 @@ std::string human_size(uint64_t bytes) {
 bool read_shard_image(const std::string& cdn_dir, const casvfs::RootShard& shard,
                       std::vector<uint8_t>& stored, std::vector<uint8_t>& plain,
                       std::string& err) {
-    const std::string path = (fs::path(cdn_dir) / pack_name_for(shard.remote_pack_id)).string();
-    std::ifstream ifs(path, std::ios::binary);
+    const std::string path = (casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(shard.remote_pack_id)).string();
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
         err = "cannot open " + pack_name_for(shard.remote_pack_id);
         return false;
@@ -2152,7 +2154,7 @@ bool read_shard_image(const std::string& cdn_dir, const casvfs::RootShard& shard
 // not lost. `check_hash` also verifies BLAKE3(stored image) == shard_chunk_id.
 bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
                           bool check_hash, ReleaseRefs& out, std::string& err) {
-    std::ifstream probe(manifest_path, std::ios::binary | std::ios::ate);
+    std::ifstream probe(casvfs::fsutf8::path_from_utf8(manifest_path), std::ios::binary | std::ios::ate);
     if (!probe) {
         err = "cannot read " + manifest_path;
         return false;
@@ -2266,7 +2268,7 @@ int cmd_retain(int argc, char** argv) {
         // Both the monolithic manifest and the sharded root are entry points: a release
         // is described by exactly one of them, and the packs behind a root are reached
         // through it.
-        if (!manifest_version_from_name(entry.path().filename().string(), version)) continue;
+        if (!manifest_version_from_name(casvfs::fsutf8::utf8_from_path(entry.path().filename()), version)) continue;
         manifests.emplace_back(version, entry.path().string());
     }
     if (ec) {
@@ -2293,7 +2295,7 @@ int cmd_retain(int argc, char** argv) {
     if (has_base) {
         // A sharded baseline anchors on its root; a monolithic one on its manifest.
         const std::string anchor_name = base.root.empty() ? base.manifest : base.root;
-        const fs::path base_manifest = fs::path(cdn_dir) / anchor_name;
+        const fs::path base_manifest = casvfs::fsutf8::path_from_utf8(cdn_dir) / anchor_name;
         if (anchor_name.empty() || !fs::exists(base_manifest, ec) || ec) {
             std::cerr << "base.json records v" << base.base_version << " (" << anchor_name
                       << "), but that file is not in " << cdn_dir
@@ -2325,7 +2327,7 @@ int cmd_retain(int argc, char** argv) {
 
     for (const auto& m : manifests) {
         if (m.first < floor_version) continue;
-        if (has_base && fs::path(m.second).filename().string() == base_anchor_name) {
+        if (has_base && casvfs::fsutf8::utf8_from_path(casvfs::fsutf8::path_from_utf8(m.second).filename()) == base_anchor_name) {
             continue; // already counted above
         }
         ReleaseRefs refs{};
@@ -2357,7 +2359,7 @@ int cmd_retain(int argc, char** argv) {
         std::error_code stat_ec;
         if (!entry.is_regular_file(stat_ec)) continue;
         PackFile file{};
-        file.name = entry.path().filename().string();
+        file.name = casvfs::fsutf8::utf8_from_path(entry.path().filename());
         if (!pack_id_from_name(file.name, file.id)) {
             // A name that starts like a pack and ends in .bin but is not
             // cdn_pack_vNNNN.bin is ignored rather than misreported, but this tool decides
@@ -2400,7 +2402,7 @@ int cmd_retain(int argc, char** argv) {
     // exists to prevent, so report it as an error rather than as "must keep" noise.
     std::vector<std::string> missing;
     for (const auto& name : keep) {
-        if (!fs::exists(fs::path(cdn_dir) / name, ec)) missing.push_back(name);
+        if (!fs::exists(casvfs::fsutf8::path_from_utf8(cdn_dir) / name, ec)) missing.push_back(name);
     }
     if (!missing.empty()) {
         std::cout.flush(); // keep stdout/stderr in order when both are redirected
@@ -2468,7 +2470,7 @@ int cmd_verify(int argc, char** argv) {
                      "  directory. Read-only; exits 1 on any problem.\n";
         return 1;
     }
-    if (cdn_dir.empty()) cdn_dir = fs::path(manifest_path).parent_path().string();
+    if (cdn_dir.empty()) cdn_dir = casvfs::fsutf8::utf8_from_path(casvfs::fsutf8::path_from_utf8(manifest_path).parent_path());
     if (cdn_dir.empty()) cdn_dir = ".";
 
     // A root is followed one layer down: every sub-manifest image is read out of its pack
@@ -2489,7 +2491,7 @@ int cmd_verify(int argc, char** argv) {
 
     size_t problems = 0;
     for (const auto& kv : uses) {
-        const std::string path = (fs::path(cdn_dir) / pack_name_for(kv.first)).string();
+        const std::string path = (casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(kv.first)).string();
         std::error_code ec;
         const bool exists = fs::exists(path, ec) && !ec;
         std::cout.flush();
@@ -2528,6 +2530,10 @@ int cmd_verify(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Every path in this program is UTF-8 from here on: on Windows main() receives the ANSI
+    // code page, which the library cannot decode back into the path the user typed.
+    std::vector<std::string> argv_storage;
+    argv = cli_utf8::to_utf8(argc, argv, argv_storage);
     if (argc < 2) {
         print_usage(argv[0]);
         return 1;
