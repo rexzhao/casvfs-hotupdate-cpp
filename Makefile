@@ -60,8 +60,17 @@ all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(TEST_BINS)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR) $(NEEDS_BUILD_TMP)
 
+# -MMD -MP: every object records the headers it included, so touching src/*.hpp rebuilds
+# whatever needs it. Without this a header edit leaves stale objects behind and the old code
+# keeps running - a class that grew a member then has two different sizes, and the result is
+# a heap corruption that looks like a logic bug in whatever ran last. It cost three wrong
+# diagnoses before it was tracked.
+DEPS := $(LIB_OBJS:.o=.d)
+
 $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -DCASVFS_EXPORTS -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_EXPORTS -c $< -o $@
+
+-include $(DEPS)
 
 $(SHARED_LIB): $(LIB_OBJS)
 	$(CXX) -shared -o $@ $^ $(LDFLAGS)
@@ -74,16 +83,16 @@ $(STATIC_LIB): $(LIB_OBJS)
 TOOL_HEADERS := $(wildcard tools/*.hpp)
 
 $(INGEST_BIN): tools/casvfs_ingest.cpp $(TOOL_HEADERS) $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 $(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.hpp $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -Itools -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 
 ifneq ($(DURABILITY_TEST_BIN),)
 $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
