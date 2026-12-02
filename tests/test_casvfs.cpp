@@ -5,6 +5,7 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/root_manifest.hpp"
+#include "test_temp_dir.hpp"
 #include "../src/fs_utf8.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <unordered_set>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -168,7 +170,7 @@ void test_fastcdc_and_codec() {
 // 3. End-to-end: Ingest v1 -> Client Sync -> C ABI Multi-thread Read -> Pre-download v2 (Locked Envelope)
 //    -> Restart & GC Joint Mark Protection -> Unlock v2 -> Migrate v3 -> GC Compaction -> Index Rebuild
 void test_end_to_end_lifecycle() {
-    const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_e2e";
+    const fs::path tmp_root = test_temp_root() / "casvfs_test_e2e";
     fs::remove_all(tmp_root);
     fs::create_directories(tmp_root);
 
@@ -416,7 +418,7 @@ void test_end_to_end_lifecycle() {
 }
 
 void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_chain_tip";
+    const fs::path root = test_temp_root() / "casvfs_test_chain_tip";
     fs::remove_all(root);
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ChainTipSalt"), 11);
     std::mt19937 rng(4242);
@@ -487,7 +489,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
 }
 
 void test_security_and_crash_hardening() {
-    const fs::path tmp_root = fs::temp_directory_path() / "casvfs_test_hardening";
+    const fs::path tmp_root = test_temp_root() / "casvfs_test_hardening";
     fs::remove_all(tmp_root);
     fs::create_directories(tmp_root);
 
@@ -611,7 +613,7 @@ VolumeStore::PendingChunk make_test_chunk(size_t size, uint8_t value) {
 // std::ifstream or to the ...A Win32 calls is read in the ANSI code page, so the file "does
 // not exist" even though it is right there.
 void test_non_ascii_storage_path() {
-    const fs::path dir = fs::temp_directory_path() /
+    const fs::path dir = test_temp_root() /
                          fs::u8path("æµè¯ç®å½");
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -691,7 +693,7 @@ void test_non_ascii_storage_path() {
 }
 
 void test_gc_multiple_compaction_candidates() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_gc_candidates";
+    const fs::path root = test_temp_root() / "casvfs_test_gc_candidates";
     fs::remove_all(root);
     const auto a = make_test_chunk(500, 1);
     const auto dead_a = make_test_chunk(3300, 2);
@@ -770,7 +772,7 @@ TestVersion make_test_version(uint32_t version, uint8_t value) {
 }
 
 void test_gc_concurrent_commits() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_gc_commits";
+    const fs::path root = test_temp_root() / "casvfs_test_gc_commits";
     fs::remove_all(root);
     CasVfs vfs({root.string(), 4096, 0});
     check(vfs.init(), "Concurrent commit init failed");
@@ -814,7 +816,7 @@ void test_gc_concurrent_commits() {
 }
 
 void test_restart_recovers_tail_with_valid_index() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_restart_tail";
+    const fs::path root = test_temp_root() / "casvfs_test_restart_tail";
     fs::remove_all(root);
     // Partial frame in the existing active volume, partial frame after rollover,
     // and a complete frame written before the index commit.
@@ -861,7 +863,7 @@ void test_restart_recovers_tail_with_valid_index() {
 }
 
 void test_gc_preserves_open_file_snapshots() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_open_snapshots";
+    const fs::path root = test_temp_root() / "casvfs_test_open_snapshots";
     fs::remove_all(root);
     CasVfs vfs({root.string(), 4096, 0}); // No cache to mask missing on-disk chunks.
     check(vfs.init(), "Open snapshot init failed");
@@ -900,7 +902,7 @@ void test_gc_preserves_open_file_snapshots() {
 }
 
 void test_reads_during_gc_compaction() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_gc_reads";
+    const fs::path root = test_temp_root() / "casvfs_test_gc_reads";
     fs::remove_all(root);
     VolumeStore store({root.string(), 4096});
     check(store.init(), "Concurrent read init failed");
@@ -934,7 +936,7 @@ void test_reads_during_gc_compaction() {
 }
 
 void test_concurrent_keyring_saves() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_keyring_saves";
+    const fs::path root = test_temp_root() / "casvfs_test_keyring_saves";
     fs::remove_all(root);
     {
         CasVfs vfs({root.string(), 4096, 0});
@@ -980,7 +982,7 @@ void test_concurrent_keyring_saves() {
 }
 
 void test_remove_key_relocks_and_deletes_keyring() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_remove_key";
+    const fs::path root = test_temp_root() / "casvfs_test_remove_key";
     fs::remove_all(root);
     const Key32 pub_key   = blake3_hash(reinterpret_cast<const uint8_t*>("RemovePub"), 9);
     const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("RemoveEvt"), 9);
@@ -1043,7 +1045,7 @@ void test_remove_key_relocks_and_deletes_keyring() {
     }
 
     // C ABI: session-scoped keys stay in memory, casvfs_remove_key persists.
-    const fs::path abi_root = fs::temp_directory_path() / "casvfs_test_remove_key_abi";
+    const fs::path abi_root = test_temp_root() / "casvfs_test_remove_key_abi";
     fs::remove_all(abi_root);
     casvfs_engine_t* engine = casvfs_create(abi_root.string().c_str(), 4096, 0);
     check(engine != nullptr, "remove_key ABI engine creation failed");
@@ -1081,7 +1083,7 @@ void test_remove_key_relocks_and_deletes_keyring() {
 // Two-phase update: sync lands chunks under a pending manifest and must not change
 // what the client currently serves; activation is a separate, explicit step.
 void test_pending_download_does_not_switch_version() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_two_phase";
+    const fs::path root = test_temp_root() / "casvfs_test_two_phase";
     fs::remove_all(root);
 
     auto make_version = [&](uint32_t version, uint8_t fill) {
@@ -1150,7 +1152,7 @@ void test_pending_download_does_not_switch_version() {
 }
 
 void test_add_key_and_save() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_add_key_and_save";
+    const fs::path root = test_temp_root() / "casvfs_test_add_key_and_save";
     fs::remove_all(root);
     const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("EventKey_0"), 9);
     Manifest manifest{};
@@ -1186,7 +1188,7 @@ void test_add_key_and_save() {
     fs::remove_all(root);
 
     // The C ABI must report the same all-or-nothing contract.
-    const fs::path abi_root = fs::temp_directory_path() / "casvfs_test_add_key_abi";
+    const fs::path abi_root = test_temp_root() / "casvfs_test_add_key_abi";
     fs::remove_all(abi_root);
     casvfs_engine_t* engine = casvfs_create(abi_root.string().c_str(), 4096, 0);
     check(engine != nullptr, "C ABI engine creation failed");
@@ -1212,7 +1214,7 @@ void test_add_key_and_save() {
 }
 
 void test_session_key_never_reaches_disk() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_session_key_disk";
+    const fs::path root = test_temp_root() / "casvfs_test_session_key_disk";
     fs::remove_all(root);
     const Key32 session_key = blake3_hash(reinterpret_cast<const uint8_t*>("SessionKey_9"), 11);
     const Key32 other_key   = blake3_hash(reinterpret_cast<const uint8_t*>("OtherKey_0"), 9);
@@ -1292,7 +1294,7 @@ void test_session_key_never_reaches_disk() {
 // Regression cover for the review findings: each block reproduced a silent data loss
 // or a version switch that could not be read back.
 void test_review_regressions() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_review_regressions";
+    const fs::path root = test_temp_root() / "casvfs_test_review_regressions";
 
     // 1. The plaintext cache must key on the decode parameters too. The same
     //    ciphertext is a compressed frame for one file and a Raw payload for
@@ -1499,7 +1501,7 @@ void test_review_regressions() {
 // like a missing one, and a caller that ignores that failure still may not run GC:
 // the mark phase would reclaim every chunk the unreadable manifest references.
 void test_unreadable_manifest_blocks_gc() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_unreadable_manifest";
+    const fs::path root = test_temp_root() / "casvfs_test_unreadable_manifest";
     fs::remove_all(root);
     const std::string store = root.string();
 
@@ -1563,7 +1565,7 @@ void test_unreadable_manifest_blocks_gc() {
 // pending directory must be filtered the same way everywhere, and a re-init must
 // replace the in-memory state instead of merging the new disk into it.
 void test_init_failure_latch_and_reentry() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_init_latch";
+    const fs::path root = test_temp_root() / "casvfs_test_init_latch";
     fs::remove_all(root);
     const std::string store = root.string();
 
@@ -1724,7 +1726,7 @@ void test_init_failure_latch_and_reentry() {
 // The manifest is made large on purpose: the read has to stay in flight long enough
 // for GC to park on state_mu_ while holding update_mu_.
 void test_reinit_and_gc_do_not_deadlock() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_reinit_gc";
+    const fs::path root = test_temp_root() / "casvfs_test_reinit_gc";
     fs::remove_all(root);
     const std::string store = root.string();
 
@@ -1782,7 +1784,7 @@ void test_reinit_and_gc_do_not_deadlock() {
 }
 
 void test_clear_pending_manifests_scope() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_pending_clear";
+    const fs::path root = test_temp_root() / "casvfs_test_pending_clear";
     fs::remove_all(root);
     {
         CasVfs vfs({root.string(), 4096, 0});
@@ -1802,7 +1804,7 @@ void test_clear_pending_manifests_scope() {
 }
 
 void test_snapshot_table_pruning() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_snapshot_pruning";
+    const fs::path root = test_temp_root() / "casvfs_test_snapshot_pruning";
     fs::remove_all(root);
     const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("PruningKey_0"), 13);
     std::vector<FileEntry> entries(4);
@@ -1830,7 +1832,7 @@ void test_snapshot_table_pruning() {
 }
 
 void test_corrupt_keyring_is_rejected() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_corrupt_keyring";
+    const fs::path root = test_temp_root() / "casvfs_test_corrupt_keyring";
     fs::remove_all(root);
     {
         CasVfs vfs({root.string(), 4096, 0});
@@ -1860,7 +1862,7 @@ void test_corrupt_keyring_is_rejected() {
 
 #if defined(_WIN32)
 void test_windows_atomic_replace_contention() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_replace_contention";
+    const fs::path root = test_temp_root() / "casvfs_test_replace_contention";
     fs::remove_all(root);
     fs::create_directories(root);
     const std::string target = (root / "state.bin").string();
@@ -1901,7 +1903,7 @@ void test_windows_atomic_replace_contention() {
 // 41 bytes per ChunkRef on the wire plus one shared tag table per envelope, stay
 // byte-for-byte reproducible, and reject every rehydrated value that cannot be trusted.
 void test_manifest_v3_wire_format() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_manifest_v3";
+    const fs::path root = test_temp_root() / "casvfs_test_manifest_v3";
     fs::remove_all(root);
 
     const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ManifestV3Key0"), 14);
@@ -2133,7 +2135,7 @@ void test_manifest_v3_wire_format() {
 // Step 2: a whitelist file plus a tag callback decide what is packed and how it is
 // classified. Everything the packager was told is verifiable from the sealed manifest.
 void test_tag_whitelist_packing() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_tags";
+    const fs::path root = test_temp_root() / "casvfs_test_tags";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TagSalt"), 7);
@@ -2222,7 +2224,7 @@ void test_tag_whitelist_packing() {
 // Step 2: per-tag sync, per-file on-demand fill, and the readiness queries a host uses
 // to decide whether it may open a file yet.
 void test_tag_filtered_sync_and_readiness() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_tag_sync";
+    const fs::path root = test_temp_root() / "casvfs_test_tag_sync";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TagSyncSalt"), 11);
@@ -2334,7 +2336,7 @@ void test_tag_filtered_sync_and_readiness() {
 // Step 2 mode B: subscriptions decide what survives GC, and the record itself is
 // durable, recoverable and refuses to be silently replaced by a default.
 void test_subscription_gc() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_subs_gc";
+    const fs::path root = test_temp_root() / "casvfs_test_subs_gc";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SubsGcSalt"), 10);
@@ -2477,7 +2479,7 @@ void test_subscription_gc() {
 // only source of truth for GC. Two concurrent subscribes used to snapshot the same
 // state before either published, so the loser's tag vanished from memory *and* disk.
 void test_subscription_concurrency_and_abi() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_subs_race";
+    const fs::path root = test_temp_root() / "casvfs_test_subs_race";
     fs::remove_all(root);
     const std::string store = (root / "store").string();
     constexpr int kThreads = 8;
@@ -2555,7 +2557,7 @@ void test_subscription_concurrency_and_abi() {
 // side that drops the protection fails here: without the pin, activate() consumes the
 // pending manifest and the next gc reclaims a file the caller explicitly asked for.
 void test_filtered_sync_pin_protection() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_filtered_pin";
+    const fs::path root = test_temp_root() / "casvfs_test_filtered_pin";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("FilteredPinSalt"), 16);
@@ -2738,7 +2740,7 @@ casvfs::IngestOptions make_sharded_opts(
 // The boundaries a sharded release has to respect: a base pack stays self-contained, the
 // chain walk sees every shard of every version, and a misconfigured profile fails loudly.
 void test_sharded_release_boundaries() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_edges";
+    const fs::path dir = test_temp_root() / "casvfs_shard_edges";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -2906,7 +2908,7 @@ void test_sharded_release_boundaries() {
 // Step 3 (M3): a sharded release publishes a root plus one sub-manifest per shard, and a
 // later delta keeps every untouched shard byte-for-byte where it was.
 void test_sharded_pack_and_root() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_m3";
+    const fs::path dir = test_temp_root() / "casvfs_shard_m3";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -3033,7 +3035,7 @@ void test_sharded_pack_and_root() {
 // A shard image that no longer matches its hash must be refused: reading the previous
 // chain is where a broken release is caught before it can be repacked on top of.
 void test_shard_image_tampering_is_refused() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_tamper";
+    const fs::path dir = test_temp_root() / "casvfs_shard_tamper";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -3160,7 +3162,7 @@ bool stage_sharded_release(casvfs::CasVfs& vfs, const casvfs::RootManifest& root
 // Batch 1 regression: a sharded pending record has to survive a restart, protect its chunks
 // through a GC pass, and be mountable by version afterwards.
 void test_sharded_pending_survives_restart_and_gc() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_pending";
+    const fs::path dir = test_temp_root() / "casvfs_shard_pending";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -3243,7 +3245,7 @@ void test_sharded_pending_survives_restart_and_gc() {
 // M5 through the C ABI: a root crosses the boundary as bytes, and a host can ask which
 // shards it needs, apply a profile and manage the prefetch set without touching C++ types.
 void test_sharded_release_abi() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_abi";
+    const fs::path dir = test_temp_root() / "casvfs_shard_abi";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -3404,7 +3406,7 @@ void test_sharded_release_abi() {
 }
 
 void test_profile_and_prefetch() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_profile_m5";
+    const fs::path dir = test_temp_root() / "casvfs_profile_m5";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -3613,7 +3615,7 @@ void test_profile_and_prefetch() {
 }
 
 void test_gc_keeps_the_disk_root_alive() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_gc_disk_root";
+    const fs::path dir = test_temp_root() / "casvfs_gc_disk_root";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in_a", ec);
@@ -3718,7 +3720,7 @@ void test_gc_keeps_the_disk_root_alive() {
 // M4: a client fetches the root, downloads only the shards its subscription selects, and
 // comes back after a restart with exactly the same mounted version.
 void test_root_activation_and_restart() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_root_activate";
+    const fs::path dir = test_temp_root() / "casvfs_root_activate";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -3877,7 +3879,7 @@ void test_root_activation_and_restart() {
 // mounted: the store is verified on commit, so this is the only way such bytes can exist -
 // a payload written by something that skipped verification, or a store edited on disk.
 void test_root_activation_rejects_a_wrong_payload() {
-    const fs::path dir = fs::temp_directory_path() / "casvfs_root_bad_payload";
+    const fs::path dir = test_temp_root() / "casvfs_root_bad_payload";
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "in", ec);
@@ -4007,7 +4009,7 @@ void test_root_manifest_wire_format() {
     check(serialize_root_manifest(parsed) == bytes, "root serialization is not deterministic");
 
     // File round-trip, and a missing file is a plain false rather than a crash.
-    const fs::path dir = fs::temp_directory_path() / "casvfs_root_test";
+    const fs::path dir = test_temp_root() / "casvfs_root_test";
     std::error_code ec;
     fs::create_directories(dir, ec);
     const std::string path = (dir / "manifest_v261119.root.bin").string();
@@ -4253,7 +4255,7 @@ void test_cli_filtered_sync_end_to_end() {
         return;
     }
 
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_cli_filtered";
+    const fs::path root = test_temp_root() / "casvfs_test_cli_filtered";
     fs::remove_all(root);
 
     const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("CliSalt"), 7));
@@ -4430,7 +4432,7 @@ void test_cli_filtered_sync_end_to_end() {
 // front-end relies on (a zero snapshot, one per file, one sealing marker, monotone
 // counters) without asserting on any terminal formatting.
 void test_ingest_progress_reporting() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_ingest_progress";
+    const fs::path root = test_temp_root() / "casvfs_test_ingest_progress";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ProgressSalt"), 13);
@@ -4520,7 +4522,7 @@ void test_ingest_progress_reporting() {
 // make every file drop out and the pack "succeed" with an empty release. These two cases
 // pin the parts that can be observed without such a mount.
 void test_input_scan_robustness() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_scan_robust";
+    const fs::path root = test_temp_root() / "casvfs_test_scan_robust";
     fs::remove_all(root);
 
     const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ScanKey0"), 10);
@@ -4598,7 +4600,7 @@ void test_input_scan_robustness() {
 // one contiguous tail instead of scattered through the whole pack. This pins the layout, the
 // range-merging benefit, self-containment, determinism and the staging-file cleanup.
 void test_full_pack_tail_clustering() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_tail_cluster";
+    const fs::path root = test_temp_root() / "casvfs_test_tail_cluster";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TailClusterSalt"), 15);
@@ -4802,7 +4804,7 @@ void test_full_pack_tail_clustering() {
 // Base is self-contained and records the baseline; Delta references history and reports the
 // packs a client may still need. Both must be usable by exactly the same client code.
 void test_base_and_delta_modes() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_base_delta";
+    const fs::path root = test_temp_root() / "casvfs_test_base_delta";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BaseDeltaSalt"), 12);
@@ -4963,7 +4965,7 @@ void test_base_and_delta_modes() {
 // directory's base.json, both when scanning a directory and when walking a single
 // file's ancestors.
 void test_chain_stops_at_the_base() {
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_base_cut";
+    const fs::path root = test_temp_root() / "casvfs_test_base_cut";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BaseCutSalt"), 9);
@@ -5082,7 +5084,7 @@ void test_cli_retain_and_verify() {
         return;
     }
 
-    const fs::path root = fs::temp_directory_path() / "casvfs_test_retain_verify";
+    const fs::path root = test_temp_root() / "casvfs_test_retain_verify";
     fs::remove_all(root);
 
     const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RvSalt"), 6));

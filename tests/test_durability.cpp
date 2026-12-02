@@ -1,4 +1,5 @@
 // Linux-only syscall-order and I/O-failure tests. Linked with --wrap=fsync/rename.
+#include "test_temp_dir.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/vfs.hpp"
 #include <cerrno>
@@ -96,7 +97,7 @@ extern "C" int __wrap_rename(const char* from, const char* to) {
 }
 
 int main() {
-    const fs::path root = fs::temp_directory_path() /
+    const fs::path root = test_temp_root() /
         ("casvfs_durability_" + std::to_string(::getpid()));
     fs::create_directories(root);
     const auto target = root / "atomic.bin";

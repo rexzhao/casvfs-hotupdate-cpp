@@ -5,6 +5,7 @@
 // std::filesystem behaviour of this platform is involved, which keeps the suite
 // portable across the Windows and Linux CI jobs.
 #include "../tools/cli_config.hpp"
+#include "test_temp_dir.hpp"
 #include "../tools/file_list.hpp"
 
 #include <cstdio>
@@ -101,7 +102,7 @@ void write_file(const fs::path& p, const std::string& text) {
 } // namespace
 
 int main() {
-    const fs::path root = fs::temp_directory_path() /
+    const fs::path root = test_temp_root() /
         ("casvfs_cli_config_" + std::to_string(std::rand()));
     fs::create_directories(root);
     CASVFS_SETENV("CASVFS_SALT", hex64('a').c_str());
