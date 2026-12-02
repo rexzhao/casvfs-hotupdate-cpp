@@ -17,13 +17,20 @@ struct EnvelopeRule {
     Key32       domain_salt{};
 };
 
-// CDN output modes. A delta pack only carries chunks that no earlier version
-// published, so its manifest can reference historical packs; a full pack carries
-// every chunk of the version and is self-contained.
+// CDN output modes.
+//
+// Base and Delta are the two modes a release build picks from: Base publishes a
+// self-contained pack (and records itself as the baseline), Delta publishes only the
+// chunks that no previous version published.
+//
+// Full and Both are the older spellings kept for compatibility: Full is a self-contained
+// pack named *.full.bin, and Both emits a delta and a self-contained pack at once into two
+// directories. New build scripts should use Base/Delta with a single --out.
 enum class PackMode {
-    Delta = 0, // manifest_vNNNN.bin only (plan = new chunks + chunks reused from previous manifests)
-    Full  = 1, // manifest_vNNNN.full.bin only (plan = every chunk inside one self-contained pack)
-    Both  = 2, // publish both: new installs use full, updates use delta
+    Delta = 0, // incremental pack; the manifest may reference historical packs
+    Full  = 1, // legacy: self-contained artifacts named manifest_vNNNN.full.bin
+    Both  = 2, // legacy: delta + self-contained pair in separate directories
+    Base  = 3, // self-contained artifacts with plain names; becomes the baseline
 };
 
 // Incremental versions give the full pack its own id space so "same id, different
@@ -50,10 +57,11 @@ struct IngestProgress {
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
-    // Where the self-contained full manifest/pack land. Empty => "<output_dir>/full"
-    // when both kits are produced (they share a pack_id), otherwise output_dir.
-    // A separate directory also lets full downloads live on their own CDN path or
-    // bucket; the release index records the relative directory for each side.
+    // Where the self-contained (Base) artifacts land. Empty => output_dir when the output
+    // is a Base pack (they are the only artifacts), or "<output_dir>/full" for the legacy
+    // Both mode, which needs two directories to keep its delta and full pairs apart.
+    // Base mode ignores this field and refuses to run if it is set, because a single --out
+    // is the whole point of that mode.
     std::string full_output_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
@@ -111,9 +119,10 @@ struct IngestReport {
     uint64_t full_pack_bytes    = 0;
     std::string manifest_path;       // delta manifest (legacy manifest_vNNNN.bin)
     std::string cdn_pack_path;       // delta pack
-    std::string full_manifest_path;  // empty unless pack_mode includes Full
-    std::string full_pack_path;      // empty unless pack_mode includes Full
+    std::string full_manifest_path;  // Base manifest, or the legacy Full side
+    std::string full_pack_path;      // Base pack, or the legacy Full side
     std::string release_index_path;  // empty when no full/delta pair was published
+    std::string base_index_path;     // base.json, written only by PackMode::Base
 };
 
 // Offline Ingest Pipeline:
