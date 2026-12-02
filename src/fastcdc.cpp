@@ -1,4 +1,5 @@
 #include "casvfs/fastcdc.hpp"
+#include "fs_utf8.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -106,7 +107,7 @@ std::vector<ChunkSpan> FastCdcChunker::chunk_buffer(const uint8_t* data, size_t 
 bool FastCdcChunker::chunk_file(
     const std::string& file_path,
     const std::function<bool(uint64_t, const uint8_t*, size_t)>& cb) const {
-    std::ifstream ifs(file_path, std::ios::binary);
+    std::ifstream ifs(fsutf8::path_from_utf8(file_path), std::ios::binary);
     if (!ifs) return false;
 
     const size_t window_cap = static_cast<size_t>(cfg_.max_size) * 2u;

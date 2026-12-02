@@ -5,6 +5,7 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/root_manifest.hpp"
+#include "../src/fs_utf8.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
 #include <atomic>
@@ -601,6 +602,92 @@ VolumeStore::PendingChunk make_test_chunk(size_t size, uint8_t value) {
     chunk.ciphertext.assign(size, value);
     chunk.chunk_id = blake3_hash(chunk.ciphertext.data(), chunk.ciphertext.size());
     return chunk;
+}
+
+// Batch 2.2: every path the library touches is UTF-8, so a storage directory under a
+// non-ASCII name has to work exactly like an ASCII one.
+//
+// This is the case that used to fail silently on Windows: a narrow std::string handed to
+// std::ifstream or to the ...A Win32 calls is read in the ANSI code page, so the file "does
+// not exist" even though it is right there.
+void test_non_ascii_storage_path() {
+    const fs::path dir = fs::temp_directory_path() /
+                         fs::u8path("æµè¯ç®å½");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    if (ec) {
+        // A filesystem that cannot hold the name at all is not a library problem.
+        std::cout << "[SKIP] test_non_ascii_storage_path (cannot create a UTF-8 directory)\n";
+        return;
+    }
+
+    // The library API takes UTF-8 std::string paths, so hand it the UTF-8 form explicitly:
+    // path::string() would give the ANSI form on Windows and re-introduce the bug.
+    const std::string store_u8 = casvfs::fsutf8::utf8_from_path(dir) + "/store";
+    casvfs::fsutf8::path_from_utf8(store_u8);
+    check(!casvfs::fsutf8::path_from_utf8(store_u8).empty(),
+          "the UTF-8 store path does not convert to a native path");
+
+    const auto chunk = make_test_chunk(4096, 7);
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_u8;
+    {
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "init() failed under a UTF-8 storage path");
+        check(vfs.add_key_and_save(0, blake3_hash(reinterpret_cast<const uint8_t*>("k"), 1)),
+              "keyring.bin could not be written under a UTF-8 path");
+        check(vfs.commit_downloaded_chunks({chunk}, nullptr, false),
+              "committing a chunk under a UTF-8 path failed");
+        check(vfs.store().has_chunk(chunk.chunk_id),
+              "the committed chunk is not in the store right after the commit");
+    }
+
+    // A restart re-reads local_index.bin and stat()s the volume through the same paths,
+    // which is where a half-converted path handling shows up. No GC here on purpose: with
+    // nothing mounted every chunk is dead, so collecting first would delete the volume.
+    {
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "restart failed under a UTF-8 storage path");
+        check(vfs.store().has_chunk(chunk.chunk_id), "the committed chunk was lost");
+        check(vfs.indexed_chunk_count() == 1, "the restarted index does not hold the chunk");
+    }
+
+    // Manifests travel the same way: write them next to the store and read them back.
+    {
+        casvfs::Manifest m{};
+        m.version = 7;
+        m.salt_id = 1;
+        const std::string manifest_path = store_u8 + "/manifest_v0007.bin";
+        check(casvfs::save_manifest_file(manifest_path, m), "manifest write under UTF-8 failed");
+        casvfs::Manifest back{};
+        check(casvfs::load_manifest_file(manifest_path, back) && back.version == 7,
+              "manifest read under UTF-8 failed");
+
+        casvfs::RootManifest root{};
+        root.version = 8;
+        // A root without shards is rejected by design, so the fixture needs one real entry.
+        casvfs::RootShard shard{};
+        shard.shard_id  = "main";
+        shard.tags      = {"main"};
+        shard.key_id    = 0;
+        shard.file_count = 1;
+        shard.total_raw  = 8;
+        shard.comp_len  = 1;
+        shard.raw_len   = 1;
+        shard.remote_offset = 0;
+        root.shards.push_back(shard);
+        const std::string root_path = store_u8 + "/manifest_v0008.root.bin";
+        check(casvfs::save_root_manifest_file(root_path, root),
+              "root manifest write under UTF-8 failed");
+        casvfs::RootManifest root_back{};
+        check(casvfs::load_root_manifest_file(root_path, root_back) && root_back.version == 8,
+              "root manifest read under UTF-8 failed");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_non_ascii_storage_path\n";
 }
 
 void test_gc_multiple_compaction_candidates() {
@@ -5168,6 +5255,7 @@ int main() {
     test_end_to_end_lifecycle();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();
+    test_non_ascii_storage_path();
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();
     test_restart_recovers_tail_with_valid_index();

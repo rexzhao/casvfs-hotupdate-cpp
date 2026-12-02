@@ -1,4 +1,5 @@
 #include "casvfs/vfs.hpp"
+#include "fs_utf8.hpp"
 #include "casvfs/root_manifest.hpp"
 #include "bin_io.hpp"
 #include "casvfs/codec.hpp"
@@ -117,7 +118,7 @@ bool publish_keyring_file(const std::string& storage_dir, const PersistedKeyring
         return VolumeStore::atomic_write_file(kr_path, snapshot.bytes.data(), snapshot.bytes.size());
     }
     std::error_code ec;
-    if (!fs::remove(kr_path, ec) && ec) return false;
+    if (!fs::remove(fsutf8::path_from_utf8(kr_path), ec) && ec) return false;
     return VolumeStore::fsync_directory(storage_dir);
 }
 
@@ -131,7 +132,7 @@ enum class ManifestLoad { Missing, Loaded, Unreadable };
 ManifestLoad read_manifest_file(const std::string& path, Manifest& out) {
     if (load_manifest_file(path, out)) return ManifestLoad::Loaded;
     std::error_code ec;
-    if (!fs::exists(path, ec) && !ec) return ManifestLoad::Missing;
+    if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return ManifestLoad::Missing;
     // exists() failed (ec set) or the path is there and unreadable.
     return ManifestLoad::Unreadable;
 }
@@ -184,7 +185,7 @@ bool CasVfs::init() {
     // genuinely empty manifest.
     const std::string kr_path = cfg_.storage_dir + "/keyring.bin";
     {
-        std::ifstream ifs(kr_path, std::ios::binary | std::ios::ate);
+        std::ifstream ifs(fsutf8::path_from_utf8(kr_path), std::ios::binary | std::ios::ate);
         std::error_code ec;
         if (ifs) {
             const std::streamoff sz = ifs.tellg();
@@ -193,7 +194,7 @@ bool CasVfs::init() {
             std::vector<uint8_t> buf(static_cast<size_t>(sz));
             if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return fail();
             if (!next_keyring.deserialize(buf.data(), buf.size())) return fail();
-        } else if (fs::exists(kr_path, ec) || ec) {
+        } else if (fs::exists(fsutf8::path_from_utf8(kr_path), ec) || ec) {
             // Present but unreadable (permissions / locked). exists() sets ec and
             // returns false when the status cannot be determined at all, which is just
             // as bad: "maybe there is a keyring we cannot see" must not pass as
@@ -209,7 +210,7 @@ bool CasVfs::init() {
     const std::string cr_path = root_state_path(cfg_.storage_dir, false);
     MountedRelease next_release{};
     bool has_next_release = false;
-    if (fs::exists(cr_path, state_ec) || state_ec) {
+    if (fs::exists(fsutf8::path_from_utf8(cr_path), state_ec) || state_ec) {
         if (!load_release_file(cr_path, next_release)) return fail();
         has_next_release = true;
     } else {
@@ -227,7 +228,7 @@ bool CasVfs::init() {
     MountedRelease next_rollback_release{};
     bool has_next_rollback_release = false;
     const std::string rbr_path = root_state_path(cfg_.storage_dir, true);
-    if (fs::exists(rbr_path, state_ec) || state_ec) {
+    if (fs::exists(fsutf8::path_from_utf8(rbr_path), state_ec) || state_ec) {
         if (!load_release_file(rbr_path, next_rollback_release)) return fail();
         has_next_rollback_release = true;
     } else {
@@ -246,7 +247,7 @@ bool CasVfs::init() {
     // stray .bin a host dropped in here can neither fail init nor lock GC out.
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
-    if (fs::exists(pdir, ec)) {
+    if (fs::exists(fsutf8::path_from_utf8(pdir), ec)) {
         // Bind the iterator so an unreadable directory surfaces instead of ending
         // the walk like a completed scan (which would drop every pending chunk).
         for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
@@ -275,7 +276,7 @@ bool CasVfs::init() {
     // would let the next GC reclaim every optional package the player downloaded.
     const std::string subs_path = cfg_.storage_dir + "/subscriptions.bin";
     {
-        std::ifstream ifs(subs_path, std::ios::binary | std::ios::ate);
+        std::ifstream ifs(fsutf8::path_from_utf8(subs_path), std::ios::binary | std::ios::ate);
         std::error_code subs_ec;
         if (ifs) {
             const std::streamoff sz = ifs.tellg();
@@ -284,7 +285,7 @@ bool CasVfs::init() {
             std::vector<uint8_t> buf(static_cast<size_t>(sz));
             if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return fail();
             if (!deserialize_subscriptions(buf.data(), buf.size(), next_subscriptions)) return fail();
-        } else if (fs::exists(subs_path, subs_ec) || subs_ec) {
+        } else if (fs::exists(fsutf8::path_from_utf8(subs_path), subs_ec) || subs_ec) {
             return fail();
         }
     }
@@ -572,8 +573,8 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
         bool removed_any = false;
         for (const auto& stale_path : stale_paths) {
             std::error_code stale_ec;
-            if (!fs::exists(stale_path, stale_ec)) continue;
-            if (stale_ec || !fs::remove(stale_path, stale_ec) || stale_ec) {
+            if (!fs::exists(fsutf8::path_from_utf8(stale_path), stale_ec)) continue;
+            if (stale_ec || !fs::remove(fsutf8::path_from_utf8(stale_path), stale_ec) || stale_ec) {
                 // Memory and disk disagree about which form is current; GC must wait for
                 // the next init() to re-read them rather than guess.
                 manifest_persistence_uncertain_ = true;
@@ -620,7 +621,7 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
             // hence the persistence flag rather than a failure return.
             std::error_code ec;
             const std::string ppath = pending_manifest_path(cfg_.storage_dir, release.version);
-            if (!fs::remove(ppath, ec) || ec) {
+            if (!fs::remove(fsutf8::path_from_utf8(ppath), ec) || ec) {
                 manifest_persistence_uncertain_ = true;
             } else if (!VolumeStore::fsync_directory(pending_manifest_dir(cfg_.storage_dir))) {
                 manifest_persistence_uncertain_ = true;
@@ -846,7 +847,7 @@ bool CasVfs::save_release_file(const std::string& path, const MountedRelease& re
 }
 
 bool CasVfs::load_release_file(const std::string& path, MountedRelease& out) const {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     const std::streamsize sz = ifs.tellg();
     if (sz <= 0) return false;
@@ -916,7 +917,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
         present = false;
         bad     = false;
         std::error_code exists_ec;
-        if (!fs::exists(path, exists_ec) && !exists_ec) return; // absent is fine
+        if (!fs::exists(fsutf8::path_from_utf8(path), exists_ec) && !exists_ec) return; // absent is fine
         MountedRelease release{};
         if (!load_release_file(path, release)) {
             bad = true;
@@ -951,7 +952,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
 
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
-    if (!fs::exists(pdir, ec)) return !ec;
+    if (!fs::exists(fsutf8::path_from_utf8(pdir), ec)) return !ec;
     for (fs::directory_iterator it(pdir, ec), end; !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
         std::error_code stat_ec;
@@ -1011,7 +1012,7 @@ void CasVfs::clear_pending_manifests() {
 
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
     std::error_code ec;
-    if (!fs::exists(pdir, ec)) {
+    if (!fs::exists(fsutf8::path_from_utf8(pdir), ec)) {
         // A directory we cannot even stat cannot be confirmed empty either.
         if (ec) manifest_persistence_uncertain_ = true;
         return;
@@ -1512,7 +1513,7 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     if (!h) return false;
 
     std::error_code ec;
-    auto parent = fs::path(dest_path).parent_path();
+    auto parent = fsutf8::path_from_utf8(dest_path).parent_path();
     if (!parent.empty()) {
         // Persist the new destination directory the same way the store does.
         if (!VolumeStore::create_directories_durable(parent.string())) return false;
@@ -1523,9 +1524,9 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     const std::string tmp_path = VolumeStore::staging_path_for(dest_path);
     Blake3Hasher file_hasher;
     {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(fsutf8::path_from_utf8(tmp_path), std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            fs::remove(tmp_path, ec);
+            fs::remove(fsutf8::path_from_utf8(tmp_path), ec);
             return false;
         }
 
@@ -1537,7 +1538,7 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
             int64_t n = read_at(*h, pos, buf.data(), kBufSize);
             if (n < 0) {
                 ofs.close();
-                fs::remove(tmp_path, ec);
+                fs::remove(fsutf8::path_from_utf8(tmp_path), ec);
                 return false;
             }
             if (n == 0) break;
@@ -1545,7 +1546,7 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
             ofs.write(reinterpret_cast<const char*>(buf.data()), n);
             if (!ofs) {
                 ofs.close();
-                fs::remove(tmp_path, ec);
+                fs::remove(fsutf8::path_from_utf8(tmp_path), ec);
                 return false;
             }
             pos += static_cast<uint64_t>(n);
@@ -1553,14 +1554,14 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
         ofs.flush();
         if (!ofs || pos != total) {
             ofs.close();
-            fs::remove(tmp_path, ec);
+            fs::remove(fsutf8::path_from_utf8(tmp_path), ec);
             return false;
         }
     }
 
     // Verify whole-file plaintext BLAKE3 hash before exposing materialized file
     if (file_hasher.finalize() != h->entry->file_hash) {
-        fs::remove(tmp_path, ec);
+        fs::remove(fsutf8::path_from_utf8(tmp_path), ec);
         return false;
     }
 

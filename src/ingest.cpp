@@ -1,4 +1,5 @@
 #include "casvfs/ingest.hpp"
+#include "fs_utf8.hpp"
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
@@ -69,14 +70,14 @@ std::string release_index_path(const std::string& output_dir, uint32_t version) 
 // separators, "." when both live in the same directory.
 std::string index_relative_dir(const std::string& index_dir, const std::string& artifact) {
     std::error_code ec;
-    auto rel = fs::relative(fs::path(artifact).parent_path(), fs::path(index_dir), ec);
-    if (ec) return fs::path(artifact).parent_path().generic_string();
+    auto rel = fs::relative(fsutf8::path_from_utf8(artifact).parent_path(), fsutf8::path_from_utf8(index_dir), ec);
+    if (ec) return fsutf8::path_from_utf8(artifact).parent_path().generic_string();
     std::string text = rel.generic_string();
     return text.empty() ? "." : text;
 }
 
 std::string file_name_of(const std::string& path) {
-    return fs::path(path).filename().generic_string();
+    return fsutf8::path_from_utf8(path).filename().generic_string();
 }
 
 std::string json_escape(const std::string& in) {
@@ -171,7 +172,7 @@ bool parse_manifest_filename(const std::string& name, uint32_t& version, bool& f
 
 // Minimal reader for the base_versions array of a release index we wrote ourselves.
 bool read_index_base_versions(const std::string& index_path, std::vector<uint32_t>& out) {
-    std::ifstream ifs(index_path, std::ios::binary);
+    std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
     if (!ifs) return false;
     const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     const auto key_pos = text.find("\"base_versions\"");
@@ -303,11 +304,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "IngestOptions::default_tag must not be empty";
         return false;
     }
-    if (!fs::exists(opts.input_dir, ec) || !fs::is_directory(opts.input_dir, ec)) {
+    if (!fs::exists(fsutf8::path_from_utf8(opts.input_dir), ec) || !fs::is_directory(fsutf8::path_from_utf8(opts.input_dir), ec)) {
         out_error = "Input directory does not exist: " + opts.input_dir;
         return false;
     }
-    fs::create_directories(opts.output_dir, ec);
+    fs::create_directories(fsutf8::path_from_utf8(opts.output_dir), ec);
     if (ec) {
         out_error = "Failed to create output directory: " + opts.output_dir;
         return false;
@@ -370,7 +371,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 return false;
             }
             const fs::path full = fs::path(opts.input_dir) / as_path;
-            if (!fs::is_regular_file(full, ec)) {
+            if (!fs::is_regular_file(fsutf8::path_from_utf8(full), ec)) {
                 out_error = "Whitelisted file does not exist: " + vpath;
                 return false;
             }
@@ -438,7 +439,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         file_bytes.reserve(files.size());
         for (const auto& fp : files) {
             std::error_code size_ec;
-            const uint64_t sz = static_cast<uint64_t>(fs::file_size(fp.second, size_ec));
+            const uint64_t sz = static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(fp.second), size_ec));
             const uint64_t size = size_ec ? 0u : sz;
             file_bytes.push_back(size);
             bytes_total += size;
@@ -514,7 +515,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         ~TailFileGuard() {
             if (!active || path.empty()) return;
             std::error_code ec;
-            fs::remove(path, ec);
+            fs::remove(fsutf8::path_from_utf8(path), ec);
         }
     } tail_guard{full_tail_path, tail_clustering};
 
@@ -848,7 +849,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             full_tail_ofs.close();
 
             if (full_tail_cursor > 0) {
-                std::ifstream tail_in(full_tail_path, std::ios::binary);
+                std::ifstream tail_in(fsutf8::path_from_utf8(full_tail_path), std::ios::binary);
                 if (!tail_in) {
                     out_error = "Failed to reopen the full pack staging file: " + full_tail_path;
                     return false;
@@ -876,7 +877,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
 
             std::error_code rm_ec;
-            fs::remove(full_tail_path, rm_ec);
+            fs::remove(fsutf8::path_from_utf8(full_tail_path), rm_ec);
             if (rm_ec) {
                 out_error = "Failed to remove the full pack staging file: " + full_tail_path;
                 return false;
@@ -897,10 +898,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // published pair is unusable by a fresh install and cannot be recovered by
         // falling back to delta.
         if (full_cursor != out_report.new_pack_bytes ||
-            static_cast<uint64_t>(fs::file_size(full_pack_path, ec)) != out_report.new_pack_bytes) {
+            static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(full_pack_path), ec)) != out_report.new_pack_bytes) {
             out_error = "Full pack self-check failed: plan covers " + std::to_string(full_cursor) +
                         " bytes but the pack holds " +
-                        std::to_string(fs::file_size(full_pack_path, ec));
+                        std::to_string(fs::file_size(fsutf8::path_from_utf8(full_pack_path), ec));
             return false;
         }
     }
@@ -934,7 +935,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         root.salt_id = opts.salt_id;
 
         const std::string pack_path = want_base ? full_pack_path : delta_pack_path;
-        std::ofstream pack_app(pack_path, std::ios::binary | std::ios::app);
+        std::ofstream pack_app(fsutf8::path_from_utf8(pack_path), std::ios::binary | std::ios::app);
         if (!pack_app) {
             out_error = "Failed to reopen the pack to append shard manifests: " + pack_path;
             return false;
@@ -1074,7 +1075,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
         // The data section was checked before the images were appended; now the whole
         // file has to hold exactly the data plus the images that were actually written.
-        const uint64_t final_size = static_cast<uint64_t>(fs::file_size(pack_path, ec));
+        const uint64_t final_size = static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(pack_path), ec));
         if (ec || final_size != out_report.new_pack_bytes + out_report.shard_image_bytes) {
             out_error = "Sharded pack self-check failed: pack holds " +
                         std::to_string(final_size) + " bytes but the release describes " +
@@ -1326,7 +1327,7 @@ bool json_string_field(const std::string& text, const char* key, std::string& ou
 } // namespace
 
 bool read_base_record(const std::string& dir, BaseRecord& out) {
-    std::ifstream ifs(dir + "/base.json", std::ios::binary);
+    std::ifstream ifs(fsutf8::path_from_utf8(dir + "/base.json"), std::ios::binary);
     if (!ifs) return false;
     const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     BaseRecord record{};
@@ -1384,7 +1385,7 @@ bool parse_root_filename(const std::string& name, uint32_t& version) {
 bool load_shard_manifest(const std::string& dir, const RootShard& shard,
                          const std::string& root_name, Manifest& out, std::string& err) {
     const std::string pack = pack_file_path(dir, shard.remote_pack_id);
-    std::ifstream ifs(pack, std::ios::binary);
+    std::ifstream ifs(fsutf8::path_from_utf8(pack), std::ios::binary);
     if (!ifs) {
         err = "Cannot read " + file_name_of(pack) + ", which holds the sub-manifest of shard '" +
               shard.shard_id + "' referenced by " + root_name;
@@ -1471,7 +1472,7 @@ bool load_release_manifests(const std::string& dir, const std::string& explicit_
     RootManifest root{};
     if (!load_root_manifest_file(explicit_path, root)) {
         uint32_t fmt = 0;
-        std::ifstream probe(explicit_path, std::ios::binary | std::ios::ate);
+        std::ifstream probe(fsutf8::path_from_utf8(explicit_path), std::ios::binary | std::ios::ate);
         if (!probe) {
             err = "Cannot read " + explicit_path;
             return false;
@@ -1519,8 +1520,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     std::map<uint32_t, bool> manifest_is_full;
     std::map<uint32_t, std::string> roots;     // version -> root manifest path
 
-    if (fs::is_directory(path_or_dir, ec)) {
-        for (const auto& entry : fs::directory_iterator(path_or_dir, ec)) {
+    if (fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
+        for (const auto& entry : fs::directory_iterator(fsutf8::path_from_utf8(path_or_dir), ec)) {
             if (ec) { out_error = "Cannot scan manifest directory: " + path_or_dir; return false; }
             if (!entry.is_regular_file(ec)) continue;
             const std::string name = entry.path().filename().string();
@@ -1609,7 +1610,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     } else {
         // A single file argument, which may just as well be a sharded root: both describe
         // one release, and both have a release index that names the ancestors.
-        const std::string dir = fs::path(path_or_dir).parent_path().string();
+        const std::string dir = fsutf8::path_from_utf8(path_or_dir).parent_path().string();
         uint32_t self_version = 0;
         std::vector<Manifest> from_file;
         std::string load_err;
@@ -1722,10 +1723,10 @@ bool compare_fastcdc_reuse(const std::string& old_path,
     auto scan_path = [&](const std::string& p, bool is_old) -> bool {
         std::error_code ec;
         std::vector<fs::path> list;
-        if (fs::is_regular_file(p, ec)) {
+        if (fs::is_regular_file(fsutf8::path_from_utf8(p), ec)) {
             list.push_back(p);
-        } else if (fs::is_directory(p, ec)) {
-            for (const auto& e : fs::recursive_directory_iterator(p, ec)) {
+        } else if (fs::is_directory(fsutf8::path_from_utf8(p), ec)) {
+            for (const auto& e : fs::recursive_directory_iterator(fsutf8::path_from_utf8(p), ec)) {
                 if (e.is_regular_file(ec)) list.push_back(e.path());
             }
             std::sort(list.begin(), list.end());

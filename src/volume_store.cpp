@@ -1,4 +1,5 @@
 #include "casvfs/volume_store.hpp"
+#include "fs_utf8.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
 #include <atomic>
@@ -58,7 +59,11 @@ inline uint64_t get_le64(const uint8_t* p) noexcept {
 bool pread_exact(const std::string& path, uint64_t offset, uint8_t* dst, size_t len) {
     if (len == 0) return true;
 #if defined(_WIN32)
-    HANDLE h = CreateFileA(path.c_str(), GENERIC_READ,
+    // UTF-8 path -> UTF-16: a narrow CreateFileA would read a Chinese user directory as
+    // the ANSI code page and fail with "file not found" on a path that exists.
+    const std::wstring wide_path = fsutf8::wide_from_utf8(path);
+    if (wide_path.empty()) return false;
+    HANDLE h = CreateFileW(wide_path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -83,7 +88,14 @@ bool pread_exact(const std::string& path, uint64_t offset, uint8_t* dst, size_t 
     if (fd < 0) return false;
     size_t done = 0;
     while (done < len) {
-        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(offset + done));
+        // 64-bit offset explicitly: a 32-bit target (Android armeabi-v7a) has a 32-bit off_t
+        // by default, which truncates a volume larger than 2 GB instead of failing.
+        const uint64_t position = offset + done;
+#if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
+        ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
+#else
+        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(position));
+#endif
         if (n < 0) {
             if (errno == EINTR) continue;
             ::close(fd);
@@ -102,7 +114,9 @@ bool pread_exact(const std::string& path, uint64_t offset, uint8_t* dst, size_t 
 
 bool fsync_file_path(const std::string& path) {
 #if defined(_WIN32)
-    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE,
+    const std::wstring wide_path = fsutf8::wide_from_utf8(path);
+    if (wide_path.empty()) return false;
+    HANDLE h = CreateFileW(wide_path.c_str(), GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -139,9 +153,12 @@ bool atomic_rename_path(const std::string& tmp_path, const std::string& dst_path
     // Scanners and other readers may briefly deny delete sharing. Retry only
     // contention-like failures, with a bounded wait; never unlink the destination
     // as a fallback since that would break atomic replacement.
+    const std::wstring wide_tmp = fsutf8::wide_from_utf8(tmp_path);
+    const std::wstring wide_dst = fsutf8::wide_from_utf8(dst_path);
+    if (wide_tmp.empty() || wide_dst.empty()) return false;
     constexpr unsigned kMaxAttempts = 10;
     for (unsigned attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        if (MoveFileExA(tmp_path.c_str(), dst_path.c_str(),
+        if (MoveFileExW(wide_tmp.c_str(), wide_dst.c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
         const DWORD error = GetLastError();
         if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
@@ -212,7 +229,7 @@ std::string VolumeStore::index_path() const {
 
 uint64_t VolumeStore::get_file_size_bytes(const std::string& path) const {
     std::error_code ec;
-    auto sz = fs::file_size(path, ec);
+    auto sz = fs::file_size(fsutf8::path_from_utf8(path), ec);
     return ec ? 0ull : static_cast<uint64_t>(sz);
 }
 
@@ -221,13 +238,13 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
     // A trailing separator makes parent_path() round-trip to the same directory
     // ("store/" -> "store"), which would queue that level twice in `missing` and
     // fsync it twice. Normalize once so every level appears exactly once.
-    fs::path normalized = fs::path(path).lexically_normal();
+    fs::path normalized = fsutf8::path_from_utf8(path).lexically_normal();
     while (!normalized.empty() && normalized.filename().empty() &&
            normalized.has_parent_path() && normalized != normalized.parent_path()) {
         normalized = normalized.parent_path();
     }
 #if defined(_WIN32)
-    fs::create_directories(normalized, ec);
+    fs::create_directories(fsutf8::path_from_utf8(normalized), ec);
     return !ec;
 #else
     fs::path dir = fs::absolute(normalized, ec);
@@ -236,8 +253,8 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
     for (;;) {
         const auto status = fs::status(dir, ec);
         if (ec && ec != std::errc::no_such_file_or_directory) return false;
-        if (fs::exists(status)) {
-            if (!fs::is_directory(status)) return false;
+        if (fs::exists(fsutf8::path_from_utf8(status))) {
+            if (!fs::is_directory(fsutf8::path_from_utf8(status))) return false;
             break;
         }
         missing.push_back(dir);
@@ -249,14 +266,14 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
     // belong to the caller/OS; syncing all the way to / would require read access
     // to execute-only sandbox ancestors (e.g. Android /data/user).
     for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
-        const bool created = fs::create_directory(*it, ec);
+        const bool created = fs::create_directory(fsutf8::path_from_utf8(*it), ec);
         if (ec) return false;
         if (!fsync_directory_path(*it) || !fsync_directory_path(it->parent_path())) {
             if (created) {
                 // Still empty: remove our unconfirmed entry so a retry cannot
                 // mistake it for a previously durable directory.
                 std::error_code cleanup_ec;
-                fs::remove(*it, cleanup_ec);
+                fs::remove(fsutf8::path_from_utf8(*it), cleanup_ec);
                 fsync_directory_path(it->parent_path());
             }
             return false;
@@ -273,23 +290,23 @@ bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data
     const std::string tmp = make_staging_path(path);
     std::error_code ec;
     {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(fsutf8::path_from_utf8(tmp), std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            fs::remove(tmp, ec);
+            fs::remove(fsutf8::path_from_utf8(tmp), ec);
             return false;
         }
         if (len > 0) {
             ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
             if (!ofs) {
                 ofs.close();
-                fs::remove(tmp, ec);
+                fs::remove(fsutf8::path_from_utf8(tmp), ec);
                 return false;
             }
         }
         ofs.flush();
         if (!ofs) {
             ofs.close();
-            fs::remove(tmp, ec);
+            fs::remove(fsutf8::path_from_utf8(tmp), ec);
             return false;
         }
     }
@@ -304,26 +321,26 @@ bool VolumeStore::atomic_replace_file(const std::string& staging_path,
                                       const std::string& dst_path) {
     std::error_code ec;
     if (!fsync_file_path(staging_path)) {
-        fs::remove(staging_path, ec);
+        fs::remove(fsutf8::path_from_utf8(staging_path), ec);
         return false;
     }
     if (!atomic_rename_path(staging_path, dst_path)) {
-        fs::remove(staging_path, ec);
+        fs::remove(fsutf8::path_from_utf8(staging_path), ec);
         return false;
     }
     // The file fsync above does not make the renamed directory entry durable.
-    return fsync_directory_path(fs::path(dst_path).parent_path());
+    return fsync_directory_path(fsutf8::path_from_utf8(dst_path).parent_path());
 }
 
 bool VolumeStore::fsync_directory(const std::string& dir_path) {
-    return fsync_directory_path(fs::path(dir_path));
+    return fsync_directory_path(fsutf8::path_from_utf8(dir_path));
 }
 
 std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
     std::vector<uint32_t> ids;
     std::error_code ec;
-    if (!fs::exists(cfg_.root_dir, ec)) return ids;
-    for (const auto& entry : fs::directory_iterator(cfg_.root_dir, ec)) {
+    if (!fs::exists(fsutf8::path_from_utf8(cfg_.root_dir), ec)) return ids;
+    for (const auto& entry : fs::directory_iterator(fsutf8::path_from_utf8(cfg_.root_dir), ec)) {
         if (!entry.is_regular_file(ec)) continue;
         uint32_t vid = 0;
         if (parse_volume_filename(entry.path().filename().string(), vid)) {
@@ -358,7 +375,7 @@ bool VolumeStore::init() {
 }
 
 bool VolumeStore::load_index_file() {
-    std::ifstream ifs(index_path(), std::ios::binary | std::ios::ate);
+    std::ifstream ifs(fsutf8::path_from_utf8(index_path()), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     const std::streamsize sz = ifs.tellg();
     if (sz < 16) return false;
@@ -506,7 +523,7 @@ bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cip
     const std::string vpath = volume_path(active_vol_id_);
     const uint64_t offset = active_vol_size_;
     {
-        std::ofstream ofs(vpath, std::ios::binary | std::ios::app);
+        std::ofstream ofs(fsutf8::path_from_utf8(vpath), std::ios::binary | std::ios::app);
         if (!ofs) return false;
         ofs.write(reinterpret_cast<const char*>(hdr), kVolumeFrameHeaderSize);
         if (comp_len > 0) {
@@ -532,12 +549,12 @@ bool VolumeStore::fsync_volume_locked(uint32_t vol_id) {
     if (vol_id == 0) return true;
     const std::string vpath = volume_path(vol_id);
     std::error_code ec;
-    const bool exists = fs::exists(vpath, ec);
+    const bool exists = fs::exists(fsutf8::path_from_utf8(vpath), ec);
     if (ec) return false;
     if (!exists) return true;
     // Persist a newly created volume's directory entry BEFORE publishing an
     // index that references it (also applies to rollover and GC destinations).
-    return fsync_file_path(vpath) && fsync_directory_path(fs::path(vpath).parent_path());
+    return fsync_file_path(vpath) && fsync_directory_path(fsutf8::path_from_utf8(vpath).parent_path());
 }
 
 bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chunks,
@@ -592,11 +609,11 @@ bool VolumeStore::rebuild_index_from_volumes() {
     for (uint32_t vid : vols) {
         const std::string vpath = volume_path(vid);
         std::error_code size_ec;
-        const uint64_t fsize = fs::file_size(vpath, size_ec);
+        const uint64_t fsize = fs::file_size(fsutf8::path_from_utf8(vpath), size_ec);
         if (size_ec) return false;
         uint64_t offset = 0;
         {
-            std::ifstream ifs(vpath, std::ios::binary);
+            std::ifstream ifs(fsutf8::path_from_utf8(vpath), std::ios::binary);
             if (!ifs) return false;
 
             while (true) {

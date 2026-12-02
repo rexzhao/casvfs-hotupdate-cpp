@@ -1,4 +1,5 @@
 #include "casvfs/root_manifest.hpp"
+#include "fs_utf8.hpp"
 
 #include "bin_io.hpp"
 
@@ -198,7 +199,7 @@ bool peek_root_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_f
 
 bool save_root_manifest_file(const std::string& path, const RootManifest& root) {
     const auto bytes = serialize_root_manifest(root);
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(bytes.data()),
               static_cast<std::streamsize>(bytes.size()));
@@ -207,7 +208,7 @@ bool save_root_manifest_file(const std::string& path, const RootManifest& root) 
 }
 
 bool load_root_manifest_file(const std::string& path, RootManifest& out) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     const std::streamsize sz = ifs.tellg();
     if (sz <= 0) return false;
