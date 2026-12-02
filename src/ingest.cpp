@@ -1441,7 +1441,7 @@ bool load_release_manifests(const std::string& dir, uint32_t version,
     root_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
               << ".root.bin";
     std::error_code ec;
-    if (!fs::exists(root_name.str(), ec) || ec) return false;
+    if (!fs::exists(fsutf8::path_from_utf8(root_name.str()), ec) || ec) return false;
     return load_release_manifests(dir, root_name.str(), out, err);
 }
 

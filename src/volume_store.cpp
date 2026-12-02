@@ -465,7 +465,7 @@ bool VolumeStore::index_matches_volumes_locked() const {
     }
     for (uint32_t vid : list_volume_ids_locked()) {
         std::error_code ec;
-        const auto size = fs::file_size(volume_path(vid), ec);
+        const auto size = fs::file_size(fsutf8::path_from_utf8(volume_path(vid)), ec);
         if (ec) return false;
         auto it = indexed_ends.find(vid);
         const uint64_t indexed_end = it == indexed_ends.end() ? 0 : it->second;
@@ -732,7 +732,7 @@ bool VolumeStore::rebuild_index_from_volumes() {
         // Truncate corrupt/partial tail so subsequent appends remain scannable after future crashes
         if (offset < fsize) {
             std::error_code ec;
-            fs::resize_file(vpath, offset, ec);
+            fs::resize_file(fsutf8::path_from_utf8(vpath), offset, ec);
             // Do not report recovery success and append behind an unrepaired tail.
             if (ec || !fsync_file_path(vpath)) return false;
         }
@@ -831,7 +831,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         if (save_index_file_locked()) {
             for (const auto& dv : dead_vols) {
                 std::error_code ec;
-                fs::remove(volume_path(dv.vid), ec);
+                fs::remove(fsutf8::path_from_utf8(volume_path(dv.vid)), ec);
                 if (!ec) {
                     if (dv.vid == active_vol_id_) {
                         active_vol_size_ = 0;
