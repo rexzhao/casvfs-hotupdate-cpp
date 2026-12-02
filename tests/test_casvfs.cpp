@@ -2742,11 +2742,18 @@ void test_sharded_release_boundaries() {
     {
         casvfs::IngestOptions bad =
             isolate_empty(make_sharded_opts(dir / "in", dir / "never", 20, casvfs::PackMode::Base, salt, key, files));
-        bad.shard_profiles.push_back(bad.shard_profiles.front()); // same name twice
+        // isolate_empty() drops the profiles, so build them here: reading front() off the
+        // vector it emptied is undefined behaviour, not a shortcut.
+        casvfs::ShardProfile duplicate{};
+        duplicate.name   = "standard";
+        duplicate.shards = {"main"};
+        bad.shard_profiles = {duplicate, duplicate}; // same name twice
         casvfs::IngestReport bad_rep{};
         std::string bad_err;
         check(!casvfs::run_ingest(bad, bad_rep, bad_err),
               "a duplicate profile name was accepted");
+        check(bad_err.find("Duplicate") != std::string::npos,
+              "the duplicate-profile refusal must name the problem");
         check(!fs::exists(dir / "never" / "manifest_v0020.root.bin"),
               "a rejected run must not publish a root");
     }
@@ -2978,6 +2985,7 @@ void test_shard_image_tampering_is_refused() {
     casvfs::RootManifest honest{};
     const fs::path root_path = out / "manifest_v0005.root.bin";
     check(casvfs::load_root_manifest_file(root_path.string(), honest), "root cannot be re-read");
+    check(honest.shards.size() == 1, "expected a single shard");
     honest.shards[0].shard_chunk_id[0] ^= 0xFFu; // valid image, wrong hash
     check(casvfs::save_root_manifest_file(root_path.string(), honest),
           "cannot write the tampered root");

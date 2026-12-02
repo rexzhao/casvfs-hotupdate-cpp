@@ -102,5 +102,19 @@ ifneq ($(DURABILITY_TEST_BIN),)
 	$(RUN_ENV)./$(DURABILITY_TEST_BIN)
 endif
 
+# The suite again, with libstdc++'s container assertions on. `operator[]` and `front()` on
+# an out-of-range index then abort with the offending container instead of reading garbage,
+# which is how a test that builds its fixture wrong gets caught on a platform without ASan
+# (MSYS2 UCRT ships no libasan). Opt-in: it needs a separate compile of every source, so it
+# roughly doubles a from-scratch test build.
+ASSERT_BIN := $(BUILD_DIR)/casvfs_tests_assertions
+ASSERT_FLAGS := -O1 -g -D_GLIBCXX_ASSERTIONS
+
+assert-test:
+	@mkdir -p $(BUILD_DIR)/tmp
+	$(CXX) $(CXXFLAGS) $(ASSERT_FLAGS) -DCASVFS_STATIC -o $(ASSERT_BIN) \
+		$(LIB_SRCS) tests/test_casvfs.cpp $(LDFLAGS)
+	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(ASSERT_BIN)
+
 clean:
 	rm -rf $(BUILD_DIR)
