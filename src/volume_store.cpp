@@ -918,7 +918,14 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         fs::remove(volume_path(cand.vid), ec);
         stats.volumes_compacted++;
         stats.bytes_relocated += cand_relocated_bytes;
-        stats.bytes_reclaimed += cand.vol_file_size;
+        // Reclaimed only if the file is really gone. A failed unlink leaves the bytes on
+        // disk while the index already points at the copy, so counting them would report
+        // space that a caller can watch sitting there.
+        if (!ec) {
+            stats.bytes_reclaimed += cand.vol_file_size;
+        } else {
+            ++stats.volumes_undeleted;
+        }
         ++compacted;
     }
 

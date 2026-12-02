@@ -1,6 +1,7 @@
 #include "casvfs/subscriptions.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/types.hpp"
+#include "bin_io.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -8,48 +9,28 @@ namespace casvfs {
 
 namespace {
 
+// The byte-order layer is shared with the manifest formats (src/bin_io.hpp): a second,
+// hand-rolled copy of the same little-endian primitives is one more place for a length field
+// to disagree with the reader that trusts it.
+using binio::BinReader;
+using binio::BinWriter;
+
 constexpr uint32_t kSubscriptionMagic  = 0x42555343u; // "CSUB" little-endian
 constexpr uint32_t kSubscriptionFmtVer = 1u;
 constexpr size_t   kMaxListEntries     = 1u << 20;    // sanity bound while parsing
+// Every list entry carries at least a 4-byte length prefix, so a count larger than a
+// quarter of the remaining bytes cannot be honest. Checking that before resize() keeps a
+// corrupt count from asking for gigabytes of vector up front.
+constexpr size_t   kListEntryMinBytes  = 4u;
 
-void write_u32(std::vector<uint8_t>& out, uint32_t v) {
-    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
-}
-
-void write_string(std::vector<uint8_t>& out, const std::string& s) {
-    write_u32(out, static_cast<uint32_t>(s.size()));
-    out.insert(out.end(), s.begin(), s.end());
-}
-
-void write_list(std::vector<uint8_t>& out, const std::vector<std::string>& list) {
-    write_u32(out, static_cast<uint32_t>(list.size()));
-    for (const auto& item : list) write_string(out, item);
-}
-
-bool read_u32(const uint8_t* p, size_t len, size_t& pos, uint32_t& v) {
-    if (len - pos < 4) return false;
-    v = static_cast<uint32_t>(p[pos]) | (static_cast<uint32_t>(p[pos + 1]) << 8) |
-        (static_cast<uint32_t>(p[pos + 2]) << 16) | (static_cast<uint32_t>(p[pos + 3]) << 24);
-    pos += 4;
-    return true;
-}
-
-bool read_string(const uint8_t* p, size_t len, size_t& pos, std::string& s) {
-    uint32_t size = 0;
-    if (!read_u32(p, len, pos, size)) return false;
-    if (static_cast<size_t>(size) > len - pos) return false;
-    s.assign(reinterpret_cast<const char*>(p + pos), size);
-    pos += size;
-    return true;
-}
-
-bool read_list(const uint8_t* p, size_t len, size_t& pos, std::vector<std::string>& out) {
+bool read_list(BinReader& r, std::vector<std::string>& out) {
     uint32_t count = 0;
-    if (!read_u32(p, len, pos, count)) return false;
+    if (!r.read_u32(count)) return false;
     if (static_cast<size_t>(count) > kMaxListEntries) return false;
+    if (static_cast<size_t>(count) > r.remaining() / kListEntryMinBytes) return false;
     out.resize(count);
     for (auto& item : out) {
-        if (!read_string(p, len, pos, item)) return false;
+        if (!r.read_string(item)) return false;
     }
     return true;
 }
@@ -111,17 +92,28 @@ bool subscription_remove(std::vector<std::string>& list, const std::string& valu
     return true;
 }
 
+namespace {
+
+void write_list(BinWriter& w, const std::vector<std::string>& list) {
+    w.write_u32(static_cast<uint32_t>(list.size()));
+    for (const auto& item : list) w.write_string(item);
+}
+
+} // namespace
+
 std::vector<uint8_t> serialize_subscriptions(const SubscriptionState& state) {
-    std::vector<uint8_t> out;
-    out.reserve(64 + state.tags.size() * 12 + state.pinned_files.size() * 32 +
-                state.prefetch_shards.size() * 16);
-    write_u32(out, kSubscriptionMagic);
-    write_u32(out, kSubscriptionFmtVer);
-    write_list(out, state.tags);
-    write_list(out, state.pinned_files);
-    write_list(out, state.prefetch_shards);
-    write_u32(out, crc32(out.data(), out.size()));
-    return out;
+    BinWriter w;
+    w.write_u32(kSubscriptionMagic);
+    w.write_u32(kSubscriptionFmtVer);
+    write_list(w, state.tags);
+    write_list(w, state.pinned_files);
+    write_list(w, state.prefetch_shards);
+    const std::vector<uint8_t> body = w.take();
+    // CRC over everything written so far, then the checksum itself.
+    BinWriter full;
+    full.write_bytes(body.data(), body.size());
+    full.write_u32(crc32(body.data(), body.size()));
+    return full.take();
 }
 
 bool deserialize_subscriptions(const uint8_t* data, size_t len, SubscriptionState& out) {
@@ -130,21 +122,24 @@ bool deserialize_subscriptions(const uint8_t* data, size_t len, SubscriptionStat
     if (!data || len < kMinBytes) return false;
 
     const size_t body_len = len - 4;
-    size_t pos = body_len;
     uint32_t stored_crc = 0;
-    if (!read_u32(data, len, pos, stored_crc)) return false;
+    {
+        BinReader r(data + body_len, 4);
+        if (!r.read_u32(stored_crc)) return false;
+    }
     if (crc32(data, body_len) != stored_crc) return false;
 
-    pos = 0;
+    BinReader r(data, body_len);
     uint32_t magic = 0, fmt = 0;
-    if (!read_u32(data, len, pos, magic) || magic != kSubscriptionMagic) return false;
-    if (!read_u32(data, len, pos, fmt) || fmt != kSubscriptionFmtVer) return false;
+    if (!r.read_u32(magic) || magic != kSubscriptionMagic) return false;
+    if (!r.read_u32(fmt) || fmt != kSubscriptionFmtVer) return false;
 
     SubscriptionState state{};
-    if (!read_list(data, body_len, pos, state.tags)) return false;
-    if (!read_list(data, body_len, pos, state.pinned_files)) return false;
-    if (!read_list(data, body_len, pos, state.prefetch_shards)) return false;
-    if (pos != body_len) return false;
+    if (!read_list(r, state.tags)) return false;
+    if (!read_list(r, state.pinned_files)) return false;
+    if (!read_list(r, state.prefetch_shards)) return false;
+    // Trailing bytes mean the writer grew a field this reader does not understand.
+    if (!r.at_end()) return false;
 
     normalize_subscriptions(state);
     out = std::move(state);

@@ -123,6 +123,9 @@ struct GcStats {
     uint32_t volumes_compacted = 0; // DeadRatio > threshold
     uint64_t bytes_reclaimed   = 0;
     uint64_t bytes_relocated   = 0;
+    // Volumes whose file could not be unlinked: the bytes are still on disk, so they are
+    // reported apart instead of being counted as reclaimed.
+    uint32_t volumes_undeleted = 0;
 };
 
 std::string to_hex(const Hash32& h);

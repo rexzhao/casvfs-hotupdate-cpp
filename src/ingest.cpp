@@ -459,6 +459,100 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     };
     publish_progress(std::string());
 
+    // ---- Sharded release (Step 3) -------------------------------------------------
+    // Validation happens before any output is opened: a configuration error must not
+    // leave a half-written pack behind.
+    const bool sharded = !opts.shard_groups.empty();
+    std::vector<ShardBuild> shard_builds;
+    std::vector<size_t>     shard_offset_by_group;
+    if (!sharded && !opts.shard_profiles.empty()) {
+        // Silently ignoring a profile would ship a monolithic release that the operator
+        // believes is sharded - the exact opposite of what they asked for.
+        out_error = "--profile needs at least one --shard group: a profile names the shards "
+                    "a client can subscribe to, and a monolithic release has none";
+        return false;
+    }
+    if (sharded) {
+        std::set<std::string> group_names;
+        std::set<std::string> claimed_tags;
+        std::set<std::string> produced_ids;
+        uint32_t fallback_count = 0;
+        for (const auto& g : opts.shard_groups) {
+            if (g.name.empty()) {
+                out_error = "A shard group needs a name (shard = <group>:<tags>:<buckets>)";
+                return false;
+            }
+            if (!is_valid_shard_name(g.name)) {
+                out_error = "Invalid shard group name '" + g.name +
+                            "' (letters, digits, '_', '-', '.' only)";
+                return false;
+            }
+            if (g.buckets == 0) {
+                out_error = "Shard group '" + g.name + "' must have at least one bucket";
+                return false;
+            }
+            if (!group_names.insert(g.name).second) {
+                out_error = "Duplicate shard group name '" + g.name + "'";
+                return false;
+            }
+            // The id ends up in the root and in the envelope AAD, so two groups that can
+            // produce the same id would make shards indistinguishable.
+            for (uint32_t b = 0; b < std::max<uint32_t>(1, g.buckets); ++b) {
+                if (!produced_ids.insert(shard_id_for(g, b)).second) {
+                    out_error = "Shard group '" + g.name + "' collides with another group on "
+                                "shard id '" + shard_id_for(g, b) + "'";
+                    return false;
+                }
+            }
+            if (g.tags.empty()) {
+                ++fallback_count;
+                continue;
+            }
+            for (const auto& t : g.tags) {
+                if (t.empty()) {
+                    out_error = "Shard group '" + g.name + "' lists an empty tag";
+                    return false;
+                }
+                // First configured group wins, so an overlap is ambiguity rather than a
+                // setting: refuse it instead of silently reordering shards later.
+                if (!claimed_tags.insert(t).second) {
+                    out_error = "Tag '" + t + "' is claimed by more than one shard group";
+                    return false;
+                }
+            }
+        }
+        if (fallback_count > 1) {
+            out_error = "More than one fallback shard group (shard = <name>:*:<buckets>)";
+            return false;
+        }
+        // A duplicate profile name produces a root that deserialize_root_manifest() then
+        // refuses, so the release would be written and immediately be unreadable.
+        std::set<std::string> profile_names;
+        for (const auto& prof : opts.shard_profiles) {
+            if (prof.name.empty()) {
+                out_error = "A shard profile needs a name (profile = <name>:<shard,...>)";
+                return false;
+            }
+            if (!profile_names.insert(prof.name).second) {
+                out_error = "Duplicate shard profile name '" + prof.name + "'";
+                return false;
+            }
+        }
+        // Deterministic shard order: configuration order, then bucket index. A client
+        // that caches by root entry order must not see it reordered between runs.
+        for (size_t gi = 0; gi < opts.shard_groups.size(); ++gi) {
+            const auto& g = opts.shard_groups[gi];
+            shard_offset_by_group.push_back(shard_builds.size());
+            for (uint32_t b = 0; b < std::max<uint32_t>(1, g.buckets); ++b) {
+                ShardBuild sb{};
+                sb.group_index = gi;
+                sb.bucket      = b;
+                sb.shard_id    = shard_id_for(g, b);
+                shard_builds.push_back(std::move(sb));
+            }
+        }
+    }
+
     // One release publishes exactly one manifest and one pack into --out. Base packs every
     // chunk of the version (self-contained, becomes the baseline); Delta packs only the
     // chunks no earlier version published.
@@ -572,100 +666,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // complete (tail clustering rebases offsets), so the offsets cannot be captured per
     // shard during the chunk pass.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> chunk_locations;
-
-    // ---- Sharded release (Step 3) -------------------------------------------------
-    // Validation happens before any output is opened: a configuration error must not
-    // leave a half-written pack behind.
-    const bool sharded = !opts.shard_groups.empty();
-    std::vector<ShardBuild> shard_builds;
-    std::vector<size_t>     shard_offset_by_group;
-    if (!sharded && !opts.shard_profiles.empty()) {
-        // Silently ignoring a profile would ship a monolithic release that the operator
-        // believes is sharded - the exact opposite of what they asked for.
-        out_error = "--profile needs at least one --shard group: a profile names the shards "
-                    "a client can subscribe to, and a monolithic release has none";
-        return false;
-    }
-    if (sharded) {
-        std::set<std::string> group_names;
-        std::set<std::string> claimed_tags;
-        std::set<std::string> produced_ids;
-        uint32_t fallback_count = 0;
-        for (const auto& g : opts.shard_groups) {
-            if (g.name.empty()) {
-                out_error = "A shard group needs a name (shard = <group>:<tags>:<buckets>)";
-                return false;
-            }
-            if (!is_valid_shard_name(g.name)) {
-                out_error = "Invalid shard group name '" + g.name +
-                            "' (letters, digits, '_', '-', '.' only)";
-                return false;
-            }
-            if (g.buckets == 0) {
-                out_error = "Shard group '" + g.name + "' must have at least one bucket";
-                return false;
-            }
-            if (!group_names.insert(g.name).second) {
-                out_error = "Duplicate shard group name '" + g.name + "'";
-                return false;
-            }
-            // The id ends up in the root and in the envelope AAD, so two groups that can
-            // produce the same id would make shards indistinguishable.
-            for (uint32_t b = 0; b < std::max<uint32_t>(1, g.buckets); ++b) {
-                if (!produced_ids.insert(shard_id_for(g, b)).second) {
-                    out_error = "Shard group '" + g.name + "' collides with another group on "
-                                "shard id '" + shard_id_for(g, b) + "'";
-                    return false;
-                }
-            }
-            if (g.tags.empty()) {
-                ++fallback_count;
-                continue;
-            }
-            for (const auto& t : g.tags) {
-                if (t.empty()) {
-                    out_error = "Shard group '" + g.name + "' lists an empty tag";
-                    return false;
-                }
-                // First configured group wins, so an overlap is ambiguity rather than a
-                // setting: refuse it instead of silently reordering shards later.
-                if (!claimed_tags.insert(t).second) {
-                    out_error = "Tag '" + t + "' is claimed by more than one shard group";
-                    return false;
-                }
-            }
-        }
-        if (fallback_count > 1) {
-            out_error = "More than one fallback shard group (shard = <name>:*:<buckets>)";
-            return false;
-        }
-        // A duplicate profile name produces a root that deserialize_root_manifest() then
-        // refuses, so the release would be written and immediately be unreadable.
-        std::set<std::string> profile_names;
-        for (const auto& prof : opts.shard_profiles) {
-            if (prof.name.empty()) {
-                out_error = "A shard profile needs a name (profile = <name>:<shard,...>)";
-                return false;
-            }
-            if (!profile_names.insert(prof.name).second) {
-                out_error = "Duplicate shard profile name '" + prof.name + "'";
-                return false;
-            }
-        }
-        // Deterministic shard order: configuration order, then bucket index. A client
-        // that caches by root entry order must not see it reordered between runs.
-        for (size_t gi = 0; gi < opts.shard_groups.size(); ++gi) {
-            const auto& g = opts.shard_groups[gi];
-            shard_offset_by_group.push_back(shard_builds.size());
-            for (uint32_t b = 0; b < std::max<uint32_t>(1, g.buckets); ++b) {
-                ShardBuild sb{};
-                sb.group_index = gi;
-                sb.bucket      = b;
-                sb.shard_id    = shard_id_for(g, b);
-                shard_builds.push_back(std::move(sb));
-            }
-        }
-    }
 
     for (size_t fi = 0; fi < files.size(); ++fi) {
         const std::string& vpath = files[fi].first;
