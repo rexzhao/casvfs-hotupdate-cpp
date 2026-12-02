@@ -43,7 +43,9 @@ struct DownloadPlanEntry {
 // away in Step 1 and v2 gained the per-file tag table in Step 2, so an older manifest
 // is reported as a version mismatch instead of being parsed.
 // See docs/casvfs_tag_and_manifest_v2_design.md.
-constexpr uint32_t kManifestFmtVer = 3u;
+// 4: the envelope's plain_flags/plain_raw_len are covered by the AEAD AAD. A v3 manifest
+// cannot be read any more (the format is bumped rather than kept compatible on purpose).
+constexpr uint32_t kManifestFmtVer = 4u;
 
 // Tag given to a file that the packager did not classify. Clients subscribe to it by
 // default, so "no tag" can never mean "never downloaded" (see kDefaultTag below).

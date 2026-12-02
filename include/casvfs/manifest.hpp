@@ -24,10 +24,10 @@ private:
 };
 
 // Hard bounds on an envelope's decompressed plaintext (decompression-bomb guard).
-// The lower bound is the file_count field of an empty envelope, which must stay
-// representable so a manifest without files is still a valid manifest.
+// The lower bound is the tag count (u16) plus the file count (u32) of an empty envelope,
+// which must stay representable so a manifest without files is still a valid manifest.
 constexpr uint32_t kMaxEnvelopePlainBytes = 256u * 1024u * 1024u;
-constexpr uint32_t kMinEnvelopePlainBytes = 4u;
+constexpr uint32_t kMinEnvelopePlainBytes = 6u;
 
 // Serialize FileEntries against the manifest's download_plan. Only references whose
 // chunk_id appears in `download_plan` can be serialized; the plan index replaces the

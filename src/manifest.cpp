@@ -17,6 +17,20 @@ using binio::BinReader;
 using binio::BinWriter;
 
 constexpr uint32_t kManifestMagic = 0x464E4D43u; // "CMNF"
+
+// The AEAD covers the envelope's own header fields, not only the payload. Without this a
+// manifest could be edited to claim plain_raw_len = 256 MB and the reader would allocate
+// that much before authentication ever ran; with it, any change to flags or length makes the
+// tag check fail. fmt_ver 4 is the version that introduced it.
+std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
+                                   uint32_t plain_raw_len) {
+    std::string with_meta = aad;
+    with_meta += "|f";
+    with_meta += std::to_string(plain_flags);
+    with_meta += "|l";
+    with_meta += std::to_string(plain_raw_len);
+    return with_meta;
+}
 constexpr uint32_t kKeyringMagic  = 0x47524B43u; // "CKRG"
 
 constexpr size_t kKeyringEntryBytes      = 4 + 32;
@@ -277,10 +291,13 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
     env.plain_flags   = cr.flags;
     env.plain_raw_len = static_cast<uint32_t>(plain.size());
 
+    // The header fields are authenticated as part of the AAD (see envelope_aad_with_meta).
+    const std::string meta_aad = envelope_aad_with_meta(aad, env.plain_flags, env.plain_raw_len);
+
     // Deterministic synthetic 12-byte nonce derived from (key, aad, stored payload) so
     // offline builds are 100% deterministic.
     Blake3Hasher nh(key);
-    nh.update(reinterpret_cast<const uint8_t*>(aad.data()), aad.size());
+    nh.update(reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size());
     if (!cr.payload.empty()) nh.update(cr.payload.data(), cr.payload.size());
     const Hash32 nonce_hash = nh.finalize();
     uint8_t nonce[kAeadNonceSize];
@@ -288,7 +305,7 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
 
     std::vector<uint8_t> ct = chacha20_poly1305_encrypt(
         key, nonce,
-        reinterpret_cast<const uint8_t*>(aad.data()), aad.size(),
+        reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
         cr.payload.data(), cr.payload.size());
 
     env.cipher_blob.reserve(kAeadNonceSize + ct.size());
@@ -315,10 +332,16 @@ bool open_envelope(const ManifestEnvelope& env,
     const uint8_t* ct    = env.cipher_blob.data() + kAeadNonceSize;
     const size_t   ct_len = env.cipher_blob.size() - kAeadNonceSize;
 
+    // Rebuilding the meta AAD from the file's own fields is what makes tampering fail: a
+    // changed plain_flags or plain_raw_len produces a different AAD, so the tag no longer
+    // verifies and nothing is decompressed with an attacker-chosen bound.
+    const std::string meta_aad =
+        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len);
+
     std::vector<uint8_t> payload;
     if (!chacha20_poly1305_decrypt(
             key, nonce,
-            reinterpret_cast<const uint8_t*>(expected_aad.data()), expected_aad.size(),
+            reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
             ct, ct_len, payload)) {
         return false;
     }

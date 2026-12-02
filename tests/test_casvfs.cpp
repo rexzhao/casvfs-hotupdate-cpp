@@ -2047,6 +2047,26 @@ void test_manifest_v3_wire_format() {
               "plain_raw_len below the minimum was accepted");
     }
 
+    // A forged header is refused (fmt_ver 4 authenticates it as part of the AAD). What this
+    // case pins is the outcome, not which check fires: an in-range forged length is also
+    // caught later by the decompressor's size check, so removing the AAD binding does not
+    // make it pass. The binding's own value is refusing before the decompressor allocates up
+    // to 256 MB for a header the attacker chose, and that ordering is not observable through
+    // the API.
+    {
+        ManifestEnvelope env = m.envelopes[0];
+        const uint32_t honest_len = env.plain_raw_len;
+        env.plain_raw_len = honest_len + 1u; // in range, so only the tag can catch it
+        std::vector<FileEntry> got;
+        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+              "a forged plain_raw_len inside the legal range was accepted");
+
+        env = m.envelopes[0];
+        env.plain_flags = static_cast<uint8_t>(env.plain_flags ^ 0x01u);
+        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+              "a forged plain_flags was accepted");
+    }
+
     // An empty envelope (no files) is still a valid envelope.
     {
         Manifest empty{};
