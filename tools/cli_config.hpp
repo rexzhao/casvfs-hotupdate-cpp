@@ -54,6 +54,10 @@ inline const std::vector<OptionSpec>& all_options() {
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
+        // Both are flags of a single command, but a config file is parsed before the command
+        // is known, so they must be listed here or "list = 1" / "clear = 1" is rejected as
+        // an unknown option.
+        {"list", false},           {"clear", false},
         {"activate", false},
         {"no-pin", false},
         {"key-id", true},
@@ -92,8 +96,9 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
     static const std::vector<std::string> subscribe = {"store", "tag"};
     static const std::vector<std::string> unsubscribe = {"store", "tag"};
-    static const std::vector<std::string> profile = {"store", "manifest", "name", "profile"};
-    static const std::vector<std::string> prefetch = {"store", "shard"};
+    static const std::vector<std::string> profile = {"store", "manifest", "name", "profile",
+                                                    "list"};
+    static const std::vector<std::string> prefetch = {"store", "shard", "clear"};
     static const std::vector<std::string> pin = {"store", "file"};
     static const std::vector<std::string> unpin = {"store", "file"};
 

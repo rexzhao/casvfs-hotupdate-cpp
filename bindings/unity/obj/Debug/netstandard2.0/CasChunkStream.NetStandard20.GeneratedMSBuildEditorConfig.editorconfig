@@ -1,0 +1,8 @@
+is_global = true
+build_property.RootNamespace = CasVfs.Unity
+build_property.ProjectDir = F:\work\casvfs-hotupdate-cpp\bindings\unity\
+build_property.EnableComHosting = 
+build_property.EnableGeneratedComInterfaceComImportInterop = 
+build_property.CsWinRTUseWindowsUIXamlProjections = false
+build_property.EffectiveAnalysisLevelStyle = 
+build_property.EnableCodeStyleSeverity = 

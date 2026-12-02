@@ -300,6 +300,10 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
            normalized.has_parent_path() && normalized != normalized.parent_path()) {
         normalized = normalized.parent_path();
     }
+    // path_from_utf8 returns an empty path for input that is not valid UTF-8, and
+    // create_directories({}) reports neither success nor an error - so without this the
+    // caller would be told a directory exists that was never created.
+    if (normalized.empty()) return false;
 #if defined(_WIN32)
     fs::create_directories(fsutf8::path_from_utf8(normalized), ec);
     return !ec;

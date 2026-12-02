@@ -52,13 +52,28 @@ uint64_t make_fastcdc_mask(uint32_t bits) noexcept {
 } // namespace
 
 FastCdcChunker::FastCdcChunker(const FastCdcConfig& cfg) : cfg_(cfg) {
+    // Every step is clamped in 64-bit: `min_size * 2` wraps to zero for a large enough
+    // minimum, and a zero max_size makes next_cut() return 0 forever - chunk_buffer() would
+    // loop without progress and chunk_file() would silently report an empty chunking run.
+    constexpr uint32_t kCeil = 1u << 30; // 1 GiB: far beyond any real chunk, still safe.
     if (cfg_.min_size == 0) cfg_.min_size = 32u * 1024u;
-    if (cfg_.avg_size < cfg_.min_size) cfg_.avg_size = cfg_.min_size * 2u;
-    if (cfg_.max_size < cfg_.avg_size) cfg_.max_size = cfg_.avg_size * 2u;
+    cfg_.min_size = std::min(cfg_.min_size, kCeil);
+    if (cfg_.avg_size < cfg_.min_size) {
+        cfg_.avg_size = static_cast<uint32_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(cfg_.min_size) * 2u, kCeil));
+    }
+    cfg_.avg_size = std::min(cfg_.avg_size, kCeil);
+    if (cfg_.max_size < cfg_.avg_size) {
+        cfg_.max_size = static_cast<uint32_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(cfg_.avg_size) * 2u, kCeil));
+    }
+    cfg_.max_size = std::min(cfg_.max_size, kCeil);
 
     const uint32_t avg_bits = floor_log2(cfg_.avg_size);
-    const uint32_t nc = cfg_.norm_level;
-    mask_s_ = make_fastcdc_mask(avg_bits + nc);
+    // norm_level sits on top of avg_bits, so an oversized value would also wrap when the
+    // two are added; make_fastcdc_mask() treats >= 64 as "always cut".
+    const uint32_t nc = std::min(cfg_.norm_level, 32u);
+    mask_s_ = make_fastcdc_mask(avg_bits + nc > 64u ? 64u : avg_bits + nc);
     mask_l_ = make_fastcdc_mask(avg_bits > nc ? (avg_bits - nc) : 1u);
 }
 

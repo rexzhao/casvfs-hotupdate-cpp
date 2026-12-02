@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Compiles the Unity binding against the API surface Unity 2019 defaults to
+    (Api Compatibility Level = .NET Standard 2.0).
+
+    This exists because the binding is normally built for net9.0 by its tests, where
+    UnmanagedType.LPUTF8Str exists. It does not exist in netstandard2.0, so a declaration
+    using it compiles here in the test project and fails in the game. Building this project
+    is the check that the binding still only uses APIs Unity's runtime has.
+
+      dotnet build bindings/unity/CasChunkStream.NetStandard20.csproj
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>CasVfs.Unity.NetStandard20Check</AssemblyName>
+    <RootNamespace>CasVfs.Unity</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="CasChunkStream.cs" />
+  </ItemGroup>
+
+</Project>

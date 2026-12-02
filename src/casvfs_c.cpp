@@ -278,8 +278,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
 }
 
 CASVFS_API void CASVFS_CALL casvfs_clear_pending_manifests(casvfs_engine_t* engine) {
-    if (engine && engine->impl) {
-        engine->impl->clear_pending_manifests();
+    // A void entry point has no error code to report, but it still walks a directory and
+    // unlinks files, so it can throw. Letting that cross the C boundary terminates the host
+    // process; the in-memory list is already cleared by then, which is the part callers rely
+    // on before re-registering.
+    try {
+        if (engine && engine->impl) {
+            engine->impl->clear_pending_manifests();
+        }
+    } catch (...) {
     }
 }
 

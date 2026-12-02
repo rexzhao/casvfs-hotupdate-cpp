@@ -160,6 +160,12 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     const PlanIndex plan_index = build_plan_index(download_plan);
     TagTable tag_table;
     if (!tag_table.build(entries)) return false;
+    // Both counts are u16 on the wire: truncating one would publish a manifest whose tags
+    // belong to other files, which reads back perfectly and silently means something else.
+    if (tag_table.tags.size() > 0xFFFFu) return false;
+    for (const auto& fe : entries) {
+        if (fe.tags.size() > 0xFFFFu) return false;
+    }
     out.clear();
 
     BinWriter w;
@@ -216,6 +222,16 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
     if (!r.read_u32(fcount)) return false;
     if (static_cast<size_t>(fcount) > r.remaining() / kEmptyFileEntryBytes) return false;
 
+    // Tag references are 2-byte indices into the table above, so their memory cost is not
+    // bounded by their wire cost: one 10 MB tag referenced 65535 times per file, for 65535
+    // files, expands a tiny input into terabytes of heap. Real entries carry a handful of
+    // short tags, so a budget proportional to the payload keeps legitimate manifests while
+    // making the amplification impossible. The AEAD on the wire already prevents an external
+    // attacker, but this function is public API and also decodes key_id=0 envelopes.
+    const uint64_t tag_bytes_budget = static_cast<uint64_t>(len) * 4 + 65536;
+    uint64_t tag_bytes_used = 0;
+    for (const auto& tag : tags) tag_bytes_used += tag.size();
+
     std::vector<FileEntry> tmp;
     tmp.reserve(fcount);
     for (uint32_t i = 0; i < fcount; ++i) {
@@ -236,6 +252,8 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             // An index outside the envelope's own table would otherwise read past the
             // vector, and a wrong table (spliced envelope) must not yield plausible tags.
             if (idx >= tags.size()) return false;
+            tag_bytes_used += tags[idx].size();
+            if (tag_bytes_used > tag_bytes_budget) return false;
             fe.tags.push_back(tags[idx]);
         }
         if (!r.read_u32(ccount)) return false;
@@ -456,6 +474,9 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
 
 bool save_manifest_file(const std::string& path, const Manifest& manifest) {
     const auto bytes = serialize_manifest(manifest);
+    // An empty result means serialization refused (counts a u16 cannot hold): writing it
+    // would publish a 0-byte manifest instead of failing.
+    if (bytes.empty()) return false;
     std::ofstream ofs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(bytes.data()),

@@ -319,7 +319,11 @@ bool resolve_shard(const std::vector<ShardGroup>& groups, const std::string& pri
 } // namespace
 
 bool is_valid_shard_name(const std::string& name) {
-    if (name.empty() || name.size() > 128) return false;
+    // A group name becomes a shard id, and a multi-bucket group appends "_NN" (or "_NNN").
+    // The root reader caps an id at 128 bytes, so a 128-byte group name would publish a root
+    // that this same library then refuses to load.
+    constexpr size_t kSuffixRoom = 4; // "_000" + terminator, generous
+    if (name.empty() || name.size() > 128 - kSuffixRoom) return false;
     for (char c : name) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                         (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
@@ -561,7 +565,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
             if (!is_valid_shard_name(g.name)) {
                 out_error = "Invalid shard group name '" + g.name +
-                            "' (letters, digits, '_', '-', '.' only)";
+                            "' (letters, digits, '_', '-', '.' only; at most 124 bytes so the "
+                            "\"_NN\" bucket suffix still fits a 128-byte shard id)";
                 return false;
             }
             if (g.buckets == 0) {
@@ -1040,6 +1045,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         RootManifest root{};
         root.version = opts.version;
         root.salt_id = opts.salt_id;
+
+        // Building and sealing the sub-manifests is the last long phase in sharded mode too;
+        // without it the front-end sees the chunking ratio sit at 100% with no signal about
+        // what is still running (the non-sharded path reports the same thing).
+        if (opts.on_progress) {
+            IngestProgress sealing{};
+            sealing.files_done  = files.size();
+            sealing.files_total = files.size();
+            sealing.bytes_done  = bytes_total;
+            sealing.bytes_total = bytes_total;
+            sealing.sealing     = true;
+            opts.on_progress(sealing);
+        }
 
         const std::string pack_path = want_base ? full_stage : delta_stage;
         std::ofstream pack_app(fsutf8::path_from_utf8(pack_path), std::ios::binary | std::ios::app);
@@ -1639,8 +1657,14 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     std::map<uint32_t, std::string> roots;     // version -> root manifest path
 
     if (fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
-        for (const auto& entry : fs::directory_iterator(fsutf8::path_from_utf8(path_or_dir), ec)) {
+        // Stepped by hand: the range-for form hides the error state, so a directory that
+        // failed to open would look like an empty one and a failure mid-enumeration would
+        // throw out of a function that reports errors by return value.
+        fs::directory_iterator dir_it(fsutf8::path_from_utf8(path_or_dir), ec), dir_end;
+        if (ec) { out_error = "Cannot scan manifest directory: " + path_or_dir; return false; }
+        for (; dir_it != dir_end; dir_it.increment(ec)) {
             if (ec) { out_error = "Cannot scan manifest directory: " + path_or_dir; return false; }
+            const auto& entry = *dir_it;
             if (!entry.is_regular_file(ec)) continue;
             const std::string name = fsutf8::utf8_from_path(entry.path().filename());
             uint32_t version = 0;
@@ -1867,8 +1891,11 @@ bool compare_fastcdc_reuse(const std::string& old_path,
         if (fs::is_regular_file(fsutf8::path_from_utf8(p), ec)) {
             list.push_back(fsutf8::path_from_utf8(p));
         } else if (fs::is_directory(fsutf8::path_from_utf8(p), ec)) {
-            for (const auto& e : fs::recursive_directory_iterator(fsutf8::path_from_utf8(p), ec)) {
-                if (e.is_regular_file(ec)) list.push_back(e.path());
+            fs::recursive_directory_iterator rit(fsutf8::path_from_utf8(p), ec), rend;
+            if (ec) return false;
+            for (; rit != rend; rit.increment(ec)) {
+                if (ec) return false;
+                if (rit->is_regular_file(ec)) list.push_back(rit->path());
             }
             std::sort(list.begin(), list.end());
         } else {

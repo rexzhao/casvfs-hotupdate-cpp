@@ -111,7 +111,7 @@ internal static class NativeIntegration
 
     private static void DriveStore(Fixture fx, string storeDir)
     {
-        IntPtr engine = NativeMethods.casvfs_create(storeDir, 0, 0);
+        IntPtr engine = NativeMethods.casvfs_create(NativeMethods.Utf8(storeDir), 0, 0);
         if (engine == IntPtr.Zero) throw new Exception("casvfs_create failed");
         try
         {

@@ -58,6 +58,19 @@ const RootProfile* RootManifest::find_profile(const std::string& name) const {
 }
 
 std::vector<uint8_t> serialize_root_manifest(const RootManifest& root) {
+    // The reader enforces these limits, so a writer that exceeds them would emit a root this
+    // library cannot load back. Counts are u16 on the wire as well: never truncate silently.
+    if (root.shards.size() > kMaxShards || root.profiles.size() > kMaxProfiles ||
+        root.shards.size() > 0xFFFFu || root.profiles.size() > 0xFFFFu) {
+        return {};
+    }
+    for (const auto& p : root.profiles) {
+        if (p.shard_ids.size() > 0xFFFFu || p.shard_ids.size() > kMaxShards) return {};
+    }
+    for (const auto& s : root.shards) {
+        if (s.tags.size() > 0xFFFFu || s.tags.size() > kMaxTagsPerShard) return {};
+    }
+
     BinWriter w;
     w.write_u32(kRootMagic);
     w.write_u32(kRootFmtVer);
@@ -176,10 +189,14 @@ bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& ou
 
     // A profile naming a missing shard would make set_download_profile() subscribe to
     // nothing and then let GC reclaim what it promised to keep.
+    //
+    // Checked against the id set built above, not find_shard(): that is a linear scan, and
+    // with the limits this format allows (256 profiles x 4096 ids x 4096 shards) a ~5 MB
+    // root would cost billions of string comparisons before anything else ran.
     for (const auto& p : parsed.profiles) {
         if (p.shard_ids.empty()) return false;
         for (const auto& id : p.shard_ids) {
-            if (parsed.find_shard(id) == nullptr) return false;
+            if (seen_ids.find(id) == seen_ids.end()) return false;
         }
     }
 
@@ -199,6 +216,9 @@ bool peek_root_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_f
 
 bool save_root_manifest_file(const std::string& path, const RootManifest& root) {
     const auto bytes = serialize_root_manifest(root);
+    // An empty result means the release exceeded a limit: do not create a 0-byte root that
+    // would then be "successfully" published.
+    if (bytes.empty()) return false;
     std::ofstream ofs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(bytes.data()),

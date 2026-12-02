@@ -5258,8 +5258,14 @@ void test_whitelist_rejects_rooted_entries() {
     opts.pack_mode  = PackMode::Base;
     opts.envelope_keys[0] = key0;
 
-    std::vector<const char*> rooted = {"/Windows/win.ini", "../escape.bin", "a/../b.bin",
-                                       "//server/share/x.bin"};
+    // std::array, not std::vector: with push_back below, GCC cannot prove the initializer
+    // list is large enough and warns about the array bound it inferred.
+    std::vector<const char*> rooted;
+    rooted.reserve(6);
+    for (const char* e : {"/Windows/win.ini", "../escape.bin", "a/../b.bin",
+                          "//server/share/x.bin"}) {
+        rooted.push_back(e);
+    }
 #if defined(_WIN32)
     // A drive-relative path ("C:secret.txt") only means something on Windows: there it has
     // a root name, which is enough for operator/ to discard the input directory. On POSIX

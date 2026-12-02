@@ -605,8 +605,16 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
         bool removed_any = false;
         for (const auto& stale_path : stale_paths) {
             std::error_code stale_ec;
-            if (!fs::exists(fsutf8::path_from_utf8(stale_path), stale_ec)) continue;
-            if (stale_ec || !fs::remove(fsutf8::path_from_utf8(stale_path), stale_ec) || stale_ec) {
+            // Checked separately: fs::exists() reports false both for "not there" and for a
+            // failed stat, and a permission or I/O error here must not read as "nothing to
+            // clean up" - GC would then act on a release file we cannot account for.
+            const bool stale_exists = fs::exists(fsutf8::path_from_utf8(stale_path), stale_ec);
+            if (stale_ec) {
+                manifest_persistence_uncertain_ = true;
+                continue;
+            }
+            if (!stale_exists) continue;
+            if (!fs::remove(fsutf8::path_from_utf8(stale_path), stale_ec) || stale_ec) {
                 // Memory and disk disagree about which form is current; GC must wait for
                 // the next init() to re-read them rather than guess.
                 manifest_persistence_uncertain_ = true;

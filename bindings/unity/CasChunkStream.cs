@@ -68,6 +68,20 @@ namespace CasVfs.Unity
         private const string LibName = "casvfs";
 #endif
 
+        // Unity 2019 defaults to .NET Standard 2.0, whose UnmanagedType has no LPUTF8Str
+        // (added in .NET Standard 2.1 / .NET Framework 4.7), so a [MarshalAs(LPUTF8Str)]
+        // declaration does not compile there at all. Every string parameter is therefore
+        // passed as a UTF-8 byte array with an explicit terminator, which marshals to the
+        // same const char* the native side reads. null stays null: several calls use a null
+        // buffer to ask the native side for the required size.
+        public static byte[] Utf8(string value)
+        {
+            if (value == null) return null;
+            var bytes = new byte[System.Text.Encoding.UTF8.GetByteCount(value) + 1];
+            System.Text.Encoding.UTF8.GetBytes(value, 0, value.Length, bytes, 0);
+            return bytes;
+        }
+
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_version();
 
@@ -76,7 +90,7 @@ namespace CasVfs.Unity
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_create(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string storageDir,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] storageDir,
             ulong maxVolumeSizeBytes,
             UIntPtr lruCacheBytes);
 
@@ -106,7 +120,7 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_activate_manifest_file(
             IntPtr engine,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string manifestPath,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] manifestPath,
             int persistAtomic);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
@@ -133,9 +147,9 @@ namespace CasVfs.Unity
             IntPtr engine,
             byte[] rootBytes,
             UIntPtr rootLen,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string shardId,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string tagsNl,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string filesNl,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardId,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tagsNl,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] filesNl,
             int includeAllWhenEmpty,
             ulong maxGapBytes,
             ulong maxRangeBytes,
@@ -158,7 +172,7 @@ namespace CasVfs.Unity
             IntPtr engine,
             byte[] rootBytes,
             UIntPtr rootLen,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string shardIdsNl);
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardIdsNl);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_current_root_bytes(
@@ -174,8 +188,8 @@ namespace CasVfs.Unity
             IntPtr engine,
             byte[] manifestBytes,
             UIntPtr manifestLen,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string tagsNl,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string filesNl,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tagsNl,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] filesNl,
             int includeAllWhenEmpty,
             ulong maxGapBytes,
             ulong maxRangeBytes,
@@ -188,12 +202,12 @@ namespace CasVfs.Unity
         // negative = CASVFS_ERR_*.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_is_file_ready(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_file_missing_bytes(
             IntPtr engine,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath,
             out ulong outBytes);
 
         // List accessors share one buffer contract: pass buf == null / cap == 0 to learn
@@ -201,7 +215,7 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_file_tags(
             IntPtr engine,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath,
             byte[] buf,
             UIntPtr cap,
             out UIntPtr outLen);
@@ -217,7 +231,7 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_list_files_by_tag(
             IntPtr engine,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string tag,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tag,
             byte[] buf,
             UIntPtr cap,
             out UIntPtr outLen);
@@ -227,19 +241,19 @@ namespace CasVfs.Unity
         // casvfs_unsubscribe_tag("core") returns CASVFS_ERR_INVALID_ARG on purpose.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_subscribe_tag(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string tag);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tag);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_unsubscribe_tag(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string tag);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tag);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_pin_file(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_unpin_file(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_commit_chunks(
@@ -252,7 +266,7 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_open(
             IntPtr engine,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath);
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern ulong casvfs_file_size(IntPtr file);
@@ -267,8 +281,8 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_extract_to_file(
             IntPtr engine,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string virtualPath,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string destPath);
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] virtualPath,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] destPath);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_run_gc(
@@ -298,15 +312,15 @@ namespace CasVfs.Unity
             IntPtr engine,
             byte[] rootBytes,
             UIntPtr rootLen,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string profileName);
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] profileName);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_subscribe_prefetch_shard(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string shardId);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardId);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_unsubscribe_prefetch_shard(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string shardId);
+            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardId);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_prefetch_shards(
@@ -476,7 +490,7 @@ namespace CasVfs.Unity
         {
             return PlanRangesCore((IntPtr reqs, UIntPtr cap, out UIntPtr totalRanges, out UIntPtr totalChunks) =>
                 NativeMethods.casvfs_plan_shard_ranges_bytes(
-                    engine, rootBytes, (UIntPtr)rootBytes.Length, shardId, tagsNl, filesNl,
+                    engine, rootBytes, (UIntPtr)rootBytes.Length, NativeMethods.Utf8(shardId), NativeMethods.Utf8(tagsNl), NativeMethods.Utf8(filesNl),
                     includeAllWhenEmpty ? 1 : 0, maxGapBytes, maxRangeBytes, reqs, cap,
                     out totalRanges, out totalChunks));
         }
@@ -506,17 +520,17 @@ namespace CasVfs.Unity
 
         public static string[] GetFileTags(IntPtr engine, string virtualPath)
         {
-            Check(NativeMethods.casvfs_file_tags(engine, virtualPath, null, UIntPtr.Zero, out UIntPtr len));
+            Check(NativeMethods.casvfs_file_tags(engine, NativeMethods.Utf8(virtualPath), null, UIntPtr.Zero, out UIntPtr len));
             var buf = new byte[(int)len.ToUInt64() + 1];
-            Check(NativeMethods.casvfs_file_tags(engine, virtualPath, buf, (UIntPtr)buf.Length, out len));
+            Check(NativeMethods.casvfs_file_tags(engine, NativeMethods.Utf8(virtualPath), buf, (UIntPtr)buf.Length, out len));
             return Decode(buf, len);
         }
 
         public static string[] GetFilesByTag(IntPtr engine, string tag)
         {
-            Check(NativeMethods.casvfs_list_files_by_tag(engine, tag, null, UIntPtr.Zero, out UIntPtr len));
+            Check(NativeMethods.casvfs_list_files_by_tag(engine, NativeMethods.Utf8(tag), null, UIntPtr.Zero, out UIntPtr len));
             var buf = new byte[(int)len.ToUInt64() + 1];
-            Check(NativeMethods.casvfs_list_files_by_tag(engine, tag, buf, (UIntPtr)buf.Length, out len));
+            Check(NativeMethods.casvfs_list_files_by_tag(engine, NativeMethods.Utf8(tag), buf, (UIntPtr)buf.Length, out len));
             return Decode(buf, len);
         }
 
@@ -603,7 +617,7 @@ namespace CasVfs.Unity
         {
             Check(NativeMethods.casvfs_register_pending_root_bytes(
                 engine, rootBytes, (UIntPtr)rootBytes.Length,
-                shardIds == null ? string.Empty : string.Join("\n", shardIds)));
+                NativeMethods.Utf8(shardIds == null ? string.Empty : string.Join("\n", shardIds))));
         }
 
         // Root of the mounted release, or null when it is monolithic.
@@ -631,17 +645,17 @@ namespace CasVfs.Unity
         public static void SetDownloadProfile(IntPtr engine, byte[] rootBytes, string profileName)
         {
             Check(NativeMethods.casvfs_set_download_profile(
-                engine, rootBytes, (UIntPtr)rootBytes.Length, profileName));
+                engine, rootBytes, (UIntPtr)rootBytes.Length, NativeMethods.Utf8(profileName)));
         }
 
         public static void SubscribePrefetchShard(IntPtr engine, string shardId)
         {
-            Check(NativeMethods.casvfs_subscribe_prefetch_shard(engine, shardId));
+            Check(NativeMethods.casvfs_subscribe_prefetch_shard(engine, NativeMethods.Utf8(shardId)));
         }
 
         public static void UnsubscribePrefetchShard(IntPtr engine, string shardId)
         {
-            Check(NativeMethods.casvfs_unsubscribe_prefetch_shard(engine, shardId));
+            Check(NativeMethods.casvfs_unsubscribe_prefetch_shard(engine, NativeMethods.Utf8(shardId)));
         }
 
         public static string[] GetPrefetchShards(IntPtr engine)
@@ -679,7 +693,7 @@ namespace CasVfs.Unity
         {
             if (engine == IntPtr.Zero) throw new ArgumentNullException(nameof(engine));
             _engine = engine;
-            _file = NativeMethods.casvfs_open(_engine, virtualPath);
+            _file = NativeMethods.casvfs_open(_engine, NativeMethods.Utf8(virtualPath));
             if (_file == IntPtr.Zero)
             {
                 throw new FileNotFoundException($"Virtual file not found in CasVfs: {virtualPath}", virtualPath);

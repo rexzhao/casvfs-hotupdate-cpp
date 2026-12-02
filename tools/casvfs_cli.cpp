@@ -2162,6 +2162,12 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
         return false;
     }
     const std::streamsize sz = probe.tellg();
+    // tellg() returns -1 on a stream that never opened for reading (a directory, or a file
+    // this process cannot read). Sizing the buffer with it would ask for SIZE_MAX bytes.
+    if (sz < 0) {
+        err = "cannot read " + manifest_path;
+        return false;
+    }
     probe.seekg(0, std::ios::beg);
     std::vector<uint8_t> head(static_cast<size_t>(std::min<std::streamsize>(sz, 8)), 0);
     if (!head.empty()) probe.read(reinterpret_cast<char*>(head.data()),
