@@ -39,9 +39,13 @@ std::string expected_envelope_aad(uint32_t manifest_version, uint32_t key_id) {
 // Envelope AAD of one shard. A monolithic manifest keeps the version form it was sealed
 // with; a real shard binds its own id, so two shards of the same version can never be
 // swapped for one another (the version alone would be identical).
+std::string envelope_aad_for(const std::string& shard_id, uint32_t version, uint32_t key_id) {
+    if (shard_id.empty()) return expected_envelope_aad(version, key_id);
+    return "shard:" + shard_id + ":key" + std::to_string(key_id);
+}
+
 std::string shard_envelope_aad(const MountedShard& shard, uint32_t version, uint32_t key_id) {
-    if (shard.shard_id.empty()) return expected_envelope_aad(version, key_id);
-    return "shard:" + shard.shard_id + ":key" + std::to_string(key_id);
+    return envelope_aad_for(shard.shard_id, version, key_id);
 }
 
 // A plain Manifest as a one-shard release. Everything a caller can mount today goes
@@ -532,13 +536,18 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
     if (persist_atomic) {
         // One file describes the mounted release: current_root.bin for a sharded one,
         // current_manifest.bin for a monolithic one. The stale sibling is removed so a
-        // later init() cannot pick the wrong form for this version.
+        // later init() cannot pick the wrong form for this version. The rollback pair has
+        // the same rule and the same problem: leaving a stale rollback_root.bin behind
+        // would make init() read it while the newer rollback_manifest.bin sits unused.
         const std::string current_path =
             release.sharded() ? root_state_path(cfg_.storage_dir, false)
                               : cfg_.storage_dir + "/current_manifest.bin";
-        const std::string stale_path =
-            release.sharded() ? cfg_.storage_dir + "/current_manifest.bin"
-                              : root_state_path(cfg_.storage_dir, false);
+        std::vector<std::string> stale_paths;
+        if (release.sharded()) {
+            stale_paths.push_back(cfg_.storage_dir + "/current_manifest.bin");
+        } else {
+            stale_paths.push_back(root_state_path(cfg_.storage_dir, false));
+        }
         if (has_current_release_ && current_release_.version != release.version) {
             const std::string rollback_path =
                 current_release_.sharded() ? root_state_path(cfg_.storage_dir, true)
@@ -547,19 +556,28 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
             // leaves the on-disk state untouched: it is a "this release cannot be
             // persisted" answer, not an uncertain one.
             if (!save_release_file(rollback_path, current_release_)) return false;
+            stale_paths.push_back(current_release_.sharded()
+                                      ? cfg_.storage_dir + "/rollback_manifest.bin"
+                                      : root_state_path(cfg_.storage_dir, true));
         }
         if (!save_release_file(current_path, release)) {
             manifest_persistence_uncertain_ = true;
             return false;
         }
-        std::error_code stale_ec;
-        if (fs::exists(stale_path, stale_ec) && !stale_ec) {
-            if (!fs::remove(stale_path, stale_ec) || stale_ec ||
-                !VolumeStore::fsync_directory(cfg_.storage_dir)) {
+        bool removed_any = false;
+        for (const auto& stale_path : stale_paths) {
+            std::error_code stale_ec;
+            if (!fs::exists(stale_path, stale_ec)) continue;
+            if (stale_ec || !fs::remove(stale_path, stale_ec) || stale_ec) {
                 // Memory and disk disagree about which form is current; GC must wait for
                 // the next init() to re-read them rather than guess.
                 manifest_persistence_uncertain_ = true;
+                continue;
             }
+            removed_any = true;
+        }
+        if (removed_any && !VolumeStore::fsync_directory(cfg_.storage_dir)) {
+            manifest_persistence_uncertain_ = true;
         }
     }
 
@@ -710,7 +728,7 @@ bool CasVfs::activate_root(const RootManifest& root, bool persist_atomic) {
 }
 
 bool CasVfs::load_shard_manifests(const std::vector<RootShard>& shards,
-                                  std::vector<Manifest>& out) const {
+                                  std::vector<MountedShard>& out) const {
     out.clear();
     out.reserve(shards.size());
     for (const auto& shard : shards) {
@@ -721,7 +739,7 @@ bool CasVfs::load_shard_manifests(const std::vector<RootShard>& shards,
             out.clear();
             return false;
         }
-        out.push_back(std::move(mounted.manifest));
+        out.push_back(std::move(mounted));
     }
     return true;
 }
@@ -825,7 +843,7 @@ std::string CasVfs::pending_manifest_file(const std::string& storage_dir, uint32
 // Reads the manifests the disk currently references, without touching the mounted
 // state. Caller holds update_mu_. Returns false when the disk cannot be read, in
 // which case the collection must be skipped rather than guessed at.
-bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
+bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
     out.clear();
     // A release on disk is either a bare manifest or a root plus its mounted shards, so
     // every one of these files is read through load_release_file(). Expanding a root is
@@ -842,7 +860,9 @@ bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
             return;
         }
         present = true;
-        for (const auto& shard : release.shards) out.push_back(shard.manifest);
+        // Hand back the whole release, not just its data plans: for a sharded one the
+        // shard images are CAS chunks of this store too, and GC has to keep those alive.
+        out.push_back(std::move(release));
     };
 
     bool present = false, bad = false;
@@ -853,7 +873,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
         const ManifestLoad state =
             read_manifest_file(cfg_.storage_dir + "/current_manifest.bin", current);
         if (state == ManifestLoad::Unreadable) return false;
-        if (state == ManifestLoad::Loaded) out.push_back(std::move(current));
+        if (state == ManifestLoad::Loaded) out.push_back(wrap_manifest(std::move(current)));
     }
 
     load_into(root_state_path(cfg_.storage_dir, true), present, bad);
@@ -863,7 +883,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
         const ManifestLoad state =
             read_manifest_file(cfg_.storage_dir + "/rollback_manifest.bin", rollback);
         if (state == ManifestLoad::Unreadable) return false;
-        if (state == ManifestLoad::Loaded) out.push_back(std::move(rollback));
+        if (state == ManifestLoad::Loaded) out.push_back(wrap_manifest(std::move(rollback)));
     }
 
     const std::string pdir = pending_manifest_dir(cfg_.storage_dir);
@@ -882,7 +902,7 @@ bool CasVfs::read_persisted_live_roots(std::vector<Manifest>& out) const {
         // caller's mark set would be incomplete. Report failure instead of silently
         // collecting those chunks as dead.
         if (!load_release_file(entry.path().string(), pending)) return false;
-        for (const auto& shard : pending.shards) out.push_back(shard.manifest);
+        out.push_back(std::move(pending));
     }
     return !ec;
 }
@@ -981,6 +1001,23 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& ta
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
     const Manifest& target_manifest, const SyncFilter& filter) const {
+    return missing_chunks_for(target_manifest, target_manifest.version, std::string{}, filter);
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const MountedShard& shard) const {
+    return compute_missing_chunks(shard, SyncFilter{});
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
+    const MountedShard& shard, const SyncFilter& filter) const {
+    // The version is deliberately not shard.manifest.version: a sub-manifest carries 0 and
+    // its envelopes are bound to the shard id instead.
+    return missing_chunks_for(shard.manifest, 0, shard.shard_id, filter);
+}
+
+std::vector<DownloadPlanEntry> CasVfs::missing_chunks_for(
+    const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
+    const SyncFilter& filter) const {
     std::vector<DownloadPlanEntry> missing;
     std::unordered_set<Hash32, Hash32Hash> seen;
 
@@ -1019,8 +1056,7 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
         Key32 key{};
         if (!keyring_.get_key(env.key_id, key)) continue;
         std::vector<FileEntry> entries;
-        if (!open_envelope(env, key,
-                           expected_envelope_aad(target_manifest.version, env.key_id),
+        if (!open_envelope(env, key, envelope_aad_for(shard_id, version, env.key_id),
                            target_manifest.download_plan, entries)) {
             continue;
         }
@@ -1047,10 +1083,30 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
 }
 
 std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
+    const MountedShard& shard,
+    const SyncPlanOptions& opts) const {
+    return build_range_sync_plan(shard, SyncFilter{}, opts);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
+    const MountedShard& shard,
+    const SyncFilter& filter,
+    const SyncPlanOptions& opts) const {
+    return build_range_sync_plan_for(shard.manifest, 0, shard.shard_id, filter, opts);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     const Manifest& target_manifest,
     const SyncFilter& filter,
     const SyncPlanOptions& opts) const {
-    auto missing = compute_missing_chunks(target_manifest, filter);
+    return build_range_sync_plan_for(target_manifest, target_manifest.version, std::string{},
+                                     filter, opts);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_for(
+    const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
+    const SyncFilter& filter, const SyncPlanOptions& opts) const {
+    auto missing = missing_chunks_for(target_manifest, version, shard_id, filter);
     if (missing.empty()) return {};
 
     std::sort(missing.begin(), missing.end(),
@@ -1400,7 +1456,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     // would miss what current_manifest.bin still references, so add the disk's own
     // roots to the mark set. This deliberately does not touch the mounted state: a
     // runtime mount stays visible until the process exits.
-    std::vector<Manifest> disk_roots;
+    std::vector<MountedRelease> disk_roots;
     if (runtime_mount_diverged_ && !read_persisted_live_roots(disk_roots)) return {};
     // Joint Mark phase. The mounted manifest is marked selectively so an unsubscribed
     // package can actually be reclaimed; every other root is marked wholesale, because
@@ -1496,8 +1552,8 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
         }
         // Roots the disk still references that memory no longer lists: present only
         // after a runtime-only mount moved the mounted state ahead of the disk.
-        for (const auto& m : disk_roots) {
-            mark_manifest(m);
+        for (const auto& r : disk_roots) {
+            mark_release(r);
         }
     }
     return store_.run_gc(live_set, compaction_threshold, max_volumes);

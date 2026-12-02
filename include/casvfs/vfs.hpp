@@ -144,8 +144,11 @@ public:
     // hashes in the root. A caller needs this between "shard payloads downloaded" and
     // "activate": without the manifests it cannot tell which data chunks to fetch, and
     // activation refuses a release whose subscribed files are still incomplete.
+    // The result carries the shard id with each manifest: a caller that passes a bare
+    // Manifest to compute_missing_chunks()/build_range_sync_plan() would read every
+    // envelope as unopenable (the AAD is bound to the shard) and plan nothing.
     bool load_shard_manifests(const std::vector<RootShard>& shards,
-                              std::vector<Manifest>& out) const;
+                              std::vector<MountedShard>& out) const;
 
     // Root of the mounted release, when it is sharded. Returns false for a monolithic one,
     // which is what a caller needs to tell "this install is sharded" from "it is not".
@@ -170,11 +173,24 @@ public:
     std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest) const;
     std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest,
                                                           const SyncFilter& filter) const;
+    // Same, for one shard of a sharded release. A sub-manifest's envelopes are bound to
+    // "shard:<id>:key<kid>", so the plain overload would reject every one of them and
+    // report a release that still needs downloading as complete.
+    std::vector<DownloadPlanEntry> compute_missing_chunks(const MountedShard& shard) const;
+    std::vector<DownloadPlanEntry> compute_missing_chunks(const MountedShard& shard,
+                                                          const SyncFilter& filter) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const Manifest& target_manifest,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const Manifest& target_manifest,
+        const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const MountedShard& shard,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const MountedShard& shard,
         const SyncFilter& filter,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
 
@@ -255,7 +271,9 @@ private:
     bool load_release_file(const std::string& path, MountedRelease& out) const;
     bool save_release_file(const std::string& path, const MountedRelease& release);
     // Caller holds update_mu_; takes state_mu_ internally.
-    bool read_persisted_live_roots(std::vector<Manifest>& out) const;
+    // Returns whole releases, not bare manifests: a sharded one also owns its shard
+    // images, which are chunks in this store and must not be collected.
+    bool read_persisted_live_roots(std::vector<MountedRelease>& out) const;
     void rebuild_file_table_locked();
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref) const;
 
@@ -263,6 +281,15 @@ private:
     // the keyring can open must already be here. Files of unsubscribed tags and chunks
     // behind still-locked envelopes are allowed to be missing. Every shard must pass.
     bool release_ready_locked(const MountedRelease& release) const;
+    // Shared implementation of the two compute_missing_chunks() flavours: `shard_id` is
+    // empty for a monolithic manifest and selects the shard AAD otherwise.
+    std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
+                                                     uint32_t version,
+                                                     const std::string& shard_id,
+                                                     const SyncFilter& filter) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan_for(
+        const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
+        const SyncFilter& filter, const SyncPlanOptions& opts) const;
     // Requires state_mu_. True when the file is subscribed by tag or pinned by path.
     bool file_wanted_locked(const FileEntry& entry) const;
     // Read-modify-write of the subscription record under update_mu_: the mutation, the

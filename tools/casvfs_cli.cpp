@@ -604,45 +604,70 @@ int cmd_plan(int argc, char** argv) {
                       << " matches the subscription; subscribe a tag first\n";
             return 1;
         }
-        std::vector<casvfs::Manifest> shard_manifests;
+        std::vector<casvfs::MountedShard> shard_manifests;
         const bool have_manifests = vfs.load_shard_manifests(planned, shard_manifests);
-        std::cout << "Root v" << release.root.version << ": " << planned.size() << " of "
-                  << release.root.shards.size() << " shard(s) selected\n";
+        if (!json_out) {
+            std::cout << "Root v" << release.root.version << ": " << planned.size() << " of "
+                      << release.root.shards.size() << " shard(s) selected\n";
+        }
         uint64_t payload_missing = 0;
         for (const auto& shard : planned) {
-            std::cout << "  " << shard.shard_id;
             if (vfs.store().has_chunk(shard.shard_chunk_id)) {
-                std::cout << "  manifest: present";
+                if (!json_out) std::cout << "  " << shard.shard_id << "  manifest: present\n";
             } else {
-                std::cout << "  manifest: MISSING (" << shard.comp_len << " B)";
+                if (!json_out) {
+                    std::cout << "  " << shard.shard_id << "  manifest: MISSING ("
+                              << shard.comp_len << " B)\n";
+                }
                 payload_missing += shard.comp_len;
             }
-            std::cout << "\n";
         }
         if (!have_manifests) {
-            std::cout << "Shard payloads missing: " << human_size(payload_missing)
-                      << " to fetch before the data plan can be computed\n";
+            // --json still has to produce a document, and the interesting fact here is
+            // exactly that the second half of the plan cannot be computed yet.
+            if (json_out) {
+                std::cout << "{\"version\": " << release.root.version
+                          << ", \"missing_shard_payloads\": true"
+                          << ", \"payload_bytes\": " << payload_missing << "}\n";
+            } else {
+                std::cout << "Shard payloads missing: " << human_size(payload_missing)
+                          << " to fetch before the data plan can be computed\n";
+            }
             return 0;
         }
+        // A shard manifest has to be planned as a shard: its envelopes are bound to the
+        // shard id, so the plain overload would treat every one as locked and report
+        // nothing missing.
         uint64_t total_missing = payload_missing;
         uint64_t total_ranges  = 0;
+        std::vector<casvfs::MergedRangeRequest> all_ranges;
         for (const auto& sub : shard_manifests) {
             const auto missing = vfs.compute_missing_chunks(sub, filter);
             const auto ranges  = vfs.build_range_sync_plan(sub, filter, opts);
             for (const auto& c : missing) total_missing += c.comp_len;
-            for (const auto& r : ranges) total_ranges += (r.end_offset - r.start_offset + 1);
-            if (verbose) {
-                std::cout << "  shard plan: " << missing.size() << " chunk(s) missing, "
-                          << ranges.size() << " range(s)\n";
+            total_ranges += ranges.size();
+            all_ranges.insert(all_ranges.end(), ranges.begin(), ranges.end());
+            if (verbose && !json_out) {
+                std::cout << "  shard " << sub.shard_id << ": " << missing.size()
+                          << " chunk(s) missing, " << ranges.size() << " range(s)\n";
             }
+        }
+        if (json_out) {
+            std::cout << "{\"version\": " << release.root.version
+                      << ", \"missing_bytes\": " << total_missing
+                      << ", \"merged_ranges\": " << total_ranges
+                      << ", \"ranges\": [";
+            for (size_t i = 0; i < all_ranges.size(); ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << "{\"pack_id\": " << all_ranges[i].remote_pack_id
+                          << ", \"start\": " << all_ranges[i].start_offset
+                          << ", \"end\": " << all_ranges[i].end_offset << "}";
+            }
+            std::cout << "]}\n";
+            return 0;
         }
         std::cout << "Missing: " << human_size(total_missing) << "  in " << total_ranges
                   << " range(s)\n";
-        if (json_out) {
-            std::cout << "{\"version\": " << release.root.version << ", \"shards\": "
-                      << planned.size() << ", \"missing_bytes\": " << total_missing
-                      << ", \"ranges\": " << total_ranges << "}";
-        }
         return 0;
     }
 
@@ -875,8 +900,8 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<casvfs::RootShard> planned_shards;
-    std::vector<casvfs::Manifest>  shard_manifests;
+    std::vector<casvfs::RootShard>    planned_shards;
+    std::vector<casvfs::MountedShard> shard_manifests;
     if (sharded) {
         // Step A of a sharded sync: the shard manifests are chunks too, so they are fetched
         // and verified exactly like data. Without them the data plan cannot be computed.
@@ -1633,6 +1658,43 @@ int cmd_inspect(int argc, char** argv) {
     if (mpath.empty()) {
         std::cerr << "Usage: casvfs_cli inspect --manifest <path> [--key id:64hex]...\n";
         return 1;
+    }
+    if (file_is_root_manifest(mpath)) {
+        casvfs::RootManifest root{};
+        if (!casvfs::load_root_manifest_file(mpath, root)) {
+            std::cerr << "Failed to load root manifest: " << mpath << char(10);
+            return 1;
+        }
+        std::cout << "Root v" << root.version << " (salt_id=" << root.salt_id
+                  << ", shards=" << root.shards.size()
+                  << ", profiles=" << root.profiles.size() << ")" << char(10);
+        for (const auto& p : root.profiles) {
+            std::cout << "  Profile \"" << p.name << "\": " << p.shard_ids.size()
+                      << " shard(s)";
+            for (const auto& id : p.shard_ids) std::cout << ' ' << id;
+            std::cout << char(10);
+        }
+        for (const auto& s : root.shards) {
+            std::cout << "  Shard \"" << s.shard_id << "\" key_id=" << s.key_id
+                      << " tags=";
+            for (const auto& t : s.tags) std::cout << t << ' ';
+            std::cout << char(10) << "    size: ";
+            if (s.key_id == 0) {
+                std::cout << s.file_count << " files, " << human_size(s.total_raw);
+            } else {
+                // The root zeroes these for a private shard; printing 0 without saying why
+                // would look like a packing bug.
+                std::cout << "hidden (private shard)";
+            }
+            std::cout << char(10) << "    image: pack v" << s.remote_pack_id << " @ " << s.remote_offset
+                      << " + " << human_size(s.comp_len) << " -> "
+                      << human_size(s.raw_len) << ", blake3=";
+            for (int i = 0; i < 8; ++i) {
+                std::printf("%02x", s.shard_chunk_id[static_cast<size_t>(i)]);
+            }
+            std::cout << "..." << char(10);
+        }
+        return 0;
     }
     casvfs::Manifest m{};
     if (!load_manifest_or_explain(mpath, m)) {

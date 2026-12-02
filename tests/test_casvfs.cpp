@@ -3010,6 +3010,154 @@ bool read_pack_range(const fs::path& pack, uint64_t offset, uint32_t len,
     return ifs.gcount() == static_cast<std::streamsize>(len);
 }
 
+// Commits everything a sharded release needs (shard payloads, then the data their plans
+// point at) and returns the mounted shards, so the caller can activate it.
+std::string cdn_pack_name(uint32_t pack_id) {
+    std::ostringstream oss;
+    oss << "cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
+    return oss.str();
+}
+
+bool stage_sharded_release(casvfs::CasVfs& vfs, const casvfs::RootManifest& root,
+                           const fs::path& pack_dir, std::vector<casvfs::MountedShard>& out) {
+    const auto planned = vfs.plan_shards(root);
+    if (planned.empty()) return false;
+    std::vector<casvfs::VolumeStore::PendingChunk> payloads;
+    for (const auto& shard : planned) {
+        std::vector<uint8_t> bytes;
+        if (!read_pack_range(pack_dir / cdn_pack_name(shard.remote_pack_id),
+                             shard.remote_offset, shard.comp_len, bytes)) {
+            return false;
+        }
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.chunk_id   = shard.shard_chunk_id;
+        pc.ciphertext = std::move(bytes);
+        payloads.push_back(std::move(pc));
+    }
+    if (!vfs.commit_downloaded_chunks(payloads, nullptr, true)) return false;
+    if (!vfs.load_shard_manifests(planned, out)) return false;
+
+    std::vector<casvfs::VolumeStore::PendingChunk> data;
+    for (const auto& shard : out) {
+        for (const auto& dp : shard.manifest.download_plan) {
+            std::vector<uint8_t> bytes;
+            const fs::path pack = pack_dir / cdn_pack_name(dp.remote_pack_id);
+            if (!read_pack_range(pack, dp.remote_offset, dp.comp_len, bytes)) return false;
+            casvfs::VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            data.push_back(std::move(pc));
+        }
+    }
+    return vfs.commit_downloaded_chunks(data, nullptr, true);
+}
+
+// GC has to keep the shard images of the release the *disk* still names, not only the ones
+// in memory: a runtime-only mount moves memory ahead of disk on purpose, and collecting
+// those payloads would make the next init() unable to rebuild the previous version.
+void test_gc_keeps_the_disk_root_alive() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_gc_disk_root";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in_a", ec);
+    fs::create_directories(dir / "in_b", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("GcSalt"), 6);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("GcKey"), 5);
+    const std::vector<std::pair<std::string, std::string>> files = {{"m.bin", "main"}};
+    write_random_file(dir / "in_a" / "m.bin", 7000, 31);
+    write_random_file(dir / "in_b" / "m.bin", 8200, 32);
+
+    std::string err;
+    auto pack_release = [&](const char* in, uint32_t version, const char* out) {
+        casvfs::IngestReport rep{};
+        casvfs::IngestOptions opts = make_sharded_opts(dir / in, dir / out, version,
+                                                       casvfs::PackMode::Base, salt, key, files);
+        check(casvfs::run_ingest(opts, rep, err),
+              (std::string("pack failed: ") + err).c_str());
+        casvfs::RootManifest root{};
+        std::ostringstream root_name;
+        root_name << (dir / out).string() << "/manifest_v" << std::setw(4) << std::setfill('0')
+                  << version << ".root.bin";
+        check(casvfs::load_root_manifest_file(root_name.str(), root), "root cannot be read");
+        return root;
+    };
+    fs::create_directories(dir / "in_c", ec);
+    write_random_file(dir / "in_c" / "m.bin", 9100, 33);
+    const casvfs::RootManifest root_a = pack_release("in_a", 10, "rel_a");
+    const casvfs::RootManifest root_b = pack_release("in_b", 11, "rel_b");
+    const casvfs::RootManifest root_c = pack_release("in_c", 12, "rel_c");
+    check(!root_a.shards.empty() && !root_b.shards.empty() && !root_c.shards.empty(),
+          "a release published no shard");
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = (dir / "store").string();
+    casvfs::CasVfs vfs(cfg);
+    check(vfs.init(), "client store failed to init");
+    check(vfs.add_key_and_save(0, key), "persisting the key failed");
+    check(vfs.subscribe_tag("main"), "subscribe_tag failed");
+
+    std::vector<casvfs::MountedShard> staged{};
+    check(stage_sharded_release(vfs, root_a, dir / "rel_a", staged), "staging v10 failed");
+    check(vfs.activate_root(root_a), "activate_root(v10) failed");
+    check(vfs.current_version() == 10, "v10 is not the mounted version");
+
+    // A second release mounted without touching the disk: exactly the state where memory and
+    // current_root.bin disagree, and the only time GC marks disk roots at all.
+    staged.clear();
+    check(stage_sharded_release(vfs, root_b, dir / "rel_b", staged), "staging v11 failed");
+    check(vfs.activate_root(root_b, false), "runtime-only activate_root(v11) failed");
+    check(vfs.current_version() == 11, "v11 is not the mounted version");
+
+    // One more runtime-only switch, so v10 is no longer the rollback either: from here the
+    // only thing that still names it is current_root.bin on disk, which is exactly the path
+    // this test is about.
+    staged.clear();
+    check(stage_sharded_release(vfs, root_c, dir / "rel_c", staged), "staging v12 failed");
+    check(vfs.activate_root(root_c, false), "runtime-only activate_root(v12) failed");
+    check(vfs.current_version() == 12, "v12 is not the mounted version");
+
+    vfs.run_gc(0.0, 1); // threshold 0: collect everything that is not marked
+
+    for (const auto& shard : root_a.shards) {
+        check(vfs.store().has_chunk(shard.shard_chunk_id),
+              "gc reclaimed a shard image the on-disk root still references");
+    }
+    // The data chunks of the disk release are just as load-bearing: without them the
+    // restarted store would show the right version with nothing readable in it.
+    {
+        std::ifstream ifs(dir / "in_a" / "m.bin", std::ios::binary);
+        const std::vector<uint8_t> want((std::istreambuf_iterator<char>(ifs)),
+                                        std::istreambuf_iterator<char>());
+        casvfs::CasVfs probe(cfg);
+        check(probe.init(), "cannot reopen the store to check the disk release");
+        casvfs::RootManifest disk_root{};
+        check(probe.current_root(disk_root), "the disk release is no longer sharded");
+        const auto planned = probe.plan_shards(disk_root);
+        std::vector<casvfs::MountedShard> shards;
+        check(probe.load_shard_manifests(planned, shards),
+              "the disk release's shard images are gone after gc");
+        auto handle = probe.open("m.bin");
+        check(handle != nullptr, "the disk release lost its file after gc");
+        std::vector<uint8_t> got(want.size());
+        check(probe.read_at(*handle, 0, got.data(), got.size()) ==
+                  static_cast<int64_t>(got.size()) && got == want,
+              "a file of the disk release no longer reads back after gc");
+    }
+
+    // The proof that it mattered: a restart reads current_root.bin (v10) and has to rebuild
+    // its file table from those very payloads.
+    {
+        casvfs::CasVfs again(cfg);
+        check(again.init(), "restart failed after gc");
+        check(again.current_version() == 10, "the disk root no longer resolves to v10");
+        check(!again.list_files().empty(), "the restarted store has no files to show");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_gc_keeps_the_disk_root_alive\n";
+}
+
 // M4: a client fetches the root, downloads only the shards its subscription selects, and
 // comes back after a restart with exactly the same mounted version.
 void test_root_activation_and_restart() {
@@ -3076,15 +3224,30 @@ void test_root_activation_and_restart() {
 
     // 2. Read the shard manifests back: without them the client cannot tell which data
     //    chunks the release needs.
-    std::vector<casvfs::Manifest> shard_manifests;
+    std::vector<casvfs::MountedShard> shard_manifests;
     check(vfs.load_shard_manifests(planned, shard_manifests),
           "cannot read the shard manifests back");
     check(shard_manifests.size() == planned.size(), "a shard manifest went missing");
 
+    // A filtered plan has to go through the shard overload: a sub-manifest's envelopes are
+    // bound to "shard:<id>:key<kid>", so the plain overload reads every one of them as
+    // locked and reports a release that still needs downloading as complete.
+    {
+        casvfs::SyncFilter by_tag{};
+        by_tag.tags = {"main"};
+        const auto filtered_plan = vfs.build_range_sync_plan(shard_manifests.front(), by_tag);
+        check(!filtered_plan.empty(),
+              "a filtered plan for a shard came back empty; the shard AAD was not applied");
+        const auto unfiltered_plan = vfs.build_range_sync_plan(shard_manifests.front());
+        check(!unfiltered_plan.empty(), "an unfiltered plan for a shard came back empty");
+        const auto filtered_chunks = vfs.compute_missing_chunks(shard_manifests.front(), by_tag);
+        check(!filtered_chunks.empty(), "a filtered chunk list for a shard came back empty");
+    }
+
     // 3. Fetch the data chunks those manifests point at.
     std::vector<casvfs::VolumeStore::PendingChunk> data_chunks;
     for (const auto& sub : shard_manifests) {
-        for (const auto& dp : sub.download_plan) {
+        for (const auto& dp : sub.manifest.download_plan) {
             std::vector<uint8_t> payload;
             check(read_pack_range(pack, dp.remote_offset, dp.comp_len, payload),
                   "cannot read a data chunk");
@@ -4568,6 +4731,7 @@ int main() {
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
     test_sharded_pack_and_root();
+    test_gc_keeps_the_disk_root_alive();
     test_root_activation_and_restart();
     test_root_activation_rejects_a_wrong_payload();
     test_sharded_release_boundaries();

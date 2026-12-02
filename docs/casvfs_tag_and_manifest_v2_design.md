@@ -375,6 +375,17 @@ M4 实装时定下的一条口径：**分片清单本身就是块**。`shard_chu
 先逐分片校验载荷（长度 / BLAKE3 / 解压 / 反序列化），再交给原有的「订阅文件块是否齐全」检查，
 任何一步失败都不挂载——不存在“挂上了一半分片”的版本。
 
+两处实现细节是评审后才补上的，写在这里免得后人再犯：
+
+1. **分片清单必须走分片重载。** `compute_missing_chunks` / `build_range_sync_plan` 的
+   `Manifest` 版本按 `manifest.version` 拼 AAD；子清单的 `version` 是 0，信封却绑在
+   `"shard:<id>:key<kid>"` 上，于是**每个信封都打不开**，带 `--tag` / `--file` 的计划会静默返回
+   0 个缺失块。现在有 `MountedShard` 重载（`load_shard_manifests` 也改为返回 `MountedShard`
+   而不是裸 `Manifest`），`plan` / `sync` 一律传分片视图。
+2. **`current_*` 与 `rollback_*` 要成对清理。** 单清单与分片各有一个 `rollback_*` 文件；只清
+   `current_*` 的兄弟文件，会在「单 → 分片 → 单」来回切之后让 `init()` 永远优先读到旧的
+   `rollback_root.bin`。
+
 `current_root.bin` 与 `current_manifest.bin` 互斥：分片版本写前者（根 + 已挂载分片 id 列表），
 单清单写后者（字节与 M1 前完全一致）。`activate` 写完一个会删掉另一个，`init()` 先试 root 再试
 manifest，所以一个 store 不会出现两份互相矛盾的版本描述。
