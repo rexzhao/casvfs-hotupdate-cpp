@@ -43,10 +43,9 @@ std::string pack_file_path(const std::string& output_dir, uint32_t pack_id) {
     return oss.str();
 }
 
-std::string manifest_file_path(const std::string& output_dir, uint32_t version, bool full) {
+std::string manifest_file_path(const std::string& output_dir, uint32_t version) {
     std::ostringstream oss;
-    oss << output_dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
-        << (full ? ".full" : "") << ".bin";
+    oss << output_dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
     return oss.str();
 }
 
@@ -87,94 +86,42 @@ std::string json_escape(const std::string& in) {
     return out;
 }
 
-// Release index: the authoritative "go live" switch that tells a host which
-// manifest to consume. New installs take `full`, updates take `delta`. Each side
-// also records its directory relative to the index, so full and delta artifacts
-// may live in different output directories / CDN paths.
+// Release index: the authoritative "go live" switch that tells a host which manifest and
+// pack to consume. A release publishes exactly one pair, so the index describes it directly
+// instead of a full/delta split.
 std::string build_release_index(const IngestOptions& opts,
                                 const IngestReport& report,
-                                const std::string& index_dir,
-                                uint32_t full_pack_id,
-                                bool want_full,
-                                bool want_delta) {
+                                const std::string& index_dir) {
+    const bool base = opts.pack_mode == PackMode::Base;
     std::ostringstream js;
     js << "{\n"
-       << "  \"version\": " << opts.version << ",\n";
-
-    // Base and Delta publish exactly one manifest and one pack, so the index describes that
-    // single pair instead of a full/delta split. Full and Both keep the older nested shape
-    // for the hosts that already read it.
-    const bool single_artifact = opts.pack_mode == PackMode::Base ||
-                                 opts.pack_mode == PackMode::Delta;
-    if (single_artifact) {
-        const bool base = opts.pack_mode == PackMode::Base;
-        js << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
-           << "  \"salt_id\": " << opts.salt_id << ",\n"
-           << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
-           << ", \"avg\": " << opts.cdc_config.avg_size
-           << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-           << "  \"dir\": \"" << (base ? json_escape(index_relative_dir(index_dir, report.full_manifest_path))
-                                         : json_escape(index_relative_dir(index_dir, report.manifest_path))) << "\",\n"
-           << "  \"manifest\": \"" << (base ? json_escape(file_name_of(report.full_manifest_path))
-                                             : json_escape(file_name_of(report.manifest_path))) << "\",\n"
-           << "  \"pack_id\": " << (base ? full_pack_id : opts.pack_id) << ",\n"
-           << "  \"pack\": \"" << (base ? json_escape(file_name_of(report.full_pack_path))
-                                         : json_escape(file_name_of(report.cdn_pack_path))) << "\",\n"
-           << "  \"pack_bytes\": " << (base ? report.full_pack_bytes : report.new_pack_bytes) << ",\n"
-           << "  \"chunks\": " << (base ? report.full_plan_chunks : report.new_unique_chunks);
-        if (!base) {
-            js << ",\n  \"base_versions\": [";
-            bool first_base = true;
-            for (const auto& pm : opts.previous_manifests) {
-                if (pm.version == opts.version) continue;
-                if (!first_base) js << ", ";
-                first_base = false;
-                js << pm.version;
-            }
-            js << "]";
-        }
-        js << "\n}\n";
-        return js.str();
-    }
-
-    js << "  \"salt_id\": " << opts.salt_id << ",\n"
+       << "  \"version\": " << opts.version << ",\n"
+       << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
+       << "  \"salt_id\": " << opts.salt_id << ",\n"
        << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
        << ", \"avg\": " << opts.cdc_config.avg_size
-       << ", \"max\": " << opts.cdc_config.max_size << "},\n";
-    if (want_full) {
-        js << "  \"full\": {\n"
-           << "    \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.full_manifest_path)) << "\",\n"
-           << "    \"manifest\": \"" << json_escape(file_name_of(report.full_manifest_path)) << "\",\n"
-           << "    \"pack_id\": " << full_pack_id << ",\n"
-           << "    \"pack\": \"" << json_escape(file_name_of(report.full_pack_path)) << "\",\n"
-           << "    \"pack_bytes\": " << report.full_pack_bytes << ",\n"
-           << "    \"chunks\": " << report.full_plan_chunks << "\n"
-           << "  }";
-        if (want_delta) js << ",";
-        js << "\n";
-    }
-    if (want_delta) {
-        js << "  \"delta\": {\n"
-           << "    \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path)) << "\",\n"
-           << "    \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
-           << "    \"pack_id\": " << opts.pack_id << ",\n"
-           << "    \"pack\": \"" << json_escape(file_name_of(report.cdn_pack_path)) << "\",\n"
-           << "    \"pack_bytes\": " << report.new_pack_bytes << ",\n"
-           << "    \"base_versions\": [";
-        // A re-pack of the same version is skipped when building the reuse table
-        // (see the pm.version == opts.version guard above), so it must not appear
-        // here either: listing yourself as your own base publishes an index that
-        // points a client at the artifact it is about to replace.
+       << ", \"max\": " << opts.cdc_config.max_size << "},\n"
+       << "  \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path)) << "\",\n"
+       << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
+       << "  \"pack_id\": " << opts.pack_id << ",\n"
+       << "  \"pack\": \"" << json_escape(file_name_of(report.pack_path)) << "\",\n"
+       << "  \"pack_bytes\": " << report.new_pack_bytes << ",\n"
+       << "  \"chunks\": " << report.new_unique_chunks;
+    if (!base) {
+        // Which historical packs this manifest still references: the retention contract,
+        // and the answer to "can a client that skipped these versions still update".
+        js << ",\n  \"base_versions\": [";
         bool first_base = true;
         for (const auto& pm : opts.previous_manifests) {
+            // Re-packing a version must not list itself as its own base.
             if (pm.version == opts.version) continue;
             if (!first_base) js << ", ";
             first_base = false;
             js << pm.version;
         }
-        js << "]\n  }\n";
+        js << "]";
     }
-    js << "}\n";
+    js << "\n}\n";
     return js.str();
 }
 
@@ -240,19 +187,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "Failed to create output directory: " + opts.output_dir;
         return false;
     }
-    // Full artifacts may target a different CDN path/bucket than the delta set.
-    // When both are produced and no directory was given, they go into a "full"
-    // subdirectory: both kits share one pack_id (so the manifests stay byte
-    // identical for identical content), therefore they must not share a directory.
-    const std::string full_output_dir =
-        !opts.full_output_dir.empty() ? opts.full_output_dir
-        : (opts.pack_mode == PackMode::Both ? opts.output_dir + "/full" : opts.output_dir);
-    if (full_output_dir != opts.output_dir &&
-        !VolumeStore::create_directories_durable(full_output_dir)) {
-        out_error = "Failed to create full output directory: " + full_output_dir;
-        return false;
-    }
-
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
     for (const auto& pm : opts.previous_manifests) {
@@ -399,59 +333,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     };
     publish_progress(std::string());
 
-    // CDN outputs. Base publishes a self-contained pack; Delta publishes only what no
-    // previous version published. Both are written into the single --out directory, so a
-    // release build describes exactly one manifest and one pack.
+    // One release publishes exactly one manifest and one pack into --out. Base packs every
+    // chunk of the version (self-contained, becomes the baseline); Delta packs only the
+    // chunks no earlier version published.
     const bool base_mode  = opts.pack_mode == PackMode::Base;
-    const bool want_delta = opts.pack_mode == PackMode::Delta || opts.pack_mode == PackMode::Both;
-    const bool want_full  = opts.pack_mode != PackMode::Delta;
-    if (base_mode && !opts.full_output_dir.empty()) {
-        out_error = "--pack-mode base writes everything to --out; drop --full-out";
-        return false;
-    }
-
-    // Full and delta share one pack_id by default: the only thing that ever
-    // distinguished them was the file name, and identical content should hash
-    // identically. Two pack files with the same id may therefore only coexist in
-    // different directories, and only while they carry the same bytes -- i.e. when
-    // the delta plan references nothing from history. A version with a previous
-    // manifest still has reusable chunks (since the tip is now excluded from
-    // reuse), so its delta pack is a strict subset of the full pack and the ids
-    // must differ.
-    uint32_t full_pack_id = opts.full_pack_id == 0 ? opts.pack_id : opts.full_pack_id;
-    if (base_mode) {
-        // A base pack is the only pack this version publishes, so it owns the version's id
-        // and never needs the incremental offset used to keep a parallel full/delta pair
-        // from colliding.
-        full_pack_id = opts.pack_id;
-    } else if (want_full && want_delta && full_pack_id == opts.pack_id && !known_chunks.empty()) {
-        if (opts.full_pack_id == 0) {
-            full_pack_id = kIncrementalFullPackIdBase + opts.pack_id;
-        } else {
-            out_error = "incremental versions need distinct full/delta pack ids "
-                        "(drop --full-pack-id, or pass a different value)";
-            return false;
-        }
-    }
-    if (want_full && want_delta && full_pack_id == opts.pack_id) {
-        std::error_code dir_ec;
-        auto normalized = [&](const std::string& dir) {
-            auto abs = fs::weakly_canonical(fs::absolute(dir, dir_ec), dir_ec);
-            return dir_ec ? fs::path(dir).lexically_normal() : abs;
-        };
-        if (normalized(full_output_dir) == normalized(opts.output_dir)) {
-            out_error = "full and delta packs would share " +
-                        pack_file_path(full_output_dir, full_pack_id) +
-                        "; pass --full-out <dir> or --full-pack-id <other id>";
-            return false;
-        }
-    }
+    const bool want_base  = base_mode;
+    const bool want_delta = !base_mode;
 
     const std::string delta_pack_path = want_delta ? pack_file_path(opts.output_dir, opts.pack_id)
                                                    : std::string{};
-    const std::string full_pack_path  = want_full  ? pack_file_path(full_output_dir, full_pack_id)
-                                                   : std::string{};
-
+    const std::string full_pack_path  = want_base ? pack_file_path(opts.output_dir, opts.pack_id)
+                                                  : std::string{};
     // Tail clustering for the full pack (layout only).
     //
     // A rebased full pack is self-contained, so a new install reads it front to back. An
@@ -464,7 +356,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // that existed long ago, was dropped and then came back is absent from the previous
     // version, hence absent from its clients, so it belongs in the tail as well.
     std::unordered_set<Hash32, Hash32Hash> prev_tip_chunks;
-    if (want_full && !opts.previous_manifests.empty()) {
+    if (want_base && !opts.previous_manifests.empty()) {
         const Manifest* tip = nullptr;
         for (const auto& pm : opts.previous_manifests) {
             // Re-packing a version cannot use itself as its own predecessor.
@@ -475,7 +367,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             for (const auto& dp : tip->download_plan) prev_tip_chunks.insert(dp.chunk_id);
         }
     }
-    const bool tail_clustering = want_full && !prev_tip_chunks.empty();
+    const bool tail_clustering = want_base && !prev_tip_chunks.empty();
     const std::string full_tail_path = tail_clustering ? full_pack_path + ".tail.tmp"
                                                       : std::string{};
 
@@ -500,7 +392,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
     }
-    if (want_full) {
+    if (want_base) {
         full_ofs.open(full_pack_path, std::ios::binary | std::ios::trunc);
         if (!full_ofs) {
             out_error = "Failed to open full CDN pack for writing: " + full_pack_path;
@@ -618,7 +510,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 }
                 const auto comp_len = static_cast<uint32_t>(mle.ciphertext.size());
                 DownloadPlanEntry full_dp{};
-                if (want_full) {
+                if (want_base) {
                     // Every chunk of this version goes into the self-contained pack,
                     // regardless of whether an older version already published it. What
                     // changes with a previous manifest is only *where*: the previous
@@ -626,7 +518,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     const bool in_prev_tip = prev_tip_chunks.find(mle.chunk_id) !=
                                              prev_tip_chunks.end();
                     full_dp.chunk_id       = mle.chunk_id;
-                    full_dp.remote_pack_id = full_pack_id;
+                    full_dp.remote_pack_id = opts.pack_id;
                     full_dp.comp_len       = comp_len;
 
                     if (!tail_clustering || in_prev_tip) {
@@ -644,8 +536,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         full_tail_cursor += comp_len;
                         full_tail_plan.push_back(full_dp);
                     }
-                    out_report.full_pack_bytes += comp_len;
-                    out_report.full_plan_chunks++;
+                    out_report.new_pack_bytes += comp_len;
+                    out_report.new_unique_chunks++;
                 }
                 if (want_delta) {
                     auto hist_it = known_chunks.find(mle.chunk_id);
@@ -693,7 +585,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         delta_ofs.close();
     }
-    if (want_full) {
+    if (want_base) {
         // Join the two sections: flush and close the staging stream, append it to the
         // front section with a fixed buffer (the pack may be tens of GB, so neither side
         // is ever held in memory), then rebase the tail plan onto the front cursor.
@@ -794,7 +686,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
             delta_manifest.envelopes.push_back(std::move(sealed));
         }
-        if (want_full) {
+        if (want_base) {
             ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
                                                     full_manifest.download_plan,
                                                     opts.compression_level);
@@ -808,12 +700,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    if (want_full) {
+    if (want_base) {
         // The full manifest must cover the full pack exactly; a mismatch means the
         // published pair is unusable by a fresh install and cannot be recovered by
         // falling back to delta.
-        if (full_cursor != out_report.full_pack_bytes ||
-            static_cast<uint64_t>(fs::file_size(full_pack_path, ec)) != out_report.full_pack_bytes) {
+        if (full_cursor != out_report.new_pack_bytes ||
+            static_cast<uint64_t>(fs::file_size(full_pack_path, ec)) != out_report.new_pack_bytes) {
             out_error = "Full pack self-check failed: plan covers " + std::to_string(full_cursor) +
                         " bytes but the pack holds " +
                         std::to_string(fs::file_size(full_pack_path, ec));
@@ -838,26 +730,26 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
+    // Exactly one manifest is published per run, under the same plain name in both modes:
+    // Base describes the whole version, Delta describes the new chunks plus the historical
+    // packs it still references.
     if (want_delta) {
-        const std::string man_path = manifest_file_path(opts.output_dir, opts.version, false);
+        const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
         if (!save_manifest_file(man_path, delta_manifest)) {
             out_error = "Failed to write manifest: " + man_path;
             return false;
         }
-        out_report.manifest_path  = man_path;
-        out_report.cdn_pack_path  = delta_pack_path;
+        out_report.manifest_path = man_path;
+        out_report.pack_path     = delta_pack_path;
     }
-    if (want_full) {
-        // Base publishes plain names (manifest_vNNNN.bin) because it is the version's only
-        // manifest; the legacy Full mode keeps the .full suffix so a Both build can keep
-        // its delta and full files side by side.
-        const std::string full_man_path = manifest_file_path(full_output_dir, opts.version, !base_mode);
-        if (!save_manifest_file(full_man_path, full_manifest)) {
-            out_error = "Failed to write full manifest: " + full_man_path;
+    if (want_base) {
+        const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
+        if (!save_manifest_file(man_path, full_manifest)) {
+            out_error = "Failed to write manifest: " + man_path;
             return false;
         }
-        out_report.full_manifest_path = full_man_path;
-        out_report.full_pack_path     = full_pack_path;
+        out_report.manifest_path = man_path;
+        out_report.pack_path     = full_pack_path;
     }
 
     // A base release records itself as the baseline so later "delta only" builds and the
@@ -870,11 +762,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
            << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
            << ", \"avg\": " << opts.cdc_config.avg_size
            << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-           << "  \"manifest\": \"" << json_escape(file_name_of(out_report.full_manifest_path)) << "\",\n"
-           << "  \"pack_id\": " << full_pack_id << ",\n"
-           << "  \"pack\": \"" << json_escape(file_name_of(out_report.full_pack_path)) << "\",\n"
-           << "  \"pack_bytes\": " << out_report.full_pack_bytes << ",\n"
-           << "  \"chunks\": " << out_report.full_plan_chunks << "\n"
+           << "  \"manifest\": \"" << json_escape(file_name_of(out_report.manifest_path)) << "\",\n"
+           << "  \"pack_id\": " << opts.pack_id << ",\n"
+           << "  \"pack\": \"" << json_escape(file_name_of(out_report.pack_path)) << "\",\n"
+           << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n"
+           << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
            << "}\n";
         const std::string base_path = opts.output_dir + "/base.json";
         const std::string body = bj.str();
@@ -890,8 +782,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // The release index stays in --out (the release root) and records the relative
     // directory of each side, so hosts can resolve full artifacts from elsewhere.
     const std::string idx_path = release_index_path(opts.output_dir, opts.version);
-    const std::string idx_body = build_release_index(opts, out_report, opts.output_dir,
-                                                     full_pack_id, want_full, want_delta);
+    const std::string idx_body = build_release_index(opts, out_report, opts.output_dir);
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {

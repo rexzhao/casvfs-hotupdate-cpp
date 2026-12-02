@@ -121,20 +121,11 @@ bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_
 bool parse_pack_mode(const std::string& s, casvfs::PackMode& out) {
     if (s == "delta") { out = casvfs::PackMode::Delta; return true; }
     if (s == "base")  { out = casvfs::PackMode::Base;  return true; }
-    // Deprecated spellings kept so older build scripts keep working.
-    if (s == "full")  { out = casvfs::PackMode::Full;  return true; }
-    if (s == "both")  { out = casvfs::PackMode::Both;  return true; }
     return false;
 }
 
 const char* pack_mode_name(casvfs::PackMode m) {
-    switch (m) {
-        case casvfs::PackMode::Delta: return "delta";
-        case casvfs::PackMode::Base:  return "base";
-        case casvfs::PackMode::Full:  return "full";
-        case casvfs::PackMode::Both:  return "both";
-    }
-    return "?";
+    return m == casvfs::PackMode::Base ? "base" : "delta";
 }
 
 std::string cdn_pack_path(const std::string& cdn_dir, uint32_t pack_id) {
@@ -176,8 +167,7 @@ void print_usage(const char* prog) {
         << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 261204 --salt <64hex> --key 0:<64hex> \\\n"
         << "            --pack-mode delta --prev-manifest ./cdn   # incremental on top of history\n"
         << "       (base and delta both write one manifest + one pack into --out;\n"
-        << "        release_vNNNN.json describes that single pair, base.json records the baseline.\n"
-        << "        --pack-mode full|both are the older spellings and still work.)\n"
+        << "        release_vNNNN.json describes that single pair, base.json records the baseline.)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
@@ -210,9 +200,6 @@ int cmd_pack(int argc, char** argv) {
             // the older spelling and still names the same directory.
             const char* v = need_val(); if (!v) return 1;
             opts.output_dir = v;
-        } else if (a == "--full-out") {
-            const char* v = need_val(); if (!v) return 1;
-            opts.full_output_dir = v;
         } else if (a == "--version") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.version)) { std::cerr << "Invalid --version: " << v << "\n"; return 1; }
@@ -259,12 +246,9 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--pack-mode") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_pack_mode(v, opts.pack_mode)) {
-                std::cerr << "Invalid --pack-mode (expected delta|full|both)\n";
+                std::cerr << "Invalid --pack-mode (expected base|delta)\n";
                 return 1;
             }
-        } else if (a == "--full-pack-id") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u32(v, opts.full_pack_id)) { std::cerr << "Invalid --full-pack-id\n"; return 1; }
         } else if (a == "--allow-salt-change") {
             opts.allow_salt_change = true;
         } else if (a == "--prev-manifest") {
@@ -345,41 +329,17 @@ int cmd_pack(int argc, char** argv) {
               << ", mode=" << pack_mode_name(opts.pack_mode) << ")\n"
               << "  Release Index:   " << rep.release_index_path << "\n";
     if (opts.pack_mode == casvfs::PackMode::Base) {
-        // One manifest, one pack: the whole release, nothing to compare against.
-        std::cout << "  Base Index:      " << rep.base_index_path << "\n"
-                  << "  Manifest:        " << rep.full_manifest_path << "\n"
-                  << "  Pack:            " << rep.full_pack_path << "\n"
-                  << "  Files:           " << rep.total_files << "\n"
-                  << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
-                  << "  Total Chunks:    " << rep.total_chunks << "\n"
-                  << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
-                  << "  Pack Chunks:     " << rep.full_plan_chunks << "\n"
-                  << "  Pack Bytes:      " << rep.full_pack_bytes << "\n";
-    } else if (opts.pack_mode == casvfs::PackMode::Delta) {
-        std::cout << "  Manifest:        " << rep.manifest_path << "\n"
-                  << "  Pack:            " << rep.cdn_pack_path << "\n"
-                  << "  Files:           " << rep.total_files << "\n"
-                  << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
-                  << "  Total Chunks:    " << rep.total_chunks << "\n"
-                  << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
-                  << "  New Chunks:      " << rep.new_unique_chunks << "\n"
-                  << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
-                  << "  Reused Chunks:   " << rep.reused_chunks << "\n";
-    } else {
-        std::cout << "  Files:           " << rep.total_files << "\n"
-                  << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
-                  << "  Total Chunks:    " << rep.total_chunks << "\n"
-                  << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
-                  << "  Delta Manifest:  " << (rep.manifest_path.empty() ? "(none)" : rep.manifest_path) << "\n"
-                  << "  Delta Pack:      " << (rep.cdn_pack_path.empty() ? "(none)" : rep.cdn_pack_path) << "\n"
-                  << "  Delta New Chunks:" << rep.new_unique_chunks << "\n"
-                  << "  Delta Pack Bytes:" << rep.new_pack_bytes << "\n"
-                  << "  Reused Chunks:   " << rep.reused_chunks << "\n"
-                  << "  Full Manifest:   " << (rep.full_manifest_path.empty() ? "(none)" : rep.full_manifest_path) << "\n"
-                  << "  Full Pack:       " << (rep.full_pack_path.empty() ? "(none)" : rep.full_pack_path) << "\n"
-                  << "  Full Chunks:     " << rep.full_plan_chunks << "\n"
-                  << "  Full Pack Bytes: " << rep.full_pack_bytes << "\n";
+        std::cout << "  Base Index:      " << rep.base_index_path << "\n";
     }
+    std::cout << "  Manifest:        " << rep.manifest_path << "\n"
+              << "  Pack:            " << rep.pack_path << "\n"
+              << "  Files:           " << rep.total_files << "\n"
+              << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
+              << "  Total Chunks:    " << rep.total_chunks << "\n"
+              << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
+              << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
+              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
 
     // Operational aid: the delta chain is only as long as the packs it still
     // references, so publish the set of historical packs a client may need.

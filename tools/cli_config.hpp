@@ -36,13 +36,13 @@ struct OptionSpec {
 
 inline const std::vector<OptionSpec>& all_options() {
     static const std::vector<OptionSpec> options = {
-        {"in", true},              {"delta-out", true},       {"full-out", true},
+        {"in", true},              {"delta-out", true},
         {"out", true},
         {"store", true},
         {"cdn", true},             {"manifest", true},        {"file", true},
         {"old", true},             {"new", true},             {"version", true},
         {"salt", true},            {"salt-id", true},         {"pack-id", true},
-        {"pack-mode", true},       {"full-pack-id", true},    {"key", true},
+        {"pack-mode", true},       {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"status", false},
         {"min", true},             {"avg", true},             {"max", true},
@@ -62,8 +62,8 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "delta-out", "full-out", "version", "salt", "salt-id", "pack-id",
-        "pack-mode", "full-pack-id", "allow-salt-change", "key", "rule", "domain-rule",
+        "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
+        "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "min", "avg", "max", "level",
     };
     static const std::vector<std::string> plan = {

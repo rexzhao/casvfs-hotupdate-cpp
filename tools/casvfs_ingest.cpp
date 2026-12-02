@@ -87,9 +87,7 @@ void print_usage(const char* prog) {
         << "                               High-security domain salt rule (repeatable)\n"
         << "      --prev-manifest <path>   Previous manifest file or pack output directory (repeatable)\n"
         << "      --file-list <path>       Strict whitelist: <virtual_path> [= tag,tag,...] per line\n"
-        << "      --pack-mode <mode>       delta|full|both (default: both)\n"
-        << "      --full-pack-id <u32>     Override the full pack id (default: same as --pack-id)\n"
-        << "      --full-out <dir>         Write the full manifest/pack here (default: <out>/full)\n"
+        << "      --pack-mode <mode>       base|delta (required)\n"
         << "      --allow-salt-change      Permit --prev-manifest with a different salt_id\n"
         << "      --min <bytes>            FastCDC MinSize (default: 32768)\n"
         << "      --avg <bytes>            FastCDC AvgSize (default: 131072)\n"
@@ -132,9 +130,6 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             opts.output_dir = v;
-        } else if (a == "--full-out") {
-            const char* v = need_val(); if (!v) return 1;
-            opts.full_output_dir = v;
         } else if (a == "--version") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.version)) {
@@ -212,16 +207,9 @@ int cmd_pack(int argc, char** argv) {
             const char* v = need_val(); if (!v) return 1;
             const std::string s = v;
             if (s == "delta") opts.pack_mode = casvfs::PackMode::Delta;
-            else if (s == "full") opts.pack_mode = casvfs::PackMode::Full;
-            else if (s == "both") opts.pack_mode = casvfs::PackMode::Both;
+            else if (s == "base") opts.pack_mode = casvfs::PackMode::Base;
             else {
-                std::cerr << "Invalid --pack-mode (expected delta|full|both): " << v << "\n";
-                return 1;
-            }
-        } else if (a == "--full-pack-id") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u32(v, opts.full_pack_id)) {
-                std::cerr << "Invalid --full-pack-id: " << v << "\n";
+                std::cerr << "Invalid --pack-mode (expected base|delta): " << v << "\n";
                 return 1;
             }
         } else if (a == "--allow-salt-change") {
@@ -307,21 +295,21 @@ int cmd_pack(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Ingest succeeded (codec=" << casvfs::active_codec_name() << ")\n"
-              << "  Release Index:   " << rep.release_index_path << "\n"
-              << "  Delta Manifest:  " << (rep.manifest_path.empty() ? "(none)" : rep.manifest_path) << "\n"
-              << "  Delta Pack:      " << (rep.cdn_pack_path.empty() ? "(none)" : rep.cdn_pack_path) << "\n"
-              << "  Delta New Chunks:" << rep.new_unique_chunks << "\n"
-              << "  Delta Pack Bytes:" << rep.new_pack_bytes << "\n"
-              << "  Full Manifest:   " << (rep.full_manifest_path.empty() ? "(none)" : rep.full_manifest_path) << "\n"
-              << "  Full Pack:       " << (rep.full_pack_path.empty() ? "(none)" : rep.full_pack_path) << "\n"
-              << "  Full Chunks:     " << rep.full_plan_chunks << "\n"
-              << "  Full Pack Bytes: " << rep.full_pack_bytes << "\n"
+    std::cout << "Ingest succeeded (codec=" << casvfs::active_codec_name()
+              << ", mode=" << (opts.pack_mode == casvfs::PackMode::Base ? "base" : "delta") << ")\n"
+              << "  Release Index:   " << rep.release_index_path << "\n";
+    if (opts.pack_mode == casvfs::PackMode::Base) {
+        std::cout << "  Base Index:      " << rep.base_index_path << "\n";
+    }
+    std::cout << "  Manifest:        " << rep.manifest_path << "\n"
+              << "  Pack:            " << rep.pack_path << "\n"
               << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
               << "  Total Chunks:    " << rep.total_chunks << "\n"
-              << "  Reused Chunks:   " << rep.reused_chunks << "\n"
-              << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n";
+              << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
+              << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
+              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
     return 0;
 }
 

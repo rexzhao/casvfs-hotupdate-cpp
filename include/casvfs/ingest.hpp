@@ -23,20 +23,10 @@ struct EnvelopeRule {
 // self-contained pack (and records itself as the baseline), Delta publishes only the
 // chunks that no previous version published.
 //
-// Full and Both are the older spellings kept for compatibility: Full is a self-contained
-// pack named *.full.bin, and Both emits a delta and a self-contained pack at once into two
-// directories. New build scripts should use Base/Delta with a single --out.
 enum class PackMode {
     Delta = 0, // incremental pack; the manifest may reference historical packs
-    Full  = 1, // legacy: self-contained artifacts named manifest_vNNNN.full.bin
-    Both  = 2, // legacy: delta + self-contained pair in separate directories
-    Base  = 3, // self-contained artifacts with plain names; becomes the baseline
+    Base  = 1, // self-contained pack; becomes the baseline
 };
-
-// Incremental versions give the full pack its own id space so "same id, different
-// bytes" can never exist across the CDN. Baseline versions (delta == full) keep
-// sharing the id, so their manifests stay byte identical.
-constexpr uint32_t kIncrementalFullPackIdBase = 1000000u;
 
 // Progress snapshot handed to IngestOptions::on_progress. The library never prints
 // anything itself: this only exists so a front-end can render a progress line for a pack
@@ -57,20 +47,10 @@ struct IngestProgress {
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
-    // Where the self-contained (Base) artifacts land. Empty => output_dir when the output
-    // is a Base pack (they are the only artifacts), or "<output_dir>/full" for the legacy
-    // Both mode, which needs two directories to keep its delta and full pairs apart.
-    // Base mode ignores this field and refuses to run if it is set, because a single --out
-    // is the whole point of that mode.
-    std::string full_output_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
     uint32_t    pack_id    = 1;
-    // 0 => same as pack_id for baseline versions; incremental versions default to
-    // kIncrementalFullPackIdBase + pack_id. Sharing an id always requires separate
-    // directories (see full_output_dir).
-    uint32_t    full_pack_id = 0;
-    PackMode    pack_mode  = PackMode::Both;
+    PackMode    pack_mode  = PackMode::Delta;
     Key32       global_salt{};
     std::unordered_map<uint32_t, Key32> envelope_keys; // key_id -> 32B envelope key
     std::vector<EnvelopeRule> rules;
@@ -111,27 +91,26 @@ struct IngestReport {
     uint64_t total_raw_bytes    = 0;
     uint64_t total_chunks       = 0;
     uint64_t reused_chunks      = 0;
+    // What this run physically wrote into its own pack. A Base pack carries every chunk of
+    // the version; a Delta pack carries only the ones no earlier version published.
     uint64_t new_unique_chunks  = 0;
     uint64_t new_pack_bytes     = 0;
     uint64_t raw_fallback_chunks = 0;
-    // Full (self-contained) pack statistics; zero when pack_mode is Delta.
-    uint64_t full_plan_chunks   = 0;
-    uint64_t full_pack_bytes    = 0;
-    std::string manifest_path;       // delta manifest (legacy manifest_vNNNN.bin)
-    std::string cdn_pack_path;       // delta pack
-    std::string full_manifest_path;  // Base manifest, or the legacy Full side
-    std::string full_pack_path;      // Base pack, or the legacy Full side
-    std::string release_index_path;  // empty when no full/delta pair was published
+    std::string manifest_path;      // the manifest this run published
+    std::string pack_path;          // the pack this run published
+    std::string release_index_path;
     std::string base_index_path;     // base.json, written only by PackMode::Base
 };
 
 // Offline Ingest Pipeline:
 // Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
-// + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, packs new unique
-// chunks into cdn_pack_vXXXX.bin, and writes manifest_vXXXX.bin.
-// With PackMode::Both it additionally writes a self-contained full pack
-// (cdn_pack_v1MMMMMM.bin), its manifest (manifest_vXXXX.full.bin), and the release
-// index (release_vXXXX.json) that tells hosts which one to consume.
+// + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, and writes one
+// manifest and one pack into opts.output_dir plus the release index (release_vXXXX.json):
+//
+//   PackMode::Base   every chunk of this version goes into the pack (self-contained), and
+//                    base.json records this version as the baseline
+//   PackMode::Delta  only chunks no previous manifest published go into the pack; the
+//                    manifest references the historical packs for everything else
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error);
 
 // Loads one manifest file, or every older manifest in a directory. Pass a release
