@@ -110,7 +110,13 @@ std::string build_release_index(const IngestOptions& opts,
        << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
        << ", \"avg\": " << opts.cdc_config.avg_size
        << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-       << "  \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path)) << "\",\n"
+       << "  \"dir\": \""
+       // A sharded release has no manifest_path, so the anchor has to be the root: passing
+       // an empty path to fs::relative() computes a directory relative to the *current
+       // working directory* instead, which publishes a garbage "dir" in the index.
+       << json_escape(index_relative_dir(
+              index_dir, report.root_path.empty() ? report.manifest_path : report.root_path))
+       << "\",\n"
        << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n";
     if (!report.root_path.empty()) {
         // A sharded release has no whole-version manifest; the root is what a client
@@ -127,9 +133,14 @@ std::string build_release_index(const IngestOptions& opts,
         // and the answer to "can a client that skipped these versions still update".
         js << ",\n  \"base_versions\": [";
         bool first_base = true;
+        // A sharded previous release contributes one manifest per shard, all carrying the
+        // same version, so the list has to be de-duplicated: repeating a version tells a
+        // reader nothing and makes the index look like it was written by two runs.
+        std::set<uint32_t> emitted_versions;
         for (const auto& pm : opts.previous_manifests) {
             // Re-packing a version must not list itself as its own base.
             if (pm.version == opts.version) continue;
+            if (!emitted_versions.insert(pm.version).second) continue;
             if (!first_base) js << ", ";
             first_base = false;
             js << pm.version;
@@ -556,6 +567,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     const bool sharded = !opts.shard_groups.empty();
     std::vector<ShardBuild> shard_builds;
     std::vector<size_t>     shard_offset_by_group;
+    if (!sharded && !opts.shard_profiles.empty()) {
+        // Silently ignoring a profile would ship a monolithic release that the operator
+        // believes is sharded - the exact opposite of what they asked for.
+        out_error = "--profile needs at least one --shard group: a profile names the shards "
+                    "a client can subscribe to, and a monolithic release has none";
+        return false;
+    }
     if (sharded) {
         std::set<std::string> group_names;
         std::set<std::string> claimed_tags;
@@ -608,6 +626,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (fallback_count > 1) {
             out_error = "More than one fallback shard group (shard = <name>:*:<buckets>)";
             return false;
+        }
+        // A duplicate profile name produces a root that deserialize_root_manifest() then
+        // refuses, so the release would be written and immediately be unreadable.
+        std::set<std::string> profile_names;
+        for (const auto& prof : opts.shard_profiles) {
+            if (prof.name.empty()) {
+                out_error = "A shard profile needs a name (profile = <name>:<shard,...>)";
+                return false;
+            }
+            if (!profile_names.insert(prof.name).second) {
+                out_error = "Duplicate shard profile name '" + prof.name + "'";
+                return false;
+            }
         }
         // Deterministic shard order: configuration order, then bucket index. A client
         // that caches by root entry order must not see it reordered between runs.
@@ -982,13 +1013,24 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             // An unchanged shard keeps its previous location instead of being appended
             // again: its image bytes are deterministic, so an identical hash means an
             // identical image, and clients that already have it download nothing.
+            //
+            // Only a delta may do that. A base pack is self-contained by contract, so
+            // reusing an old location would publish a baseline whose shards live in a
+            // pack it does not own - and a shard whose files are all empty has an empty
+            // download_plan, which is exactly when its image never changes.
             const RootShard* prev = nullptr;
-            for (const auto& prev_root : opts.previous_roots) {
-                if (prev_root.version == opts.version) continue;
-                const RootShard* candidate = prev_root.find_shard(sb.shard_id);
-                if (candidate != nullptr && candidate->shard_chunk_id == rs.shard_chunk_id) {
-                    prev = candidate;
-                    break;
+            if (want_delta) {
+                // Newest first: the newest location wins so older packs can retire, which
+                // is the same rule the chunk chain uses. previous_roots arrives sorted
+                // ascending.
+                for (auto it = opts.previous_roots.rbegin();
+                     it != opts.previous_roots.rend(); ++it) {
+                    if (it->version == opts.version) continue;
+                    const RootShard* candidate = it->find_shard(sb.shard_id);
+                    if (candidate != nullptr && candidate->shard_chunk_id == rs.shard_chunk_id) {
+                        prev = candidate;
+                        break;
+                    }
                 }
             }
             if (prev != nullptr) {
@@ -997,7 +1039,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 rs.comp_len       = prev->comp_len;
                 rs.raw_len        = prev->raw_len;
                 rs.flags          = prev->flags;
-                out_report.reused_chunks += 0; // shard images are not data chunks
             } else {
                 rs.remote_pack_id = opts.pack_id;
                 rs.remote_offset  = image_cursor;
@@ -1368,6 +1409,96 @@ bool load_shard_manifest(const std::string& dir, const RootShard& shard,
     return true;
 }
 
+// Loads every manifest one release in `dir` consists of: the monolithic manifest (delta
+// form first, then the full form), or all of the sub-manifests behind its root. `target`
+// is either an explicit file path or a version number inside `dir`.
+//
+// Callers use this instead of load_manifest_file() whenever they walk history, because a
+// sharded version has no manifest_vNNNN.bin at all and silently skipping it would shrink
+// the reuse window without saying so.
+bool load_release_manifests(const std::string& dir, const std::string& explicit_path,
+                            std::vector<Manifest>& out, std::string& err);
+bool load_release_manifests(const std::string& dir, uint32_t version,
+                            std::vector<Manifest>& out, std::string& err) {
+    std::ostringstream man_name;
+    man_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
+    if (load_release_manifests(dir, man_name.str(), out, err)) return true;
+    // A sharded version publishes only the root, so trying the manifest name alone would
+    // skip exactly the releases this walk exists to find.
+    std::ostringstream root_name;
+    root_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
+              << ".root.bin";
+    std::error_code ec;
+    if (!fs::exists(root_name.str(), ec) || ec) return false;
+    return load_release_manifests(dir, root_name.str(), out, err);
+}
+
+bool load_release_manifests(const std::string& dir, const std::string& explicit_path,
+                            std::vector<Manifest>& out, std::string& err) {
+    out.clear();
+    Manifest monolithic{};
+    if (load_manifest_file(explicit_path, monolithic)) {
+        out.push_back(std::move(monolithic));
+        return true;
+    }
+    // A version published only as a full kit is still a valid reuse base.
+    const fs::path p(explicit_path);
+    if (p.extension() == ".bin") {
+        const std::string stem = explicit_path.substr(0, explicit_path.size() - 4);
+        const std::string name = p.stem().string();
+        const bool looks_like_manifest = name.rfind("manifest_v", 0) == 0 &&
+                                         name.find('.') == std::string::npos;
+        if (looks_like_manifest) {
+            Manifest full{};
+            if (load_manifest_file(stem + ".full.bin", full)) {
+                out.push_back(std::move(full));
+                return true;
+            }
+        }
+    }
+
+    RootManifest root{};
+    if (!load_root_manifest_file(explicit_path, root)) {
+        uint32_t fmt = 0;
+        std::ifstream probe(explicit_path, std::ios::binary | std::ios::ate);
+        if (!probe) {
+            err = "Cannot read " + explicit_path;
+            return false;
+        }
+        const std::streamsize sz = probe.tellg();
+        probe.seekg(0, std::ios::beg);
+        std::vector<uint8_t> head(static_cast<size_t>(std::min<std::streamsize>(sz, 8)), 0);
+        if (!head.empty()) {
+            probe.read(reinterpret_cast<char*>(head.data()),
+                       static_cast<std::streamsize>(head.size()));
+        }
+        if (peek_root_manifest_fmt_ver(head.data(), head.size(), fmt)) {
+            err = "Root manifest " + explicit_path + " uses fmt_ver " + std::to_string(fmt) +
+                  ", which this build does not read";
+        } else {
+            err = "Failed to load previous manifest: " + explicit_path;
+        }
+        return false;
+    }
+    for (const auto& shard : root.shards) {
+        Manifest sub{};
+        std::string shard_err;
+        if (!load_shard_manifest(dir, shard, file_name_of(explicit_path), sub, shard_err)) {
+            err = shard_err;
+            return false;
+        }
+        // The sub-manifest carries no version of its own; tag it with the release so
+        // "do not reuse the version being repacked" still works.
+        sub.version = root.version;
+        out.push_back(std::move(sub));
+    }
+    if (out.empty()) {
+        err = "Root manifest " + explicit_path + " contains no shards";
+        return false;
+    }
+    return true;
+}
+
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error,
@@ -1465,29 +1596,46 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             if (out_roots != nullptr) out_roots->push_back(std::move(root));
         }
     } else {
-        Manifest m{};
-        if (!load_manifest_file(path_or_dir, m)) {
-            out_error = "Failed to load previous manifest: " + path_or_dir;
+        // A single file argument, which may just as well be a sharded root: both describe
+        // one release, and both have a release index that names the ancestors.
+        const std::string dir = fs::path(path_or_dir).parent_path().string();
+        uint32_t self_version = 0;
+        std::vector<Manifest> from_file;
+        std::string load_err;
+        if (!load_release_manifests(dir, path_or_dir, from_file, load_err)) {
+            out_error = load_err.empty() ? ("Failed to load previous manifest: " + path_or_dir)
+                                         : load_err;
             return false;
         }
-        // Follow this manifest's own release index back through base_versions so a
-        // single file argument still brings the whole ancestor chain.
-        const std::string dir = fs::path(path_or_dir).parent_path().string();
+        self_version = from_file.front().version;
+        // Direct push, not push_unique_manifest(): every shard of one release carries that
+        // release's version, so de-duplicating by version would keep one shard and drop
+        // the chunks of all the others. Duplicate versions cannot arrive here anyway, the
+        // ancestor walk tracks what it has already visited.
+        for (auto& m : from_file) out_chain.push_back(std::move(m));
+        if (out_roots != nullptr) {
+            RootManifest self_root{};
+            if (load_root_manifest_file(path_or_dir, self_root)) {
+                out_roots->push_back(std::move(self_root));
+            }
+        }
+
+        // Follow this release's own index back through base_versions so a single file
+        // argument still brings the whole ancestor chain.
         uint32_t base_version = 0;
         const bool base_bounded = read_base_version(dir, base_version);
-        if (base_bounded && m.version < base_version) {
-            out_error = "Manifest v" + std::to_string(m.version) + " in " + path_or_dir +
+        if (base_bounded && self_version < base_version) {
+            out_error = "Manifest v" + std::to_string(self_version) + " in " + path_or_dir +
                         " is older than the base v" + std::to_string(base_version) +
                         " recorded next to it; pass the base manifest or a descendant";
             return false;
         }
         std::vector<uint32_t> pending;
-        std::vector<uint32_t> visited{m.version};
-        push_unique_manifest(out_chain, std::move(m));
+        std::vector<uint32_t> visited{self_version};
 
         std::vector<uint32_t> bases;
         std::ostringstream idx_name;
-        idx_name << dir << "/release_v" << std::setw(4) << std::setfill('0') << visited.front()
+        idx_name << dir << "/release_v" << std::setw(4) << std::setfill('0') << self_version
                  << ".json";
         if (read_index_base_versions(idx_name.str(), bases)) {
             for (uint32_t v : bases) pending.push_back(v);
@@ -1500,32 +1648,55 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             // is already folded into the base pack.
             if (base_bounded && version < base_version) continue;
             visited.push_back(version);
-            std::ostringstream man_name;
-            man_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
-                     << ".bin";
-            Manifest ancestor{};
-            // Match the directory scan: a version published only as a full kit is
-            // still a valid reuse base, so fall back to its full manifest instead
-            // of dropping the ancestor and shrinking the reuse window.
-            if (!load_manifest_file(man_name.str(), ancestor)) {
-                std::ostringstream full_name;
-                full_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
-                          << ".full.bin";
-                if (!load_manifest_file(full_name.str(), ancestor)) continue;
+
+            std::ostringstream release_dir_name;
+            release_dir_name << dir << "/manifest_v" << std::setw(4) << std::setfill('0')
+                             << version;
+            std::vector<Manifest> ancestors;
+            std::string ancestor_err;
+            // A sharded ancestor has no manifest_vNNNN.bin, so the ancestor walk has to
+            // accept a root too; skipping it would shrink the reuse window silently.
+            if (!load_release_manifests(dir, version, ancestors, ancestor_err)) continue;
+            if (out_roots != nullptr) {
+                std::ostringstream anc_root;
+                anc_root << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version
+                         << ".root.bin";
+                RootManifest anc_root_manifest{};
+                if (load_root_manifest_file(anc_root.str(), anc_root_manifest)) {
+                    out_roots->push_back(std::move(anc_root_manifest));
+                }
             }
-            std::ostringstream anc_idx;
-            anc_idx << dir << "/release_v" << std::setw(4) << std::setfill('0') << version
-                    << ".json";
-            std::vector<uint32_t> ancestor_bases;
-            if (read_index_base_versions(anc_idx.str(), ancestor_bases)) {
-                for (uint32_t v : ancestor_bases) pending.push_back(v);
+            for (auto& ancestor : ancestors) {
+                std::ostringstream anc_idx;
+                anc_idx << dir << "/release_v" << std::setw(4) << std::setfill('0') << version
+                        << ".json";
+                std::vector<uint32_t> ancestor_bases;
+                if (read_index_base_versions(anc_idx.str(), ancestor_bases)) {
+                    for (uint32_t v : ancestor_bases) pending.push_back(v);
+                }
+                // Same reason as above: one ancestor version may be several shards.
+                out_chain.push_back(std::move(ancestor));
             }
-            push_unique_manifest(out_chain, std::move(ancestor));
         }
     }
 
     std::sort(out_chain.begin(), out_chain.end(),
               [](const Manifest& a, const Manifest& b) { return a.version < b.version; });
+    if (out_roots != nullptr) {
+        // Callers rely on ascending order (the reuse lookup walks it backwards so the
+        // newest location wins), and the two entry paths - a directory scan and a single
+        // file argument - collect roots in different orders. Normalise here rather than
+        // asking each caller to know which path produced the list.
+        std::sort(out_roots->begin(), out_roots->end(),
+                  [](const RootManifest& a, const RootManifest& b) {
+                      return a.version < b.version;
+                  });
+        out_roots->erase(std::unique(out_roots->begin(), out_roots->end(),
+                                     [](const RootManifest& a, const RootManifest& b) {
+                                         return a.version == b.version;
+                                     }),
+                         out_roots->end());
+    }
     return true;
 }
 

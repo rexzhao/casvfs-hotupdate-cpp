@@ -4,6 +4,7 @@
 #include "casvfs/manifest.hpp"
 #include "file_list.hpp"
 #include "progress.hpp"
+#include "shard_spec.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -255,6 +256,24 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--exclude-tags") {
             const char* v = need_val(); if (!v) return 1;
             for (auto& p : file_list::detail::split_csv(v)) tag_filter.excludes.push_back(p);
+        } else if (a == "--shard") {
+            const char* v = need_val(); if (!v) return 1;
+            casvfs::ShardGroup g{};
+            std::string spec_err;
+            if (!shard_spec::parse_group(v, g, spec_err)) {
+                std::cerr << spec_err << "\n";
+                return 1;
+            }
+            opts.shard_groups.push_back(std::move(g));
+        } else if (a == "--profile") {
+            const char* v = need_val(); if (!v) return 1;
+            casvfs::ShardProfile pr{};
+            std::string spec_err;
+            if (!shard_spec::parse_profile(v, pr, spec_err)) {
+                std::cerr << spec_err << "\n";
+                return 1;
+            }
+            opts.shard_profiles.push_back(std::move(pr));
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;

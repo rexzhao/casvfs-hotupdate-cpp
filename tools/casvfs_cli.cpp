@@ -7,6 +7,7 @@
 #include "cli_config.hpp"
 #include "file_list.hpp"
 #include "progress.hpp"
+#include "shard_spec.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -183,108 +184,38 @@ void print_usage(const char* prog) {
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
 
-// "shard = <group>:<tags|*>:<buckets>" and "profile = <name>:<group|shard,...>".
-// One parser for both CLIs so a config file cannot mean two things depending on which
-// binary reads it.
-namespace shard_spec {
+// Declared here rather than defined: the pack summary and the release-reference walk sit
+// above the retention tooling these were written for, and moving the definitions up would
+// only churn the diff.
+std::string pack_name_for(uint32_t pack_id);
+bool pack_id_from_name(const std::string& name, uint32_t& out_id);
+bool manifest_version_from_name(const std::string& name, uint32_t& out_version,
+                                bool* out_is_root = nullptr);
+std::string human_size(uint64_t bytes);
 
-inline std::vector<std::string> split(const std::string& raw, char sep) {
-    std::vector<std::string> out;
-    size_t start = 0;
-    while (true) {
-        const size_t at = raw.find(sep, start);
-        std::string piece = raw.substr(start, at == std::string::npos ? std::string::npos
-                                                                      : at - start);
-        const size_t b = piece.find_first_not_of(" \t");
-        const size_t e = piece.find_last_not_of(" \t");
-        piece = b == std::string::npos ? std::string{} : piece.substr(b, e - b + 1);
-        out.push_back(piece);
-        if (at == std::string::npos) break;
-        start = at + 1;
-    }
-    return out;
-}
+// One pack a release still needs, and what it claims from it.
+struct PackNeed {
+    uint64_t chunks    = 0;   // data chunks referenced (first layer for a root)
+    uint64_t shards    = 0;   // sub-manifest images stored in this pack
+    uint64_t first     = std::numeric_limits<uint64_t>::max();
+    uint64_t end       = 0;   // exclusive
+};
 
-// "<group>:<tags|*>:<buckets>". A tag list is comma separated; "*" means fallback.
-inline bool parse_group(const std::string& raw, casvfs::ShardGroup& out, std::string& err) {
-    const auto parts = split(raw, ':');
-    if (parts.size() != 3) {
-        err = "--shard expects <group>:<tag,tag|*>:<buckets>, got '" + raw + "'";
-        return false;
-    }
-    if (parts[0].empty()) {
-        err = "--shard needs a group name: '" + raw + "'";
-        return false;
-    }
-    out = casvfs::ShardGroup{};
-    out.name = parts[0];
-    if (parts[1] != "*") {
-        for (const auto& tag : split(parts[1], ',')) {
-            if (tag.empty()) {
-                err = "--shard '" + raw + "' has an empty tag in its list";
-                return false;
-            }
-            out.tags.push_back(tag);
-        }
-        if (out.tags.empty()) {
-            err = "--shard '" + raw + "' needs at least one tag (or *)";
-            return false;
-        }
-    }
-    if (parts[2].empty()) {
-        err = "--shard '" + raw + "' needs a bucket count";
-        return false;
-    }
-    uint64_t buckets = 0;
-    for (char c : parts[2]) {
-        if (c < '0' || c > '9') {
-            err = "--shard '" + raw + "' has a non-numeric bucket count";
-            return false;
-        }
-        buckets = buckets * 10 + static_cast<uint64_t>(c - '0');
-        if (buckets > 4096) {
-            err = "--shard '" + raw + "' asks for more than 4096 buckets";
-            return false;
-        }
-    }
-    if (buckets == 0) {
-        err = "--shard '" + raw + "' needs at least one bucket";
-        return false;
-    }
-    out.buckets = static_cast<uint32_t>(buckets);
-    return true;
-}
+struct ReleaseRefs {
+    // Empty for a monolithic manifest; set when the release is described by a root.
+    bool        sharded = false;
+    uint32_t    version = 0;
+    uint64_t    shard_count = 0;
+    std::map<uint32_t, PackNeed> packs;
+};
 
-// "<name>:<group|shard,...>". Group names are expanded by the packer, which is where the
-// bucket count is known; this only has to keep the order the operator wrote.
-inline bool parse_profile(const std::string& raw, casvfs::ShardProfile& out, std::string& err) {
-    const size_t colon = raw.find(':');
-    if (colon == std::string::npos) {
-        err = "--profile expects <name>:<group|shard,...>, got '" + raw + "'";
-        return false;
-    }
-    out = casvfs::ShardProfile{};
-    out.name = raw.substr(0, colon);
-    if (out.name.empty()) {
-        err = "--profile needs a name: '" + raw + "'";
-        return false;
-    }
-    for (const auto& item : split(raw.substr(colon + 1), ',')) {
-        if (item.empty()) {
-            err = "--profile '" + raw + "' has an empty entry";
-            return false;
-        }
-        out.shards.push_back(item);
-    }
-    if (out.shards.empty()) {
-        err = "--profile '" + raw + "' names no shard";
-        return false;
-    }
-    return true;
-}
+// Defined further down, next to the retention tooling it was written for; the pack
+// summary needs it to print the references of a sharded release.
+bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
+                          bool check_hash, ReleaseRefs& out, std::string& err);
 
-} // namespace shard_spec
-
+// Reads one sub-manifest image out of a pack: the stored bytes and, when decompression
+// succeeds, the plain manifest image.
 int cmd_pack(int argc, char** argv) {
     casvfs::IngestOptions opts{};
     bool has_salt = false;
@@ -510,15 +441,17 @@ int cmd_pack(int argc, char** argv) {
 
     // Operational aid: a release is only usable while the packs its manifest still
     // references are on the CDN, so print that set. In Base mode it is just this pack.
-    if (!rep.manifest_path.empty()) {
-        casvfs::Manifest published{};
-        if (casvfs::load_manifest_file(rep.manifest_path, published)) {
+    // A sharded release has no whole-version manifest, so its references are collected
+    // through the root - two layers down, since an untouched shard keeps pointing at its
+    // original pack.
+    const std::string refs_source = rep.root_path.empty() ? rep.manifest_path : rep.root_path;
+    if (!refs_source.empty()) {
+        ReleaseRefs refs{};
+        std::string refs_err;
+        if (collect_release_refs(refs_source, fs::path(refs_source).parent_path().string(),
+                                 false, refs, refs_err)) {
             std::vector<uint32_t> packs;
-            for (const auto& dp : published.download_plan) {
-                if (std::find(packs.begin(), packs.end(), dp.remote_pack_id) == packs.end()) {
-                    packs.push_back(dp.remote_pack_id);
-                }
-            }
+            for (const auto& kv : refs.packs) packs.push_back(kv.first);
             std::sort(packs.begin(), packs.end());
             std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);
@@ -1615,7 +1548,7 @@ bool pack_id_from_name(const std::string& name, uint32_t& out_id) {
 }
 
 bool manifest_version_from_name(const std::string& name, uint32_t& out_version,
-                               bool* out_is_root = nullptr) {
+                               bool* out_is_root) {
     constexpr const char* kPrefix = "manifest_v";
     constexpr const char* kExt    = ".bin";
     constexpr const char* kRoot   = ".root";
@@ -1667,24 +1600,6 @@ std::string human_size(uint64_t bytes) {
 
 // Lists what a CDN directory still needs. Reads only manifests and file headers: nothing is
 // decrypted and nothing is written, so it is safe to run against a live release directory.
-// One pack a release still needs, and what it claims from it.
-struct PackNeed {
-    uint64_t chunks    = 0;   // data chunks referenced (first layer for a root)
-    uint64_t shards    = 0;   // sub-manifest images stored in this pack
-    uint64_t first     = std::numeric_limits<uint64_t>::max();
-    uint64_t end       = 0;   // exclusive
-};
-
-struct ReleaseRefs {
-    // Empty for a monolithic manifest; set when the release is described by a root.
-    bool        sharded = false;
-    uint32_t    version = 0;
-    uint64_t    shard_count = 0;
-    std::map<uint32_t, PackNeed> packs;
-};
-
-// Reads one sub-manifest image out of a pack: the stored bytes and, when decompression
-// succeeds, the plain manifest image.
 bool read_shard_image(const std::string& cdn_dir, const casvfs::RootShard& shard,
                       std::vector<uint8_t>& stored, std::vector<uint8_t>& plain,
                       std::string& err) {

@@ -2633,6 +2633,167 @@ casvfs::IngestOptions make_sharded_opts(
 
 } // namespace
 
+// The boundaries a sharded release has to respect: a base pack stays self-contained, the
+// chain walk sees every shard of every version, and a misconfigured profile fails loudly.
+void test_sharded_release_boundaries() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_edges";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("EdgeSalt"), 8);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("EdgeKey"), 7);
+    // `empty.bin` is deliberately zero bytes: its shard's plan is empty, so its image hash
+    // never changes - which is exactly when a careless base build would reuse an old
+    // location and break self-containment.
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"a.bin", "main"}, {"b.bin", "hd"}, {"c.bin", "pet"}, {"empty.bin", "empty"},
+    };
+    // Give the empty file a group of its own: its shard then has an empty download_plan,
+    // so its image is byte-identical in every version. That is the only shape where a base
+    // build could be tempted to reuse an old location, which is what the guard prevents.
+    auto isolate_empty = [](casvfs::IngestOptions o) {
+        casvfs::ShardGroup main_g{};  main_g.name = "main";  main_g.tags = {"main"};  main_g.buckets = 2;
+        casvfs::ShardGroup hd_g{};    hd_g.name = "hd";      hd_g.tags = {"hd"};    hd_g.buckets = 1;
+        casvfs::ShardGroup empty_g{}; empty_g.name = "empty"; empty_g.tags = {"empty"}; empty_g.buckets = 1;
+        casvfs::ShardGroup rest_g{};  rest_g.name = "rest";                         rest_g.buckets = 1;
+        o.shard_groups = {main_g, hd_g, empty_g, rest_g};
+        o.shard_profiles.clear();
+        return o;
+    };
+    write_random_file(dir / "in" / "a.bin", 7000, 11);
+    write_random_file(dir / "in" / "b.bin", 7000, 12);
+    write_random_file(dir / "in" / "c.bin", 7000, 13);
+    write_file(dir / "in" / "empty.bin", {});
+
+    std::string err;
+    const fs::path out = dir / "rel";
+    casvfs::IngestReport rep{};
+    casvfs::IngestOptions opts =
+        isolate_empty(make_sharded_opts(dir / "in", out, 10, casvfs::PackMode::Base, salt, key,
+                                        files));
+    check(casvfs::run_ingest(opts, rep, err), (std::string("base pack failed: ") + err).c_str());
+
+    // A base build that is handed a previous release must still write its own images.
+    // Its pack is what a fresh install downloads, so pointing a shard at an older pack
+    // would publish a baseline that is not one.
+    casvfs::IngestOptions base2 =
+        isolate_empty(make_sharded_opts(dir / "in", out, 11, casvfs::PackMode::Base, salt, key,
+                                        files));
+    check(casvfs::load_previous_manifest_chain(out.string(), base2.previous_manifests, err,
+                                               &base2.previous_roots),
+          (std::string("previous chain failed: ") + err).c_str());
+    check(!base2.previous_roots.empty(), "the previous root was not picked up");
+    casvfs::IngestReport rep2{};
+    check(casvfs::run_ingest(base2, rep2, err), (std::string("base v11 failed: ") + err).c_str());
+    casvfs::RootManifest rewritten{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0011.root.bin").string(), rewritten),
+          "base v11 root cannot be read");
+    for (const auto& s : rewritten.shards) {
+        check(s.remote_pack_id == 11,
+              "a base release reused an older pack for a shard, breaking self-containment");
+    }
+    check(rep2.shard_image_bytes > 0, "the base release skipped its shard images");
+
+    // A delta still reuses an unchanged shard, which is the mirror image of the rule above.
+    casvfs::IngestOptions delta =
+        isolate_empty(make_sharded_opts(dir / "in", out, 12, casvfs::PackMode::Delta, salt, key,
+                                        files));
+    check(casvfs::load_previous_manifest_chain(out.string(), delta.previous_manifests, err,
+                                               &delta.previous_roots),
+          (std::string("previous chain failed: ") + err).c_str());
+    casvfs::IngestReport rep3{};
+    check(casvfs::run_ingest(delta, rep3, err), (std::string("delta failed: ") + err).c_str());
+    casvfs::RootManifest d12{};
+    check(casvfs::load_root_manifest_file((out / "manifest_v0012.root.bin").string(), d12),
+          "delta root cannot be read");
+    for (const auto& s : d12.shards) {
+        check(s.remote_pack_id == 11, "an unchanged shard should keep its previous pack");
+    }
+
+    // Next version edits the hd group, so only that shard moves; the rest stay.
+    write_random_file(dir / "in" / "b.bin", 7200, 99);
+    casvfs::IngestOptions delta2 =
+        isolate_empty(make_sharded_opts(dir / "in", out, 13, casvfs::PackMode::Delta, salt, key,
+                                        files));
+    check(casvfs::load_previous_manifest_chain(out.string(), delta2.previous_manifests, err,
+                                               &delta2.previous_roots),
+          (std::string("previous chain failed: ") + err).c_str());
+    casvfs::IngestReport rep4{};
+    check(casvfs::run_ingest(delta2, rep4, err), (std::string("second delta failed: ") + err).c_str());
+
+    // Passing one .root.bin file instead of the directory must bring the same ancestor
+    // chain: every shard of every version. Losing one of them quietly turns part of the
+    // release into a full re-pack, which is the bug this covers.
+    std::vector<casvfs::Manifest> via_dir, via_file;
+    std::vector<casvfs::RootManifest> roots_dir, roots_file;
+    std::string chain_err;
+    const fs::path tip = out / "manifest_v0013.root.bin";
+    check(casvfs::load_previous_manifest_chain(out.string(), via_dir, chain_err, &roots_dir),
+          (std::string("directory chain failed: ") + chain_err).c_str());
+    check(casvfs::load_previous_manifest_chain(tip.string(), via_file, chain_err, &roots_file),
+          (std::string("single-file chain failed: ") + chain_err).c_str());
+    check(via_file.size() == via_dir.size(),
+          "a single root file must expand to the same manifests as the directory scan");
+    check(roots_file.size() == roots_dir.size(),
+          "a single root file must yield the same roots as the directory scan");
+
+    // Misconfiguration is refused instead of producing a release nobody can read.
+    {
+        casvfs::IngestOptions bad =
+            isolate_empty(make_sharded_opts(dir / "in", dir / "never", 20, casvfs::PackMode::Base, salt, key, files));
+        bad.shard_profiles.push_back(bad.shard_profiles.front()); // same name twice
+        casvfs::IngestReport bad_rep{};
+        std::string bad_err;
+        check(!casvfs::run_ingest(bad, bad_rep, bad_err),
+              "a duplicate profile name was accepted");
+        check(!fs::exists(dir / "never" / "manifest_v0020.root.bin"),
+              "a rejected run must not publish a root");
+    }
+    {
+        // A profile without any shard group is a request the packer cannot honour: the
+        // release would come out monolithic while the operator believes it is sharded.
+        casvfs::IngestOptions bad{};
+        bad.input_dir  = (dir / "in").string();
+        bad.output_dir = (dir / "never2").string();
+        bad.version    = 21;
+        bad.pack_id    = 21;
+        bad.pack_mode  = casvfs::PackMode::Base;
+        bad.global_salt = salt;
+        bad.envelope_keys[0] = key;
+        for (const auto& f : files) bad.include_files.push_back(f.first);
+        auto tags = std::make_shared<std::map<std::string, std::vector<std::string>>>();
+        for (const auto& f : files) (*tags)[f.first] = {f.second};
+        bad.tag_resolver = [tags](const std::string& path, std::vector<std::string>& out) {
+            const auto it = tags->find(path);
+            if (it == tags->end()) return false;
+            out = it->second;
+            return true;
+        };
+        casvfs::ShardProfile p{};
+        p.name   = "standard";
+        p.shards = {"main"};
+        bad.shard_profiles.push_back(p);
+        casvfs::IngestReport bad_rep{};
+        std::string bad_err;
+        check(!casvfs::run_ingest(bad, bad_rep, bad_err),
+              "a profile without any shard group was accepted");
+    }
+
+    // The release index has to describe a real directory: an empty manifest_path used to
+    // make the "dir" field point at the current working directory instead.
+    {
+        std::ifstream ifs(out / "release_v0013.json", std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+        check(text.find("\"dir\": \".\"") != std::string::npos,
+              "the release index must record the manifest directory, not the cwd");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_sharded_release_boundaries\n";
+}
+
 // Step 3 (M3): a sharded release publishes a root plus one sub-manifest per shard, and a
 // later delta keeps every untouched shard byte-for-byte where it was.
 void test_sharded_pack_and_root() {
@@ -4183,6 +4344,7 @@ int main() {
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
     test_sharded_pack_and_root();
+    test_sharded_release_boundaries();
     test_shard_image_tampering_is_refused();
     test_root_manifest_wire_format();
     test_root_manifest_rejects_bad_input();
