@@ -28,5 +28,16 @@ internal static class Program
         CasChunkStream.ValidateReadArguments(buffer, 16, 0);
         CasChunkStream.ValidateReadArguments(Array.Empty<byte>(), 0, 0);
         Console.WriteLine("[PASS] CasChunkStream read bounds (13 cases, unchecked arithmetic)");
+
+        // The native half runs only when pointed at a build; the bounds cases above stay
+        // runnable without any native artifact.
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CASVFS_LIBRARY")))
+        {
+            NativeIntegration.Run();
+        }
+        else
+        {
+            Console.WriteLine("[SKIP] native integration (set CASVFS_LIBRARY)");
+        }
     }
 }
