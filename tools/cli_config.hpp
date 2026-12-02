@@ -165,7 +165,8 @@ inline bool load_with_includes(const std::string& path, std::vector<Entry>& out,
         return false;
     }
     std::error_code ec;
-    const std::string absolute = std::filesystem::absolute(path, ec).lexically_normal().string();
+    const std::string absolute =
+        casvfs::fsutf8::utf8_from_path(std::filesystem::absolute(path, ec).lexically_normal());
     if (!visited.insert(absolute).second) return true; // already loaded
     bool ok = false;
     const std::string text = read_whole_file(absolute, ok);
@@ -176,7 +177,8 @@ inline bool load_with_includes(const std::string& path, std::vector<Entry>& out,
     std::vector<Entry> entries;
     if (!parse_lines(text, absolute, entries, err)) return false;
 
-    const std::string base_dir = std::filesystem::path(absolute).parent_path().string();
+    const std::string base_dir =
+        casvfs::fsutf8::utf8_from_path(std::filesystem::path(absolute).parent_path());
     for (auto& e : entries) {
         if (e.key != "include") {
             out.push_back(std::move(e));
@@ -184,7 +186,7 @@ inline bool load_with_includes(const std::string& path, std::vector<Entry>& out,
         }
         std::string include_path = e.value;
         if (!include_path.empty() && !std::filesystem::path(include_path).is_absolute()) {
-            include_path = (std::filesystem::path(base_dir) / include_path).string();
+            include_path = casvfs::fsutf8::utf8_from_path(std::filesystem::path(base_dir) / include_path);
         }
         if (!load_with_includes(include_path, out, visited, depth + 1, err)) return false;
     }
@@ -267,7 +269,7 @@ inline bool resolve_secret(const std::string& raw, const std::string& base_dir,
         std::string path = raw.substr(5);
         if (!path.empty() && !base_dir.empty() &&
             !std::filesystem::path(path).is_absolute()) {
-            path = (std::filesystem::path(base_dir) / path).string();
+            path = casvfs::fsutf8::utf8_from_path(std::filesystem::path(base_dir) / path);
         }
         bool ok = false;
         const std::string contents = trim(read_whole_file(path, ok));
@@ -320,7 +322,7 @@ inline bool is_absolute_path(const std::string& raw) {
 // no matter where the tool is started.
 inline std::string rebase_path(const std::string& raw, const std::string& base_dir) {
     if (raw.empty() || base_dir.empty() || is_absolute_path(raw)) return raw;
-    return (std::filesystem::path(base_dir) / raw).lexically_normal().string();
+    return casvfs::fsutf8::utf8_from_path((std::filesystem::path(base_dir) / raw).lexically_normal());
 }
 
 // A secret written as env:NAME / file:PATH only says where the real value comes
@@ -380,7 +382,7 @@ inline bool tokens_for(const std::string& command, const Entry& entry,
     // Secrets written as file:./... are relative to the file that declared them,
     // not to the caller's working directory.
     const std::string entry_base_dir =
-        std::filesystem::path(entry.source).parent_path().string();
+        casvfs::fsutf8::utf8_from_path(std::filesystem::path(entry.source).parent_path());
     if (spec->takes_value) {
         if (value.empty()) {
             err = entry.source + ":" + std::to_string(entry.line) +

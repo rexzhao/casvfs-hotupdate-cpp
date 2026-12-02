@@ -306,6 +306,22 @@ casvfs_cli pack --in ./assets --out ./cdn --version 261119 --pack-mode base \
 | delta 复用 | 新算出的 `shard_chunk_id` 与上一版相同时，**直接沿用旧位置**，不重复写入本次 pack |
 | 确定性 | 同输入同配置两次打包，根清单与 pack **字节一致** |
 
+> **锁的边界必须和分片边界重合。** 一片分片只能带一把信封密钥，所以 `rule` 覆盖到的文件如果和未加锁的文件落在同一片里，打包会直接失败：
+>
+> ```
+> Pack failed: Shard 'main_00' would contain files of two envelope keys (0 and 20101);
+>              split it by tag or adjust the envelope rules
+> ```
+>
+> 正确做法是给预发布内容**单独一组、单桶**，让它天然独占整片。分组目前只能按 tag，所以前提是这批内容的 tag 没有散到别的目录里去：
+>
+> ```bash
+> --shard ghost:ghost:1          # 1563 个文件全住在 i6/activity/ghost/ 一个目录
+> --rule  i6/activity/ghost/:20101
+> ```
+>
+> 如果内容打的是 `main` 这类通用 tag、散在成千上万个目录里，就没法用 tag 圈出来，此时按目录上锁和按 tag 分片无法同时成立——`--shard` 还没有按路径分组的语法。
+
 `--profile <name>:<group|shard,...>`（可重复）：把分片打包成一个可整体订阅的集合。组名展开成该组的所有已发布分片；**直接写 `shard_id` 时该分片必须存在**（拼错即报错）。
 
 汇总会多两行：

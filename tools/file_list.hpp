@@ -128,9 +128,16 @@ inline bool load(const std::string& path, std::vector<Entry>& out, std::string& 
             return false;
         }
         const bool absolute       = entry.path[0] == '/';
+        // "C:/x" and "C:x" are not absolute on Windows (no root directory), but the packer
+        // would still let them replace the input directory. Reject any drive or UNC prefix.
+        const bool drive_prefixed =
+            entry.path.size() >= 2 && std::isalpha(static_cast<unsigned char>(entry.path[0])) &&
+            entry.path[1] == ':';
+        const bool unc_prefixed = entry.path.rfind("//", 0) == 0;
         const bool trailing_parent =
             entry.path.size() >= 3 && entry.path.compare(entry.path.size() - 3, 3, "/..") == 0;
-        const bool escapes = absolute || trailing_parent || entry.path == ".." ||
+        const bool escapes = absolute || drive_prefixed || unc_prefixed || trailing_parent ||
+                             entry.path == ".." ||
                              entry.path.rfind("../", 0) == 0 ||
                              entry.path.find("/../") != std::string::npos;
         if (escapes) {

@@ -45,6 +45,52 @@ const EnvelopeRule* match_rule(const std::string& vpath, const std::vector<Envel
     return best;
 }
 
+// An artifact that only appears under its final name once it is complete.
+//
+// The pack streams out while the release is still being validated - a missing envelope key,
+// a shard spanning two keys, an empty root - so writing straight to cdn_pack_v<id>.bin leaves
+// a truncated file behind on every one of those failures, overwriting whatever that name held
+// before. The write goes to "<final>.tmp" instead and is renamed into place at the very end.
+struct StagedArtifact {
+    std::string final_path;
+    std::string stage_path;
+    bool        committed = false;
+
+    StagedArtifact() = default;
+    StagedArtifact(std::string final_name, std::string stage_name)
+        : final_path(std::move(final_name)), stage_path(std::move(stage_name)) {}
+    StagedArtifact(const StagedArtifact&)            = delete;
+    StagedArtifact& operator=(const StagedArtifact&) = delete;
+
+    ~StagedArtifact() {
+        if (committed || stage_path.empty()) return;
+        std::error_code ec;
+        fs::remove(fsutf8::path_from_utf8(stage_path), ec);
+    }
+};
+
+bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
+    if (artifact.stage_path.empty()) return true;
+    std::error_code ec;
+    const auto final_path = fsutf8::path_from_utf8(artifact.final_path);
+    if (fs::exists(final_path, ec)) {
+        ec.clear();
+        fs::remove(final_path, ec);
+        if (ec) {
+            out_error = "Failed to replace " + artifact.final_path + ": " + ec.message();
+            return false;
+        }
+    }
+    ec.clear();
+    fs::rename(fsutf8::path_from_utf8(artifact.stage_path), final_path, ec);
+    if (ec) {
+        out_error = "Failed to publish " + artifact.final_path + ": " + ec.message();
+        return false;
+    }
+    artifact.committed = true;
+    return true;
+}
+
 std::string pack_file_path(const std::string& output_dir, uint32_t pack_id) {
     std::ostringstream oss;
     oss << output_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
@@ -78,13 +124,13 @@ std::string release_index_path(const std::string& output_dir, uint32_t version) 
 std::string index_relative_dir(const std::string& index_dir, const std::string& artifact) {
     std::error_code ec;
     auto rel = fs::relative(fsutf8::path_from_utf8(artifact).parent_path(), fsutf8::path_from_utf8(index_dir), ec);
-    if (ec) return fsutf8::path_from_utf8(artifact).parent_path().generic_string();
-    std::string text = rel.generic_string();
+    if (ec) return fsutf8::utf8_from_path(fsutf8::path_from_utf8(artifact).parent_path());
+    std::string text = fsutf8::utf8_from_path(rel);
     return text.empty() ? "." : text;
 }
 
 std::string file_name_of(const std::string& path) {
-    return fsutf8::path_from_utf8(path).filename().generic_string();
+    return fsutf8::utf8_from_path(fsutf8::path_from_utf8(path).filename());
 }
 
 std::string json_escape(const std::string& in) {
@@ -337,6 +383,20 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         "; chunk reuse would be zero (pass allow_salt_change to override)";
             return false;
         }
+        // A previous manifest that locates chunks in the pack this run is about to write is
+        // not a reuse candidate, it is a collision: the run truncates cdn_pack_v<pack_id>.bin,
+        // which would destroy the older release and (worse) let the length self-check pass
+        // while the published offsets point at bytes that now belong to another version.
+        // Re-using a pack id across versions is never correct: old manifests keep pointing at
+        // that file, so they must be given a distinct one.
+        for (const auto& dp : pm.download_plan) {
+            if (dp.remote_pack_id != opts.pack_id) continue;
+            out_error = "Previous manifest v" + std::to_string(pm.version) +
+                        " locates chunks in pack " + std::to_string(opts.pack_id) +
+                        ", which this run overwrites; pick a different pack id for this "
+                        "version (or re-pack that version instead of a new one)";
+            return false;
+        }
         for (const auto& dp : pm.download_plan) {
             known_chunks[dp.chunk_id] = dp;
         }
@@ -357,18 +417,28 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             // '/': doing it afterwards would turn "/etc/passwd" into the harmless
             // relative "etc/passwd" and pack a file the release never meant to ship.
             const fs::path as_path = fsutf8::path_from_utf8(raw);
-            if (as_path.is_absolute()) {
+            // is_absolute() alone is not enough on Windows: "C:secret.txt" has a root name
+            // and "/Windows/win.ini" a root directory, and either one makes the join below
+            // drop the input directory. std::filesystem::operator/ treats both as replacing
+            // the left-hand side, so the file outside --in would be packed as if inside it.
+            if (as_path.is_absolute() || as_path.has_root_name() ||
+                as_path.has_root_directory()) {
                 out_error = "Whitelist entry escapes the input directory: " + raw;
                 return false;
             }
+            // Two spellings of one file ("a/./b" and "a/b") must not slip past the
+            // duplicate check only to produce a non-canonical virtual path, so the entry is
+            // normalized below. The ".." check still runs on the raw parts: normalizing
+            // first would turn "a/../b" into "b" and let a path the whitelist policy
+            // rejects become acceptable.
             for (const auto& part : as_path) {
-                // Catches "..", "a/../b" and a trailing "a/.." alike.
                 if (part == "..") {
                     out_error = "Whitelist entry escapes the input directory: " + raw;
                     return false;
                 }
             }
-            const std::string vpath = normalize_vpath(as_path);
+            const fs::path normalized_path = as_path.lexically_normal();
+            const std::string vpath = normalize_vpath(normalized_path);
             if (vpath.empty()) {
                 out_error = "Whitelist entry is empty: " + raw;
                 return false;
@@ -377,7 +447,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 out_error = "Whitelist lists the same path twice: " + vpath;
                 return false;
             }
-            const fs::path full = fsutf8::path_from_utf8(opts.input_dir) / as_path;
+            const fs::path full = fsutf8::path_from_utf8(opts.input_dir) / normalized_path;
             if (!fs::is_regular_file(fsutf8::path_from_utf8(full), ec)) {
                 out_error = "Whitelisted file does not exist: " + vpath;
                 return false;
@@ -590,6 +660,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                                                    : std::string{};
     const std::string full_pack_path  = want_base ? pack_file_path(opts.output_dir, opts.pack_id)
                                                   : std::string{};
+    // Written under ".tmp" and renamed at the end; see StagedArtifact.
+    StagedArtifact delta_pack{delta_pack_path, want_delta ? delta_pack_path + ".tmp" : std::string{}};
+    StagedArtifact full_pack{full_pack_path, want_base ? full_pack_path + ".tmp" : std::string{}};
+    // The manifest or root that names this release; kept staged until the pack is published.
+    StagedArtifact entry_artifact{};
+    const std::string delta_stage = delta_pack.stage_path;
+    const std::string full_stage  = full_pack.stage_path;
     // Tail clustering for the full pack (layout only).
     //
     // A rebased full pack is self-contained, so a new install reads it front to back. An
@@ -643,7 +720,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::ofstream full_ofs;
     std::ofstream full_tail_ofs;
     if (want_delta) {
-        delta_ofs.open(fsutf8::path_from_utf8(delta_pack_path),
+        delta_ofs.open(fsutf8::path_from_utf8(delta_stage),
                        std::ios::binary | std::ios::trunc);
         if (!delta_ofs) {
             out_error = "Failed to open CDN pack for writing: " + delta_pack_path;
@@ -651,7 +728,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
     if (want_base) {
-        full_ofs.open(fsutf8::path_from_utf8(full_pack_path),
+        full_ofs.open(fsutf8::path_from_utf8(full_stage),
                       std::ios::binary | std::ios::trunc);
         if (!full_ofs) {
             out_error = "Failed to open full CDN pack for writing: " + full_pack_path;
@@ -927,10 +1004,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // published pair is unusable by a fresh install and cannot be recovered by
         // falling back to delta.
         if (full_cursor != out_report.new_pack_bytes ||
-            static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(full_pack_path), ec)) != out_report.new_pack_bytes) {
+            static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(full_stage), ec)) != out_report.new_pack_bytes) {
             out_error = "Full pack self-check failed: plan covers " + std::to_string(full_cursor) +
                         " bytes but the pack holds " +
-                        std::to_string(fs::file_size(fsutf8::path_from_utf8(full_pack_path), ec));
+                        std::to_string(fs::file_size(fsutf8::path_from_utf8(full_stage), ec));
             return false;
         }
     }
@@ -942,7 +1019,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // truncated.
         for (const auto& dp : delta_manifest.download_plan) {
             if (dp.remote_pack_id != opts.pack_id) continue;
-            if (static_cast<uint64_t>(dp.remote_offset) + dp.comp_len > delta_cursor) {
+            // Phrased so a near-UINT64_MAX offset cannot wrap the check into a pass.
+            if (dp.comp_len > delta_cursor || dp.remote_offset > delta_cursor - dp.comp_len) {
                 out_error = "Delta manifest references bytes outside its own pack: chunk at " +
                             std::to_string(dp.remote_offset) + "+" +
                             std::to_string(dp.comp_len) + " but the pack holds " +
@@ -963,7 +1041,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         root.version = opts.version;
         root.salt_id = opts.salt_id;
 
-        const std::string pack_path = want_base ? full_pack_path : delta_pack_path;
+        const std::string pack_path = want_base ? full_stage : delta_stage;
         std::ofstream pack_app(fsutf8::path_from_utf8(pack_path), std::ios::binary | std::ios::app);
         if (!pack_app) {
             out_error = "Failed to reopen the pack to append shard manifests: " + pack_path;
@@ -1166,7 +1244,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
 
         const std::string root_path = root_manifest_file_path(opts.output_dir, opts.version);
-        if (!save_root_manifest_file(root_path, root)) {
+        entry_artifact.final_path = root_path;
+        entry_artifact.stage_path = root_path + ".tmp";
+        if (!save_root_manifest_file(entry_artifact.stage_path, root)) {
             out_error = "Failed to write root manifest: " + root_path;
             return false;
         }
@@ -1237,25 +1317,24 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // Exactly one manifest is published per run, under the same plain name in both modes:
         // Base describes the whole version, Delta describes the new chunks plus the historical
         // packs it still references.
-        if (want_delta) {
-            const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
-            if (!save_manifest_file(man_path, delta_manifest)) {
-                out_error = "Failed to write manifest: " + man_path;
-                return false;
-            }
-            out_report.manifest_path = man_path;
-            out_report.pack_path     = delta_pack_path;
+        const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
+        entry_artifact.final_path = man_path;
+        entry_artifact.stage_path = man_path + ".tmp";
+        if (!save_manifest_file(entry_artifact.stage_path,
+                                want_delta ? delta_manifest : full_manifest)) {
+            out_error = "Failed to write manifest: " + man_path;
+            return false;
         }
-        if (want_base) {
-            const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
-            if (!save_manifest_file(man_path, full_manifest)) {
-                out_error = "Failed to write manifest: " + man_path;
-                return false;
-            }
-            out_report.manifest_path = man_path;
-            out_report.pack_path     = full_pack_path;
-        }
+        out_report.manifest_path = man_path;
+        out_report.pack_path     = want_base ? full_pack_path : delta_pack_path;
     }
+
+    // Publish in dependency order: the pack first, then the file that points into it. Until
+    // these renames happen nothing above is visible, so every failure path so far leaves the
+    // previous release exactly as it was instead of a truncated pack in its place.
+    if (want_delta && !commit_artifact(delta_pack, out_error)) return false;
+    if (want_base && !commit_artifact(full_pack, out_error)) return false;
+    if (!commit_artifact(entry_artifact, out_error)) return false;
 
 
     // A base release records itself as the baseline so later "delta only" builds and the

@@ -549,7 +549,8 @@ std::vector<casvfs::RootShard> shards_for_run(const casvfs::CasVfs& vfs,
 // would. Shared by the monolithic and sharded paths so both see identical bytes.
 bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offset,
                     uint32_t len, std::vector<uint8_t>& out) {
-    const std::string pack = (casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(pack_id)).string();
+    const std::string pack =
+        casvfs::fsutf8::utf8_from_path(casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(pack_id));
     std::ifstream ifs(casvfs::fsutf8::path_from_utf8(pack), std::ios::binary);
     if (!ifs) {
         std::cerr << "Failed to open local CDN pack: " << pack << "\n";
@@ -2119,7 +2120,8 @@ std::string human_size(uint64_t bytes) {
 bool read_shard_image(const std::string& cdn_dir, const casvfs::RootShard& shard,
                       std::vector<uint8_t>& stored, std::vector<uint8_t>& plain,
                       std::string& err) {
-    const std::string path = (casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(shard.remote_pack_id)).string();
+    const std::string path = casvfs::fsutf8::utf8_from_path(
+            casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(shard.remote_pack_id));
     std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
         err = "cannot open " + pack_name_for(shard.remote_pack_id);
@@ -2269,7 +2271,7 @@ int cmd_retain(int argc, char** argv) {
         // is described by exactly one of them, and the packs behind a root are reached
         // through it.
         if (!manifest_version_from_name(casvfs::fsutf8::utf8_from_path(entry.path().filename()), version)) continue;
-        manifests.emplace_back(version, entry.path().string());
+        manifests.emplace_back(version, casvfs::fsutf8::utf8_from_path(entry.path()));
     }
     if (ec) {
         std::cerr << "Cannot scan " << cdn_dir << ": " << ec.message() << "\n";
@@ -2304,10 +2306,12 @@ int cmd_retain(int argc, char** argv) {
         }
         ReleaseRefs refs{};
         std::string refs_err;
-        if (!collect_release_refs(base_manifest.string(), cdn_dir, false, refs, refs_err)) {
+        if (!collect_release_refs(casvfs::fsutf8::utf8_from_path(base_manifest), cdn_dir, false, refs,
+                                  refs_err)) {
             // Same policy as an unreadable manifest: without its references the mark set
             // is incomplete, and an incomplete mark set is what deletes a live pack.
-            std::cerr << "Cannot read the base release " << base_manifest.string() << ": "
+            std::cerr << "Cannot read the base release " << casvfs::fsutf8::utf8_from_path(base_manifest)
+                      << ": "
                       << refs_err << "; refusing to classify anything as deletable\n";
             return 1;
         }
@@ -2491,7 +2495,8 @@ int cmd_verify(int argc, char** argv) {
 
     size_t problems = 0;
     for (const auto& kv : uses) {
-        const std::string path = (casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(kv.first)).string();
+        const std::string path =
+                casvfs::fsutf8::utf8_from_path(casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(kv.first));
         std::error_code ec;
         const bool exists = fs::exists(path, ec) && !ec;
         std::cout.flush();

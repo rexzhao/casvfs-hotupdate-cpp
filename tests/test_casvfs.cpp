@@ -5186,6 +5186,111 @@ void test_chain_stops_at_the_base() {
 // retain and verify are the read-only half of the base model: one decides what may be
 // deleted, the other proves what is left is enough. Both drive the real binary, because
 // their whole job is to report on a directory the operator is about to act on.
+// A failed pack must not leave anything behind: the pack streams out while the release is
+// still being validated, so writing straight to the final name used to overwrite the
+// previous release with a truncated file. Every artifact is staged as ".tmp" and renamed
+// only after the last check passes.
+void test_failed_ingest_keeps_previous_artifacts() {
+    const fs::path root = test_temp_root() / "casvfs_test_ingest_atomic";
+    fs::remove_all(root);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("AtomicKey0"), 10);
+    write_file(root / "src/a.bin", std::vector<uint8_t>(4096, 0x11));
+    write_file(root / "src/b.bin", std::vector<uint8_t>(4096, 0x22));
+    const std::string out = (root / "cdn").string();
+
+    IngestOptions opts{};
+    opts.input_dir = (root / "src").string();
+    opts.output_dir = out;
+    opts.version    = 71;
+    opts.pack_id    = 71;
+    opts.pack_mode  = PackMode::Base;
+    opts.envelope_keys[0] = key0;
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("atomic test: the first pack failed: " + err).c_str());
+    const fs::path pack     = root / "cdn/cdn_pack_v0071.bin";
+    const fs::path manifest = root / "cdn/manifest_v0071.bin";
+    const auto pack_bytes     = read_file(pack);
+    const auto manifest_bytes = read_file(manifest);
+
+    // Re-pack the same version but leave key 20101 out: the chunk pass aborts with
+    // "Missing envelope key", after the pack would already have been opened.
+    {
+        IngestOptions bad = opts;
+        bad.rules.push_back(EnvelopeRule{"a.bin", 20101});
+        IngestReport bad_rep{};
+        std::string bad_err;
+        const bool ok = run_ingest(bad, bad_rep, bad_err);
+        check(!ok, "a whitelist rule without its envelope key must fail");
+        check(bad_err.find("envelope key") != std::string::npos,
+              ("unexpected failure reason: " + bad_err).c_str());
+    }
+
+    // Nothing left over, and the published release is byte for byte what it was.
+    // The first pack legitimately owns this name; the failed re-pack must not have
+    // touched it (byte comparison below) and must not leave staging files behind.
+    check(fs::exists(pack), "the failed re-pack removed the existing pack");
+    check(!fs::exists(root / "cdn/cdn_pack_v0071.bin.tmp"), "a failed pack left its staging file");
+    check(!fs::exists(root / "cdn/manifest_v0071.bin.tmp"),
+          "a failed pack left a staging manifest");
+    check(read_file(pack) == pack_bytes, "the failed re-pack damaged the existing pack");
+    check(read_file(manifest) == manifest_bytes,
+          "the failed re-pack damaged the existing manifest");
+}
+
+// is_absolute() alone does not describe every path that replaces the left-hand side of a
+// join on Windows: "C:secret.txt" has a root name and "/Windows/win.ini" a root directory,
+// and either one turns <input>/<entry> into a file outside the input tree.
+void test_whitelist_rejects_rooted_entries() {
+    const fs::path root = test_temp_root() / "casvfs_test_whitelist_rooted";
+    fs::remove_all(root);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("WhiteKey0"), 10);
+    write_file(root / "src/a.bin", std::vector<uint8_t>(16, 0x33));
+
+    IngestOptions opts{};
+    opts.input_dir = (root / "src").string();
+    opts.output_dir = (root / "cdn").string();
+    opts.version    = 72;
+    opts.pack_id    = 72;
+    opts.pack_mode  = PackMode::Base;
+    opts.envelope_keys[0] = key0;
+
+    std::vector<const char*> rooted = {"/Windows/win.ini", "../escape.bin", "a/../b.bin",
+                                       "//server/share/x.bin"};
+#if defined(_WIN32)
+    // A drive-relative path ("C:secret.txt") only means something on Windows: there it has
+    // a root name, which is enough for operator/ to discard the input directory. On POSIX
+    // the same bytes are just an unusual file name inside the tree.
+    rooted.push_back("C:secret.txt");
+#endif
+    for (const char* entry : rooted) {
+        IngestOptions bad = opts;
+        bad.include_files.push_back(entry);
+        IngestReport rep{};
+        std::string err;
+        check(!run_ingest(bad, rep, err),
+              (std::string("whitelist entry should be rejected: ") + entry).c_str());
+        // The reason matters: "does not exist" would also pass this test while the entry
+        // was really being resolved outside the input tree.
+        check(err.find("escapes the input directory") != std::string::npos,
+              (std::string("whitelist entry was not rejected as an escape: ") + entry + " -> " +
+               err).c_str());
+    }
+
+    // A plain relative entry still packs, so the check is not simply refusing everything.
+    {
+        IngestOptions good = opts;
+        good.include_files.push_back("a.bin");
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(good, rep, err), ("a relative whitelist entry failed: " + err).c_str());
+        check(rep.total_files == 1, "the whitelist should pack exactly one file");
+    }
+}
+
 void test_cli_retain_and_verify() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -5392,6 +5497,8 @@ int main() {
     test_tag_whitelist_packing();
     test_ingest_progress_reporting();
     test_input_scan_robustness();
+    test_failed_ingest_keeps_previous_artifacts();
+    test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
     test_chain_stops_at_the_base();
