@@ -1430,6 +1430,28 @@ std::string pack_name_for(uint32_t pack_id) {
 
 // "manifest_vNNNN.bin" -> version. Returns false for anything else (base.json, packs,
 // release indexes, stray files).
+// "cdn_pack_vNNNN.bin" -> pack id. Strict about the digits: a stray
+// "cdn_pack_v200.bak.bin" must not be mistaken for pack 200 and then printed back as
+// "cdn_pack_v0200.bin", which would send the operator looking for a file that never
+// existed.
+bool pack_id_from_name(const std::string& name, uint32_t& out_id) {
+    constexpr const char* kPrefix = "cdn_pack_v";
+    constexpr const char* kExt    = ".bin";
+    const size_t prefix_len = std::strlen(kPrefix);
+    const size_t ext_len    = std::strlen(kExt);
+    if (name.size() <= prefix_len + ext_len) return false;
+    if (name.compare(0, prefix_len, kPrefix) != 0) return false;
+    if (name.compare(name.size() - ext_len, ext_len, kExt) != 0) return false;
+    uint64_t parsed = 0;
+    for (size_t i = prefix_len; i < name.size() - ext_len; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+        parsed = parsed * 10 + static_cast<uint64_t>(name[i] - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+    }
+    out_id = static_cast<uint32_t>(parsed);
+    return true;
+}
+
 bool manifest_version_from_name(const std::string& name, uint32_t& out_version) {
     constexpr const char* kPrefix = "manifest_v";
     constexpr const char* kExt    = ".bin";
@@ -1519,18 +1541,46 @@ int cmd_retain(int argc, char** argv) {
     std::sort(manifests.begin(), manifests.end());
 
     const uint32_t oldest = manifests.front().first;
-    if (has_base && base.base_version < oldest) {
-        std::cerr << "base.json records v" << base.base_version
-                  << " but the oldest manifest here is v" << oldest
-                  << "; the base artifacts look missing\n";
-        return 1;
-    }
     const uint32_t floor_version = has_base ? base.base_version : oldest;
 
     std::set<std::string> keep;
     std::unordered_map<std::string, std::vector<uint32_t>> keep_reason; // pack -> versions
+
+    // The baseline is the anchor everything else is measured against, so it has to be here
+    // and readable. Comparing version numbers is not enough: when base.json names v200 but
+    // manifest_v0200.bin is gone, the filter below would skip every manifest in the
+    // directory and report all packs except the base one as deletable.
+    if (has_base) {
+        const fs::path base_manifest = fs::path(cdn_dir) / base.manifest;
+        if (base.manifest.empty() || !fs::exists(base_manifest, ec) || ec) {
+            std::cerr << "base.json records v" << base.base_version << " (" << base.manifest
+                      << "), but that manifest is not in " << cdn_dir
+                      << "; refusing to classify anything as deletable\n";
+            return 1;
+        }
+        casvfs::Manifest manifest{};
+        if (!casvfs::load_manifest_file(base_manifest.string(), manifest)) {
+            std::cerr << "Cannot read the base manifest " << base_manifest.string() << "\n";
+            return 1;
+        }
+        // Taken from base.json rather than from the directory scan, so a renamed base
+        // manifest still contributes its references.
+        for (const auto& dp : manifest.download_plan) {
+            const std::string name = pack_name_for(dp.remote_pack_id);
+            keep.insert(name);
+            keep_reason[name].push_back(base.base_version);
+        }
+        if (!base.pack.empty()) {
+            keep.insert(base.pack);
+            keep_reason[base.pack].push_back(base.base_version);
+        }
+    }
+
     for (const auto& m : manifests) {
         if (m.first < floor_version) continue;
+        if (has_base && fs::path(m.second).filename().string() == base.manifest) {
+            continue; // already counted above
+        }
         casvfs::Manifest manifest{};
         if (!casvfs::load_manifest_file(m.second, manifest)) {
             std::cerr << "Failed to load " << m.second << "\n";
@@ -1542,14 +1592,13 @@ int cmd_retain(int argc, char** argv) {
             keep_reason[name].push_back(m.first);
         }
     }
-    if (has_base && !base.pack.empty()) {
-        keep.insert(base.pack);
-        keep_reason[base.pack].push_back(base.base_version);
-    }
 
-    // Classify what is actually on disk.
+    // Classify what is actually on disk. The id comes from a strict name check and drives
+    // the ordering: file-name order puts v10000 before v9999, which would break the range
+    // compression below the moment version numbers change width.
     struct PackFile {
         std::string name;
+        uint32_t    id = 0;
         uint64_t    bytes = 0;
     };
     std::vector<PackFile> kept, droppable;
@@ -1558,11 +1607,23 @@ int cmd_retain(int argc, char** argv) {
         const auto& entry = *it;
         std::error_code stat_ec;
         if (!entry.is_regular_file(stat_ec)) continue;
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("cdn_pack_v", 0) != 0 || entry.path().extension() != ".bin") continue;
-        PackFile file{name, static_cast<uint64_t>(entry.file_size(stat_ec))};
+        PackFile file{};
+        file.name = entry.path().filename().string();
+        if (!pack_id_from_name(file.name, file.id)) {
+            // A name that starts like a pack and ends in .bin but is not
+            // cdn_pack_vNNNN.bin is ignored rather than misreported, but this tool decides
+            // what may be deleted, so say that it was skipped instead of dropping it
+            // silently.
+            if (file.name.rfind("cdn_pack_v", 0) == 0 && entry.path().extension() == ".bin") {
+                std::cout.flush();
+                std::cerr << "note: ignoring " << file.name
+                          << " (not a cdn_pack_vNNNN.bin file name)\n";
+            }
+            continue;
+        }
+        file.bytes = static_cast<uint64_t>(entry.file_size(stat_ec));
         if (stat_ec) file.bytes = 0;
-        if (keep.count(name) != 0) {
+        if (keep.count(file.name) != 0) {
             kept.push_back(file);
             keep_bytes += file.bytes;
         } else {
@@ -1574,8 +1635,9 @@ int cmd_retain(int argc, char** argv) {
         std::cerr << "Cannot scan " << cdn_dir << ": " << ec.message() << "\n";
         return 1;
     }
-    std::sort(kept.begin(), kept.end(), [](const PackFile& a, const PackFile& b) { return a.name < b.name; });
-    std::sort(droppable.begin(), droppable.end(), [](const PackFile& a, const PackFile& b) { return a.name < b.name; });
+    auto by_id = [](const PackFile& a, const PackFile& b) { return a.id < b.id; };
+    std::sort(kept.begin(), kept.end(), by_id);
+    std::sort(droppable.begin(), droppable.end(), by_id);
 
     if (has_base) {
         std::cout << "Base: v" << base.base_version << "  (" << base.manifest << " -> "
@@ -1619,18 +1681,14 @@ int cmd_retain(int argc, char** argv) {
     } else if (verbose) {
         for (const auto& file : droppable) std::cout << "  " << file.name << "  " << human_size(file.bytes) << "\n";
     } else {
-        // Compress consecutive ids into ranges so a long history stays readable.
-        std::vector<uint32_t> ids;
-        for (const auto& file : droppable) {
-            const size_t kPrefixLen = std::strlen("cdn_pack_v");
-            ids.push_back(static_cast<uint32_t>(std::strtoul(file.name.c_str() + kPrefixLen, nullptr, 10)));
-        }
+        // Compress consecutive ids into ranges so a long history stays readable. droppable
+        // is already in numeric order, so adjacency here is real adjacency.
         size_t i = 0;
-        while (i < ids.size()) {
+        while (i < droppable.size()) {
             size_t j = i;
-            while (j + 1 < ids.size() && ids[j + 1] == ids[j] + 1) ++j;
-            std::cout << "  " << pack_name_for(ids[i]);
-            if (j > i) std::cout << " .. " << pack_name_for(ids[j]);
+            while (j + 1 < droppable.size() && droppable[j + 1].id == droppable[j].id + 1) ++j;
+            std::cout << "  " << pack_name_for(droppable[i].id);
+            if (j > i) std::cout << " .. " << pack_name_for(droppable[j].id);
             std::cout << "\n";
             i = j + 1;
         }

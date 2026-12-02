@@ -3620,6 +3620,59 @@ void test_cli_retain_and_verify() {
         check(!ec, "restoring the delta pack failed");
     }
 
+    // A base.json that names a manifest which is gone must fail loudly. Comparing version
+    // numbers alone let this through: the version filter then skipped every manifest in the
+    // directory and every other pack was reported as deletable.
+    {
+        const fs::path base_manifest = fs::path(cdn) / "manifest_v0200.bin";
+        const fs::path parked_base = root / "manifest_v0200.parked";
+        std::error_code ec;
+        check(fs::exists(base_manifest, ec) && !ec, "fixture should still hold the base manifest");
+        fs::rename(base_manifest, parked_base, ec);
+        check(!ec, "parking the base manifest failed");
+        check(run_cli(exe, {"retain", "--cdn", cdn}, &out) != 0,
+              "retain classified packs while the base manifest was missing");
+        check(out.find("refusing to classify") != std::string::npos,
+              ("retain should refuse instead of guessing: " + out).c_str());
+        // The dangerous outcome is not just a wrong exit code: without the base manifest
+        // every other pack looks unreferenced, so no deletable list may be produced at all.
+        check(out.find("Deletable") == std::string::npos,
+              ("retain listed deletable packs without the base manifest: " + out).c_str());
+        fs::rename(parked_base, base_manifest, ec);
+        check(!ec, "restoring the base manifest failed");
+    }
+
+    // Mixed-width ids and a stray file: ranges must follow numeric order, and a name that
+    // only looks like a pack must be called out rather than misparsed.
+    {
+        const fs::path dir = root / "widths";
+        fs::create_directories(dir);
+        check(run_cli(exe, {"pack", "--in", src, "--out", dir.string(), "--version", "10000",
+                            "--pack-mode", "base", "--salt", salt_hex,
+                            "--key", "0:" + key_hex}, &out) == 0,
+              ("width fixture pack failed: " + out).c_str());
+        for (const char* id : {"9999", "10001", "10002", "261119"}) {
+            write_file(dir / (std::string("cdn_pack_v") + id + ".bin"), {'x'});
+        }
+        write_file(dir / "cdn_pack_v200.bak.bin", {'x'});
+
+        check(run_cli(exe, {"retain", "--cdn", dir.string()}, &out) == 0,
+              ("retain on the width fixture failed: " + out).c_str());
+        const auto at9999 = out.find("cdn_pack_v9999.bin");
+        const auto at10001 = out.find("cdn_pack_v10001.bin");
+        check(at9999 != std::string::npos && at10001 != std::string::npos,
+              ("retain should list both ids: " + out).c_str());
+        check(at9999 < at10001,
+              ("ranges must be ordered numerically, not by file name: " + out).c_str());
+        check(out.find("cdn_pack_v10001.bin .. cdn_pack_v10002.bin") != std::string::npos,
+              ("consecutive ids should compress: " + out).c_str());
+        // The stray file is neither kept nor reprinted as an id it does not have.
+        check(out.find("cdn_pack_v0200.bin") == std::string::npos,
+              ("a stray name must not be reprinted as a canonical pack: " + out).c_str());
+        check(out.find("ignoring cdn_pack_v200.bak.bin") != std::string::npos,
+              ("the stray file should be called out: " + out).c_str());
+    }
+
     // verify also catches a truncated pack: the plan points past its end.
     {
         std::error_code ec;
