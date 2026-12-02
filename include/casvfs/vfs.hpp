@@ -207,6 +207,24 @@ public:
     // truth for activation preflight, download planning and GC; every mutator writes
     // subscriptions.bin first and only then updates memory, so a failed write leaves
     // both in agreement. All of them are idempotent.
+    // Replaces the subscription with the tags of a named profile in `root`, always
+    // including the default tag. Pinned files are kept: a profile says which content class
+    // an install owns, not which individual files the player asked for. The caller can keep
+    // fine-tuning with subscribe_tag()/unsubscribe_tag() afterwards, because
+    // subscriptions.bin stays the single source of truth for activation, planning and GC.
+    // False when the profile does not exist in this root or the record cannot be published.
+    bool set_download_profile(const RootManifest& root, const std::string& profile_name);
+
+    // Private shards to download before their release key arrives (Step 3). The list is
+    // kept in subscriptions.bin, so it survives a restart and GC protects what it names.
+    bool subscribe_prefetch_shard(const std::string& shard_id);
+    bool unsubscribe_prefetch_shard(const std::string& shard_id);
+    std::vector<std::string> prefetch_shards() const;
+    // The prefetch list resolved against `root`: only shards that exist there and need a
+    // key are returned. A public shard needs no prefetching - it is part of the normal
+    // subscription flow, and pretending otherwise would download it twice.
+    std::vector<RootShard> plan_prefetch_shards(const RootManifest& root) const;
+
     bool subscribe_tag(const std::string& tag);
     // Refuses kDefaultTag: an install that subscribes to nothing would let GC reclaim
     // the very content it is still listing.

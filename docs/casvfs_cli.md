@@ -846,6 +846,42 @@ Deletable, nothing references them (2, 750.1 KB):
 ---
 
 
+### 3.15 `profile` / `prefetch` — 按命名模式订阅、私有分片预取
+
+```bash
+casvfs_cli profile  --manifest ./cdn/manifest_v261119.root.bin --list
+casvfs_cli profile  --store ./s --manifest ./cdn/manifest_v261119.root.bin --name standard
+casvfs_cli prefetch --store ./s [--shard <id>]... [--clear]
+```
+
+`--list` 打印 Root 定义的模式，以及每个模式展开后的 tag 集合：
+
+```
+minimal: main  -> tags: main
+standard: main hd  -> tags: hd main
+full: main hd rest  -> tags: hd main pet
+```
+
+`--name` 把该模式所含分片的 **tag 并集**（强制含默认 tag `core`）写入订阅，**保留已 pin 的文件**：
+
+```
+Profile 'standard' applied; subscription is now: core hd main
+```
+
+订阅仍然是唯一真值，之后照样可以 `subscribe --tag` / `unsubscribe --tag` 微调。未定义的模式名是参数错误，不会被当成写入失败。
+
+`prefetch` 维护"密钥到达前先下载"的私有分片清单（存 `subscriptions.bin`，重启后仍在）：
+
+```
+$ casvfs_cli prefetch --store ./s --shard event_201
+Prefetch: event_201
+$ casvfs_cli prefetch --store ./s
+Prefetch: event_201
+```
+
+只有 `key_id != 0` 的分片会被预取计划采纳（`plan_prefetch_shards`），公开分片走正常订阅流程；
+GC 会标活预取分片的镜像与其整份 `download_plan`，所以预取到的内容不会被回收。
+
 ## 4. 端到端实战脚本
 
 以下脚本在 MSVC 构建的 `casvfs_cli.exe` 上完整验证过（bash；Windows cmd 下把 `$CLI` 换成完整 exe 路径、`$VAR` 换成实际 hex 即可）。

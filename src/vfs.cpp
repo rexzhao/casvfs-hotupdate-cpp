@@ -1272,6 +1272,63 @@ bool CasVfs::mutate_subscriptions(const std::function<bool(SubscriptionState&)>&
     return true;
 }
 
+bool CasVfs::set_download_profile(const RootManifest& root, const std::string& profile_name) {
+    if (profile_name.empty()) return false;
+    const RootProfile* profile = root.find_profile(profile_name);
+    if (profile == nullptr) return false;
+
+    // Union of the routing tags of the profile's shards. A shard that the root does not
+    // carry is skipped rather than failing: the root is authoritative and its profile was
+    // validated on the way in.
+    std::vector<std::string> tags{kDefaultTag};
+    for (const auto& shard_id : profile->shard_ids) {
+        const RootShard* shard = root.find_shard(shard_id);
+        if (shard == nullptr) continue;
+        for (const auto& tag : shard->tags) {
+            if (std::find(tags.begin(), tags.end(), tag) == tags.end()) tags.push_back(tag);
+        }
+    }
+    std::sort(tags.begin(), tags.end());
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        if (state.tags == tags) return false; // already on this profile
+        state.tags = tags;
+        return true;
+    });
+}
+
+bool CasVfs::subscribe_prefetch_shard(const std::string& shard_id) {
+    if (shard_id.empty()) return false;
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        return subscription_add(state.prefetch_shards, shard_id);
+    });
+}
+
+bool CasVfs::unsubscribe_prefetch_shard(const std::string& shard_id) {
+    if (shard_id.empty()) return false;
+    return mutate_subscriptions([&](SubscriptionState& state) {
+        return subscription_remove(state.prefetch_shards, shard_id);
+    });
+}
+
+std::vector<std::string> CasVfs::prefetch_shards() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return subscriptions_.prefetch_shards;
+}
+
+std::vector<RootShard> CasVfs::plan_prefetch_shards(const RootManifest& root) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    std::vector<RootShard> out;
+    for (const auto& shard_id : subscriptions_.prefetch_shards) {
+        const RootShard* shard = root.find_shard(shard_id);
+        if (shard == nullptr) continue;
+        // A public shard is already covered by the subscription flow; listing it here would
+        // promise a silent pre-download that activation does not need.
+        if (shard->key_id == 0) continue;
+        out.push_back(*shard);
+    }
+    return out;
+}
+
 bool CasVfs::subscribe_tag(const std::string& tag) {
     if (tag.empty()) return false;
     return mutate_subscriptions([&](SubscriptionState& state) {
@@ -1489,6 +1546,22 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
             // and pending releases below; its plan chunks are handled separately because
             // only visible files may pin them.
             mark_shard_images(current_release_);
+            // Prefetched private shards are not mounted - their release key has not been
+            // delivered yet - so nothing below accounts for them: their image is not in
+            // shards, and their plan is not readable from any mounted envelope. A prefetch
+            // that GC could collect before the key arrives would have been wasted.
+            for (const auto& shard_id : subscriptions_.prefetch_shards) {
+                const RootShard* shard = current_release_.root.find_shard(shard_id);
+                if (shard == nullptr) continue;
+                live_set.insert(shard->shard_chunk_id);
+                MountedShard prefetched{};
+                if (!load_mounted_shard(*shard, prefetched, nullptr)) continue;
+                // Whole-shard prefetch: the design deliberately does not filter inside a
+                // private shard, because an unopened envelope exposes no per-file tags.
+                for (const auto& dp : prefetched.manifest.download_plan) {
+                    live_set.insert(dp.chunk_id);
+                }
+            }
             std::unordered_set<const FileEntry*> current_entries;
             std::unordered_set<Hash32, Hash32Hash> visible;
             for (const auto& kv : file_table_) {

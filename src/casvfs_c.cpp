@@ -52,6 +52,23 @@ int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap,
     return CASVFS_OK;
 }
 
+// Root manifests cross the C boundary as raw bytes, so this helper is the single place that
+// turns them into a RootManifest; "not a root" is an argument error, not a failure to read.
+bool load_root_from_bytes(const uint8_t* bytes, size_t len, casvfs::RootManifest& out) {
+    if (!bytes || len == 0) return false;
+    return casvfs::deserialize_root_manifest(bytes, len, out);
+}
+
+int32_t write_shard_plan(const std::vector<casvfs::RootShard>& shards, char* buf, size_t cap,
+                         size_t* out_len) {
+    std::vector<std::string> lines;
+    lines.reserve(shards.size());
+    for (const auto& shard : shards) {
+        lines.push_back(shard.shard_id + "\t" + std::to_string(shard.key_id) + "\t" +
+                        std::to_string(shard.comp_len));
+    }
+    return write_list(lines, buf, cap, out_len);
+}
 } // namespace
 
 extern "C" {
@@ -440,6 +457,107 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     try {
         const auto tags = engine->impl->file_tags(virtual_path);
         return write_list(tags, buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
+    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, int32_t include_all,
+    char* buf, size_t cap, size_t* out_len) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::RootManifest root{};
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_INVALID_ARG;
+        casvfs::ShardPlanOptions opts{};
+        opts.include_all = include_all != 0;
+        return write_shard_plan(engine->impl->plan_shards(root, opts), buf, cap, out_len);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_bytes(
+    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
+    int32_t persist_atomic) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::RootManifest root{};
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_INVALID_ARG;
+        // A refused mount says nothing about I/O: a shard payload or its data is missing,
+        // which the host fixes by finishing the download.
+        return engine->impl->activate_root(root, persist_atomic != 0) ? CASVFS_OK
+                                                                      : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_file(
+    casvfs_engine_t* engine, const char* root_path, int32_t persist_atomic) {
+    if (!engine || !engine->impl || !root_path || root_path[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        casvfs::RootManifest root{};
+        if (!casvfs::load_root_manifest_file(root_path, root)) return CASVFS_ERR_INVALID_ARG;
+        return engine->impl->activate_root(root, persist_atomic != 0) ? CASVFS_OK
+                                                                      : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
+    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
+    const char* profile_name) {
+    if (!engine || !engine->impl || !profile_name || profile_name[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        casvfs::RootManifest root{};
+        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_INVALID_ARG;
+        // Unknown profile and failed publish are different answers: the first is a bad
+        // argument, the second means the subscription did not change.
+        if (root.find_profile(profile_name) == nullptr) return CASVFS_ERR_INVALID_ARG;
+        return engine->impl->set_download_profile(root, profile_name) ? CASVFS_OK
+                                                                     : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_prefetch_shard(
+    casvfs_engine_t* engine, const char* shard_id) {
+    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        return engine->impl->subscribe_prefetch_shard(shard_id) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_prefetch_shard(
+    casvfs_engine_t* engine, const char* shard_id) {
+    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        return engine->impl->unsubscribe_prefetch_shard(shard_id) ? CASVFS_OK
+                                                                  : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_prefetch_shards(
+    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return write_list(engine->impl->prefetch_shards(), buf, cap, out_len);
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

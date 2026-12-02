@@ -187,6 +187,37 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     size_t cap,
     size_t* out_len);
 
+/* Sharded releases (Step 3). A root manifest crosses this boundary as its raw published
+ * bytes: the C side never has to model the structure, and a root that fails validation is
+ * rejected exactly where it would be on the C++ side.
+ *
+ * casvfs_plan_shards_bytes answers "which shards does this install need": lines of
+ * "<shard_id>	<key_id>	<comp_len>", following the same buffer contract as the list
+ * accessors below. include_all takes every shard instead of only the subscribed ones.
+ *
+ * casvfs_activate_root_* mounts the release; every planned shard's payload must already be
+ * in the store (it is a chunk, committed through the normal verified path), otherwise the
+ * call fails and publishes nothing. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* root_bytes,
+    size_t root_len,
+    int32_t include_all,
+    char* buf,
+    size_t cap,
+    size_t* out_len);
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_bytes(
+    casvfs_engine_t* engine,
+    const uint8_t* root_bytes,
+    size_t root_len,
+    int32_t persist_atomic);
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_file(
+    casvfs_engine_t* engine,
+    const char* root_path,
+    int32_t persist_atomic);
+
 /* Subscription management (mode B). The record is the single source of truth for
  * activation preflight, planning and GC; every call writes it durably before touching
  * memory, so a failed call (CASVFS_ERR_IO) leaves both unchanged. All are idempotent.
@@ -202,6 +233,24 @@ CASVFS_API int32_t CASVFS_CALL casvfs_unpin_file(casvfs_engine_t* engine, const 
 CASVFS_API int32_t CASVFS_CALL casvfs_subscribed_tags(
     casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
 CASVFS_API int32_t CASVFS_CALL casvfs_pinned_files(
+    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
+
+/* Applies a named profile from a root manifest to the subscription. Pinned files are kept;
+ * the per-tag subscription stays the single source of truth afterwards. An unknown profile
+ * is CASVFS_ERR_INVALID_ARG, a failed write is CASVFS_ERR_IO. */
+CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
+    casvfs_engine_t* engine,
+    const uint8_t* root_bytes,
+    size_t root_len,
+    const char* profile_name);
+
+/* Private shards to download before their release key exists. Both mutators write
+ * subscriptions.bin durably, so the set survives a restart and GC protects it. */
+CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_prefetch_shard(
+    casvfs_engine_t* engine, const char* shard_id);
+CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_prefetch_shard(
+    casvfs_engine_t* engine, const char* shard_id);
+CASVFS_API int32_t CASVFS_CALL casvfs_prefetch_shards(
     casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
 
 /* Files of one tag as a '\n'-separated list, same buffer contract. A tag with no local

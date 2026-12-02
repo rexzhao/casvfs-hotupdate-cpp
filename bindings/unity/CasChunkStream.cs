@@ -222,6 +222,41 @@ namespace CasVfs.Unity
     /// </summary>
     public static class CasVfsLists
     {
+        // Sharded releases (Step 3). A root manifest is passed as its published bytes; the
+        // native side parses and validates it, so nothing here has to model the structure.
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_shards_bytes(
+            IntPtr engine,
+            byte[] rootBytes,
+            UIntPtr rootLen,
+            int includeAll,
+            byte[] outList,
+            UIntPtr outCap,
+            out UIntPtr outLen);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_activate_root_bytes(
+            IntPtr engine, byte[] rootBytes, UIntPtr rootLen, int persistAtomic);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_set_download_profile(
+            IntPtr engine,
+            byte[] rootBytes,
+            UIntPtr rootLen,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string profileName);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_subscribe_prefetch_shard(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string shardId);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_unsubscribe_prefetch_shard(
+            IntPtr engine, [MarshalAs(UnmanagedType.LPUTF8Str)] string shardId);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_prefetch_shards(
+            IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
+
         private static string[] Decode(byte[] buffer, UIntPtr length)
         {
             int n = checked((int)length.ToUInt64());
@@ -258,6 +293,76 @@ namespace CasVfs.Unity
             Check(NativeMethods.casvfs_list_files_by_tag(engine, tag, null, UIntPtr.Zero, out UIntPtr len));
             var buf = new byte[(int)len.ToUInt64() + 1];
             Check(NativeMethods.casvfs_list_files_by_tag(engine, tag, buf, (UIntPtr)buf.Length, out len));
+            return Decode(buf, len);
+        }
+
+        // One shard this install needs. The native side answers with tab-separated lines, so
+        // the parse stays here instead of leaking a struct layout across the ABI.
+        public sealed class ShardPlanEntry
+        {
+            public string ShardId = string.Empty;
+            public uint KeyId;
+            public uint CompressedLen;
+            public override string ToString() =>
+                $"{ShardId} (key {KeyId}, {CompressedLen} B)";
+        }
+
+        public static ShardPlanEntry[] PlanShards(IntPtr engine, byte[] rootBytes, bool includeAll)
+        {
+            Check(NativeMethods.casvfs_plan_shards_bytes(
+                engine, rootBytes, (UIntPtr)rootBytes.Length, includeAll ? 1 : 0,
+                null, UIntPtr.Zero, out UIntPtr len));
+            var buf = new byte[(int)len.ToUInt64() + 1];
+            Check(NativeMethods.casvfs_plan_shards_bytes(
+                engine, rootBytes, (UIntPtr)rootBytes.Length, includeAll ? 1 : 0,
+                buf, (UIntPtr)buf.Length, out len));
+            var lines = Decode(buf, len);
+            if (lines.Length == 1 && lines[0].Length == 0) return Array.Empty<ShardPlanEntry>();
+            var entries = new ShardPlanEntry[lines.Length];
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var parts = lines[i].Split('\t');
+                if (parts.Length != 3)
+                    throw new InvalidOperationException($"Malformed shard plan line: {lines[i]}");
+                entries[i] = new ShardPlanEntry
+                {
+                    ShardId = parts[0],
+                    KeyId = uint.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
+                    CompressedLen = uint.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture),
+                };
+            }
+            return entries;
+        }
+
+        // Mounts a sharded release. Every planned shard's payload must already be committed
+        // as a chunk; otherwise this throws instead of publishing a version with no files.
+        public static void ActivateRoot(IntPtr engine, byte[] rootBytes, bool persistAtomic = true)
+        {
+            Check(NativeMethods.casvfs_activate_root_bytes(
+                engine, rootBytes, (UIntPtr)rootBytes.Length, persistAtomic ? 1 : 0));
+        }
+
+        public static void SetDownloadProfile(IntPtr engine, byte[] rootBytes, string profileName)
+        {
+            Check(NativeMethods.casvfs_set_download_profile(
+                engine, rootBytes, (UIntPtr)rootBytes.Length, profileName));
+        }
+
+        public static void SubscribePrefetchShard(IntPtr engine, string shardId)
+        {
+            Check(NativeMethods.casvfs_subscribe_prefetch_shard(engine, shardId));
+        }
+
+        public static void UnsubscribePrefetchShard(IntPtr engine, string shardId)
+        {
+            Check(NativeMethods.casvfs_unsubscribe_prefetch_shard(engine, shardId));
+        }
+
+        public static string[] GetPrefetchShards(IntPtr engine)
+        {
+            Check(NativeMethods.casvfs_prefetch_shards(engine, null, UIntPtr.Zero, out UIntPtr len));
+            var buf = new byte[(int)len.ToUInt64() + 1];
+            Check(NativeMethods.casvfs_prefetch_shards(engine, buf, (UIntPtr)buf.Length, out len));
             return Decode(buf, len);
         }
 

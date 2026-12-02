@@ -180,6 +180,9 @@ void print_usage(const char* prog) {
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
         << "  " << prog << " verify  --manifest ./cdn/manifest_v0100.bin [--cdn ./cdn]\n"
         << "  " << prog << " pack ... --shard main:main:16 --shard package:*:8\n"
+        << "  " << prog << " profile --manifest ./cdn/m.root.bin --list\n"
+        << "  " << prog << " profile --store ./s --manifest ./cdn/m.root.bin --name standard\n"
+        << "  " << prog << " prefetch --store ./s --shard event_201\n"
         << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
@@ -1267,6 +1270,140 @@ int cmd_ls(int argc, char** argv) {
     return 0;
 }
 
+// Applies a named download profile from a root manifest to the local subscription.
+//
+// A profile is the operator's way of saying "this install owns these content classes"; the
+// per-tag subscription stays the single source of truth afterwards, so the result is exactly
+// what subscribe --tag would have produced for the same set.
+int cmd_profile(int argc, char** argv) {
+    std::string store_dir;
+    std::string manifest_path;
+    std::string name;
+    bool list = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
+        else if ((a == "--name" || a == "--profile") && i + 1 < argc) name = argv[++i];
+        else if (a == "--list") list = true;
+        else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+    if (manifest_path.empty() || (!list && (store_dir.empty() || name.empty()))) {
+        std::cerr << "Usage: casvfs_cli profile --manifest <root.bin> --list\n"
+                     "       casvfs_cli profile --store <dir> --manifest <root.bin> --name <p>\n"
+                     "  --list prints the profiles the root defines; --name applies one to the\n"
+                     "  store's subscription (pinned files are kept).\n";
+        return 1;
+    }
+
+    casvfs::RootManifest root{};
+    if (!casvfs::load_root_manifest_file(manifest_path, root)) {
+        std::cerr << "Not a root manifest: " << manifest_path << "\n";
+        return 1;
+    }
+
+    if (list) {
+        if (root.profiles.empty()) {
+            std::cout << "Root v" << root.version << " defines no profiles\n";
+            return 0;
+        }
+        for (const auto& p : root.profiles) {
+            std::cout << p.name << ':';
+            std::vector<std::string> tags;
+            for (const auto& id : p.shard_ids) {
+                const casvfs::RootShard* shard = root.find_shard(id);
+                if (shard == nullptr) continue;
+                std::cout << ' ' << id;
+                for (const auto& t : shard->tags) {
+                    if (std::find(tags.begin(), tags.end(), t) == tags.end()) tags.push_back(t);
+                }
+            }
+            std::sort(tags.begin(), tags.end());
+            std::cout << "  -> tags:";
+            for (const auto& t : tags) std::cout << ' ' << t;
+            std::cout << "\n";
+        }
+        return 0;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    if (!vfs.set_download_profile(root, name)) {
+        std::cerr << "Profile '" << name << "' is not defined by " << manifest_path << "\n";
+        return 1;
+    }
+    const auto now = vfs.subscribed_tags();
+    std::cout << "Profile '" << name << "' applied; subscription is now:";
+    for (const auto& t : now) std::cout << ' ' << t;
+    std::cout << "\n";
+    const auto pinned = vfs.pinned_files();
+    if (!pinned.empty()) {
+        std::cout << "Kept " << pinned.size() << " pinned file(s)\n";
+    }
+    return 0;
+}
+
+// Manages the private shards a client pre-downloads before their release key arrives.
+int cmd_prefetch(int argc, char** argv) {
+    std::string store_dir;
+    std::vector<std::string> shard_ids;
+    bool clear = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--shard" && i + 1 < argc) shard_ids.emplace_back(argv[++i]);
+        else if (a == "--clear") clear = true;
+        else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+    if (store_dir.empty()) {
+        std::cerr << "Usage: casvfs_cli prefetch --store <dir> [--shard <id>]... [--clear]\n"
+                     "  With no --shard and no --clear it lists the current prefetch set.\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+    if (clear) {
+        for (const auto& id : vfs.prefetch_shards()) {
+            if (!vfs.unsubscribe_prefetch_shard(id)) {
+                std::cerr << "Failed to remove prefetch shard: " << id << "\n";
+                return 1;
+            }
+        }
+    }
+    for (const auto& id : shard_ids) {
+        if (!vfs.subscribe_prefetch_shard(id)) {
+            std::cerr << "Failed to persist prefetch shard: " << id << "\n";
+            return 1;
+        }
+    }
+    const auto now = vfs.prefetch_shards();
+    if (now.empty()) {
+        std::cout << "No shard is set for prefetch\n";
+        return 0;
+    }
+    std::cout << "Prefetch:";
+    for (const auto& id : now) std::cout << ' ' << id;
+    std::cout << "\n";
+    return 0;
+}
+
 int cmd_subscribe(int argc, char** argv) {
     std::string store_dir;
     std::vector<std::string> tags;
@@ -2317,6 +2454,8 @@ int main(int argc, char** argv) {
     if (cmd == "activate")      return cmd_activate(argc, argv);
     if (cmd == "gc")            return cmd_gc(argc, argv);
     if (cmd == "subscribe")     return cmd_subscribe(argc, argv);
+    if (cmd == "profile")       return cmd_profile(argc, argv);
+    if (cmd == "prefetch")      return cmd_prefetch(argc, argv);
     if (cmd == "unsubscribe")   return cmd_unsubscribe(argc, argv);
     if (cmd == "pin")           return cmd_pin(argc, argv);
     if (cmd == "unpin")         return cmd_unpin(argc, argv);

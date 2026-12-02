@@ -46,7 +46,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
         {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
-        {"shard", true},           {"profile", true},
+        {"shard", true},           {"profile", true},         {"name", true},
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
@@ -91,6 +91,8 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
     static const std::vector<std::string> subscribe = {"store", "tag"};
     static const std::vector<std::string> unsubscribe = {"store", "tag"};
+    static const std::vector<std::string> profile = {"store", "manifest", "name", "profile"};
+    static const std::vector<std::string> prefetch = {"store", "shard"};
     static const std::vector<std::string> pin = {"store", "file"};
     static const std::vector<std::string> unpin = {"store", "file"};
 
@@ -110,6 +112,8 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "diff-dedup")    return &diff;
     if (command == "subscribe")     return &subscribe;
     if (command == "unsubscribe")   return &unsubscribe;
+    if (command == "profile")       return &profile;
+    if (command == "prefetch")      return &prefetch;
     if (command == "pin")           return &pin;
     if (command == "unpin")         return &unpin;
     return nullptr;

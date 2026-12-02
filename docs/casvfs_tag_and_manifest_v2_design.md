@@ -359,7 +359,7 @@ struct MountedRelease { RootManifest root; std::vector<MountedShard> shards; };
 | M2 Root 线格式 | ✅ | `include/casvfs/root_manifest.hpp`、`src/root_manifest.cpp` |
 | M3 ingest 分片产出 + verify/retain 两层穿透 | ✅ | `IngestOptions::shard_groups`/`shard_profiles`、`src/ingest.cpp`、`tools/casvfs_cli.cpp` |
 | M4 客户端加载 Root | ✅ | `CasVfs::plan_shards` / `activate_root` / `load_shard_manifests` / `current_root`、`current_root.bin`、CLI `plan`/`sync`/`activate` |
-| M5 profile / prefetch / GC / C ABI | 待做 | — |
+| M5 profile / prefetch / GC / C ABI | ✅ | `set_download_profile`、`subscribe_prefetch_shard`/`plan_prefetch_shards`、GC 预取标活、C ABI `casvfs_*_root_*`、Unity 绑定、CLI `profile`/`prefetch` |
 
 M3 的两个细节与本文档原写法不同，以实装为准：
 
@@ -385,6 +385,21 @@ M4 实装时定下的一条口径：**分片清单本身就是块**。`shard_chu
 2. **`current_*` 与 `rollback_*` 要成对清理。** 单清单与分片各有一个 `rollback_*` 文件；只清
    `current_*` 的兄弟文件，会在「单 → 分片 → 单」来回切之后让 `init()` 永远优先读到旧的
    `rollback_root.bin`。
+
+### 3.4.7 Step 3 收尾口径（M5）
+
+1. **profile 归一化只写 `subscribed_tags`**：`set_download_profile()` 用 profile 所含分片的
+   `tags` 并集（强制含默认 tag）替换订阅，**保留 `pinned_files`**。profile 描述的是“这个安装拥有
+   哪些内容类别”，不是“玩家点过哪些文件”。之后仍可用 `subscribe_tag`/`unsubscribe_tag` 微调，
+   `subscriptions.bin` 始终是唯一真值，激活预检、计划与 GC 都只读它。
+2. **预取只针对私有分片**：`plan_prefetch_shards(root)` 返回 `prefetch_shards[]` 里、确实存在于
+   Root 且 `key_id != 0` 的分片。公开分片本来就走订阅流程，把它也列进来只会重复下载。
+3. **预取分片不在挂载集合里，GC 必须单独标活**：它们没有进 `current_release_.shards`，镜像与
+   `download_plan` 都不会被常规路径覆盖。`run_gc()` 因此遍历 `subscriptions_.prefetch_shards`，
+   标活镜像块 + 整个 plan（私有分片按设计整片预取，不按 tag 过滤——未解锁的信封看不到 per-file tag）。
+4. **C ABI 用字节传 Root**：`casvfs_plan_shards_bytes` / `casvfs_activate_root_bytes` /
+   `casvfs_set_download_profile` 都吃 root 的**发布字节**，C 侧不需要建模结构；计划以
+   `<shard_id>	<key_id>	<comp_len>` 每行一条返回，沿用既有的缓冲区契约。
 
 `current_root.bin` 与 `current_manifest.bin` 互斥：分片版本写前者（根 + 已挂载分片 id 列表），
 单清单写后者（字节与 M1 前完全一致）。`activate` 写完一个会删掉另一个，`init()` 先试 root 再试

@@ -3055,6 +3055,298 @@ bool stage_sharded_release(casvfs::CasVfs& vfs, const casvfs::RootManifest& root
 // GC has to keep the shard images of the release the *disk* still names, not only the ones
 // in memory: a runtime-only mount moves memory ahead of disk on purpose, and collecting
 // those payloads would make the next init() unable to rebuild the previous version.
+// M5: a named profile becomes the subscription, and a prefetched private shard survives GC
+// until its release key arrives.
+// M5 through the C ABI: a root crosses the boundary as bytes, and a host can ask which
+// shards it needs, apply a profile and manage the prefetch set without touching C++ types.
+void test_sharded_release_abi() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_shard_abi";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("AbiSalt"), 7);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("AbiKey"), 6);
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"m.bin", "main"}, {"h.bin", "hd"},
+    };
+    write_random_file(dir / "in" / "m.bin", 6200, 51);
+    write_random_file(dir / "in" / "h.bin", 7100, 52);
+
+    casvfs::IngestOptions opts =
+        make_sharded_opts(dir / "in", dir / "rel", 90, casvfs::PackMode::Base, salt, key, files);
+    opts.shard_profiles.clear();
+    casvfs::ShardProfile minimal{};
+    minimal.name   = "minimal";
+    minimal.shards = {"main"};
+    casvfs::ShardProfile standard{};
+    standard.name   = "standard";
+    standard.shards = {"main", "hd"};
+    opts.shard_profiles = {minimal, standard};
+
+    casvfs::IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
+
+    const fs::path root_path = dir / "rel" / "manifest_v0090.root.bin";
+    const auto root_bytes = read_file(root_path);
+    check(!root_bytes.empty(), "the root manifest is empty");
+
+    casvfs::RootManifest root{};
+    check(casvfs::deserialize_root_manifest(root_bytes.data(), root_bytes.size(), root),
+          "the root bytes do not parse");
+
+    casvfs_engine_t* engine = casvfs_create((dir / "store").string().c_str(), 4096, 0);
+    check(engine != nullptr, "engine creation failed");
+    check(casvfs_add_key(engine, 0, key.data()) == CASVFS_OK, "adding the public key failed");
+
+    // Sizing call first, then the real one: the same buffer contract as the list accessors.
+    size_t needed = 0;
+    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, nullptr, 0,
+                                   &needed) == CASVFS_OK,
+          "shard-plan sizing call failed");
+    std::vector<char> buf(needed + 1);
+    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, buf.data(),
+                                   buf.size(), &needed) == CASVFS_OK,
+          "shard-plan read failed");
+    // Nothing is subscribed yet except the default tag, so the plan is empty.
+    check(needed == 0, "the default subscription should select no shard here");
+
+    check(casvfs_set_download_profile(engine, root_bytes.data(), root_bytes.size(), "standard") ==
+              CASVFS_OK,
+          "applying a profile through the ABI failed");
+    check(casvfs_set_download_profile(engine, root_bytes.data(), root_bytes.size(), "nope") ==
+              CASVFS_ERR_INVALID_ARG,
+          "an unknown profile must be INVALID_ARG, not a write failure");
+
+    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, nullptr, 0,
+                                   &needed) == CASVFS_OK,
+          "second shard-plan sizing call failed");
+    buf.assign(needed + 1, '\0');
+    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, buf.data(),
+                                   buf.size(), &needed) == CASVFS_OK,
+          "second shard-plan read failed");
+    const std::string plan(buf.data(), needed);
+    check(plan.find("main") != std::string::npos && plan.find("hd") != std::string::npos,
+          "the plan after applying standard does not name both shards");
+    check(plan.find('\t') != std::string::npos, "the plan format is not tab separated");
+
+    // A malformed root is an argument error and must not be mistaken for an I/O problem.
+    const std::vector<uint8_t> junk = {'N', 'O', 'P', 'E', 1, 0, 0, 0};
+    check(casvfs_activate_root_bytes(engine, junk.data(), junk.size(), 1) ==
+              CASVFS_ERR_INVALID_ARG,
+          "a non-root image must be INVALID_ARG");
+    check(casvfs_set_download_profile(engine, junk.data(), junk.size(), "standard") ==
+              CASVFS_ERR_INVALID_ARG,
+          "a non-root image must be INVALID_ARG for a profile too");
+
+    // The payloads are not downloaded, so mounting has to fail rather than publish a
+    // version with an empty file table.
+    check(casvfs_activate_root_bytes(engine, root_bytes.data(), root_bytes.size(), 1) ==
+              CASVFS_ERR_IO,
+          "activating without the shard payloads must fail as I/O, not succeed");
+
+    // Prefetch bookkeeping round-trips through subscriptions.bin.
+    check(casvfs_subscribe_prefetch_shard(engine, "event_201") == CASVFS_OK,
+          "prefetch subscribe failed");
+    check(casvfs_subscribe_prefetch_shard(engine, "event_202") == CASVFS_OK,
+          "second prefetch subscribe failed");
+    needed = 0;
+    check(casvfs_prefetch_shards(engine, nullptr, 0, &needed) == CASVFS_OK && needed > 0,
+          "prefetch list sizing failed");
+    std::vector<char> pbuf(needed + 1);
+    check(casvfs_prefetch_shards(engine, pbuf.data(), pbuf.size(), &needed) == CASVFS_OK,
+          "prefetch list read failed");
+    const std::string prefetch(pbuf.data(), needed);
+    check(prefetch == "event_201\nevent_202", "the prefetch list is not the sorted set");
+    check(casvfs_unsubscribe_prefetch_shard(engine, "event_201") == CASVFS_OK,
+          "prefetch unsubscribe failed");
+    check(casvfs_prefetch_shards(engine, nullptr, 0, &needed) == CASVFS_OK, "resize failed");
+    check(needed == std::string("event_202").size(), "the prefetch entry was not removed");
+
+    casvfs_destroy(engine);
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_sharded_release_abi\n";
+}
+
+void test_profile_and_prefetch() {
+    const fs::path dir = fs::temp_directory_path() / "casvfs_profile_m5";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("M5Salt"), 6);
+    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("M5Key"), 5);
+    // `event.bin` sits on a private key (rule + separate envelope key), which is what makes
+    // its shard a prefetch candidate: it cannot be opened before the release key arrives.
+    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("M5EventKey"), 10);
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"m.bin", "main"}, {"e.bin", "event"},
+    };
+    write_random_file(dir / "in" / "m.bin", 6500, 41);
+    write_random_file(dir / "in" / "e.bin", 7300, 42);
+
+    casvfs::IngestOptions opts =
+        make_sharded_opts(dir / "in", dir / "rel", 300, casvfs::PackMode::Base, salt, key, files);
+    opts.shard_profiles.clear();
+    casvfs::ShardGroup event_g{};
+    event_g.name = "event";
+    event_g.tags = {"event"};
+    event_g.buckets = 1;
+    opts.shard_groups.push_back(event_g);
+    // The event group must come before the catch-all, and its files must be sealed with
+    // their own key: that is what makes it a private shard in the root.
+    casvfs::EnvelopeRule rule{};
+    rule.path_prefix = "e.bin";
+    rule.key_id      = 7;
+    opts.rules = {rule};
+    opts.envelope_keys[7] = event_key;
+    casvfs::ShardProfile standard{};
+    standard.name   = "standard";
+    standard.shards = {"main"};
+    casvfs::ShardProfile full{};
+    full.name   = "full";
+    full.shards = {"main", "event"};
+    opts.shard_profiles = {standard, full};
+
+    casvfs::IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
+
+    casvfs::RootManifest root{};
+    check(casvfs::load_root_manifest_file(
+              (dir / "rel" / "manifest_v0300.root.bin").string(), root),
+          "root cannot be read");
+    const casvfs::RootShard* event_shard = root.find_shard("event");
+    check(event_shard != nullptr, "the private shard is missing from the root");
+    check(event_shard->key_id == 7, "the event shard is not private");
+    check(event_shard->file_count == 0 && event_shard->total_raw == 0,
+          "a private shard must not describe its contents");
+    check(root.find_profile("standard") != nullptr && root.find_profile("full") != nullptr,
+          "the profiles did not survive packing");
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = (dir / "store").string();
+    casvfs::CasVfs vfs(cfg);
+    check(vfs.init(), "client store failed to init");
+    check(vfs.add_key_and_save(0, key), "persisting the public key failed");
+    check(vfs.add_key_and_save(7, event_key), "persisting the event key failed");
+
+    // --- profile normalisation ---------------------------------------------------------
+    check(vfs.set_download_profile(root, "standard"), "set_download_profile(standard) failed");
+    auto tags = vfs.subscribed_tags();
+    check(std::find(tags.begin(), tags.end(), "main") != tags.end(),
+          "the profile did not subscribe its shard's tag");
+    check(std::find(tags.begin(), tags.end(), "event") == tags.end(),
+          "standard must not pull in the event shard");
+    check(std::find(tags.begin(), tags.end(), "core") != tags.end(),
+          "the default tag must always be part of a profile subscription");
+
+    check(vfs.set_download_profile(root, "full"), "set_download_profile(full) failed");
+    tags = vfs.subscribed_tags();
+    check(std::find(tags.begin(), tags.end(), "event") != tags.end(),
+          "full did not subscribe the event shard's tag");
+
+    // Pinned files survive a profile switch: a profile describes content classes, not the
+    // individual files a player asked for.
+    check(vfs.subscribe_tag("main"), "subscribe_tag failed");
+    check(vfs.set_download_profile(root, "standard"), "second switch failed");
+    check(!vfs.set_download_profile(root, "no-such-profile"),
+          "an unknown profile was accepted");
+
+    // --- prefetch selection ------------------------------------------------------------
+    check(vfs.subscribe_prefetch_shard("event"), "subscribe_prefetch_shard failed");
+    // A real, public shard id: the main group has two buckets, so its shards are main_00 and
+    // main_01. Writing "main" here would test nothing, because the root has no such shard.
+    const std::string public_shard = root.shards.front().shard_id;
+    check(root.find_shard(public_shard)->key_id == 0, "the first shard should be public");
+    check(vfs.subscribe_prefetch_shard(public_shard),
+          "subscribing a public shard should be allowed");
+    auto prefetch = vfs.plan_prefetch_shards(root);
+    check(prefetch.size() == 1 && prefetch[0].shard_id == "event",
+          "plan_prefetch_shards must return only the private shards it was asked for");
+    const auto listed = vfs.prefetch_shards();
+    check(listed.size() == 2, "the prefetch list should keep both ids as written");
+
+    // --- GC keeps a prefetched shard whole ---------------------------------------------
+    // Stage the release the way a client would before the event key exists, then collect.
+    std::vector<casvfs::MountedShard> staged;
+    check(stage_sharded_release(vfs, root, dir / "rel", staged), "staging failed");
+    check(!staged.empty(), "nothing was staged");
+    // Prefetch the private shard: its payload plus the whole plan it carries. This is the
+    // download a client does before the event key exists.
+    {
+        const auto want = vfs.plan_prefetch_shards(root);
+        check(want.size() == 1, "the prefetch plan should hold the private shard");
+        std::vector<casvfs::VolumeStore::PendingChunk> payloads;
+        std::vector<uint8_t> bytes;
+        check(read_pack_range(dir / "rel" / cdn_pack_name(want[0].remote_pack_id),
+                              want[0].remote_offset, want[0].comp_len, bytes),
+              "cannot read the prefetched payload");
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.chunk_id   = want[0].shard_chunk_id;
+        pc.ciphertext = std::move(bytes);
+        payloads.push_back(std::move(pc));
+        check(vfs.commit_downloaded_chunks(payloads, nullptr, true),
+              "committing the prefetched payload failed");
+        std::vector<casvfs::MountedShard> prefetched;
+        check(vfs.load_shard_manifests(want, prefetched), "cannot read the prefetched manifest");
+        std::vector<casvfs::VolumeStore::PendingChunk> data;
+        for (const auto& dp : prefetched[0].manifest.download_plan) {
+            std::vector<uint8_t> chunk;
+            check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id),
+                                  dp.remote_offset, dp.comp_len, chunk),
+                  "cannot read a prefetched data chunk");
+            casvfs::VolumeStore::PendingChunk dc{};
+            dc.chunk_id   = dp.chunk_id;
+            dc.ciphertext = std::move(chunk);
+            data.push_back(std::move(dc));
+        }
+        check(vfs.commit_downloaded_chunks(data, nullptr, true),
+              "committing the prefetched data failed");
+    }
+    check(vfs.activate_root(root), "activate_root failed");
+
+    vfs.run_gc(0.0, 1);
+    check(vfs.store().has_chunk(event_shard->shard_chunk_id),
+          "gc reclaimed a prefetched shard image");
+    {
+        casvfs::MountedShard prefetched{};
+        std::string why;
+        // load_mounted_shard is private; the public route is the prefetch plan plus the
+        // store check above. Read the payload the same way the client would.
+        std::vector<uint8_t> payload;
+        check(vfs.store().read_chunk_ciphertext(event_shard->shard_chunk_id, payload),
+              "the prefetched payload is gone");
+        std::vector<uint8_t> plain;
+        check(casvfs::smart_decompress(payload.data(), payload.size(), event_shard->flags,
+                                       event_shard->raw_len, plain),
+              "the prefetched payload cannot be decompressed");
+        casvfs::Manifest sub{};
+        check(casvfs::deserialize_manifest(plain.data(), plain.size(), sub),
+              "the prefetched payload is not a manifest");
+        for (const auto& dp : sub.download_plan) {
+            check(vfs.store().has_chunk(dp.chunk_id),
+                  "gc reclaimed a data chunk of a prefetched private shard");
+        }
+    }
+
+    // The prefetch entries belong in subscriptions.bin, so a restart still knows about them.
+    {
+        casvfs::CasVfs again(cfg);
+        check(again.init(), "restart failed");
+        check(again.prefetch_shards().size() == 2, "the prefetch list did not persist");
+        check(again.plan_prefetch_shards(root).size() == 1,
+              "the restarted store lost track of which shard is private");
+    }
+
+    check(vfs.unsubscribe_prefetch_shard("event"), "unsubscribe_prefetch_shard failed");
+    check(vfs.plan_prefetch_shards(root).empty(), "the unsubscribed shard is still planned");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_profile_and_prefetch\n";
+}
+
 void test_gc_keeps_the_disk_root_alive() {
     const fs::path dir = fs::temp_directory_path() / "casvfs_gc_disk_root";
     std::error_code ec;
@@ -4731,6 +5023,8 @@ int main() {
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
     test_sharded_pack_and_root();
+    test_profile_and_prefetch();
+    test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();
     test_root_activation_and_restart();
     test_root_activation_rejects_a_wrong_payload();
