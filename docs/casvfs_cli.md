@@ -59,7 +59,7 @@ Windows 上也可直接用 `scripts\build_windows.bat`（要求 `python` 与 `cm
 | **没有 `--help`** | 不带子命令或传未知子命令会打印用法并返回 `1` |
 | **退出码** | `0` 成功 / `1` 失败（参数错误、I/O 错误、校验失败、文件锁定），可放心用于 CI |
 | **输出流** | 正常结果写 stdout，错误写 stderr；`dump --out -` 时二进制明文也只走 stdout |
-| **路径** | `/` 与 `\` 均可；相对路径按当前工作目录解析 |
+| **路径** | `/` 与 `\` 均可；**命令行上的**相对路径按当前工作目录解析，**配置文件里的**相对路径按该配置文件所在目录解析（见 §2「配置文件」） |
 | **可重复参数** | `--key`、`--rule`、`--domain-rule`、`--prev-manifest`、`--config` 均可多次出现 |
 | **密钥格式** | `<key_id>:<64 位 hex>`，`key_id` 为 `uint32`；`key_id=0` 约定为公共信封 |
 
@@ -104,6 +104,7 @@ manifest = ../../cdn/manifest_v0201.bin
 | 分层建议 | `common.conf` 只放**跨版本不变**的东西（`salt`/`salt-id`/公共 `key` 0/切块参数）；版本专属 `key`、`rule`、`prev-manifest`、`version` 写进 `vNNNN.conf` 的 `[pack]` 段，**加版本时不用改 common** |
 | 分节 | 只应用当前命令的节；其它节直接跳过（因此一个文件可同时服务 `pack` 和 `sync`） |
 | 嵌套 | `include = other.conf`，路径相对当前文件，深度上限 8，重复 include 去重 |
+| 相对路径 | **凡是文件系统路径（`in`/`out`/`delta-out`/`file-list`/`prev-manifest`/`store`/`cdn`/`manifest`/`old`/`new`，以及 `dump` 的 `out`）都相对配置文件所在目录解析**，与启动时的工作目录无关；绝对路径原样保留。虚拟资源路径（`sync`/`dump` 的 `file`）不是文件系统路径，不做转换 |
 | 密钥间接引用 | `salt = env:NAME` / `file:PATH`；`key = <id>:env:NAME` / `<id>:file:PATH`。**不要把真实密钥写进提交到仓库的 conf** |
 | 布尔参数 | `pending`、`verbose`、`allow-salt-change` 等无值参数写 `= 1/true/yes/on`（`0/false/no/off` 表示不带该参数） |
 | 错误处理 | 未知键名、缺值、`[` 不闭合、环境变量缺失、密钥文件读不到 → **报错并给出行号**，不会静默忽略 |

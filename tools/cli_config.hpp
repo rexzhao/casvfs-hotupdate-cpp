@@ -283,6 +283,38 @@ inline std::string redact(const std::string& value) {
     return value.substr(0, 8) + "..." + value.substr(value.size() - 4);
 }
 
+// Options whose value names a filesystem path. Everything else (tag names, virtual asset
+// paths, ids, numbers) must be left alone. Keyed by command because `file` is a virtual
+// path for sync/dump but a path to a file list is spelled `file-list` for pack.
+inline bool is_path_option(const std::string& command, const std::string& key) {
+    if (key == "pack") return false; // never reached; kept for readability
+    if (command == "pack") {
+        // delta-out is the older spelling of out and names the same directory.
+        return key == "in" || key == "out" || key == "delta-out" || key == "file-list" ||
+               key == "prev-manifest";
+    }
+    if (key == "store" || key == "cdn") return true;
+    if (key == "manifest") return true;      // activate / inspect / plan / sync / verify
+    if (key == "out") return true;           // dump destination, retain/verify alias of --cdn
+    if (command == "diff-dedup") return key == "old" || key == "new";
+    return false;                             // --file is a virtual asset path
+}
+
+inline bool is_absolute_path(const std::string& raw) {
+    const std::filesystem::path p(raw);
+    // has_root_name()/has_root_directory() also catch Windows forms like "D:x" and "\\x"
+    // as well as a bare root-relative "/x", none of which should be prefixed.
+    return p.is_absolute() || p.has_root_name() || p.has_root_directory();
+}
+
+// A relative path in a config file is relative to that file, not to the caller's working
+// directory: a deploy/v201.conf saying `in = ../../assets_v201` has to mean the same thing
+// no matter where the tool is started.
+inline std::string rebase_path(const std::string& raw, const std::string& base_dir) {
+    if (raw.empty() || base_dir.empty() || is_absolute_path(raw)) return raw;
+    return (std::filesystem::path(base_dir) / raw).lexically_normal().string();
+}
+
 // A secret written as env:NAME / file:PATH only says where the real value comes
 // from, so it can be shown as-is; a literal secret is redacted.
 inline std::string redact_secret_segment(const std::string& segment) {
@@ -326,7 +358,8 @@ inline size_t skip_fields(const std::string& value, size_t count) {
     return from;
 }
 
-inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
+inline bool tokens_for(const std::string& command, const Entry& entry,
+                       std::vector<std::string>& tokens,
                        std::string& rendered, std::string& err) {
     const OptionSpec* spec = find_option(entry.key);
     if (spec == nullptr) {
@@ -385,16 +418,14 @@ inline bool tokens_for(const Entry& entry, std::vector<std::string>& tokens,
             }
             value = value.substr(0, secret_at) + secret;
             rendered = "--domain-rule " + value.substr(0, secret_at) + redact(secret);
-        } else if (entry.key == "file-list") {
-            // The whitelist lives next to the release definition, so a relative path is
-            // resolved against the .conf that named it. --file-list on the command line
-            // keeps the usual cwd-relative meaning.
-            std::filesystem::path list_path(value);
-            if (!entry_base_dir.empty() && !list_path.is_absolute()) {
-                list_path = std::filesystem::path(entry_base_dir) / list_path;
-            }
-            value = list_path.lexically_normal().string();
-            rendered = "--file-list " + value;
+        } else if (is_path_option(command, entry.key)) {
+            // Every filesystem path in a config file is relative to that file, not to the
+            // caller's working directory: `in = ../../assets_v201` has to mean the same
+            // thing wherever the tool is started. Command-line arguments keep the usual
+            // cwd-relative meaning. --file-list is included here, and --file (a virtual
+            // asset path) is not.
+            value = rebase_path(value, entry_base_dir);
+            rendered = "--" + entry.key + " " + value;
         } else {
             rendered = "--" + entry.key + " " + value;
         }
@@ -483,7 +514,7 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
         }
         std::vector<std::string> tokens;
         std::string rendered;
-        if (!detail::tokens_for(entry, tokens, rendered, err)) return false;
+        if (!detail::tokens_for(command, entry, tokens, rendered, err)) return false;
         for (auto& token : tokens) out.push_back(std::move(token));
         trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
                         (entry.section.empty() ? "global" : entry.section) + "] " +

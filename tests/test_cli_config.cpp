@@ -28,6 +28,17 @@ namespace {
 
 using cli_cfg::expand;
 
+// Config-file paths are resolved against the config file, so expectations are written the
+// same way: the .conf that declares them is `rel`'s base.
+std::string under(const fs::path& conf, const std::string& rel) {
+    // The expander resolves against the config file's absolute path (entry.source), so the
+    // expectation has to start from the same place.
+    std::error_code ec;
+    const fs::path base = fs::absolute(conf, ec);
+    return ((ec ? conf : base).parent_path() / rel).lexically_normal().string();
+}
+
+
 void check(bool ok, const char* message) {
     if (!ok) {
         std::cerr << "[FAIL] " << message << '\n';
@@ -109,7 +120,8 @@ int main() {
         check(find_token_value(out, "--salt") == hex64('a'), "salt was not resolved from env:");
         check(find_token_value(out, "--salt-id") == "2", "salt-id from include was lost");
         check(find_token_value(out, "--version") == "201", "version from [pack] was lost");
-        check(find_token_value(out, "--delta-out") == "../../cdn", "delta-out was lost");
+        check(find_token_value(out, "--delta-out") == under(conf, "../../cdn"),
+              "a relative delta-out must resolve against the config file");
         check(!has_token(out, "--out"), "pack must not emit the legacy --out token");
         check(find_token_value(out, "--rule") == "event/:20101", "rule was lost");
         check(count_token(out, "--key") == 2, "both envelope keys should be present");
@@ -166,7 +178,8 @@ int main() {
         std::string err;
         check(expand_args({"casvfs_cli", "ls", "--config", conf.string()}, out, trace, err),
               (std::string("ls expansion failed: ") + err).c_str());
-        check(find_token_value(out, "--store") == "./client_store", "global section was not applied");
+        check(find_token_value(out, "--store") == under(conf, "./client_store"),
+              "global section was not applied");
         check(!has_token(out, "--manifest"), "[sync] section leaked into ls");
     }
 
@@ -199,6 +212,73 @@ int main() {
         }
     }
 
+    // 4c. Every filesystem path in a config file is relative to that file, not to the
+    //     working directory, and virtual asset paths are left alone.
+    {
+        const fs::path dir = root / "deploy";
+        const fs::path conf = dir / "v9.conf";
+        write_file(conf,
+                   "[pack]\n"
+                   "in = ../assets\n"
+                   "out = ./cdn\n"
+                   "delta-out = /absolute/cdn\n"
+                   "file-list = ../files.txt\n"
+                   "prev-manifest = ./history\n"
+                   "prev-manifest = /abs/history\n"
+                   "\n"
+                   "[sync]\n"
+                   "store = ../client\n"
+                   "manifest = ./m.bin\n"
+                   "file = ab/scene.ab\n"
+                   "\n"
+                   "[dump]\n"
+                   "store = ../client\n"
+                   "file = ab/scene.ab\n"
+                   "out = ../dumped.ab\n");
+
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("path rebasing failed: ") + err).c_str());
+        check(find_token_value(out, "--in") == under(conf, "../assets"),
+              "in should resolve against the config file");
+        check(find_token_value(out, "--out") == under(conf, "./cdn"),
+              "out should resolve against the config file");
+        // An absolute value is passed through untouched.
+        check(find_token_value(out, "--delta-out") == "/absolute/cdn",
+              "an absolute path must not be rebased");
+        check(find_token_value(out, "--file-list") == under(conf, "../files.txt"),
+              "file-list should resolve against the config file");
+
+        std::vector<std::string> prevs;
+        for (size_t i = 0; i + 1 < out.size(); ++i) {
+            if (out[i] == "--prev-manifest") prevs.push_back(out[i + 1]);
+        }
+        check(prevs.size() == 2, "both prev-manifest entries should expand");
+        check(prevs[0] == under(conf, "./history"), "a relative prev-manifest must be rebased");
+        check(prevs[1] == "/abs/history", "an absolute prev-manifest must stay as written");
+
+        // A virtual asset path is not a filesystem path.
+        std::vector<std::string> sync_out, dump_out, sync_trace, dump_trace;
+        check(expand_args({"casvfs_cli", "sync", "--config", conf.string()},
+                          sync_out, sync_trace, err),
+              (std::string("sync path rebasing failed: ") + err).c_str());
+        check(find_token_value(sync_out, "--store") == under(conf, "../client"),
+              "store should resolve against the config file");
+        check(find_token_value(sync_out, "--manifest") == under(conf, "./m.bin"),
+              "manifest should resolve against the config file");
+        check(find_token_value(sync_out, "--file") == "ab/scene.ab",
+              "sync --file is a virtual path and must not be rebased");
+
+        check(expand_args({"casvfs_cli", "dump", "--config", conf.string()},
+                          dump_out, dump_trace, err),
+              (std::string("dump path rebasing failed: ") + err).c_str());
+        check(find_token_value(dump_out, "--out") == under(conf, "../dumped.ab"),
+              "dump --out is a destination path and should be rebased");
+        check(find_token_value(dump_out, "--file") == "ab/scene.ab",
+              "dump --file is a virtual path and must not be rebased");
+    }
+
     // 4b. Trailing comments are stripped, but '#' inside a value is preserved.
     {
         const fs::path conf = root / "comments.conf";
@@ -207,9 +287,9 @@ int main() {
         std::string err;
         check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
               (std::string("comment stripping failed: ") + err).c_str());
-        check(find_token_value(out, "--delta-out") == "./cdn",
-              ("inline '#' comment was not stripped: " + find_token_value(out, "--out")).c_str());
-        check(find_token_value(out, "--in") == "./assets",
+        check(find_token_value(out, "--delta-out") == under(conf, "./cdn"),
+              ("inline '#' comment was not stripped: " + find_token_value(out, "--delta-out")).c_str());
+        check(find_token_value(out, "--in") == under(conf, "./assets"),
               "inline ';' comment was not stripped");
         check(find_token_value(out, "--version") == "4#notacomment",
               "'#' without leading whitespace must stay part of the value");
@@ -303,7 +383,7 @@ int main() {
         std::string err;
         check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
               (std::string("pack out expansion failed: ") + err).c_str());
-        check(last_token_value(out, "--out") == "./cdn", "pack should accept 'out'");
+        check(last_token_value(out, "--out") == under(conf, "./cdn"), "pack should accept 'out'");
 
         // Both spellings in one file: each expands, and the parser sees two scalars.
         const fs::path both = root / "pack-out-both.conf";
@@ -311,8 +391,8 @@ int main() {
         std::vector<std::string> out2, trace2;
         check(expand_args({"casvfs_cli", "pack", "--config", both.string()}, out2, trace2, err),
               (std::string("pack out/delta-out expansion failed: ") + err).c_str());
-        check(last_token_value(out2, "--out") == "./legacy", "the 'out' entry must expand");
-        check(last_token_value(out2, "--delta-out") == "./cdn", "the 'delta-out' entry must expand");
+        check(last_token_value(out2, "--out") == under(both, "./legacy"), "the 'out' entry must expand");
+        check(last_token_value(out2, "--delta-out") == under(both, "./cdn"), "the 'delta-out' entry must expand");
         for (const auto& line : trace2) {
             check(line.find("skipped") == std::string::npos,
                   ("pack accepts both keys, nothing should be skipped: " + line).c_str());
