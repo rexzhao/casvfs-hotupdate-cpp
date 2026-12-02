@@ -215,7 +215,9 @@ VolumeStore::VolumeStore(const VolumeStoreConfig& cfg) : cfg_(cfg) {
     }
 }
 
-VolumeStore::~VolumeStore() = default;
+VolumeStore::~VolumeStore() {
+    if (write_stream_.is_open()) write_stream_.close();
+}
 
 std::string VolumeStore::volume_path(uint32_t vol_id) const {
     std::ostringstream oss;
@@ -502,10 +504,33 @@ bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
         // Rotate to a new volume file; never wrap around and reuse an existing ID.
         if (active_vol_id_ == std::numeric_limits<uint32_t>::max()) return false;
         if (!fsync_volume_locked(active_vol_id_)) return false;
+        close_write_stream_locked();
         ++active_vol_id_;
         active_vol_size_ = 0;
     }
     return true;
+}
+
+bool VolumeStore::write_stream_locked(uint32_t vol_id, std::ofstream*& out) {
+    if (write_stream_vol_ == vol_id && write_stream_.is_open()) {
+        out = &write_stream_;
+        return true;
+    }
+    close_write_stream_locked();
+    write_stream_.open(fsutf8::path_from_utf8(volume_path(vol_id)),
+                       std::ios::binary | std::ios::app);
+    if (!write_stream_) {
+        write_stream_vol_ = UINT32_MAX;
+        return false;
+    }
+    write_stream_vol_ = vol_id;
+    out = &write_stream_;
+    return true;
+}
+
+void VolumeStore::close_write_stream_locked() {
+    if (write_stream_.is_open()) write_stream_.close();
+    write_stream_vol_ = UINT32_MAX;
 }
 
 bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher,
@@ -523,15 +548,18 @@ bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cip
     const std::string vpath = volume_path(active_vol_id_);
     const uint64_t offset = active_vol_size_;
     {
-        std::ofstream ofs(fsutf8::path_from_utf8(vpath), std::ios::binary | std::ios::app);
-        if (!ofs) return false;
-        ofs.write(reinterpret_cast<const char*>(hdr), kVolumeFrameHeaderSize);
+        std::ofstream* ofs = nullptr;
+        if (!write_stream_locked(active_vol_id_, ofs)) return false;
+        ofs->write(reinterpret_cast<const char*>(hdr), kVolumeFrameHeaderSize);
         if (comp_len > 0) {
-            ofs.write(reinterpret_cast<const char*>(cipher), static_cast<std::streamsize>(comp_len));
+            ofs->write(reinterpret_cast<const char*>(cipher),
+                       static_cast<std::streamsize>(comp_len));
         }
-        ofs.flush();
-        if (!ofs) {
-            ofs.close();
+        ofs->flush();
+        if (!*ofs) {
+            // Unusable from here on; close it before truncating, because Windows refuses to
+            // resize a file that still has an open handle.
+            close_write_stream_locked();
             std::error_code ec;
             fs::resize_file(vpath, offset, ec);
             return false;
@@ -577,7 +605,12 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     std::vector<std::pair<Hash32, IndexRecord>> new_entries;
     new_entries.reserve(chunks.size());
 
-    // Phase 1: Append verified ciphertext chunks to active volume(s)
+    // Phase 1: Append verified ciphertext chunks to active volume(s).
+    //
+    // One append handle is reused for the whole batch and closed before returning: reopening
+    // the volume per frame costs a handle plus a path conversion each time, but keeping the
+    // handle alive across calls would pin the file - and Windows then refuses to delete or
+    // truncate it, which is exactly what GC and a host's own cleanup need to do.
     for (const auto& c : chunks) {
         if (index_.find(c.chunk_id) != index_.end() || !batch_seen.insert(c.chunk_id).second) {
             continue; // Already present locally or duplicated within batch
@@ -585,11 +618,15 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         IndexRecord rec{};
         if (!append_frame_locked(c.chunk_id, c.ciphertext.data(),
                                  static_cast<uint32_t>(c.ciphertext.size()), rec)) {
+            close_write_stream_locked();
             return false;
         }
         touched_vols.insert(rec.vol_id);
         new_entries.emplace_back(c.chunk_id, rec);
     }
+    // fsync_volume_locked() opens its own write handle, which cannot succeed while ours is
+    // still open, so the batch handle is closed first.
+    close_write_stream_locked();
 
     for (uint32_t vid : touched_vols) {
         if (!fsync_volume_locked(vid)) return false;
@@ -604,6 +641,8 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
 
 bool VolumeStore::rebuild_index_from_volumes() {
     std::unique_lock<std::shared_mutex> lock(mu_);
+    // This path truncates a partial tail, which needs the handle gone.
+    close_write_stream_locked();
     index_.clear();
     const auto vols = list_volume_ids_locked();
     for (uint32_t vid : vols) {
@@ -675,6 +714,14 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                             uint32_t max_volumes_to_compact) {
     GcStats stats{};
     std::unique_lock<std::shared_mutex> lock(mu_);
+    // Nothing below may run with the append handle open: a delete fails and a compaction
+    // renames its candidate. Compaction appends (relocating live chunks), which reopens the
+    // stream, so it is closed again on every exit path by this guard.
+    close_write_stream_locked();
+    struct WriteStreamGuard {
+        VolumeStore* store;
+        ~WriteStreamGuard() { store->close_write_stream_locked(); }
+    } write_stream_guard{this};
 
     const auto vols = list_volume_ids_locked();
     stats.volumes_scanned = static_cast<uint32_t>(vols.size());

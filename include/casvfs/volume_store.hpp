@@ -2,6 +2,7 @@
 
 #include "casvfs/types.hpp"
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -97,6 +98,13 @@ private:
     bool ensure_active_volume_locked(uint64_t incoming_frame_bytes);
     bool append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher, uint32_t comp_len,
                              IndexRecord& out_rec);
+    // Keeps one append handle open for the active volume instead of reopening the file per
+    // frame: a committed batch is hundreds of chunks, and each open/close is a handle plus a
+    // path conversion. Closed when the volume rotates, before a volume is deleted, compacted
+    // or truncated, and on destruction - every one of those needs the handle gone, because
+    // Windows refuses to delete or truncate a file that is still open.
+    bool write_stream_locked(uint32_t vol_id, std::ofstream*& out);
+    void close_write_stream_locked();
     bool fsync_volume_locked(uint32_t vol_id);
     std::vector<uint32_t> list_volume_ids_locked() const;
     uint64_t get_file_size_bytes(const std::string& path) const;
@@ -106,6 +114,10 @@ private:
     std::unordered_map<Hash32, IndexRecord, Hash32Hash> index_;
     uint32_t active_vol_id_   = 0;
     uint64_t active_vol_size_ = 0;
+    // Only used while mu_ is held exclusively (the append path). write_stream_vol_ names the
+    // volume the stream is open on; UINT32_MAX means closed.
+    std::ofstream write_stream_;
+    uint32_t      write_stream_vol_ = UINT32_MAX;
 };
 
 } // namespace casvfs
