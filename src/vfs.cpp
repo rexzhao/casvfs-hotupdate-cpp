@@ -522,10 +522,11 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
             }
         }
         std::vector<uint8_t> bytes;
-        if (!serialize_release_image(release, bytes)) {
-            manifest_persistence_uncertain_ = true;
-            return false;
-        }
+        // Serialization happens before anything touches the disk, so a refusal here
+        // leaves the on-disk state untouched: it is a "this release cannot be
+        // persisted" answer, not an uncertain one. Only the write below can make the
+        // disk state unknown.
+        if (!serialize_release_image(release, bytes)) return false;
         if (!VolumeStore::atomic_write_file(cfg_.storage_dir + "/current_manifest.bin",
                                             bytes.data(), bytes.size())) {
             manifest_persistence_uncertain_ = true;
@@ -1150,18 +1151,26 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                 live_set.insert(dp.chunk_id);
             }
         };
-        auto mark_release = [&](const MountedRelease& r) {
-            for (const auto& shard : r.shards) mark_manifest(shard.manifest);
-            // Step 3: the shard images themselves live in the store as CAS chunks, so a
-            // release must keep them alive too or a restart cannot rebuild its table.
+        // Step 3: a shard image is a CAS chunk of this store. Every release the mark set
+        // covers has to protect its own images, or a restart cannot rebuild its file
+        // table from them. One helper so no marking path can be added without it.
+        auto mark_shard_images = [&](const MountedRelease& r) {
             for (const auto& shard : r.shards) {
                 if (!shard.shard_id.empty()) live_set.insert(shard.shard_chunk_id);
             }
+        };
+        auto mark_release = [&](const MountedRelease& r) {
+            for (const auto& shard : r.shards) mark_manifest(shard.manifest);
+            mark_shard_images(r);
         };
         if (has_current_release_) {
             // file_table_ is exactly the set of files this install can currently read
             // (one entry per unlocked envelope), so no envelope has to be decrypted
             // again here. Everything it references is "visible".
+            // The mounted release keeps its own images alive exactly like the rollback
+            // and pending releases below; its plan chunks are handled separately because
+            // only visible files may pin them.
+            mark_shard_images(current_release_);
             std::unordered_set<const FileEntry*> current_entries;
             std::unordered_set<Hash32, Hash32Hash> visible;
             for (const auto& kv : file_table_) {
@@ -1178,6 +1187,11 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
             // survive: reclaiming them would break a pre-release unlock that has
             // already been paid for by a download.
             for (const auto& shard : current_release_.shards) {
+                // The shard image itself is a CAS chunk in this store (Step 3), so the
+                // currently mounted release has to keep its own images alive exactly
+                // like rollback and pending releases do. Without this the first gc
+                // after mounting a sharded release would collect the very payloads
+                // the next init() needs to rebuild the file table.
                 for (const auto& dp : shard.manifest.download_plan) {
                     if (visible.find(dp.chunk_id) == visible.end()) {
                         live_set.insert(dp.chunk_id);

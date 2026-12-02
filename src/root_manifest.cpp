@@ -103,19 +103,26 @@ bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& ou
     if (!r.read_u16(profile_count)) return false;
     if (profile_count > kMaxProfiles) return false;
     parsed.profiles.reserve(profile_count);
+    std::set<std::string> profile_names;
     for (uint16_t i = 0; i < profile_count; ++i) {
         RootProfile p{};
         if (!r.read_string(p.name)) return false;
         if (p.name.empty() || p.name.size() > kMaxStringBytes) return false;
         uint16_t id_count = 0;
         if (!r.read_u16(id_count)) return false;
-        if (id_count > kMaxProfiles * 64u) return false;
+        // A profile lists shard ids, so its length is bounded by the shard table, not by
+        // a separate limit: a larger count cannot resolve anyway and would only give a
+        // crafted file room to allocate.
+        if (id_count == 0 || id_count > kMaxShards) return false;
         p.shard_ids.reserve(id_count);
         for (uint16_t k = 0; k < id_count; ++k) {
             std::string id;
             if (!r.read_string(id)) return false;
             p.shard_ids.push_back(std::move(id));
         }
+        // A duplicated profile name makes set_download_profile() ambiguous: the second
+        // occurrence would silently win, subscribing to shards the caller did not pick.
+        if (!profile_names.insert(p.name).second) return false;
         parsed.profiles.push_back(std::move(p));
     }
 
@@ -154,9 +161,11 @@ bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& ou
         // A private shard must not describe unreleased content, and a public one must
         // not pretend to be empty (that would hide its size from the profile picker).
         if (s.key_id != 0 && (s.file_count != 0 || s.total_raw != 0)) return false;
-        // An image has to be fetchable: zero compressed length cannot be a manifest.
+        // An image has to be fetchable and decompress to something: a zero compressed
+        // length cannot be a manifest, and a fmt_ver 3 manifest is never empty once
+        // decompressed (it carries at least the tag table and a file count).
         if (s.comp_len == 0 || s.comp_len > kMaxImageBytes) return false;
-        if (s.raw_len > kMaxImageBytes) return false;
+        if (s.raw_len == 0 || s.raw_len > kMaxImageBytes) return false;
         parsed.shards.push_back(std::move(s));
     }
 

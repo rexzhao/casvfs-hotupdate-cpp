@@ -2763,6 +2763,20 @@ void test_root_manifest_rejects_bad_input() {
         bad.shards[0].comp_len = 0;
         expect_reject(serialize_root_manifest(bad), "accepted a zero-length shard image");
     }
+
+    // A duplicated profile name would make set_download_profile() ambiguous.
+    {
+        RootManifest bad = make_test_root();
+        bad.profiles.push_back(bad.profiles[0]);
+        expect_reject(serialize_root_manifest(bad), "accepted a duplicate profile name");
+    }
+    // A manifest image never decompresses to nothing: raw_len 0 cannot be a fmt_ver 3
+    // manifest and must not be mistaken for an empty one.
+    {
+        RootManifest bad = make_test_root();
+        bad.shards[0].raw_len = 0;
+        expect_reject(serialize_root_manifest(bad), "accepted a zero-length plain manifest");
+    }
     // A root without shards has nothing to route to.
     {
         RootManifest bad = make_test_root();
