@@ -392,6 +392,8 @@ M4 实装时定下的一条口径：**分片清单本身就是块**。`shard_chu
    `tags` 并集（强制含默认 tag）替换订阅，**保留 `pinned_files`**。profile 描述的是“这个安装拥有
    哪些内容类别”，不是“玩家点过哪些文件”。之后仍可用 `subscribe_tag`/`unsubscribe_tag` 微调，
    `subscriptions.bin` 始终是唯一真值，激活预检、计划与 GC 都只读它。
+   **私有分片（`key_id != 0`）不贡献 tag**：它们只通过 `prefetch_shards[]` 整片预下载，若把
+   `shard.tags` 也算进订阅，任何提到它的 profile 都会把未发布内容拉进订阅（§3.1 的同一条约束）。
 2. **预取只针对私有分片**：`plan_prefetch_shards(root)` 返回 `prefetch_shards[]` 里、确实存在于
    Root 且 `key_id != 0` 的分片。公开分片本来就走订阅流程，把它也列进来只会重复下载。
 3. **预取分片不在挂载集合里，GC 必须单独标活**：它们没有进 `current_release_.shards`，镜像与

@@ -1277,13 +1277,16 @@ bool CasVfs::set_download_profile(const RootManifest& root, const std::string& p
     const RootProfile* profile = root.find_profile(profile_name);
     if (profile == nullptr) return false;
 
-    // Union of the routing tags of the profile's shards. A shard that the root does not
-    // carry is skipped rather than failing: the root is authoritative and its profile was
-    // validated on the way in.
+    // Union of the routing tags of the profile's *public* shards. A shard that the root does
+    // not carry is skipped rather than failing: the root is authoritative and its profile was
+    // validated on the way in. A private shard is skipped on purpose - it is not part of what
+    // a download profile subscribes to; it is pre-downloaded whole through the prefetch list,
+    // and subscribing its tags would silently pull its content into every profile that names
+    // it (see docs §3.1 and §3.3).
     std::vector<std::string> tags{kDefaultTag};
     for (const auto& shard_id : profile->shard_ids) {
         const RootShard* shard = root.find_shard(shard_id);
-        if (shard == nullptr) continue;
+        if (shard == nullptr || shard->key_id != 0) continue;
         for (const auto& tag : shard->tags) {
             if (std::find(tags.begin(), tags.end(), tag) == tags.end()) tags.push_back(tag);
         }

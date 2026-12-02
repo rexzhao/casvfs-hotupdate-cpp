@@ -941,6 +941,72 @@ int cmd_sync(int argc, char** argv) {
             std::cerr << "A shard manifest is missing or does not match the root" << char(10);
             return 1;
         }
+
+        // Step B: the shards the operator asked to prefetch. They are not part of the
+        // subscription (their key has not arrived), so plan_shards() above never selected
+        // them - and without this step `prefetch --shard X` followed by `sync` would report
+        // success while downloading nothing.
+        const auto prefetch_shards = vfs.plan_prefetch_shards(release.root);
+        if (!prefetch_shards.empty()) {
+            std::vector<casvfs::VolumeStore::PendingChunk> prefetch_payloads;
+            uint64_t prefetch_bytes = 0;
+            std::vector<casvfs::RootShard> wanted;
+            for (const auto& shard : prefetch_shards) {
+                if (vfs.store().has_chunk(shard.shard_chunk_id)) {
+                    wanted.push_back(shard);
+                    continue;
+                }
+                std::vector<uint8_t> bytes;
+                if (!read_cdn_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset,
+                                    shard.comp_len, bytes)) {
+                    return 1;
+                }
+                prefetch_bytes += bytes.size();
+                casvfs::VolumeStore::PendingChunk pc{};
+                pc.chunk_id   = shard.shard_chunk_id;
+                pc.ciphertext = std::move(bytes);
+                prefetch_payloads.push_back(std::move(pc));
+                wanted.push_back(shard);
+            }
+            if (!prefetch_payloads.empty() &&
+                !vfs.commit_downloaded_chunks(prefetch_payloads, nullptr, true)) {
+                std::cerr << "Failed to verify/commit a prefetched shard manifest" << char(10);
+                return 1;
+            }
+            std::vector<casvfs::MountedShard> prefetch_manifests;
+            if (!vfs.load_shard_manifests(wanted, prefetch_manifests)) {
+                std::cerr << "A prefetched shard manifest is missing or does not match the root"
+                          << char(10);
+                return 1;
+            }
+            // Whole shard, no filter: an unopened envelope exposes no per-file tags, so
+            // there is nothing to narrow by (docs §3.1).
+            std::vector<casvfs::VolumeStore::PendingChunk> prefetch_data;
+            for (const auto& sub : prefetch_manifests) {
+                for (const auto& dp : sub.manifest.download_plan) {
+                    if (vfs.store().has_chunk(dp.chunk_id)) continue;
+                    std::vector<uint8_t> bytes;
+                    if (!read_cdn_slice(cdn_dir, dp.remote_pack_id, dp.remote_offset,
+                                        dp.comp_len, bytes)) {
+                        return 1;
+                    }
+                    prefetch_bytes += bytes.size();
+                    casvfs::VolumeStore::PendingChunk pc{};
+                    pc.chunk_id   = dp.chunk_id;
+                    pc.ciphertext = std::move(bytes);
+                    prefetch_data.push_back(std::move(pc));
+                }
+            }
+            if (!prefetch_data.empty() &&
+                !vfs.commit_downloaded_chunks(prefetch_data, nullptr, true)) {
+                std::cerr << "Failed to verify/commit prefetched data" << char(10);
+                return 1;
+            }
+            if (prefetch_bytes > 0) {
+                std::cout << "Prefetch: " << prefetch_shards.size() << " shard(s), "
+                          << human_size(prefetch_bytes) << char(10);
+            }
+        }
     }
 
     // A store with no active version has nothing to protect, so a first install
@@ -1316,7 +1382,14 @@ int cmd_profile(int argc, char** argv) {
             for (const auto& id : p.shard_ids) {
                 const casvfs::RootShard* shard = root.find_shard(id);
                 if (shard == nullptr) continue;
+                // Print the shard either way (the operator may want to see it listed), but
+                // only a public shard contributes tags, matching what applying the profile
+                // actually subscribes to.
                 std::cout << ' ' << id;
+                if (shard->key_id != 0) {
+                    std::cout << '[' << "private" << ']';
+                    continue;
+                }
                 for (const auto& t : shard->tags) {
                     if (std::find(tags.begin(), tags.end(), t) == tags.end()) tags.push_back(t);
                 }

@@ -214,14 +214,7 @@ namespace CasVfs.Unity
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_rebuild_index(IntPtr engine);
-    }
 
-    /// <summary>
-    /// Managed helpers over the '\n'-separated list accessors. Every native list call
-    /// takes a sizing pass first, so these never guess a buffer size.
-    /// </summary>
-    public static class CasVfsLists
-    {
         // Sharded releases (Step 3). A root manifest is passed as its published bytes; the
         // native side parses and validates it, so nothing here has to model the structure.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
@@ -256,7 +249,14 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_prefetch_shards(
             IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
+    }
 
+    /// <summary>
+    /// Managed helpers over the '\n'-separated list accessors. Every native list call
+    /// takes a sizing pass first, so these never guess a buffer size.
+    /// </summary>
+    public static class CasVfsLists
+    {
         private static string[] Decode(byte[] buffer, UIntPtr length)
         {
             int n = checked((int)length.ToUInt64());

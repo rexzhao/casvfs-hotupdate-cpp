@@ -3242,10 +3242,15 @@ void test_profile_and_prefetch() {
     check(std::find(tags.begin(), tags.end(), "core") != tags.end(),
           "the default tag must always be part of a profile subscription");
 
+    // `full` names the private shard too, but a private shard contributes no tags: it is
+    // pre-downloaded whole through the prefetch list, and subscribing its tags would pull
+    // unreleased content into every profile that mentions it (design §3.1).
     check(vfs.set_download_profile(root, "full"), "set_download_profile(full) failed");
     tags = vfs.subscribed_tags();
-    check(std::find(tags.begin(), tags.end(), "event") != tags.end(),
-          "full did not subscribe the event shard's tag");
+    check(std::find(tags.begin(), tags.end(), "event") == tags.end(),
+          "a private shard must not contribute a subscribed tag");
+    check(std::find(tags.begin(), tags.end(), "main") != tags.end(),
+          "full lost the public shard's tag");
 
     // Pinned files survive a profile switch: a profile describes content classes, not the
     // individual files a player asked for.
