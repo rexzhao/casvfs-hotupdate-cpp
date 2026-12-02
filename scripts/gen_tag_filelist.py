@@ -27,7 +27,7 @@ Examples
       -t pet -t fitness --tag-prefix anniversary
 
   # the list a pack run consumes, without the separately-managed packages
-  python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt       --exclude-tag dynamic --exclude-tag download
+  python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
 
   # review the selection without writing anything
   python3 scripts/gen_tag_filelist.py -i packagelist.txt --tags-file build/tags.txt --list-tags
@@ -45,6 +45,11 @@ from pathlib import Path
 
 SIZE_KEY = ".size"  # per-tag metadata entries (".size", ".tag", ...) are not files
 _AUTO = "__auto__"  # sentinel: resolve the download list next to --input
+
+
+def split_globs(raw: str) -> list:
+    """'a, b ,c' -> ['a', 'b', 'c']; empty entries are dropped."""
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 def is_meta_key(key: str) -> bool:
@@ -267,10 +272,10 @@ def main(argv=None) -> int:
                         help="include every tag starting with this text (repeatable)")
     parser.add_argument("--tag-glob", action="append", default=[],
                         help="include tags matching this glob, e.g. 'anniversary*' (repeatable)")
-    parser.add_argument("--exclude-tag", action="append", default=[],
-                        help="drop tags matching this glob (repeatable); also applies to the "
-                             "synthesized --dynamic-tag / --download-tag tags, so excluding "
-                             "`dynamic` or `download` really removes them")
+    parser.add_argument("--exclude-tags", default="", metavar="GLOB[,GLOB...]",
+                        help="drop tags matching any of these globs, comma separated "
+                             "(e.g. `--exclude-tags dynamic,download`); also applies to the "
+                             "synthesized --dynamic-tag / --download-tag tags")
     parser.add_argument("--tags-file", type=Path,
                         help="read tag names from a file (one per line, '#' comments)")
     parser.add_argument("--download-list", type=Path, metavar="PATH", default=_AUTO,
@@ -332,8 +337,9 @@ def main(argv=None) -> int:
         if args.tags_file:
             names.extend(read_tag_names(args.tags_file))
 
+        exclude_patterns = split_globs(args.exclude_tags)
         selected = select_tags(tags, names, args.tag_prefix, args.tag_glob,
-                               args.exclude_tag)
+                               exclude_patterns)
         if not selected:
             raise PackagelistError("the selection is empty; check --tag/--tag-prefix")
         moved_files = moved_bytes = 0
@@ -377,18 +383,18 @@ def main(argv=None) -> int:
             if args.download_tag not in selected:
                 selected = list(selected) + [args.download_tag]
 
-        # --exclude-tag also has to run *after* the download merge and the dynamic retag:
+        # --exclude-tags also has to run *after* the download merge and the dynamic retag:
         # both synthesize tags with fixed names (`download`, `dynamic`), so an exclusion
         # matched only against the input table let them reappear. A file whose only owner
         # is an excluded tag drops out, which is what excluding a tag means.
-        if args.exclude_tag:
+        if exclude_patterns:
             before = len(selected)
             selected = [t for t in selected
-                        if not any(fnmatch.fnmatchcase(t, p) for p in args.exclude_tag)]
+                        if not any(fnmatch.fnmatchcase(t, p) for p in exclude_patterns)]
             if len(selected) != before:
                 tags = {t: tags[t] for t in selected}
                 if not selected:
-                    raise PackagelistError("every tag was excluded; check --exclude-tag")
+                    raise PackagelistError("every tag was excluded; check --exclude-tags")
 
 
         paths, stats, owners, duplicates = collect_files(tags, selected)
@@ -487,7 +493,7 @@ def main(argv=None) -> int:
                     print(f"moved to {args.dynamic_tag}: {moved_files} files, {moved_bytes} B",
                           file=sink)
                 else:
-                    # The retag ran but --exclude-tag removed its target, so those files
+                    # The retag ran but --exclude-tags removed its target, so those files
                     # are gone from the output. Say so instead of implying they survived.
                     print(f"dropped with {args.dynamic_tag}: {moved_files} files, "
                           f"{moved_bytes} B (tag excluded)", file=sink)
