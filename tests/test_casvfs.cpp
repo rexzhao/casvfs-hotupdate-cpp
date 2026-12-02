@@ -3513,6 +3513,130 @@ void test_chain_stops_at_the_base() {
     std::cout << "[PASS] test_chain_stops_at_the_base\n";
 }
 
+// retain and verify are the read-only half of the base model: one decides what may be
+// deleted, the other proves what is left is enough. Both drive the real binary, because
+// their whole job is to report on a directory the operator is about to act on.
+void test_cli_retain_and_verify() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_retain_and_verify (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = fs::temp_directory_path() / "casvfs_test_retain_verify";
+    fs::remove_all(root);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RvSalt"), 6));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RvKey"), 5));
+    const std::string src = (root / "src").string();
+    const std::string cdn = (root / "cdn").string();
+
+    std::vector<uint8_t> block(140 * 1024);
+    auto write_seed = [&](uint8_t seed) {
+        for (size_t i = 0; i < block.size(); ++i) {
+            block[i] = static_cast<uint8_t>(seed * 29 + i * 13);
+        }
+    };
+
+    std::string out;
+    // v100 base, v101 delta, v200 a new base, v201 a delta on top of it.
+    write_seed(1);
+    write_file(root / "src/ab/f0.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
+                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex},
+                  &out) == 0, ("base v100 failed: " + out).c_str());
+    write_seed(2);
+    write_file(root / "src/ab/f0.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "101",
+                        "--pack-mode", "delta", "--prev-manifest", cdn,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+          ("delta v101 failed: " + out).c_str());
+
+    write_seed(3);
+    write_file(root / "src/ab/f1.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "200",
+                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex},
+                  &out) == 0, ("base v200 failed: " + out).c_str());
+    write_seed(4);
+    write_file(root / "src/ab/f2.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "201",
+                        "--pack-mode", "delta", "--prev-manifest", cdn,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+          ("delta v201 failed: " + out).c_str());
+
+    // retain: the two pre-base packs are unreachable, the base and its delta are not.
+    check(run_cli(exe, {"retain", "--cdn", cdn, "--verbose"}, &out) == 0,
+          ("retain failed: " + out).c_str());
+    check(out.find("Base: v200") != std::string::npos,
+          ("retain should name the baseline: " + out).c_str());
+    check(out.find("cdn_pack_v0200.bin") != std::string::npos,
+          "retain must keep the base pack");
+    check(out.find("cdn_pack_v0201.bin") != std::string::npos,
+          "retain must keep the delta pack");
+    // Every pre-base pack must appear in the deletable section, never in "must keep".
+    const auto keep_at = out.find("Must keep");
+    const auto drop_at = out.find("Deletable");
+    check(keep_at != std::string::npos && drop_at != std::string::npos && keep_at < drop_at,
+          ("retain should print both sections in order: " + out).c_str());
+    const std::string keep_part = out.substr(keep_at, drop_at - keep_at);
+    const std::string drop_part = out.substr(drop_at);
+    check(keep_part.find("cdn_pack_v0100.bin") == std::string::npos &&
+          keep_part.find("cdn_pack_v0101.bin") == std::string::npos,
+          ("pre-base packs must not be listed as needed: " + keep_part).c_str());
+    check(drop_part.find("cdn_pack_v0100.bin") != std::string::npos &&
+          drop_part.find("cdn_pack_v0101.bin") != std::string::npos,
+          ("pre-base packs should be deletable: " + drop_part).c_str());
+
+    // Applying retain's advice must leave the newest manifest verifiable.
+    for (const char* name : {"cdn_pack_v0100.bin", "cdn_pack_v0101.bin"}) {
+        std::error_code ec;
+        check(fs::remove(fs::path(cdn) / name, ec) && !ec, "deleting a retired pack failed");
+    }
+    check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest_v0201.bin"}, &out) == 0,
+          ("verify failed after applying retain: " + out).c_str());
+    check(out.find("verify OK") != std::string::npos, ("verify should pass: " + out).c_str());
+
+    // verify must catch a pack that is still referenced but gone.
+    const fs::path base_pack = fs::path(cdn) / "cdn_pack_v0201.bin";
+    const fs::path parked = root / "cdn_pack_v0201.parked";
+    {
+        std::error_code ec;
+        fs::rename(base_pack, parked, ec);
+        check(!ec, "parking the delta pack failed");
+    }
+    check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest_v0201.bin"}, &out) != 0,
+          "verify accepted a manifest whose pack is missing");
+    check(out.find("MISSING") != std::string::npos,
+          ("verify should report the missing pack: " + out).c_str());
+
+    // And retain must refuse to call a missing pack deletable: it is still referenced.
+    check(run_cli(exe, {"retain", "--cdn", cdn}, &out) != 0,
+          "retain accepted a directory whose referenced pack is missing");
+    check(out.find("MISSING") != std::string::npos,
+          ("retain should report the missing pack: " + out).c_str());
+    {
+        std::error_code ec;
+        fs::rename(parked, base_pack, ec);
+        check(!ec, "restoring the delta pack failed");
+    }
+
+    // verify also catches a truncated pack: the plan points past its end.
+    {
+        std::error_code ec;
+        const uint64_t full_size = fs::file_size(base_pack, ec);
+        check(!ec && full_size > 16, "fixture pack is unexpectedly small");
+        fs::resize_file(base_pack, full_size - 16, ec);
+        check(!ec, "truncating the pack failed");
+        check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest_v0201.bin"}, &out) != 0,
+              "verify accepted a truncated pack");
+        check(out.find("TRUNCATED") != std::string::npos,
+              ("verify should report the truncation: " + out).c_str());
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_cli_retain_and_verify\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -3546,6 +3670,7 @@ int main() {
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
     test_chain_stops_at_the_base();
+    test_cli_retain_and_verify();
     test_tag_filtered_sync_and_readiness();
     test_subscription_gc();
     test_subscription_concurrency_and_abi();

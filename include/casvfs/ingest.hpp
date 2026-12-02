@@ -102,6 +102,19 @@ struct IngestReport {
     std::string base_index_path;     // base.json, written only by PackMode::Base
 };
 
+// The baseline record a Base release writes as <dir>/base.json. Tooling that needs to
+// reason about retention or history reads it through this instead of re-parsing the file.
+struct BaseRecord {
+    uint32_t    base_version = 0;
+    uint32_t    pack_id      = 0;
+    std::string manifest;   // file name inside the directory
+    std::string pack;       // file name inside the directory
+};
+
+// Returns false when <dir>/base.json is absent (the base model is not in use) or cannot
+// be parsed, so a directory that predates it keeps its old behaviour.
+bool read_base_record(const std::string& dir, BaseRecord& out);
+
 // Offline Ingest Pipeline:
 // Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
 // + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, and writes one

@@ -8,6 +8,7 @@
 #include "progress.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -17,9 +18,11 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -173,6 +176,8 @@ void print_usage(const char* prog) {
         << "  " << prog << " ls   --store ./client_store\n"
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
+        << "  " << prog << " verify  --manifest ./cdn/manifest_v0100.bin [--cdn ./cdn]\n"
+        << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
 
@@ -1412,6 +1417,308 @@ int cmd_diff_dedup(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// retain / verify - read-only release maintenance
+// ---------------------------------------------------------------------------
+
+// "<dir>/cdn_pack_vNNNN.bin", matching how run_ingest names packs.
+std::string pack_name_for(uint32_t pack_id) {
+    std::ostringstream oss;
+    oss << "cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
+    return oss.str();
+}
+
+// "manifest_vNNNN.bin" -> version. Returns false for anything else (base.json, packs,
+// release indexes, stray files).
+bool manifest_version_from_name(const std::string& name, uint32_t& out_version) {
+    constexpr const char* kPrefix = "manifest_v";
+    constexpr const char* kExt    = ".bin";
+    const size_t prefix_len = std::strlen(kPrefix);
+    const size_t ext_len    = std::strlen(kExt);
+    if (name.size() <= prefix_len + ext_len) return false;
+    if (name.compare(0, prefix_len, kPrefix) != 0) return false;
+    if (name.compare(name.size() - ext_len, ext_len, kExt) != 0) return false;
+    uint64_t parsed = 0;
+    for (size_t i = prefix_len; i < name.size() - ext_len; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+        parsed = parsed * 10 + static_cast<uint64_t>(name[i] - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+    }
+    out_version = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+std::string human_size(uint64_t bytes) {
+    static const char* kUnits[] = {"B", "KB", "MB", "GB", "TB"};
+    double value = static_cast<double>(bytes);
+    size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < sizeof(kUnits) / sizeof(kUnits[0])) {
+        value /= 1024.0;
+        ++unit;
+    }
+    char buf[64];
+    if (unit == 0) {
+        std::snprintf(buf, sizeof(buf), "%llu %s", static_cast<unsigned long long>(bytes),
+                      kUnits[unit]);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.1f %s", value, kUnits[unit]);
+    }
+    return std::string(buf);
+}
+
+// Lists what a CDN directory still needs. Reads only manifests and file headers: nothing is
+// decrypted and nothing is written, so it is safe to run against a live release directory.
+int cmd_retain(int argc, char** argv) {
+    std::string cdn_dir;
+    bool verbose = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
+        else if (a == "--verbose") verbose = true;
+        else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+    if (cdn_dir.empty()) {
+        std::cerr << "Usage: casvfs_cli retain --cdn <dir> [--verbose]\n"
+                     "  Lists which cdn_pack_v*.bin files the manifests in <dir> still\n"
+                     "  reference and which ones nothing uses any more. Read-only.\n";
+        return 1;
+    }
+
+    std::error_code ec;
+    if (!fs::is_directory(cdn_dir, ec)) {
+        std::cerr << "Not a directory: " << cdn_dir << "\n";
+        return 1;
+    }
+
+    casvfs::BaseRecord base{};
+    const bool has_base = casvfs::read_base_record(cdn_dir, base);
+
+    // Manifests are the only source of pack references. A base release resets history, so
+    // anything older than base.json is already folded into the base pack and must not be
+    // counted as still needed.
+    std::vector<std::pair<uint32_t, std::string>> manifests; // version, path
+    for (fs::directory_iterator it(cdn_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code stat_ec;
+        if (!entry.is_regular_file(stat_ec)) continue;
+        uint32_t version = 0;
+        if (!manifest_version_from_name(entry.path().filename().string(), version)) continue;
+        manifests.emplace_back(version, entry.path().string());
+    }
+    if (ec) {
+        std::cerr << "Cannot scan " << cdn_dir << ": " << ec.message() << "\n";
+        return 1;
+    }
+    if (manifests.empty()) {
+        std::cerr << "No manifest_v*.bin found in " << cdn_dir << "\n";
+        return 1;
+    }
+    std::sort(manifests.begin(), manifests.end());
+
+    const uint32_t oldest = manifests.front().first;
+    if (has_base && base.base_version < oldest) {
+        std::cerr << "base.json records v" << base.base_version
+                  << " but the oldest manifest here is v" << oldest
+                  << "; the base artifacts look missing\n";
+        return 1;
+    }
+    const uint32_t floor_version = has_base ? base.base_version : oldest;
+
+    std::set<std::string> keep;
+    std::unordered_map<std::string, std::vector<uint32_t>> keep_reason; // pack -> versions
+    for (const auto& m : manifests) {
+        if (m.first < floor_version) continue;
+        casvfs::Manifest manifest{};
+        if (!casvfs::load_manifest_file(m.second, manifest)) {
+            std::cerr << "Failed to load " << m.second << "\n";
+            return 1;
+        }
+        for (const auto& dp : manifest.download_plan) {
+            const std::string name = pack_name_for(dp.remote_pack_id);
+            keep.insert(name);
+            keep_reason[name].push_back(m.first);
+        }
+    }
+    if (has_base && !base.pack.empty()) {
+        keep.insert(base.pack);
+        keep_reason[base.pack].push_back(base.base_version);
+    }
+
+    // Classify what is actually on disk.
+    struct PackFile {
+        std::string name;
+        uint64_t    bytes = 0;
+    };
+    std::vector<PackFile> kept, droppable;
+    uint64_t keep_bytes = 0, drop_bytes = 0;
+    for (fs::directory_iterator it(cdn_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code stat_ec;
+        if (!entry.is_regular_file(stat_ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("cdn_pack_v", 0) != 0 || entry.path().extension() != ".bin") continue;
+        PackFile file{name, static_cast<uint64_t>(entry.file_size(stat_ec))};
+        if (stat_ec) file.bytes = 0;
+        if (keep.count(name) != 0) {
+            kept.push_back(file);
+            keep_bytes += file.bytes;
+        } else {
+            droppable.push_back(file);
+            drop_bytes += file.bytes;
+        }
+    }
+    if (ec) {
+        std::cerr << "Cannot scan " << cdn_dir << ": " << ec.message() << "\n";
+        return 1;
+    }
+    std::sort(kept.begin(), kept.end(), [](const PackFile& a, const PackFile& b) { return a.name < b.name; });
+    std::sort(droppable.begin(), droppable.end(), [](const PackFile& a, const PackFile& b) { return a.name < b.name; });
+
+    if (has_base) {
+        std::cout << "Base: v" << base.base_version << "  (" << base.manifest << " -> "
+                  << base.pack << ")\n";
+    } else {
+        std::cout << "Base: none (no base.json); using the oldest manifest, v" << oldest << "\n";
+    }
+    std::cout << "\n";
+
+    // A pack the manifests reference but that is not on disk is the failure this command
+    // exists to prevent, so report it as an error rather than as "must keep" noise.
+    std::vector<std::string> missing;
+    for (const auto& name : keep) {
+        if (!fs::exists(fs::path(cdn_dir) / name, ec)) missing.push_back(name);
+    }
+    if (!missing.empty()) {
+        std::cout.flush(); // keep stdout/stderr in order when both are redirected
+        std::cerr << "MISSING: " << missing.size()
+                  << " pack(s) are still referenced but not in " << cdn_dir << ":\n";
+        for (const auto& name : missing) std::cerr << "  " << name << "\n";
+    }
+
+    std::cout << "Must keep (" << kept.size() << ", " << human_size(keep_bytes) << "):\n";
+    for (const auto& file : kept) {
+        std::cout << "  " << file.name;
+        if (has_base && file.name == base.pack) std::cout << "   (base pack)";
+        if (verbose) {
+            std::cout << "   used by";
+            auto& users = keep_reason[file.name];
+            std::sort(users.begin(), users.end());
+            users.erase(std::unique(users.begin(), users.end()), users.end());
+            for (uint32_t v : users) std::cout << " v" << v;
+        }
+        std::cout << "  " << human_size(file.bytes) << "\n";
+    }
+
+    std::cout << "\nDeletable, nothing references them (" << droppable.size() << ", "
+              << human_size(drop_bytes) << "):\n";
+    if (droppable.empty()) {
+        std::cout << "  (none)\n";
+    } else if (verbose) {
+        for (const auto& file : droppable) std::cout << "  " << file.name << "  " << human_size(file.bytes) << "\n";
+    } else {
+        // Compress consecutive ids into ranges so a long history stays readable.
+        std::vector<uint32_t> ids;
+        for (const auto& file : droppable) {
+            const size_t kPrefixLen = std::strlen("cdn_pack_v");
+            ids.push_back(static_cast<uint32_t>(std::strtoul(file.name.c_str() + kPrefixLen, nullptr, 10)));
+        }
+        size_t i = 0;
+        while (i < ids.size()) {
+            size_t j = i;
+            while (j + 1 < ids.size() && ids[j + 1] == ids[j] + 1) ++j;
+            std::cout << "  " << pack_name_for(ids[i]);
+            if (j > i) std::cout << " .. " << pack_name_for(ids[j]);
+            std::cout << "\n";
+            i = j + 1;
+        }
+    }
+
+    return missing.empty() ? 0 : 1;
+}
+
+// Confirms that every pack a manifest references exists and covers the byte ranges it
+// claims. This is the release gate: the same problem discovered by a client shows up here
+// as "Failed to open ... pack" instead.
+int cmd_verify(int argc, char** argv) {
+    std::string manifest_path;
+    std::string cdn_dir;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "--manifest") && i + 1 < argc) manifest_path = argv[++i];
+        else if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
+        else {
+            std::cerr << "Unknown option: " << a << "\n";
+            return 1;
+        }
+    }
+    if (manifest_path.empty()) {
+        std::cerr << "Usage: casvfs_cli verify --manifest <path> [--cdn <dir>]\n"
+                     "  Checks that every pack the manifest references exists and holds the\n"
+                     "  byte ranges the plan points at. Defaults to the manifest's own\n"
+                     "  directory. Read-only; exits 1 on any problem.\n";
+        return 1;
+    }
+    if (cdn_dir.empty()) cdn_dir = fs::path(manifest_path).parent_path().string();
+    if (cdn_dir.empty()) cdn_dir = ".";
+
+    casvfs::Manifest manifest{};
+    if (!load_manifest_or_explain(manifest_path, manifest)) return 1;
+
+    struct PackUse {
+        uint64_t chunks = 0;
+        uint64_t first  = std::numeric_limits<uint64_t>::max();
+        uint64_t end    = 0;   // exclusive
+    };
+    std::map<uint32_t, PackUse> uses;
+    for (const auto& dp : manifest.download_plan) {
+        auto& use = uses[dp.remote_pack_id];
+        ++use.chunks;
+        use.first = std::min<uint64_t>(use.first, dp.remote_offset);
+        use.end   = std::max<uint64_t>(use.end, dp.remote_offset + dp.comp_len);
+    }
+
+    std::cout << "Manifest v" << manifest.version << ": " << manifest.download_plan.size()
+              << " chunks across " << uses.size() << " pack(s) in " << cdn_dir << "\n";
+
+    size_t problems = 0;
+    for (const auto& kv : uses) {
+        const std::string path = (fs::path(cdn_dir) / pack_name_for(kv.first)).string();
+        std::error_code ec;
+        const bool exists = fs::exists(path, ec) && !ec;
+        std::cout.flush();
+        if (!exists) {
+            std::cerr << "  MISSING  " << pack_name_for(kv.first) << "  (" << kv.second.chunks
+                      << " chunks, needs " << human_size(kv.second.end) << ")\n";
+            ++problems;
+            continue;
+        }
+        const uint64_t size = static_cast<uint64_t>(fs::file_size(path, ec));
+        if (ec) {
+            std::cerr << "  UNREADABLE  " << pack_name_for(kv.first) << ": " << ec.message() << "\n";
+            ++problems;
+            continue;
+        }
+        if (size < kv.second.end) {
+            std::cerr << "  TRUNCATED  " << pack_name_for(kv.first) << ": holds " << size
+                      << " B but the plan points at " << kv.second.end << " B\n";
+            ++problems;
+            continue;
+        }
+        std::cout << "  ok       " << pack_name_for(kv.first) << "  (" << kv.second.chunks
+                  << " chunks, " << human_size(size) << ")\n";
+    }
+
+    if (problems != 0) {
+        std::cerr << "verify FAILED: " << problems << " pack(s) unusable\n";
+        return 1;
+    }
+    std::cout << "verify OK\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1467,6 +1774,8 @@ int main(int argc, char** argv) {
     if (cmd == "unpin")         return cmd_unpin(argc, argv);
     if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
     if (cmd == "inspect")       return cmd_inspect(argc, argv);
+    if (cmd == "retain")        return cmd_retain(argc, argv);
+    if (cmd == "verify")        return cmd_verify(argc, argv);
     if (cmd == "diff-dedup")    return cmd_diff_dedup(argc, argv);
     if (cmd == "genkey" && argc >= 3) {
         const auto h = casvfs::blake3_hash(

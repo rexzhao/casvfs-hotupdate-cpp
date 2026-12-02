@@ -83,6 +83,8 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
+    static const std::vector<std::string> retain = {"cdn", "out", "verbose"};
+    static const std::vector<std::string> verify = {"manifest", "cdn", "out"};
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
     static const std::vector<std::string> subscribe = {"store", "tag"};
     static const std::vector<std::string> unsubscribe = {"store", "tag"};
@@ -100,6 +102,8 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "gc")            return &gc;
     if (command == "rebuild-index") return &rebuild;
     if (command == "inspect")       return &inspect;
+    if (command == "retain")        return &retain;
+    if (command == "verify")        return &verify;
     if (command == "diff-dedup")    return &diff;
     if (command == "subscribe")     return &subscribe;
     if (command == "unsubscribe")   return &unsubscribe;

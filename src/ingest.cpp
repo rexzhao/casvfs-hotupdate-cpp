@@ -802,16 +802,14 @@ void push_unique_manifest(std::vector<Manifest>& chain, Manifest manifest) {
     chain.push_back(std::move(manifest));
 }
 
-// Reads "base_version" from a directory's base.json. Returns false when the file is
-// absent (the base model is simply not in use) or cannot be parsed, so a directory that
-// predates base.json keeps its old behaviour.
-bool read_base_version(const std::string& dir, uint32_t& out_version) {
-    std::ifstream ifs(dir + "/base.json", std::ios::binary);
-    if (!ifs) return false;
-    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    const auto key_pos = text.find("\"base_version\"");
+// Extracts a numeric field from the small JSON object a Base release writes. The file is
+// produced by this library with a fixed shape, so a scanner is enough; there is no
+// general JSON parser in the codebase to reach for.
+bool json_number_field(const std::string& text, const char* key, uint32_t& out) {
+    const std::string quoted = std::string("\"") + key + "\"";
+    const auto key_pos = text.find(quoted);
     if (key_pos == std::string::npos) return false;
-    const auto colon = text.find(':', key_pos);
+    const auto colon = text.find(':', key_pos + quoted.size());
     if (colon == std::string::npos) return false;
     size_t i = colon + 1;
     while (i < text.size() && !std::isdigit(static_cast<unsigned char>(text[i]))) {
@@ -825,7 +823,50 @@ bool read_base_version(const std::string& dir, uint32_t& out_version) {
         if (parsed > std::numeric_limits<uint32_t>::max()) return false;
         ++i;
     }
-    out_version = static_cast<uint32_t>(parsed);
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+// Same, for a string field; the value is returned verbatim (no escape handling, because
+// the only strings written there are file names).
+bool json_string_field(const std::string& text, const char* key, std::string& out) {
+    const std::string quoted = std::string("\"") + key + "\"";
+    const auto key_pos = text.find(quoted);
+    if (key_pos == std::string::npos) return false;
+    const auto colon = text.find(':', key_pos + quoted.size());
+    if (colon == std::string::npos) return false;
+    const auto open_quote = text.find('"', colon + 1);
+    if (open_quote == std::string::npos) return false;
+    const auto close_quote = text.find('"', open_quote + 1);
+    if (close_quote == std::string::npos) return false;
+    out = text.substr(open_quote + 1, close_quote - open_quote - 1);
+    return true;
+}
+
+} // namespace
+
+bool read_base_record(const std::string& dir, BaseRecord& out) {
+    std::ifstream ifs(dir + "/base.json", std::ios::binary);
+    if (!ifs) return false;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    BaseRecord record{};
+    if (!json_number_field(text, "base_version", record.base_version)) return false;
+    // pack_id and the file names are what retention needs; a record without them is
+    // unusable, so treat the whole file as unreadable rather than guessing.
+    if (!json_number_field(text, "pack_id", record.pack_id)) return false;
+    if (!json_string_field(text, "manifest", record.manifest)) return false;
+    if (!json_string_field(text, "pack", record.pack)) return false;
+    out = std::move(record);
+    return true;
+}
+
+namespace {
+
+// The chain only needs the version; it shares the record reader so both stay in step.
+bool read_base_version(const std::string& dir, uint32_t& out_version) {
+    BaseRecord record{};
+    if (!read_base_record(dir, record)) return false;
+    out_version = record.base_version;
     return true;
 }
 
