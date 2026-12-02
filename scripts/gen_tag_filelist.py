@@ -272,6 +272,11 @@ def main(argv=None) -> int:
                         help="include every tag starting with this text (repeatable)")
     parser.add_argument("--tag-glob", action="append", default=[],
                         help="include tags matching this glob, e.g. 'anniversary*' (repeatable)")
+    # Rejected on purpose. argparse would otherwise accept `--exclude-tag` as an
+    # abbreviation of `--exclude-tags` and quietly keep old command lines working; the
+    # stub below makes the old spelling fail with the replacement spelled out.
+    parser.add_argument("--exclude-tag", action="append", default=[],
+                        help=argparse.SUPPRESS)
     parser.add_argument("--exclude-tags", default="", metavar="GLOB[,GLOB...]",
                         help="drop tags matching any of these globs, comma separated "
                              "(e.g. `--exclude-tags dynamic,download`); also applies to the "
@@ -337,6 +342,10 @@ def main(argv=None) -> int:
         if args.tags_file:
             names.extend(read_tag_names(args.tags_file))
 
+        if args.exclude_tag:
+            raise PackagelistError(
+                "--exclude-tag is gone; use --exclude-tags aaa,bbb "
+                "(comma separated instead of repeated)")
         exclude_patterns = split_globs(args.exclude_tags)
         selected = select_tags(tags, names, args.tag_prefix, args.tag_glob,
                                exclude_patterns)
