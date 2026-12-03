@@ -322,7 +322,10 @@ private:
     // images, which are chunks in this store and must not be collected.
     bool read_persisted_live_roots(std::vector<MountedRelease>& out) const;
     void rebuild_file_table_locked();
-    std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref) const;
+    // `content_key` comes from the FileEntry: it is derived from the envelope key that
+    // opened that entry, so the chunk itself carries no key.
+    std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
+                                                                     const Key32& content_key) const;
 
     // Activation preflight: every chunk of a subscribed or pinned file in an envelope
     // the keyring can open must already be here. Files of unsubscribed tags and chunks

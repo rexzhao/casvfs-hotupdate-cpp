@@ -611,19 +611,34 @@ bool chacha20_poly1305_decrypt(
     return true;
 }
 
-MleEncryptedChunk mle_encrypt_chunk(const Key32& salt, const uint8_t* payload, size_t payload_len) {
+Key32 derive_content_key(const Key32& envelope_key) {
+    static const char kLabel[] = "casvfs:chunk-key";
+    return blake3_keyed_hash(envelope_key, reinterpret_cast<const uint8_t*>(kLabel),
+                             sizeof(kLabel) - 1);
+}
+
+MleEncryptedChunk mle_encrypt_chunk(const Key32& content_key, const Key32& nonce_salt,
+                                    const uint8_t* payload, size_t payload_len) {
     MleEncryptedChunk res{};
-    res.enc_key = blake3_keyed_hash(salt, payload, payload_len);
-    static constexpr uint8_t kZeroNonce[kAeadNonceSize] = {0};
-    res.ciphertext = chacha20_poly1305_encrypt(res.enc_key, kZeroNonce, nullptr, 0, payload, payload_len);
+    // Synthetic nonce from the plaintext: deterministic, so identical content converges to
+    // one chunk id (dedup survives), and distinct content cannot reuse a (key, nonce) pair.
+    const Hash32 nonce_hash = blake3_keyed_hash(nonce_salt, payload, payload_len);
+    uint8_t nonce[kAeadNonceSize];
+    std::memcpy(nonce, nonce_hash.data(), kAeadNonceSize);
+    std::vector<uint8_t> ct = chacha20_poly1305_encrypt(content_key, nonce, nullptr, 0,
+                                                       payload, payload_len);
+    res.ciphertext.reserve(kAeadNonceSize + ct.size());
+    res.ciphertext.insert(res.ciphertext.end(), nonce, nonce + kAeadNonceSize);
+    res.ciphertext.insert(res.ciphertext.end(), ct.begin(), ct.end());
     res.chunk_id = blake3_hash(res.ciphertext.data(), res.ciphertext.size());
     return res;
 }
 
-bool mle_decrypt_chunk(const Key32& enc_key, const uint8_t* ciphertext, size_t ciphertext_len,
+bool mle_decrypt_chunk(const Key32& content_key, const uint8_t* blob, size_t blob_len,
                        std::vector<uint8_t>& out_payload) {
-    static constexpr uint8_t kZeroNonce[kAeadNonceSize] = {0};
-    return chacha20_poly1305_decrypt(enc_key, kZeroNonce, nullptr, 0, ciphertext, ciphertext_len, out_payload);
+    if (blob == nullptr || blob_len <= kAeadNonceSize) return false;
+    return chacha20_poly1305_decrypt(content_key, blob, nullptr, 0, blob + kAeadNonceSize,
+                                     blob_len - kAeadNonceSize, out_payload);
 }
 
 } // namespace casvfs

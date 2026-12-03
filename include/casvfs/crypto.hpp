@@ -68,13 +68,24 @@ bool chacha20_poly1305_decrypt(
 // C = ChaCha20-Poly1305(K, nonce=0, aad="", P)
 // ChunkID = BLAKE3(C)
 struct MleEncryptedChunk {
-    Hash32               chunk_id{};
-    Key32                enc_key{};
+    Hash32 chunk_id{};
+    // nonce(12) || ciphertext || tag: the synthetic nonce travels with the chunk instead of
+    // being stored in the manifest, so a chunk reference costs no per-chunk key at all.
     std::vector<uint8_t> ciphertext;
 };
 
-MleEncryptedChunk mle_encrypt_chunk(const Key32& salt, const uint8_t* payload, size_t payload_len);
-bool mle_decrypt_chunk(const Key32& enc_key, const uint8_t* ciphertext, size_t ciphertext_len,
+// One content key per envelope key_id. Derived from the envelope key, so it never has to be
+// published: a client that can open the envelope can derive it, and one that cannot gets
+// nothing from the manifest.
+Key32 derive_content_key(const Key32& envelope_key);
+
+// Encrypts one chunk. `nonce_salt` (the global or domain salt) derives a synthetic nonce from
+// the plaintext, which is what keeps convergent dedup: the same plaintext under the same
+// key_id yields byte-identical output and therefore the same chunk id, while a different
+// plaintext cannot reuse a (key, nonce) pair.
+MleEncryptedChunk mle_encrypt_chunk(const Key32& content_key, const Key32& nonce_salt,
+                                    const uint8_t* payload, size_t payload_len);
+bool mle_decrypt_chunk(const Key32& content_key, const uint8_t* blob, size_t blob_len,
                        std::vector<uint8_t>& out_payload);
 
 } // namespace casvfs

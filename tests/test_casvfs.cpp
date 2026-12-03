@@ -59,6 +59,19 @@ std::vector<uint8_t> read_file(const fs::path& p) {
     return buf;
 }
 
+// Encrypts the way ingest does: one content key per envelope key, synthetic nonce from the
+// plaintext. Tests that hand-build a FileEntry must also set `content_key` (see
+// `test_content_key`) or the read path cannot decrypt what they sealed.
+static casvfs::MleEncryptedChunk test_encrypt(const Key32& envelope_key, const uint8_t* data,
+                                              size_t len) {
+    return casvfs::mle_encrypt_chunk(casvfs::derive_content_key(envelope_key), Key32{}, data, len);
+}
+
+static Key32 test_content_key(const Key32& envelope_key) {
+    return casvfs::derive_content_key(envelope_key);
+}
+
+
 // 1. Verify official BLAKE3 & RFC 8439 ChaCha20-Poly1305 test vectors
 void test_crypto_vectors() {
     // Official BLAKE3 empty input vector
@@ -609,13 +622,12 @@ void test_security_and_crash_hardening() {
     {
         const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ReplayTestKey0"), 14);
         const std::vector<uint8_t> payload(64, 0x5A);
-        const auto enc = mle_encrypt_chunk(Key32{}, payload.data(), payload.size());
+        const auto enc = test_encrypt(Key32{}, payload.data(), payload.size());
         FileEntry fe{};
         fe.virtual_path = "cfg/old.json";
         fe.raw_size = payload.size();
         ChunkRef ref{};
         ref.chunk_id = enc.chunk_id;
-        ref.enc_key  = enc.enc_key;
         ref.raw_len  = static_cast<uint32_t>(payload.size());
         ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
         fe.chunks.push_back(ref);
@@ -653,8 +665,8 @@ void test_security_and_crash_hardening() {
         const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TailSalt"), 8);
         const std::vector<uint8_t> d1(1024, 0x11);
         const std::vector<uint8_t> d2(1024, 0x22);
-        auto c1 = mle_encrypt_chunk(salt, d1.data(), d1.size());
-        auto c2 = mle_encrypt_chunk(salt, d2.data(), d2.size());
+        auto c1 = test_encrypt(salt, d1.data(), d1.size());
+        auto c2 = test_encrypt(salt, d2.data(), d2.size());
 
         // Also test batch deduplication (pass c1 twice in one batch)
         check(store.append_and_commit_chunks({
@@ -841,14 +853,13 @@ void append_sealed_file(Manifest& manifest,
 TestVersion make_test_version(uint32_t version, uint8_t value) {
     TestVersion result{};
     result.plaintext.assign(100, value);
-    const auto encrypted = mle_encrypt_chunk(Key32{}, result.plaintext.data(), result.plaintext.size());
+    const auto encrypted = test_encrypt(Key32{}, result.plaintext.data(), result.plaintext.size());
     result.chunk = {encrypted.chunk_id, encrypted.ciphertext};
     FileEntry file{};
     file.virtual_path = "asset.bin";
     file.raw_size = result.plaintext.size();
     ChunkRef ref{};
     ref.chunk_id = encrypted.chunk_id;
-    ref.enc_key = encrypted.enc_key;
     ref.raw_len = static_cast<uint32_t>(file.raw_size);
     ref.comp_len = static_cast<uint32_t>(encrypted.ciphertext.size());
     file.chunks.push_back(ref);
@@ -1175,14 +1186,15 @@ void test_pending_download_does_not_switch_version() {
 
     auto make_version = [&](uint32_t version, uint8_t fill) {
         const std::vector<uint8_t> payload(48 * 1024, fill);
-        const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TwoPhaseSalt"), 12);
-        const auto mle = mle_encrypt_chunk(salt, payload.data(), payload.size());
+        // The chunk key is derived from the envelope key (Key32{} here), not from a per-test
+        // salt: that salt is only the nonce salt now.
+        const auto mle = test_encrypt(Key32{}, payload.data(), payload.size());
         FileEntry fe{};
         fe.virtual_path = "ab/scene.ab";
         fe.raw_size = payload.size();
+        fe.content_key = test_content_key(Key32{});
         ChunkRef ref{};
         ref.chunk_id   = mle.chunk_id;
-        ref.enc_key    = mle.enc_key;
         ref.raw_len    = static_cast<uint32_t>(payload.size());
         ref.comp_len   = static_cast<uint32_t>(mle.ciphertext.size());
         fe.chunks.push_back(ref);
@@ -1456,13 +1468,12 @@ void test_review_regressions() {
         fs::remove_all(root);
         auto make_version = [](uint32_t version, uint8_t fill) {
             auto raw = std::make_shared<std::vector<uint8_t>>(100, fill);
-            auto enc = mle_encrypt_chunk(Key32{}, raw->data(), raw->size());
+            auto enc = test_encrypt(Key32{}, raw->data(), raw->size());
             FileEntry fe{};
             fe.virtual_path = "asset";
             fe.raw_size     = raw->size();
             ChunkRef ref{};
             ref.chunk_id  = enc.chunk_id;
-            ref.enc_key   = enc.enc_key;
             ref.raw_len   = static_cast<uint32_t>(raw->size());
             ref.comp_len  = static_cast<uint32_t>(enc.ciphertext.size());
             fe.chunks.push_back(ref);
@@ -1537,15 +1548,14 @@ void test_review_regressions() {
         const std::string store = (root / "incomplete").string();
         auto raw_v1 = std::make_shared<std::vector<uint8_t>>(100, 0x41);
         auto raw_v2 = std::make_shared<std::vector<uint8_t>>(100, 0x42);
-        auto enc1 = mle_encrypt_chunk(Key32{}, raw_v1->data(), raw_v1->size());
-        auto enc2 = mle_encrypt_chunk(Key32{}, raw_v2->data(), raw_v2->size());
+        auto enc1 = test_encrypt(Key32{}, raw_v1->data(), raw_v1->size());
+        auto enc2 = test_encrypt(Key32{}, raw_v2->data(), raw_v2->size());
         auto build = [](uint32_t version, const decltype(enc1)& enc, size_t raw_len) {
             FileEntry fe{};
             fe.virtual_path = "asset";
             fe.raw_size     = raw_len;
             ChunkRef ref{};
             ref.chunk_id = enc.chunk_id;
-            ref.enc_key  = enc.enc_key;
             ref.raw_len  = static_cast<uint32_t>(raw_len);
             ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
             fe.chunks.push_back(ref);
@@ -1590,13 +1600,12 @@ void test_unreadable_manifest_blocks_gc() {
     const std::string store = root.string();
 
     const std::vector<uint8_t> raw(100, 0x61);
-    const auto enc = mle_encrypt_chunk(Key32{}, raw.data(), raw.size());
+    const auto enc = test_encrypt(Key32{}, raw.data(), raw.size());
     FileEntry fe{};
     fe.virtual_path = "asset";
     fe.raw_size     = raw.size();
     ChunkRef ref{};
     ref.chunk_id = enc.chunk_id;
-    ref.enc_key  = enc.enc_key;
     ref.raw_len  = static_cast<uint32_t>(raw.size());
     ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
     fe.chunks.push_back(ref);
@@ -1653,13 +1662,12 @@ void test_init_failure_latch_and_reentry() {
     const std::string store = root.string();
 
     const std::vector<uint8_t> raw(100, 0x71);
-    const auto enc = mle_encrypt_chunk(Key32{}, raw.data(), raw.size());
+    const auto enc = test_encrypt(Key32{}, raw.data(), raw.size());
     FileEntry fe{};
     fe.virtual_path = "asset";
     fe.raw_size     = raw.size();
     ChunkRef ref{};
     ref.chunk_id = enc.chunk_id;
-    ref.enc_key  = enc.enc_key;
     ref.raw_len  = static_cast<uint32_t>(raw.size());
     ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
     fe.chunks.push_back(ref);
@@ -1754,13 +1762,12 @@ void test_init_failure_latch_and_reentry() {
         prepare();
         auto make = [](uint32_t version, uint8_t fill, VolumeStore::PendingChunk& out) {
             std::vector<uint8_t> raw(100, fill);
-            const auto enc = mle_encrypt_chunk(Key32{}, raw.data(), raw.size());
+            const auto enc = test_encrypt(Key32{}, raw.data(), raw.size());
             FileEntry fe{};
             fe.virtual_path = "asset";
             fe.raw_size     = raw.size();
             ChunkRef ref{};
             ref.chunk_id = enc.chunk_id;
-            ref.enc_key  = enc.enc_key;
             ref.raw_len  = static_cast<uint32_t>(raw.size());
             ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
             fe.chunks.push_back(ref);
@@ -1988,7 +1995,7 @@ void test_manifest_v3_wire_format() {
     fs::remove_all(root);
 
     const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ManifestV3Key0"), 14);
-    const auto mle = mle_encrypt_chunk(Key32{}, nullptr, 0);
+    const auto mle = test_encrypt(Key32{}, nullptr, 0);
 
     // One file with four chunks: the envelope cost per chunk is measurable directly.
     FileEntry fe{};
@@ -1997,7 +2004,6 @@ void test_manifest_v3_wire_format() {
     for (int i = 0; i < 4; ++i) {
         ChunkRef ref{};
         ref.chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>(&i), sizeof(i));
-        ref.enc_key  = mle.enc_key;
         ref.raw_len  = 128 * 1024;
         ref.comp_len = 100 * 1024;
         ref.flags    = kChunkFlagCompressed;

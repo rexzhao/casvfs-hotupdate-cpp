@@ -1512,7 +1512,8 @@ std::vector<std::string> CasVfs::pinned_files() const {
     return subscriptions_.pinned_files;
 }
 
-std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const ChunkRef& ref) const {
+std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(
+    const ChunkRef& ref, const Key32& content_key) const {
     // Key on everything the decompressor needs, not just the ChunkID: the same
     // ciphertext is a compressed frame in one file and a Raw payload in another.
     const ChunkLruCache::Key cache_key{ref.chunk_id, ref.flags, ref.raw_len};
@@ -1526,7 +1527,7 @@ std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(const C
     }
 
     std::vector<uint8_t> payload;
-    if (!mle_decrypt_chunk(ref.enc_key, cipher.data(), cipher.size(), payload)) {
+    if (!mle_decrypt_chunk(content_key, cipher.data(), cipher.size(), payload)) {
         return nullptr;
     }
 
@@ -1571,7 +1572,7 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
         if (cur_pos < c.raw_offset || cur_pos >= c.raw_offset + c.raw_len) {
             return -1;
         }
-        auto plain = load_plaintext_chunk(c);
+        auto plain = load_plaintext_chunk(c, fe.content_key);
         if (!plain || plain->size() != c.raw_len) {
             return -1;
         }

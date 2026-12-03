@@ -1057,6 +1057,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             out_error = "Missing envelope key for key_id=" + std::to_string(key_id);
             return false;
         }
+        // Derived once per file from the envelope key it will be sealed under; a reader
+        // recomputes the same value from the envelope, so it is never published.
+        const Key32 content_key = derive_content_key(opts.envelope_keys.at(key_id));
 
         // Resolved before chunking: a file no shard claims is a configuration error, and
         // failing after a FastCDC + encryption pass would waste the whole run.
@@ -1086,11 +1089,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     out_report.raw_fallback_chunks++;
                 }
 
-                MleEncryptedChunk mle = mle_encrypt_chunk(chunk_salt, cr.payload.data(), cr.payload.size());
+                // One content key per envelope key_id, derived from that envelope key: the
+                // client can rebuild it after opening the envelope, so the manifest never
+                // stores a per-chunk key.
+                MleEncryptedChunk mle = mle_encrypt_chunk(content_key, chunk_salt,
+                                                         cr.payload.data(), cr.payload.size());
 
                 ChunkRef cref{};
                 cref.chunk_id   = mle.chunk_id;
-                cref.enc_key    = mle.enc_key;
                 cref.raw_offset = raw_off;
                 cref.raw_len    = static_cast<uint32_t>(len);
                 cref.comp_len   = static_cast<uint32_t>(mle.ciphertext.size());

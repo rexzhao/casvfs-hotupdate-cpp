@@ -192,7 +192,6 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
             // silently inventing one would make the reader rehydrate wrong data.
             if (it == plan_index.end()) return false;
             w.write_u32(it->second);
-            w.write_bytes(c.enc_key.data(), 32);
             w.write_u32(c.raw_len);
             w.write_u8(c.flags);
         }
@@ -263,7 +262,6 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             auto& c = fe.chunks[j];
             uint32_t plan_pos = 0;
             if (!r.read_u32(plan_pos) ||
-                !r.read_bytes(c.enc_key.data(), 32) ||
                 !r.read_u32(c.raw_len) ||
                 !r.read_u8(c.flags)) {
                 return false;
@@ -374,7 +372,14 @@ bool open_envelope(const ManifestEnvelope& env,
         return false;
     }
     if (plain.size() != env.plain_raw_len) return false;
-    return deserialize_file_entries(plain.data(), plain.size(), download_plan, out_entries);
+    if (!deserialize_file_entries(plain.data(), plain.size(), download_plan, out_entries)) {
+        return false;
+    }
+    // The chunk key is not in the manifest: it is derived from the key that just opened this
+    // envelope, which is exactly the authority a reader already holds.
+    const Key32 content_key = derive_content_key(key);
+    for (auto& fe : out_entries) fe.content_key = content_key;
+    return true;
 }
 
 // ============================================================================

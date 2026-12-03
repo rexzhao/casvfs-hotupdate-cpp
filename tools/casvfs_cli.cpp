@@ -1689,8 +1689,9 @@ int cmd_ls(int argc, char** argv) {
     for (const auto& f : files) {
         auto h = vfs.open(f);
         if (!h) continue; // lost a race with a key removal
+        // No per-file digest to show any more (fmt 5): the chunk count is the useful
+        // per-file figure, and the flags below say whether it is readable.
         std::cout << "  " << f << "  (" << h->entry->raw_size << " B, "
-                  << h->entry->chunks.size() << " chunks, blake3="
                   << h->entry->chunks.size() << " chunks";
         if (show_status) {
             // Availability is per file, not per tag: a subscribed file can still be

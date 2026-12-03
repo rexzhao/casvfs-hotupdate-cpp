@@ -57,7 +57,9 @@ inline constexpr const char* kDefaultTag = "core";
 // enc_key(32) + raw_len(4) + flags(1). chunk_id/comp_len/raw_offset are no longer
 // stored: they are rehydrated from the manifest's download_plan and the
 // within-file chunk order when the envelope is opened.
-constexpr size_t kChunkRefWireBytes = 4 + 32 + 4 + 1;
+// plan_pos(4) + comp_len(4) + flags(1): fmt 5 dropped the per-chunk key, so the
+// synthetic nonce rides at the front of the chunk blob instead of in the manifest.
+constexpr size_t kChunkRefWireBytes = 4 + 4 + 1;
 
 // Encrypted envelope holding a group of FileEntries
 struct ManifestEnvelope {
@@ -71,12 +73,12 @@ struct ManifestEnvelope {
     std::vector<uint8_t> cipher_blob; // 12B nonce + AEAD(serialized FileEntries, aad) + 16B tag
 };
 
-// Single chunk reference inside a FileEntry (in-memory form). Only enc_key,
-// raw_len and flags are persisted; chunk_id, raw_offset and comp_len are restored
-// from the owning manifest's download_plan when the envelope is opened.
+// Single chunk reference inside a FileEntry (in-memory form). Only raw_len and flags are
+// persisted; chunk_id, raw_offset and comp_len are restored from the owning manifest's
+// download_plan when the envelope is opened, and the key needed to decrypt the chunk is
+// derived from the envelope key that opened it (FileEntry::content_key).
 struct ChunkRef {
     Hash32   chunk_id{};    // BLAKE3(ciphertext)
-    Key32    enc_key{};     // BLAKE3_Keyed(Salt, P)
     uint64_t raw_offset = 0;
     uint32_t raw_len    = 0;
     uint32_t comp_len   = 0;
@@ -91,6 +93,9 @@ struct FileEntry {
     // no tags is treated as belonging to kDefaultTag, so an unclassified entry can
     // never be silently excluded from every subscription.
     std::vector<std::string> tags;
+    // Runtime only, never serialized: derived from the envelope key that carried this entry,
+    // so the manifest does not have to publish (or store) a key per chunk.
+    Key32                 content_key{};
     std::vector<ChunkRef> chunks;
 };
 
