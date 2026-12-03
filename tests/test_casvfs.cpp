@@ -3527,6 +3527,79 @@ void test_sharded_release_abi() {
 // the same chunk_id, so "not visible" and "not wanted" both point at deleting bytes the
 // locked side still needs. Only "an envelope here cannot be opened -> keep the whole plan"
 // is sound.
+// A failed commit has to say *why*: "hash mismatch or I/O error" sent an operator looking
+// for corrupt bytes when the disk was full. Each cause now has its own value, and the two
+// the CLI acts on are distinguishable without reading logs.
+void test_commit_failure_reasons() {
+    const fs::path dir = test_temp_root() / "casvfs_commit_reasons";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ReasonKey"), 9);
+
+    // 1. Bytes that do not hash to their id: re-downloading fixes this, so it must not look
+    //    like a store problem.
+    {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir = (dir / "store_hash").string();
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "store init failed");
+        vfs.add_key(0, key0);
+
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.chunk_id   = key0;                       // deliberately not the hash of the bytes
+        pc.ciphertext = {1, 2, 3, 4, 5};
+        casvfs::VolumeStore::CommitError why{};
+        check(!vfs.commit_downloaded_chunks({pc}, nullptr, true, &why),
+              "a chunk with a wrong id must not commit");
+        check(why.reason == casvfs::VolumeStore::CommitFailure::HashMismatch,
+              "a wrong chunk id must be reported as a hash mismatch");
+    }
+
+    // 2. A volume that cannot be created: the store is unwritable, which needs a different
+    //    response (free space / permissions) even though the bytes are fine.
+    {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir = (dir / "store_io").string();
+        fs::create_directories(dir / "store_io", ec);
+        // A directory where the first volume file belongs makes the append fail.
+        fs::create_directories(dir / "store_io" / "vol_0001.dat", ec);
+
+        casvfs::CasVfs vfs(cfg);
+        vfs.init();
+        vfs.add_key(0, key0);
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.ciphertext = {9, 8, 7, 6};
+        pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
+        casvfs::VolumeStore::CommitError why{};
+        check(!vfs.commit_downloaded_chunks({pc}, nullptr, true, &why),
+              "a chunk must not commit into an unwritable store");
+        check(why.reason == casvfs::VolumeStore::CommitFailure::VolumeWrite,
+              "an unwritable volume must be reported as a volume write failure");
+    }
+
+    // 3. The success path leaves the reason untouched, so a caller reusing the struct
+    //    cannot read a stale failure.
+    {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir = (dir / "store_ok").string();
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "store init failed");
+        vfs.add_key(0, key0);
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.ciphertext = {4, 4, 4, 4};
+        pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
+        casvfs::VolumeStore::CommitError why{};
+        why.reason = casvfs::VolumeStore::CommitFailure::IndexPersist; // stale value
+        check(vfs.commit_downloaded_chunks({pc}, nullptr, true, &why), "a valid chunk must commit");
+        check(why.reason == casvfs::VolumeStore::CommitFailure::None,
+              "a successful commit must reset the failure reason");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_commit_failure_reasons" << '\n';
+}
+
 void test_gc_keeps_locked_shard_plan_and_shared_chunks() {
     const fs::path dir = test_temp_root() / "casvfs_gc_locked_shard";
     std::error_code ec;
@@ -5695,6 +5768,7 @@ int main() {
     test_sharded_pending_survives_restart_and_gc();
     test_profile_and_prefetch();
     test_gc_keeps_locked_shard_plan_and_shared_chunks();
+    test_commit_failure_reasons();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();
     test_root_activation_and_restart();
