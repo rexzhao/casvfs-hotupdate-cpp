@@ -117,18 +117,31 @@ private:
         if (p.sealing) {
             std::snprintf(head, sizeof(head), "  Sealing envelopes ");
             line = head;
-            line += human_bytes(p.bytes_total);
-            line += " in ";
+            // bytes_total is 0 when the caller did not supply sizes (the packer no longer
+            // stats every input just to print a denominator); say "N files" then instead of
+            // "0 B in N files".
+            if (p.bytes_total > 0) {
+                line += human_bytes(p.bytes_total);
+                line += " in ";
+            }
             line += std::to_string(p.files_done);
             line += " files...";
         } else {
             const int pct = percent(p);
-            std::snprintf(head, sizeof(head), "  Chunking %5d%%  %llu/%llu files  %s / %s",
-                          pct,
-                          static_cast<unsigned long long>(p.files_done),
-                          static_cast<unsigned long long>(p.files_total),
-                          human_bytes(p.bytes_done).c_str(),
-                          human_bytes(p.bytes_total).c_str());
+            if (p.bytes_total > 0) {
+                std::snprintf(head, sizeof(head), "  Chunking %5d%%  %llu/%llu files  %s / %s",
+                              pct,
+                              static_cast<unsigned long long>(p.files_done),
+                              static_cast<unsigned long long>(p.files_total),
+                              human_bytes(p.bytes_done).c_str(),
+                              human_bytes(p.bytes_total).c_str());
+            } else {
+                std::snprintf(head, sizeof(head), "  Chunking %5d%%  %llu/%llu files  %s",
+                              pct,
+                              static_cast<unsigned long long>(p.files_done),
+                              static_cast<unsigned long long>(p.files_total),
+                              human_bytes(p.bytes_done).c_str());
+            }
             line = head;
             if (!p.current_file.empty()) {
                 // Keep the line inside a typical terminal: the tail of the path is the

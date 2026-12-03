@@ -89,6 +89,16 @@ struct IngestOptions {
     // A previous manifest with a different salt_id can never share chunks, so the
     // pack would silently publish a full baseline. Require an explicit opt-in.
     bool        allow_salt_change = false;
+    // Concurrent file readers used by the chunk pass. 0 = pick from the machine (4-6).
+    // Reads are independent, so overlapping them hides a user-mode file system's per-file
+    // latency; chunking, hashing and emission stay on one thread and in file order, so the
+    // published bytes do not depend on this value.
+    uint32_t    read_threads = 0;
+    // Optional per-file sizes used only to report progress ("17.0 / 42.2 GB"). Leaving
+    // this empty is the fast path: the packer does not stat every input file, which on a
+    // user-mode file system costs ~0.4 ms per file (over two minutes for 250k files).
+    // When empty, progress falls back to counting files.
+    std::vector<uint64_t> input_sizes;
 
     // File tags (manifest fmt_ver 3, see docs/casvfs_tag_and_manifest_v2_design.md
     // Step 2). Classification is decided at pack time and travels inside the encrypted

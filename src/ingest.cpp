@@ -5,6 +5,8 @@
 #include "casvfs/manifest.hpp"
 #include "casvfs/volume_store.hpp"
 #include <algorithm>
+#include <condition_variable>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -345,6 +347,208 @@ struct ShardBuild {
     std::set<std::string>    tags;
 };
 
+// Reads the next inputs on a few threads while the main thread chunks, hashes and writes
+// the current one.
+//
+// The source tree is frequently a user-mode file system (WinFsp and friends), where every
+// open and read is a round trip to another process: 250k files at ~1 ms each is most of a
+// release's wall time, and done serially the CPU sits idle waiting for those round trips.
+// The reads are independent, so overlapping them costs almost nothing - the chunking stays
+// on the main thread and in file order, which is what keeps the published bytes
+// deterministic.
+class FilePrefetcher {
+public:
+    // A single file larger than this is read by the caller instead: prefetching it would
+    // pin that much memory per worker for no benefit (large files hide their own latency).
+    static constexpr uint64_t kMaxPrefetchBytes = 64ull << 20;
+
+    FilePrefetcher(const std::vector<std::pair<std::string, fs::path>>& files, size_t readers)
+        : files_(files) {
+        if (files_.size() < 2) return; // nothing to overlap
+        readers_ = std::max<size_t>(1, std::min<size_t>(readers, files_.size()));
+        slots_.resize(readers_);
+        try {
+            threads_.reserve(readers_);
+            for (size_t i = 0; i < readers_; ++i) threads_.emplace_back([this] { run(); });
+        } catch (...) {
+            // Fewer threads than asked for is fine (they are joined below); none at all is
+            // fine too - take() then reads inline.
+            stop();
+        }
+    }
+
+    ~FilePrefetcher() { stop(); }
+
+    FilePrefetcher(const FilePrefetcher&)            = delete;
+    FilePrefetcher& operator=(const FilePrefetcher&) = delete;
+
+    // Returns the bytes of files[index]. On failure `err` says why.
+    bool take(size_t index, std::vector<uint8_t>& out, std::string& err) {
+        if (readers_ == 0) return read_inline(index, out, err);
+
+        Slot* slot = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_take_.wait(lock, [&] {
+                const Slot& s = slots_[index % readers_];
+                return stop_ || (s.index == index && s.ready);
+            });
+            if (stop_) return read_inline(index, out, err);
+            slot = &slots_[index % readers_];
+            if (slot->failed) {
+                err = slot->error;
+                return false;
+            }
+            if (!slot->too_large) {
+                out = std::move(slot->data);
+                slot->data.clear();
+                slot->index = static_cast<size_t>(-1);
+                slot->ready = false;
+                ++taken_;
+                cv_work_.notify_all();
+                return true;
+            }
+            // Too large to hold: fall through and read it here.
+            slot->index = static_cast<size_t>(-1);
+            slot->ready = false;
+            ++taken_;
+            cv_work_.notify_all();
+        }
+        return read_inline(index, out, err);
+    }
+
+private:
+    struct Slot {
+        size_t               index  = static_cast<size_t>(-1);
+        bool                 ready  = false;
+        bool                 failed = false;
+        bool                 too_large = false;
+        std::string          error;
+        std::vector<uint8_t> data;
+    };
+
+    // Reads one file. Shared by the workers and by the inline path so both report the same
+    // errors; `data` is left empty when the file is too large to prefetch.
+    static bool read_file(const fs::path& path, std::vector<uint8_t>& data, bool& too_large,
+                          std::string& err) {
+        too_large = false;
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            err = "cannot open";
+            return false;
+        }
+        const std::streamoff end = in.tellg();
+        if (end < 0) {
+            err = "cannot determine its size";
+            return false;
+        }
+        if (static_cast<uint64_t>(end) > kMaxPrefetchBytes) {
+            too_large = true;
+            return true;
+        }
+        in.seekg(0, std::ios::beg);
+        data.resize(static_cast<size_t>(end));
+        if (end > 0) {
+            in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(end));
+            if (in.gcount() != static_cast<std::streamsize>(end)) {
+                err = "short read";
+                data.clear();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool read_inline(size_t index, std::vector<uint8_t>& out, std::string& err) {
+        bool too_large = false;
+        std::vector<uint8_t> data;
+        if (!read_file(files_[index].second, data, too_large, err)) return false;
+        if (too_large) {
+            // Re-read without the prefetch cap.
+            std::ifstream in(files_[index].second, std::ios::binary | std::ios::ate);
+            if (!in) {
+                err = "cannot open";
+                return false;
+            }
+            const std::streamoff end = in.tellg();
+            if (end < 0) {
+                err = "cannot determine its size";
+                return false;
+            }
+            in.seekg(0, std::ios::beg);
+            data.resize(static_cast<size_t>(end));
+            if (end > 0) {
+                in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(end));
+                if (in.gcount() != static_cast<std::streamsize>(end)) {
+                    err = "short read";
+                    return false;
+                }
+            }
+        }
+        out = std::move(data);
+        return true;
+    }
+
+    void run() {
+        for (;;) {
+            size_t index = 0;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_work_.wait(lock, [&] {
+                    return stop_ || (assigned_ < files_.size() && assigned_ < taken_ + readers_);
+                });
+                if (stop_) return;
+                index = assigned_++;
+                Slot& slot = slots_[index % readers_];
+                slot.index  = index;
+                slot.ready  = false;
+                slot.failed = false;
+                slot.too_large = false;
+                slot.error.clear();
+                slot.data.clear();
+            }
+
+            Slot& slot = slots_[index % readers_];
+            const bool ok = read_file(files_[index].second, slot.data, slot.too_large, slot.error);
+
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stop_) return;
+                slot.failed = !ok;
+                slot.ready  = true;
+            }
+            cv_take_.notify_all();
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        cv_take_.notify_all();
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+        threads_.clear();
+        readers_ = 0;
+    }
+
+    const std::vector<std::pair<std::string, fs::path>>& files_;
+    size_t                       readers_ = 0;
+    std::vector<Slot>            slots_;
+    std::vector<std::thread>     threads_;
+    std::mutex                   mu_;
+    std::condition_variable      cv_work_;
+    std::condition_variable      cv_take_;
+    size_t                       assigned_ = 0;
+    size_t                       taken_    = 0;
+    bool                         stop_     = false;
+};
+
+// Every worker and the inline path need <thread>/<condition_variable>; kept here so the
+// public header stays free of them.
 } // namespace
 
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
@@ -461,11 +665,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 out_error = "Whitelist lists the same path twice: " + vpath;
                 return false;
             }
+            // No stat here on purpose. The source is often a user-mode file system where
+            // every stat is a round trip, and the chunk pass has to open the file anyway -
+            // checking existence twice per file costs more than reporting the failure when
+            // it actually happens (see the open error below).
             const fs::path full = fsutf8::path_from_utf8(opts.input_dir) / normalized_path;
-            if (!fs::is_regular_file(fsutf8::path_from_utf8(full), ec)) {
-                out_error = "Whitelisted file does not exist: " + vpath;
-                return false;
-            }
             files.emplace_back(vpath, full);
         }
     } else {
@@ -522,20 +726,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    // Progress is opt-in so the common case pays nothing: the totals below need an extra
-    // stat per input, which is only worth doing when a front-end is going to show them.
-    std::vector<uint64_t> file_bytes;
+    // No per-file stat for the progress total either. On a user-mode file system that is
+    // one round trip per file (0.4 ms x 250k = over two minutes per release) to feed a
+    // number that only decorates a percentage, so the byte total is now optional: the
+    // caller may pass sizes it already knows, and the front-end falls back to counting
+    // files when it does not have them.
+    std::vector<uint64_t> file_bytes = opts.input_sizes;
     uint64_t bytes_total = 0;
-    if (opts.on_progress) {
-        file_bytes.reserve(files.size());
-        for (const auto& fp : files) {
-            std::error_code size_ec;
-            const uint64_t sz = static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(fp.second), size_ec));
-            const uint64_t size = size_ec ? 0u : sz;
-            file_bytes.push_back(size);
-            bytes_total += size;
-        }
-    }
+    for (uint64_t sz : file_bytes) bytes_total += sz;
+    if (file_bytes.size() != files.size()) file_bytes.clear();
     uint64_t files_done = 0;
     uint64_t bytes_done = 0;
     auto publish_progress = [&](const std::string& current) {
@@ -788,6 +987,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // shard during the chunk pass.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> chunk_locations;
 
+    // 4-6 concurrent reads by default: enough to hide a user-mode file system's per-file
+    // round trips (measured on 20k small files: 1 reader 15.6 s, 2 -> 9.8, 3 -> 8.9, 4 ->
+    // 8.7, 6 -> 8.5, 8 -> 9.2, so the curve flattens at 4-6 and more only adds contention).
+    size_t reader_count = std::max(4u, std::min(6u, std::thread::hardware_concurrency()));
+    if (opts.read_threads != 0) {
+        reader_count = std::max(1u, std::min(64u, opts.read_threads));
+    }
+    FilePrefetcher prefetcher(files, reader_count);
+
     for (size_t fi = 0; fi < files.size(); ++fi) {
         const std::string& vpath = files[fi].first;
         const fs::path& full_path = files[fi].second;
@@ -846,8 +1054,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         fe.tags = std::move(tags);
         Blake3Hasher file_hasher;
 
-        bool chunk_ok = chunker.chunk_file(fsutf8::utf8_from_path(full_path),
-            [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
+        auto emit_chunk = [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
                 file_hasher.update(data, len);
                 fe.raw_size += len;
                 out_report.total_raw_bytes += len;
@@ -930,8 +1137,33 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 }
                 emitted.emplace(mle.chunk_id, full_dp);
                 return true;
-            });
+        };
 
+        // The bytes arrive pre-read (see FilePrefetcher); chunking and emission stay on this
+        // thread and in file order, so two runs over the same input still produce identical
+        // pack bytes and identical manifests.
+        std::vector<uint8_t> content;
+        std::string read_error;
+        if (!prefetcher.take(fi, content, read_error)) {
+            // A whitelisted path that cannot be opened is nearly always a typo or a missing
+            // sync, so label it as such instead of a generic read failure.
+            std::error_code stat_ec;
+            if (!fs::exists(fsutf8::path_from_utf8(full_path), stat_ec)) {
+                out_error = "Whitelisted file does not exist: " + vpath;
+            } else {
+                out_error = "Failed to read " + vpath + ": " + read_error;
+            }
+            return false;
+        }
+
+        bool chunk_ok = true;
+        for (const auto& span : chunker.chunk_buffer(content.data(), content.size())) {
+            const size_t offset = static_cast<size_t>(span.offset);
+            if (!emit_chunk(span.offset, content.data() + offset, span.length)) {
+                chunk_ok = false;
+                break;
+            }
+        }
         if (!chunk_ok) {
             out_error = "Failed to chunk file: " + fsutf8::utf8_from_path(full_path);
             return false;

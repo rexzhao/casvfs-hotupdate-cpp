@@ -4860,6 +4860,98 @@ void test_cli_filtered_sync_end_to_end() {
 // the library, and skipping the hook must not change the result. This pins the contract a
 // front-end relies on (a zero snapshot, one per file, one sealing marker, monotone
 // counters) without asserting on any terminal formatting.
+// The packer now chunks from a buffer that a worker thread pre-read, instead of streaming
+// the file with chunk_file(). Those two paths must cut at exactly the same offsets, or the
+// published pack bytes would change depending on whether prefetch happened to be on.
+void test_chunk_boundaries_match_between_streaming_and_buffer() {
+    const fs::path root = test_temp_root() / "casvfs_test_chunk_paths";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    // Large enough to span several 1 MiB read windows, which is where the two
+    // implementations could plausibly disagree.
+    std::vector<uint8_t> data(4u << 20);
+    std::mt19937 rng(4242);
+    for (auto& b : data) b = static_cast<uint8_t>(rng() & 0xFFu);
+    const fs::path file = root / "sample.bin";
+    write_file(file, data);
+
+    casvfs::FastCdcConfig cfg{};
+    casvfs::FastCdcChunker chunker(cfg);
+
+    std::vector<std::pair<uint64_t, size_t>> streamed;
+    check(chunker.chunk_file(file.string(), [&](uint64_t off, const uint8_t*, size_t len) {
+              streamed.emplace_back(off, len);
+              return true;
+          }),
+          "chunk_file failed");
+
+    const auto buffered = chunker.chunk_buffer(data.data(), data.size());
+    check(streamed.size() == buffered.size(),
+          ("chunk counts differ: streaming " + std::to_string(streamed.size()) + " vs buffered " +
+           std::to_string(buffered.size())).c_str());
+    for (size_t i = 0; i < buffered.size(); ++i) {
+        check(streamed[i].first == buffered[i].offset && streamed[i].second == buffered[i].length,
+              ("chunk " + std::to_string(i) + " has different bounds in the two paths").c_str());
+    }
+    // Every byte covered exactly once, in order.
+    uint64_t expect = 0;
+    for (const auto& sp : buffered) {
+        check(sp.offset == expect, "chunk_buffer left a gap");
+        expect += sp.length;
+    }
+    check(expect == data.size(), "chunk_buffer did not cover the whole file");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_chunk_boundaries_match_between_streaming_and_buffer" << '\n';
+}
+
+// Concurrency must not leak into the published bytes: the same input packed with one
+// reader and with many has to produce identical pack and manifest files.
+void test_parallel_reads_do_not_change_output() {
+    const fs::path root = test_temp_root() / "casvfs_test_parallel_pack";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ParSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ParKey0"), 7);
+
+    const fs::path src = root / "src";
+    for (int i = 1; i <= 12; ++i) {
+        write_random_file(src / ("f" + std::to_string(i) + ".bin"), 30000 + i * 1000,
+                          static_cast<uint32_t>(100 + i));
+    }
+
+    auto pack_with = [&](uint32_t readers, const fs::path& out) {
+        casvfs::IngestOptions opts{};
+        opts.read_threads = readers;
+        opts.input_dir   = src.string();
+        opts.output_dir  = out.string();
+        opts.version     = 55;
+        opts.pack_id     = 55;
+        opts.pack_mode   = casvfs::PackMode::Base;
+        opts.global_salt = salt;
+        opts.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(opts, rep, err),
+              ("pack with readers=" + std::to_string(readers) + " failed: " + err).c_str());
+        return rep;
+    };
+
+    const casvfs::IngestReport one = pack_with(1, root / "cdn1");
+    const casvfs::IngestReport many = pack_with(8, root / "cdn8");
+    check(one.total_files == many.total_files, "reader count changed the file total");
+    check(read_file(root / "cdn1/cdn_pack_v0055.bin") == read_file(root / "cdn8/cdn_pack_v0055.bin"),
+          "reader count changed the pack bytes");
+    check(read_file(root / "cdn1/manifest_v0055.bin") == read_file(root / "cdn8/manifest_v0055.bin"),
+          "reader count changed the manifest bytes");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_parallel_reads_do_not_change_output" << '\n';
+}
+
 void test_ingest_progress_reporting() {
     const fs::path root = test_temp_root() / "casvfs_test_ingest_progress";
     fs::remove_all(root);
@@ -4889,8 +4981,12 @@ void test_ingest_progress_reporting() {
         return true;
     };
 
+    // Byte totals are now an optional input: the packer no longer stats every file just to
+    // print a denominator (0.4 ms x 250k on a user-mode file system). A caller that already
+    // knows the sizes passes them; one that does not still gets file counts.
     std::vector<casvfs::IngestProgress> seen;
     IngestOptions with_hook = base;
+    with_hook.input_sizes = {40u * 1024u, 40u * 1024u, 40u * 1024u, 40u * 1024u};
     with_hook.on_progress = [&](const casvfs::IngestProgress& p) { seen.push_back(p); };
 
     IngestReport with_report{};
@@ -4906,11 +5002,25 @@ void test_ingest_progress_reporting() {
     check(read_file(with_report.manifest_path) == read_file(plain_report.manifest_path),
           "attaching a progress hook changed the published manifest");
 
+    // Without sizes, the same run must still report file progress and leave the byte total
+    // at 0 (the front-end then draws a percentage from the file counts).
+    std::vector<casvfs::IngestProgress> no_sizes;
+    IngestOptions without_sizes = base;
+    without_sizes.output_dir = (root / "cdn3").string();
+    without_sizes.on_progress = [&](const casvfs::IngestProgress& p) { no_sizes.push_back(p); };
+    IngestReport no_sizes_report{};
+    check(run_ingest(without_sizes, no_sizes_report, err),
+          ("ingest without sizes failed: " + err).c_str());
+    check(!no_sizes.empty() && no_sizes.front().bytes_total == 0,
+          "without input sizes the byte total must stay 0 rather than being guessed");
+    check(no_sizes.back().files_done == no_sizes.back().files_total,
+          "file counts must still reach the total without sizes");
+
     check(!seen.empty(), "the hook was never called");
     check(seen.front().files_done == 0 && seen.front().files_total == 3 + 1,
           "the first snapshot should announce the totals before any work");
     check(seen.front().bytes_total == 4 * 40 * 1024,
-          "the first snapshot should announce the scanned byte total");
+          "the first snapshot should announce the byte total it was given");
 
     // One sealing marker, and it is the only snapshot with that flag.
     size_t sealing_calls = 0;
@@ -5821,6 +5931,8 @@ int main() {
 #endif
     test_manifest_v3_wire_format();
     test_tag_whitelist_packing();
+    test_chunk_boundaries_match_between_streaming_and_buffer();
+    test_parallel_reads_do_not_change_output();
     test_ingest_progress_reporting();
     test_input_scan_robustness();
     test_failed_ingest_keeps_previous_artifacts();
