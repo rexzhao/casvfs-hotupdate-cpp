@@ -1027,31 +1027,68 @@ int cmd_sync(int argc, char** argv) {
         }
     }
 
-    // Register the pending root BEFORE anything is committed, unconditionally.
+    // The pending record is what keeps this run's chunks alive: a sync that is interrupted
+    // (disk full, OOM, signal, crash) leaves real data in the store, and without a pending
+    // entry GC may treat it as dead and reclaim it. A successful activation consumes the
+    // record, so the happy path costs one small atomic write.
     //
-    // Chunks are committed in batches below, so an interrupted run (disk full, OOM, signal,
-    // crash) leaves real data behind. Without a pending record GC may treat those chunks as
-    // dead and reclaim them on its next pass, which turns "interrupted" into "wasted work".
-    // A successful activation consumes the pending file, so the happy path costs one small
-    // atomic write. Ids are known already: planned_shards came from shards_for_run() above.
+    // When it can be registered differs by mode, and getting that wrong is a hard failure,
+    // not a degradation:
+    //   - monolithic: register_pending_manifest() just records the manifest, so it goes
+    //     first, before any byte is written.
+    //   - sharded: register_pending_root() reads every listed shard's image chunk out of the
+    //     store (stage_shard_locked). Before those images are fetched it finds nothing,
+    //     drops every shard and returns false - "Failed to register pending root" on a
+    //     completely valid sync. It therefore has to run after the shard manifests land
+    //     (Steps A and B) and before the bulk data download.
     std::vector<std::string> staged_ids;
+    // Computed once: this walks the root and the prefetch list, and the same answer is needed
+    // for the id set, the "nothing to prefetch" check and Step B itself.
+    const auto prefetch_plan = sharded ? vfs.plan_prefetch_shards(release.root)
+                                       : std::vector<casvfs::RootShard>{};
     if (sharded) {
         for (const auto& shard : planned_shards) staged_ids.push_back(shard.shard_id);
-        for (const auto& shard : vfs.plan_prefetch_shards(release.root)) {
+        for (const auto& shard : prefetch_plan) {
             if (std::find(staged_ids.begin(), staged_ids.end(), shard.shard_id) ==
                 staged_ids.end()) {
                 staged_ids.push_back(shard.shard_id);
             }
         }
     }
-    const bool registered = sharded ? vfs.register_pending_root(release.root, staged_ids)
-                                    : vfs.register_pending_manifest(target);
-    if (!registered) {
-        std::cerr << "Failed to register pending " << (sharded ? "root" : "manifest")
-                  << char(10);
-        return 1;
+    bool pending_registered = false;
+    if (!sharded) {
+        if (!vfs.register_pending_manifest(target)) {
+            std::cerr << "Failed to register pending manifest" << char(10);
+            return 1;
+        }
+        pending_registered = true;
     }
-    const bool pending_registered = true;
+
+    // Records the pending root once every listed shard's image is in the store.
+    //
+    // The coverage check is not ceremony: register_pending_root() silently skips a shard
+    // whose payload is missing, so a partially staged run would register a record that
+    // protects less than this sync is about to download - and nothing re-registers later.
+    const auto register_pending_root_now = [&]() -> bool {
+        for (const auto& id : staged_ids) {
+            const casvfs::RootShard* shard = release.root.find_shard(id);
+            if (shard == nullptr) {
+                std::cerr << "Pending root lists unknown shard '" << id << "'" << char(10);
+                return false;
+            }
+            if (!vfs.store().has_chunk(shard->shard_chunk_id)) {
+                std::cerr << "Cannot register the pending root: shard '" << id
+                          << "' has not been staged" << char(10);
+                return false;
+            }
+        }
+        if (!vfs.register_pending_root(release.root, staged_ids)) {
+            std::cerr << "Failed to register pending root" << char(10);
+            return false;
+        }
+        pending_registered = true;
+        return true;
+    };
 
     // Chunks land in bounded batches: a first install is 12-43 GB, and buffering the whole
     // download before committing meant peak RSS equal to the release size.
@@ -1088,12 +1125,17 @@ int cmd_sync(int argc, char** argv) {
             std::cerr << "A shard manifest is missing or does not match the root" << char(10);
             return 1;
         }
+        // When there is nothing to prefetch, Step B below is skipped entirely, so the
+        // registration has to happen here instead.
+        if (prefetch_plan.empty() && !register_pending_root_now()) {
+            return 1;
+        }
 
         // Step B: the shards the operator asked to prefetch. They are not part of the
         // subscription (their key has not arrived), so plan_shards() above never selected
         // them - and without this step `prefetch --shard X` followed by `sync` would report
         // success while downloading nothing.
-        const auto prefetch_shards = vfs.plan_prefetch_shards(release.root);
+        const auto& prefetch_shards = prefetch_plan;
         if (!prefetch_shards.empty()) {
             std::vector<casvfs::VolumeStore::PendingChunk> prefetch_payloads;
             uint64_t prefetch_bytes = 0;
@@ -1125,9 +1167,14 @@ int cmd_sync(int argc, char** argv) {
                           << char(10);
                 return 1;
             }
+            // Every shard this run will touch now has its image in the store, so the
+            // pending record can be written and can actually cover them.
+            if (!register_pending_root_now()) return 1;
+
             // Whole shard, no filter: an unopened envelope exposes no per-file tags, so
-            // there is nothing to narrow by (docs §3.1).
-            std::vector<casvfs::VolumeStore::PendingChunk> prefetch_data;
+            // there is nothing to narrow by (docs §3.1). Fed straight into the batcher: a
+            // prefetched event shard is hundreds of MB, and collecting it in a vector first
+            // would reintroduce the peak-RSS problem the batcher exists to remove.
             for (const auto& sub : prefetch_manifests) {
                 for (const auto& dp : sub.manifest.download_plan) {
                     if (vfs.store().has_chunk(dp.chunk_id)) continue;
@@ -1140,11 +1187,8 @@ int cmd_sync(int argc, char** argv) {
                     casvfs::VolumeStore::PendingChunk pc{};
                     pc.chunk_id   = dp.chunk_id;
                     pc.ciphertext = std::move(bytes);
-                    prefetch_data.push_back(std::move(pc));
+                    if (!batcher.add(std::move(pc))) return 1;
                 }
-            }
-            for (auto& pc : prefetch_data) {
-                if (!batcher.add(std::move(pc))) return 1;
             }
             if (!batcher.flush()) return 1;
             if (prefetch_bytes > 0) {
@@ -1175,6 +1219,7 @@ int cmd_sync(int argc, char** argv) {
     }
     uint64_t bytes_fetched_from_cdn = 0;
     uint64_t chunk_payload_bytes = 0;
+    uint64_t data_chunks = 0;
 
     // Simulate HTTP Range GET by reading exact [start_offset, end_offset] slices from local cdn_pack_vXXXX.bin
     const auto sync_started = std::chrono::steady_clock::now();
@@ -1212,6 +1257,7 @@ int cmd_sync(int argc, char** argv) {
             pc.ciphertext.assign(range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off),
                                  range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off + c.comp_len));
             chunk_payload_bytes += pc.ciphertext.size();
+            ++data_chunks;
             if (!batcher.add(std::move(pc))) return 1;
         }
     }
@@ -1284,7 +1330,9 @@ int cmd_sync(int argc, char** argv) {
               << release.version() << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
-              << chunk_payload_bytes << " B ciphertext)\n"
+              << batcher.committed_bytes() << " B ciphertext, shard manifests included)\n"
+              << "  Data Chunks:           " << data_chunks << " (" << chunk_payload_bytes
+              << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"

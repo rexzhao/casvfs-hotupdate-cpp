@@ -71,24 +71,12 @@ struct StagedArtifact {
 
 bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     if (artifact.stage_path.empty()) return true;
-    std::error_code ec;
-    const auto final_path = fsutf8::path_from_utf8(artifact.final_path);
-#if defined(_WIN32)
-    // Windows refuses to rename onto an existing file, so the old artifact has to go first.
-    // POSIX rename() replaces atomically and needs no such window.
-    if (fs::exists(final_path, ec)) {
-        ec.clear();
-        fs::remove(final_path, ec);
-        if (ec) {
-            out_error = "Failed to replace " + artifact.final_path + ": " + ec.message();
-            return false;
-        }
-    }
-#endif
-    ec.clear();
-    fs::rename(fsutf8::path_from_utf8(artifact.stage_path), final_path, ec);
-    if (ec) {
-        out_error = "Failed to publish " + artifact.final_path + ": " + ec.message();
+    // Publish through the store's own durable-replace helper: it fsyncs the staging file,
+    // then renames (POSIX) or uses MOVEFILE_REPLACE_EXISTING (Windows), so the target is
+    // never missing in between - a "remove, then rename" pair leaves a window where the
+    // previous release's pack does not exist at all.
+    if (!VolumeStore::atomic_replace_file(artifact.stage_path, artifact.final_path)) {
+        out_error = "Failed to publish " + artifact.final_path;
         return false;
     }
     artifact.committed = true;
@@ -326,7 +314,10 @@ bool is_valid_shard_name(const std::string& name) {
     // A group name becomes a shard id, and a multi-bucket group appends "_NN" (or "_NNN").
     // The root reader caps an id at 128 bytes, so a 128-byte group name would publish a root
     // that this same library then refuses to load.
-    constexpr size_t kSuffixRoom = 4; // "_000" + terminator, generous
+    // kMaxShards is 4096, so the widest bucket suffix a group can produce is "_4095": five
+    // characters. Four would let a 124-byte name publish a 129-byte shard id, which this
+    // same library then refuses to read back.
+    constexpr size_t kSuffixRoom = 5;
     if (name.empty() || name.size() > 128 - kSuffixRoom) return false;
     for (char c : name) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -407,6 +398,21 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         for (const auto& dp : pm.download_plan) {
             known_chunks[dp.chunk_id] = dp;
+        }
+    }
+
+    // The same collision check for a previous release's shard images. A delta shard whose
+    // files all reuse old chunks writes no data at all - only its sub-manifest image, which
+    // lives in the delta pack. Checking download_plan alone would miss that case and let the
+    // run truncate a pack an older root still points into.
+    for (const auto& root : opts.previous_roots) {
+        if (root.version == opts.version) continue;
+        for (const auto& shard : root.shards) {
+            if (shard.remote_pack_id != opts.pack_id) continue;
+            out_error = "Previous root v" + std::to_string(root.version) + " places shard '" +
+                        shard.shard_id + "' in pack " + std::to_string(opts.pack_id) +
+                        ", which this run overwrites; pick a different pack id for this version";
+            return false;
         }
     }
 
@@ -569,7 +575,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
             if (!is_valid_shard_name(g.name)) {
                 out_error = "Invalid shard group name '" + g.name +
-                            "' (letters, digits, '_', '-', '.' only; at most 124 bytes so the "
+                            "' (letters, digits, '_', '-', '.' only; at most 123 bytes so the "
                             "\"_NN\" bucket suffix still fits a 128-byte shard id)";
                 return false;
             }

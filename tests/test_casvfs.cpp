@@ -4608,6 +4608,75 @@ int run_cli(const std::string& exe, const std::vector<std::string>& args,
 
 } // namespace
 
+// A sharded release must be syncable from the CLI, end to end.
+//
+// This exists because a change to when the pending record is written broke exactly that:
+// register_pending_root() reads each shard's image out of the store, so calling it before
+// the shard manifests are fetched made every sharded `sync` fail with "Failed to register
+// pending root" - while every library-level test kept passing, because they stage the shards
+// themselves. The CLI is the only place that ordering is exercised.
+void test_cli_sharded_sync_end_to_end() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_sharded_sync_end_to_end (CASVFS_CLI_BIN unset)" << '\n';
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_test_cli_sharded";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ShCliSalt"), 9));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ShCliKey"), 8));
+
+    for (int i = 1; i <= 6; ++i) {
+        write_file(root / ("src/f" + std::to_string(i) + ".bin"),
+                   std::vector<uint8_t>(4096, static_cast<uint8_t>(0x10 + i)));
+    }
+    // Built with char(10) instead of a literal, so the listing keeps one file per line.
+    std::string listing;
+    for (int i = 1; i <= 6; ++i) {
+        listing += "f" + std::to_string(i) + ".bin = main" + std::string(1, char(10));
+    }
+    write_file(root / "files.txt", std::vector<uint8_t>(listing.begin(), listing.end()));
+
+    const std::string src   = (root / "src").string();
+    const std::string cdn   = (root / "cdn").string();
+    const std::string store = (root / "store").string();
+    const std::string rootm = cdn + "/manifest_v0030.root.bin";
+
+    std::string out;
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "30",
+                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex,
+                        "--file-list", (root / "files.txt").string(),
+                        "--shard", "main:main:2"}, &out) == 0,
+          ("cli sharded pack failed: " + out).c_str());
+    check(fs::exists(rootm), "the sharded pack published no root manifest");
+
+    // Subscribe first: activation refuses an empty subscription, and this test is about the
+    // sync path, not about the readiness message.
+    check(run_cli(exe, {"subscribe", "--store", store, "--tag", "main"}, &out) == 0,
+          ("cli subscribe failed: " + out).c_str());
+
+    check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", rootm,
+                        "--key", "0:" + key_hex, "--activate"}, &out) == 0,
+          ("cli sharded sync failed: " + out).c_str());
+    check(out.find("Failed to register pending root") == std::string::npos,
+          ("sync regressed to registering the pending root too early: " + out).c_str());
+    check(out.find("Unlocked Files:        6") != std::string::npos,
+          ("a sharded sync should unlock every file: " + out).c_str());
+
+    // The bytes have to be readable afterwards, not merely counted.
+    check(run_cli(exe, {"dump", "--store", store, "--file", "f3.bin",
+                        "--out", (root / "f3.out").string()}, &out) == 0,
+          ("cli dump failed after a sharded sync: " + out).c_str());
+    check(read_file(root / "f3.out") == read_file(root / "src/f3.bin"),
+          "the sharded sync did not store the file content");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_cli_sharded_sync_end_to_end" << '\n';
+}
+
 void test_cli_filtered_sync_end_to_end() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -5778,6 +5847,7 @@ int main() {
     test_root_manifest_wire_format();
     test_root_manifest_rejects_bad_input();
     test_manifest_fmt_probe();
+    test_cli_sharded_sync_end_to_end();
     test_cli_filtered_sync_end_to_end();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;

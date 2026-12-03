@@ -692,8 +692,12 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         errno = 0;
         if (!append_frame_locked(c.chunk_id, c.ciphertext.data(),
                                  static_cast<uint32_t>(c.ciphertext.size()), rec)) {
+            // Read errno before closing: close_write_stream_locked() does its own file
+            // operations and is free to overwrite it, which would report the wrong cause
+            // (or none) for the failure that actually happened.
+            const int saved_errno = errno;
             close_write_stream_locked();
-            return fail(CommitFailure::VolumeWrite, errno);
+            return fail(CommitFailure::VolumeWrite, saved_errno);
         }
         touched_vols.insert(rec.vol_id);
         new_entries.emplace_back(c.chunk_id, rec);

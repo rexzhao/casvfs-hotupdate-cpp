@@ -146,8 +146,10 @@ EVT_KEY=$(./build/make/casvfs_cli genkey "ReleaseKey_20101")
 using CasVfs.Unity;
 using UnityEngine;
 
+// 字符串参数是 UTF-8 byte[]（.NET Standard 2.0 没有 UnmanagedType.LPUTF8Str），
+// 用 NativeMethods.Utf8() 转换；null 保持 null，供"先问长度"的调用使用。
 IntPtr engine = NativeMethods.casvfs_create(
-    Application.persistentDataPath + "/cas_store",
+    NativeMethods.Utf8(Application.persistentDataPath + "/cas_store"),
     256UL * 1024UL * 1024UL,
     32U * 1024U * 1024U);
 

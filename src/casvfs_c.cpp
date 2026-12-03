@@ -387,17 +387,19 @@ CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
             m_ptr = &m;
         }
 
-        // The C ABI keeps its established codes (no new error values, no signature change):
-        // bad bytes are CORRUPT because re-downloading fixes them, a store that cannot be
-        // written is IO. Unity gets the distinction it needs without a new constant.
+        // The hashes were already checked above, chunk by chunk and before anything is
+        // written, so a bad payload has returned CASVFS_ERR_CRYPTO by now and the store is
+        // only ever handed verified bytes. That is why commit is called with
+        // verify_hash = false, and why HashMismatch cannot come back here (it would be dead
+        // code to map it). What is left is the store side: writing the volumes or the index
+        // failed, or the update was refused after the chunks landed.
         casvfs::VolumeStore::CommitError why{};
         if (engine->impl->commit_downloaded_chunks(batch, m_ptr, false, &why)) return CASVFS_OK;
         switch (why.reason) {
-            case casvfs::VolumeStore::CommitFailure::HashMismatch:
-                return CASVFS_ERR_CORRUPT;
             case casvfs::VolumeStore::CommitFailure::VolumeWrite:
             case casvfs::VolumeStore::CommitFailure::IndexPersist:
                 return CASVFS_ERR_IO;
+            case casvfs::VolumeStore::CommitFailure::HashMismatch: // unreachable: see above
             case casvfs::VolumeStore::CommitFailure::None:
                 break;
         }
@@ -532,7 +534,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
     casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, int32_t include_all,
     char* buf, size_t cap, size_t* out_len) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
+    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
+    // looking for a network problem that does not exist.
+    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         casvfs::RootManifest root{};
         if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
@@ -547,7 +554,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_prefetch_shards_bytes(
     casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, char* buf, size_t cap,
     size_t* out_len) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
+    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
+    // looking for a network problem that does not exist.
+    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         casvfs::RootManifest root{};
         if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
@@ -562,7 +574,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_shard_ranges_bytes(
     const char* tags_nl, const char* files_nl, int32_t include_all_when_empty,
     uint64_t max_gap_bytes, uint64_t max_range_bytes, casvfs_range_request_t* out_requests,
     size_t max_requests, size_t* out_total_requests, size_t* out_total_chunks) {
-    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0' || !out_total_requests) {
+    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0' || !out_total_requests ||
+        (!root_bytes && root_len > 0) || root_len == 0) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {
@@ -593,7 +606,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_shard_ranges_bytes(
 CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_root_bytes(
     casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
     const char* shard_ids_nl) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
+    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
+    // looking for a network problem that does not exist.
+    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         casvfs::RootManifest root{};
         if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
@@ -636,7 +654,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_root_bytes(
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_bytes(
     casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
     int32_t persist_atomic) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
+    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
+    // looking for a network problem that does not exist.
+    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         casvfs::RootManifest root{};
         if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
@@ -656,7 +679,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_file(
     }
     try {
         casvfs::RootManifest root{};
-        if (!casvfs::load_root_manifest_file(root_path, root)) return CASVFS_ERR_INVALID_ARG;
+        // The path itself was checked above; from here on a failure means the file could
+        // not be read or does not hold a valid root, which is not an argument problem.
+        if (!casvfs::load_root_manifest_file(root_path, root)) return CASVFS_ERR_IO;
         return engine->impl->activate_root(root, persist_atomic != 0) ? CASVFS_OK
                                                                       : CASVFS_ERR_IO;
     } catch (...) {
@@ -667,7 +692,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_file(
 CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
     casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
     const char* profile_name) {
-    if (!engine || !engine->impl || !profile_name || profile_name[0] == '\0') {
+    if (!engine || !engine->impl || !profile_name || profile_name[0] == '\0' ||
+        (!root_bytes && root_len > 0) || root_len == 0) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {
