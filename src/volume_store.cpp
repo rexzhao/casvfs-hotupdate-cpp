@@ -648,7 +648,15 @@ bool VolumeStore::fsync_volume_locked(uint32_t vol_id) {
 }
 
 bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chunks,
-                                           bool verify_hash) {
+                                           bool verify_hash, CommitError* out_error) {
+    const auto fail = [out_error](CommitFailure reason, int sys_errno = 0) {
+        if (out_error != nullptr) {
+            out_error->reason    = reason;
+            out_error->sys_errno = sys_errno;
+        }
+        return false;
+    };
+    if (out_error != nullptr) *out_error = CommitError{};
     if (chunks.empty()) return true;
 
     // Verify hashes outside the exclusive lock to keep runtime reads unblocked
@@ -656,7 +664,7 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         for (const auto& c : chunks) {
             const Hash32 actual = blake3_hash(c.ciphertext.data(), c.ciphertext.size());
             if (actual != c.chunk_id) {
-                return false;
+                return fail(CommitFailure::HashMismatch);
             }
         }
     }
@@ -678,10 +686,14 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
             continue; // Already present locally or duplicated within batch
         }
         IndexRecord rec{};
+        // errno is only meaningful for the POSIX write path; on Windows the failing
+        // operation is a buffered stream flush whose errno the C++ runtime does not
+        // reliably set, so it stays 0 there rather than reporting a stale value.
+        errno = 0;
         if (!append_frame_locked(c.chunk_id, c.ciphertext.data(),
                                  static_cast<uint32_t>(c.ciphertext.size()), rec)) {
             close_write_stream_locked();
-            return false;
+            return fail(CommitFailure::VolumeWrite, errno);
         }
         touched_vols.insert(rec.vol_id);
         new_entries.emplace_back(c.chunk_id, rec);
@@ -691,7 +703,8 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     close_write_stream_locked();
 
     for (uint32_t vid : touched_vols) {
-        if (!fsync_volume_locked(vid)) return false;
+        errno = 0;
+        if (!fsync_volume_locked(vid)) return fail(CommitFailure::VolumeWrite, errno);
     }
 
     // Phase 2: Batch-update local index & persist atomically.
@@ -709,7 +722,8 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     if (!save_index_file_locked()) {
         for (const auto& kv : new_entries) index_.erase(kv.first);
         for (const auto& kv : previous) index_[kv.first] = kv.second;
-        return false;
+        errno = 0;
+        return fail(CommitFailure::IndexPersist, errno);
     }
     return true;
 }

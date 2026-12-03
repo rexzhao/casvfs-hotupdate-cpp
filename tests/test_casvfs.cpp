@@ -3521,6 +3521,177 @@ void test_sharded_release_abi() {
     std::cout << "[PASS] test_sharded_release_abi\n";
 }
 
+// A shard whose envelope cannot be opened must keep its whole plan alive, even when it was
+// never prefetched and nothing about it is visible. The subtle case is a chunk shared by a
+// *public but unsubscribed* file and a file inside the locked envelope: CAS dedup gives both
+// the same chunk_id, so "not visible" and "not wanted" both point at deleting bytes the
+// locked side still needs. Only "an envelope here cannot be opened -> keep the whole plan"
+// is sound.
+void test_gc_keeps_locked_shard_plan_and_shared_chunks() {
+    const fs::path dir = test_temp_root() / "casvfs_gc_locked_shard";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt      = blake3_hash(reinterpret_cast<const uint8_t*>("LockSalt"), 8);
+    const Key32 key       = blake3_hash(reinterpret_cast<const uint8_t*>("LockKey"), 7);
+    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("LockEventKey"), 12);
+
+    // `shared.bin` and `secret.bin` hold the SAME bytes, so they share one chunk: the first
+    // is tagged with an unsubscribed public tag, the second lives behind the event key.
+    // Same seed twice: identical bytes, hence one shared chunk_id after packaging.
+    write_random_file(dir / "in" / "shared.bin", 9000, 77);
+    write_random_file(dir / "in" / "secret.bin", 9000, 77);
+    write_random_file(dir / "in" / "main.bin", 6000, 78);
+    write_random_file(dir / "in" / "other.bin", 5000, 79);
+    const std::vector<uint8_t> shared_bytes = read_file(dir / "in" / "shared.bin");
+
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"main.bin", "main"}, {"shared.bin", "other"}, {"secret.bin", "event"},
+        {"other.bin", "other"},
+    };
+    casvfs::IngestOptions opts =
+        make_sharded_opts(dir / "in", dir / "rel", 400, casvfs::PackMode::Base, salt, key, files);
+    opts.envelope_keys[7] = event_key;
+    opts.rules.push_back(casvfs::EnvelopeRule{"secret.bin", 7});
+    // One shard per tag: `event` must be the only shard whose envelope is locked.
+    opts.shard_groups.clear();
+    for (const char* name : {"main", "event", "other"}) {
+        casvfs::ShardGroup g{};
+        g.name   = name;
+        g.tags   = {name};
+        g.buckets = 1;
+        opts.shard_groups.push_back(g);
+    }
+    opts.shard_profiles.clear();
+
+    casvfs::IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(opts, rep, err),
+          (std::string("locked-shard pack failed: ") + err).c_str());
+
+    casvfs::RootManifest root{};
+    check(casvfs::load_root_manifest_file((dir / "rel" / "manifest_v0400.root.bin").string(), root),
+          "root manifest did not load");
+    const casvfs::RootShard* event_shard = root.find_shard("event");
+    check(event_shard != nullptr && event_shard->key_id == 7,
+          "the event shard should be published with its own key id");
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = (dir / "store").string();
+    casvfs::CasVfs vfs(cfg);
+    check(vfs.init(), "store init failed");
+    check(vfs.add_key_and_save(0, key), "adding the public key failed");
+    // `main` and `other` are subscribed so that activation mounts all three shards; `other`
+    // is unsubscribed again right after, which is what puts its chunks into "visible but
+    // unwanted" - the state where a naive "delete what nobody wants" sweep also deletes the
+    // copy the locked shard needs. The event key is deliberately absent throughout.
+    check(vfs.subscribe_tag("main"), "subscribing the main tag failed");
+    check(vfs.subscribe_tag("other"), "subscribing the other tag failed");
+
+    // Stage every shard, not just the subscribed ones: the point of the test is that a
+    // client holds the bytes of a shard it cannot open. plan_shards() defaults to the
+    // subscription, so ask for all of them explicitly.
+    std::vector<casvfs::MountedShard> staged;
+    {
+        const auto all_shards = vfs.plan_shards(root, casvfs::ShardPlanOptions{true});
+        check(all_shards.size() == 3, "expected the three published shards");
+        std::vector<casvfs::VolumeStore::PendingChunk> images;
+        for (const auto& shard : all_shards) {
+            std::vector<uint8_t> bytes;
+            check(read_pack_range(dir / "rel" / cdn_pack_name(shard.remote_pack_id),
+                                  shard.remote_offset, shard.comp_len, bytes),
+                  "cannot read a shard image");
+            casvfs::VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = shard.shard_chunk_id;
+            pc.ciphertext = std::move(bytes);
+            images.push_back(std::move(pc));
+        }
+        check(vfs.commit_downloaded_chunks(images, nullptr, true), "staging images failed");
+        check(vfs.load_shard_manifests(all_shards, staged), "loading the shard manifests failed");
+        std::vector<casvfs::VolumeStore::PendingChunk> data;
+        for (const auto& shard : staged) {
+            for (const auto& dp : shard.manifest.download_plan) {
+                std::vector<uint8_t> bytes;
+                check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id),
+                                      dp.remote_offset, dp.comp_len, bytes),
+                      "cannot read a staged chunk");
+                casvfs::VolumeStore::PendingChunk pc{};
+                pc.chunk_id   = dp.chunk_id;
+                pc.ciphertext = std::move(bytes);
+                data.push_back(std::move(pc));
+            }
+        }
+        check(vfs.commit_downloaded_chunks(data, nullptr, true), "staging data failed");
+    }
+    // Mount the locked shard as a prefetch candidate, then drop it from the prefetch list:
+    // the state to test is "mounted, locked, and NOT protected by prefetch bookkeeping",
+    // which is the only thing the whole-plan rule covers on its own.
+    check(vfs.subscribe_prefetch_shard("event"), "prefetching the event shard failed");
+    check(vfs.activate_root(root), "activate_root failed");
+    check(vfs.unsubscribe_prefetch_shard("event"), "dropping the prefetch entry failed");
+    check(vfs.plan_prefetch_shards(root).empty(),
+          "the prefetch plan should be empty again, so only the locked-shard rule applies");
+    check(vfs.file_exists("main.bin"), "the subscribed file should be visible");
+    check(!vfs.file_exists("secret.bin"), "a locked shard must not expose its files");
+    // Now make `other`'s files visible-but-unwanted without unmounting its shard.
+    check(vfs.unsubscribe_tag("other"), "unsubscribing the other tag failed");
+    // The shard stays mounted, so the file is still visible and readable - what changed is
+    // only what GC considers worth keeping, which is precisely the "visible but unwanted"
+    // state the whole-plan rule exists for.
+    check(vfs.file_exists("shared.bin"),
+          "a mounted file should stay visible after its tag is unsubscribed");
+
+    // The chunk shared by the unsubscribed public file and the locked one.
+    Hash32 shared_id{};
+    {
+        std::vector<casvfs::MountedShard> mounted;
+        check(vfs.load_shard_manifests(
+                  {*root.find_shard("event"), *root.find_shard("other")}, mounted),
+              "cannot load the shard manifests for inspection");
+        for (const auto& shard : mounted) {
+            for (const auto& dp : shard.manifest.download_plan) {
+                if (vfs.store().has_chunk(dp.chunk_id)) shared_id = dp.chunk_id;
+            }
+        }
+    }
+    check(!(shared_id == Hash32{}), "the staged shards share no chunk with the store");
+
+    const auto before = vfs.indexed_chunk_count();
+    const auto stats = vfs.run_gc(0.0, 3); // compact everything that is fully dead
+    check(stats.volumes_scanned >= 1, "GC did not run over the store");
+
+    // The locked shard's entire plan has to survive, including the chunk that is also
+    // referenced by an unsubscribed public file.
+    std::vector<casvfs::MountedShard> event_mounted;
+    check(vfs.load_shard_manifests({*root.find_shard("event")}, event_mounted),
+          "the locked shard manifest was collected");
+    size_t alive = 0;
+    for (const auto& dp : event_mounted[0].manifest.download_plan) {
+        if (vfs.store().has_chunk(dp.chunk_id)) ++alive;
+    }
+    check(alive == event_mounted[0].manifest.download_plan.size(),
+          "GC reclaimed chunks of a shard whose envelope is locked");
+    check(vfs.indexed_chunk_count() <= before, "GC grew the store");
+
+    // Delivering the release key must be enough to read the file back: the bytes were kept
+    // for exactly this moment.
+    vfs.add_key(7, event_key);
+    check(vfs.file_exists("secret.bin"),
+          "adding the release key did not unlock the kept shard");
+    {
+        auto handle = vfs.open("secret.bin");
+        check(handle != nullptr, "open() failed on the unlocked secret file");
+        std::vector<uint8_t> got(shared_bytes.size());
+        check(vfs.read_at(*handle, 0, got.data(), got.size()) ==
+                  static_cast<int64_t>(got.size()) && got == shared_bytes,
+              "the kept chunk does not read back after the key arrives");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_gc_keeps_locked_shard_plan_and_shared_chunks\n";
+}
+
 void test_profile_and_prefetch() {
     const fs::path dir = test_temp_root() / "casvfs_profile_m5";
     std::error_code ec;
@@ -5523,6 +5694,7 @@ int main() {
     test_sharded_pack_and_root();
     test_sharded_pending_survives_restart_and_gc();
     test_profile_and_prefetch();
+    test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();
     test_root_activation_and_restart();

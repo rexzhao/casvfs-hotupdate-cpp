@@ -387,8 +387,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
             m_ptr = &m;
         }
 
-        return engine->impl->commit_downloaded_chunks(batch, m_ptr, false)
-            ? CASVFS_OK : CASVFS_ERR_IO;
+        // The C ABI keeps its established codes (no new error values, no signature change):
+        // bad bytes are CORRUPT because re-downloading fixes them, a store that cannot be
+        // written is IO. Unity gets the distinction it needs without a new constant.
+        casvfs::VolumeStore::CommitError why{};
+        if (engine->impl->commit_downloaded_chunks(batch, m_ptr, false, &why)) return CASVFS_OK;
+        switch (why.reason) {
+            case casvfs::VolumeStore::CommitFailure::HashMismatch:
+                return CASVFS_ERR_CORRUPT;
+            case casvfs::VolumeStore::CommitFailure::VolumeWrite:
+            case casvfs::VolumeStore::CommitFailure::IndexPersist:
+                return CASVFS_ERR_IO;
+            case casvfs::VolumeStore::CommitFailure::None:
+                break;
+        }
+        return CASVFS_ERR_IO; // activation was refused after a successful commit
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

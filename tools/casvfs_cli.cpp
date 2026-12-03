@@ -226,6 +226,81 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
 
 // Reads one sub-manifest image out of a pack: the stored bytes and, when decompression
 // succeeds, the plain manifest image.
+
+// "It failed" is not actionable: a hash mismatch means re-download, a volume write means
+// free up space or fix permissions, and an index write means the data landed but the
+// snapshot did not. Each of those sends the operator somewhere different - being told
+// "hash mismatch or I/O error" once cost a full debugging round when the disk was full.
+static void explain_commit_failure(const casvfs::VolumeStore::CommitError& why,
+                                   const char* what) {
+    std::cerr << "Failed to commit " << what << ": ";
+    switch (why.reason) {
+        case casvfs::VolumeStore::CommitFailure::HashMismatch:
+            std::cerr << "a chunk's bytes do not match its id (corrupt transfer)" << '\n';
+            break;
+        case casvfs::VolumeStore::CommitFailure::VolumeWrite:
+            std::cerr << "cannot write the store's volume files";
+            if (why.sys_errno == ENOSPC) {
+                std::cerr << " (no space left on the store's volume)";
+            } else if (why.sys_errno != 0) {
+                std::cerr << " (errno " << why.sys_errno << ')';
+            }
+            std::cerr << '\n';
+            break;
+        case casvfs::VolumeStore::CommitFailure::IndexPersist:
+            std::cerr << "chunks were written but local_index.bin could not be saved" << '\n';
+            break;
+        case casvfs::VolumeStore::CommitFailure::None:
+            std::cerr << "unknown error" << '\n';
+            break;
+    }
+}
+
+// Commits downloaded chunks in bounded batches instead of holding the whole download in
+// memory. A first install is 12-43 GB: buffering it all meant peak RSS equal to the release
+// size, so a large sync failed with bad_alloc long before it was ever a disk problem. The
+// bytes are durable per batch and the pending manifest registered before the loop protects
+// them, so an interrupted run resumes instead of restarting.
+class ChunkBatchCommitter {
+public:
+    ChunkBatchCommitter(casvfs::CasVfs& vfs, const char* what, size_t threshold_bytes)
+        : vfs_(vfs), what_(what), threshold_(threshold_bytes ? threshold_bytes : (64u << 20)) {}
+
+    // Returns false only after reporting the reason; the caller should stop.
+    bool add(casvfs::VolumeStore::PendingChunk chunk) {
+        pending_bytes_ += chunk.ciphertext.size();
+        pending_.push_back(std::move(chunk));
+        if (pending_bytes_ < threshold_) return true;
+        return flush();
+    }
+
+    bool flush() {
+        if (pending_.empty()) return true;
+        casvfs::VolumeStore::CommitError why{};
+        if (!vfs_.commit_downloaded_chunks(pending_, nullptr, true, &why)) {
+            explain_commit_failure(why, what_);
+            return false;
+        }
+        committed_chunks_ += pending_.size();
+        committed_bytes_ += pending_bytes_;
+        pending_.clear();
+        pending_bytes_ = 0;
+        return true;
+    }
+
+    uint64_t committed_chunks() const { return committed_chunks_ + pending_.size(); }
+    uint64_t committed_bytes() const { return committed_bytes_ + pending_bytes_; }
+
+private:
+    casvfs::CasVfs&                                      vfs_;
+    const char*                                          what_;
+    size_t                                               threshold_;
+    std::vector<casvfs::VolumeStore::PendingChunk>        pending_;
+    uint64_t                                             pending_bytes_ = 0;
+    uint64_t                                             committed_chunks_ = 0;
+    uint64_t                                             committed_bytes_ = 0;
+};
+
 int cmd_pack(int argc, char** argv) {
     casvfs::IngestOptions opts{};
     bool has_salt = false;
@@ -943,8 +1018,6 @@ int cmd_sync(int argc, char** argv) {
     std::vector<casvfs::RootShard>    planned_shards;
     std::vector<casvfs::MountedShard> shard_manifests;
     if (sharded) {
-        // Step A of a sharded sync: the shard manifests are chunks too, so they are fetched
-        // and verified exactly like data. Without them the data plan cannot be computed.
         planned_shards = shards_for_run(vfs, release.root, filter);
         if (planned_shards.empty()) {
             std::cerr << "No shard of v" << release.root.version
@@ -952,6 +1025,41 @@ int cmd_sync(int argc, char** argv) {
                       << char(10);
             return 1;
         }
+    }
+
+    // Register the pending root BEFORE anything is committed, unconditionally.
+    //
+    // Chunks are committed in batches below, so an interrupted run (disk full, OOM, signal,
+    // crash) leaves real data behind. Without a pending record GC may treat those chunks as
+    // dead and reclaim them on its next pass, which turns "interrupted" into "wasted work".
+    // A successful activation consumes the pending file, so the happy path costs one small
+    // atomic write. Ids are known already: planned_shards came from shards_for_run() above.
+    std::vector<std::string> staged_ids;
+    if (sharded) {
+        for (const auto& shard : planned_shards) staged_ids.push_back(shard.shard_id);
+        for (const auto& shard : vfs.plan_prefetch_shards(release.root)) {
+            if (std::find(staged_ids.begin(), staged_ids.end(), shard.shard_id) ==
+                staged_ids.end()) {
+                staged_ids.push_back(shard.shard_id);
+            }
+        }
+    }
+    const bool registered = sharded ? vfs.register_pending_root(release.root, staged_ids)
+                                    : vfs.register_pending_manifest(target);
+    if (!registered) {
+        std::cerr << "Failed to register pending " << (sharded ? "root" : "manifest")
+                  << char(10);
+        return 1;
+    }
+    const bool pending_registered = true;
+
+    // Chunks land in bounded batches: a first install is 12-43 GB, and buffering the whole
+    // download before committing meant peak RSS equal to the release size.
+    ChunkBatchCommitter batcher(vfs, "the downloaded chunks", size_t(64) << 20);
+
+    if (sharded) {
+        // Step A of a sharded sync: the shard manifests are chunks too, so they are fetched
+        // and verified exactly like data. Without them the data plan cannot be computed.
         std::vector<casvfs::VolumeStore::PendingChunk> payloads;
         uint64_t payload_bytes = 0;
         for (const auto& shard : planned_shards) {
@@ -968,11 +1076,12 @@ int cmd_sync(int argc, char** argv) {
             payloads.push_back(std::move(pc));
         }
         if (!payloads.empty()) {
-            if (!vfs.commit_downloaded_chunks(payloads, nullptr, true)) {
-                std::cerr << "Failed to verify/commit the shard manifests" << char(10);
-                return 1;
+            const size_t count = payloads.size();
+            for (auto& pc : payloads) {
+                if (!batcher.add(std::move(pc))) return 1;
             }
-            std::cout << "Shard manifests: " << payloads.size() << " fetched, "
+            if (!batcher.flush()) return 1;
+            std::cout << "Shard manifests: " << count << " fetched, "
                       << human_size(payload_bytes) << char(10);
         }
         if (!vfs.load_shard_manifests(planned_shards, shard_manifests)) {
@@ -1006,11 +1115,10 @@ int cmd_sync(int argc, char** argv) {
                 prefetch_payloads.push_back(std::move(pc));
                 wanted.push_back(shard);
             }
-            if (!prefetch_payloads.empty() &&
-                !vfs.commit_downloaded_chunks(prefetch_payloads, nullptr, true)) {
-                std::cerr << "Failed to verify/commit a prefetched shard manifest" << char(10);
-                return 1;
+            for (auto& pc : prefetch_payloads) {
+                if (!batcher.add(std::move(pc))) return 1;
             }
+            if (!batcher.flush()) return 1;
             std::vector<casvfs::MountedShard> prefetch_manifests;
             if (!vfs.load_shard_manifests(wanted, prefetch_manifests)) {
                 std::cerr << "A prefetched shard manifest is missing or does not match the root"
@@ -1035,11 +1143,10 @@ int cmd_sync(int argc, char** argv) {
                     prefetch_data.push_back(std::move(pc));
                 }
             }
-            if (!prefetch_data.empty() &&
-                !vfs.commit_downloaded_chunks(prefetch_data, nullptr, true)) {
-                std::cerr << "Failed to verify/commit prefetched data" << char(10);
-                return 1;
+            for (auto& pc : prefetch_data) {
+                if (!batcher.add(std::move(pc))) return 1;
             }
+            if (!batcher.flush()) return 1;
             if (prefetch_bytes > 0) {
                 std::cout << "Prefetch: " << prefetch_shards.size() << " shard(s), "
                           << human_size(prefetch_bytes) << char(10);
@@ -1055,42 +1162,6 @@ int cmd_sync(int argc, char** argv) {
     if (first_install && !force_pending) {
         activate_now = true;
     }
-    const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty();
-
-    // Register a pending root whenever this run's chunks may have to outlive it: any
-    // download that does not activate, any filtered download (the readiness precheck can
-    // refuse it), and any first install (whose implicit activation can also be refused).
-    // A successful activation consumes the pending file, so registering one costs a
-    // single atomic write in the happy path and removes the case analysis below.
-    const bool needs_pending_root = !activate_now || filtered || first_install;
-    bool pending_registered = false;
-    if (needs_pending_root) {
-        // A sharded release records its root plus the shards it staged; the monolithic path
-        // keeps writing the bare manifest it always has.
-        // The pending record names exactly what this run put in the store: the shards the
-        // subscription (or --tag/--file) selected, plus the prefetched ones. Anything it
-        // omits is a chunk GC is free to collect once this process exits.
-        std::vector<std::string> staged_ids;
-        if (sharded) {
-            for (const auto& shard : planned_shards) staged_ids.push_back(shard.shard_id);
-            for (const auto& shard : vfs.plan_prefetch_shards(release.root)) {
-                if (std::find(staged_ids.begin(), staged_ids.end(), shard.shard_id) ==
-                    staged_ids.end()) {
-                    staged_ids.push_back(shard.shard_id);
-                }
-            }
-        }
-        const bool registered = sharded
-                                    ? vfs.register_pending_root(release.root, staged_ids)
-                                    : vfs.register_pending_manifest(target);
-        if (!registered) {
-            std::cerr << "Failed to register pending "
-                      << (sharded ? "root" : "manifest") << char(10);
-            return 1;
-        }
-        pending_registered = true;
-    }
-
     std::vector<casvfs::MergedRangeRequest> ranges;
     if (sharded) {
         // One plan per shard; a chunk two shards share is fetched twice, which the commit
@@ -1102,7 +1173,6 @@ int cmd_sync(int argc, char** argv) {
     } else {
         ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
     }
-    std::vector<casvfs::VolumeStore::PendingChunk> downloaded;
     uint64_t bytes_fetched_from_cdn = 0;
     uint64_t chunk_payload_bytes = 0;
 
@@ -1142,16 +1212,13 @@ int cmd_sync(int argc, char** argv) {
             pc.ciphertext.assign(range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off),
                                  range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off + c.comp_len));
             chunk_payload_bytes += pc.ciphertext.size();
-            downloaded.push_back(std::move(pc));
+            if (!batcher.add(std::move(pc))) return 1;
         }
     }
 
-    // Step 1: land and verify the chunks. Only a real commit failure is reported as
+    // Step 1: land whatever is still buffered. Only a real commit failure is reported as
     // such; refusing to activate afterwards is a different, explainable outcome.
-    if (!vfs.commit_downloaded_chunks(downloaded, nullptr, true)) {
-        std::cerr << "Failed to verify/commit downloaded chunks (hash mismatch or I/O error)\n";
-        return 1;
-    }
+    if (!batcher.flush()) return 1;
 
     // Step 2: protect files that were fetched by path. Until the pending manifest is
     // consumed they are safe, but activate() drops it and an unsubscribed, unpinned
@@ -1216,7 +1283,8 @@ int cmd_sync(int argc, char** argv) {
     std::cout << "Sync succeeded (" << (sharded ? "root" : "manifest") << " v"
               << release.version() << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
-              << "  Chunks Committed:      " << downloaded.size() << " (" << chunk_payload_bytes << " B ciphertext)\n"
+              << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
+              << chunk_payload_bytes << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"

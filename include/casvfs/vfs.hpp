@@ -259,9 +259,13 @@ public:
     // 3. Optionally atomically switch current_manifest.
     // For chunks-only pre-download, register the pending manifest BEFORE committing;
     // otherwise unreferenced chunks may be collected after this call returns.
+    // out_error (optional) says why a false return happened, except when the chunks
+    // committed and the subsequent activation was refused - that is reported only by the
+    // return value, because the data really is on disk.
     bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                   const Manifest* manifest_to_activate = nullptr,
-                                  bool verify_hash = true);
+                                  bool verify_hash = true,
+                                  VolumeStore::CommitError* out_error = nullptr);
 
     // Runtime VFS read API (thread-safe, suitable for Unity background loading threads)
     std::shared_ptr<VirtualFileHandle> open(const std::string& virtual_path) const;

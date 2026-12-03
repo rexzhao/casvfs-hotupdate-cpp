@@ -50,8 +50,24 @@ public:
         Hash32               chunk_id{};
         std::vector<uint8_t> ciphertext;
     };
+    // Why a commit failed. A bool cannot separate "the bytes are wrong" from "the store
+    // could not be written", and those need opposite reactions: re-download versus free up
+    // disk / fix permissions. sys_errno is best effort - set only where a system call's
+    // errno is meaningful (0 = unknown).
+    enum class CommitFailure {
+        None = 0,
+        HashMismatch,   // a chunk's ciphertext does not hash to its chunk_id
+        VolumeWrite,    // appending a frame or fsyncing a volume failed
+        IndexPersist,   // the chunks landed but local_index.bin could not be saved
+    };
+    struct CommitError {
+        CommitFailure reason = CommitFailure::None;
+        int           sys_errno = 0;
+    };
+
     bool append_and_commit_chunks(const std::vector<PendingChunk>& chunks,
-                                  bool verify_hash = true);
+                                  bool verify_hash = true,
+                                  CommitError* out_error = nullptr);
 
     // Rebuild index from scratch by scanning all vol_XXXX.dat 44-byte frame headers + CRC32
     bool rebuild_index_from_volumes();

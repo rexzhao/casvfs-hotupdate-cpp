@@ -1281,10 +1281,11 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_for(
 
 bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                       const Manifest* manifest_to_activate,
-                                      bool verify_hash) {
+                                      bool verify_hash,
+                                      VolumeStore::CommitError* out_error) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     // Phase 1 & 2: append chunks + fsync + persist index
-    if (!store_.append_and_commit_chunks(chunks, verify_hash)) {
+    if (!store_.append_and_commit_chunks(chunks, verify_hash, out_error)) {
         return false;
     }
     // Phase 3: atomic rename of current_manifest.bin (when activating)
