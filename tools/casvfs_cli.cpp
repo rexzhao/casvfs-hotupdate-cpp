@@ -378,6 +378,12 @@ int cmd_pack(int argc, char** argv) {
             }
         } else if (a == "--allow-salt-change") {
             opts.allow_salt_change = true;
+        } else if (a == "--read-threads") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.read_threads)) {
+                std::cerr << "Invalid --read-threads" << char(10);
+                return 1;
+            }
         } else if (a == "--prev-manifest") {
             const char* v = need_val(); if (!v) return 1;
             prev_manifest_paths.emplace_back(v);

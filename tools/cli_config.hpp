@@ -52,6 +52,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
+        {"read-threads", true},
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
         // Both are flags of a single command, but a config file is parsed before the command
@@ -72,7 +73,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
         "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
-        "shard", "profile", "min", "avg", "max", "level",
+        "shard", "profile", "min", "avg", "max", "level", "read-threads",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
