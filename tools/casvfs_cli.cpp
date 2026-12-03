@@ -6,6 +6,7 @@
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
 #include "file_list.hpp"
+#include "ab_rewrite.hpp"
 #include "progress.hpp"
 #include "root_manifest_util.hpp"
 #include "shard_spec.hpp"
@@ -161,6 +162,7 @@ void print_usage(const char* prog) {
         << "  activate      Activate a manifest on the local CAS store\n"
         << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
         << "  subscribe     Subscribe to a tag (persisted in subscriptions.bin)\n"
+        << "  subscript     Set or show the whole subscription from a root profile\n"
         << "  unsubscribe   Drop a tag subscription (refused for the default tag)\n"
         << "  pin           Protect one file from GC regardless of its tag\n"
         << "  unpin         Stop protecting a pinned file\n"
@@ -188,6 +190,7 @@ void print_usage(const char* prog) {
         << "  " << prog << " verify  --manifest ./cdn/manifest_v0100.bin [--cdn ./cdn]\n"
         << "  " << prog << " pack ... --shard main:main:16 --shard package:*:8\n"
         << "  " << prog << " profile --manifest ./cdn/m.root.bin --list\n"
+        << "  " << prog << " subscript --store ./s --manifest ./cdn/m.root.bin --profile standard\n"
         << "  " << prog << " profile --store ./s --manifest ./cdn/m.root.bin --name standard\n"
         << "  " << prog << " prefetch --store ./s --shard event_201\n"
         << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
@@ -302,6 +305,12 @@ private:
 };
 
 int cmd_pack(int argc, char** argv) {
+    // --ab-rewrite: decompress UnityFS bundles in memory before packing, so a small edit no
+    // longer reshuffles their compressed blocks (which is what makes a delta large today).
+    bool ab_rewrite = false;
+    struct AbStats {
+        uint64_t rewritten = 0, already_plain = 0, not_bundle = 0, too_large = 0, failed = 0;
+    } ab_stats;
     casvfs::IngestOptions opts{};
     bool has_salt = false;
     bool has_pack_id = false;
@@ -378,6 +387,8 @@ int cmd_pack(int argc, char** argv) {
             }
         } else if (a == "--allow-salt-change") {
             opts.allow_salt_change = true;
+        } else if (a == "--ab-rewrite") {
+            ab_rewrite = true;
         } else if (a == "--read-threads") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.read_threads)) {
@@ -495,6 +506,51 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
+    if (ab_rewrite) {
+        // Bounded by the prefetcher: a file above the prefetch cap is read inline by the main
+        // thread and would be rewritten there anyway, so the same limit applies to both.
+        AbRewriteOptions ab_opts{};
+        ab_opts.raw_blocks_info = true;   // fixed on purpose: switching between raw/keep
+                                          // between releases would change every bundle's
+                                          // bytes and throw away all chunk reuse
+        // 64 MiB: the packer's own prefetch cap. Anything larger is read by the main thread,
+        // so bounding the rewrite the same way keeps the two paths identical.
+        ab_opts.max_input_bytes = size_t(64) << 20;
+        opts.content_transform = [ab_opts, &ab_stats](const std::string& vpath,
+                                                      std::vector<uint8_t>& data,
+                                                      std::string& err) {
+            std::vector<uint8_t> out;
+            std::string why;
+            switch (ab_rewrite_memory(data.data(), data.size(), ab_opts, out, why)) {
+                case AbRewriteResult::Rewritten:
+                    data = std::move(out);
+                    ++ab_stats.rewritten;
+                    return true;
+                case AbRewriteResult::AlreadyPlain:
+                    ++ab_stats.already_plain;
+                    return true;
+                case AbRewriteResult::NotABundle:
+                    ++ab_stats.not_bundle;
+                    return true;
+                case AbRewriteResult::TooLarge:
+                    // Pass through and say so: one oversized bundle must not stop a release.
+                    ++ab_stats.too_large;
+                    return true;
+                case AbRewriteResult::Unsupported:
+                    ++ab_stats.failed;
+                    err = "unsupported asset bundle " + vpath + (why.empty() ? "" : ": " + why);
+                    return false;
+                case AbRewriteResult::Corrupt:
+                    // Never pass a truncated bundle through: it would ship a package that only
+                    // breaks when a player opens that screen.
+                    ++ab_stats.failed;
+                    err = "corrupt asset bundle " + vpath + (why.empty() ? "" : ": " + why);
+                    return false;
+            }
+            return false;
+        };
+    }
+
     casvfs::IngestReport rep{};
     cli_progress::PackReporter reporter;
     opts.on_progress = std::ref(reporter);
@@ -544,6 +600,11 @@ int cmd_pack(int argc, char** argv) {
             std::vector<uint32_t> packs;
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
             std::sort(packs.begin(), packs.end());
+            if (ab_rewrite) {
+                std::cout << "  AB Rewrite:      " << ab_stats.rewritten << " rewritten, "
+                          << ab_stats.already_plain << " already plain, " << ab_stats.not_bundle
+                          << " not a bundle, " << ab_stats.too_large << " too large\n";
+            }
             std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);
             for (size_t i = 0; i < listed; ++i) std::cout << "v" << packs[i] << ' ';
@@ -600,6 +661,29 @@ bool load_release_target(const std::string& path, ReleaseTarget& out) {
 // otherwise "sync --tag X" downloads nothing and says nothing about it. `--file` cannot be
 // mapped to a shard before the shard manifests are local, so it pulls all of them and lets
 // the per-shard plan do the narrowing.
+// Shard selection for `--mode <profile>`: exactly the shards the root's profile names, in
+// root order. Unlike `profile --name`, this only decides what *this run* reads - it writes
+// nothing, so plan/sync stay side-effect free.
+std::vector<casvfs::RootShard> shards_for_mode(const casvfs::RootManifest& root,
+                                               const std::string& mode, std::string& err) {
+    std::vector<casvfs::RootShard> out;
+    const casvfs::RootProfile* profile = root.find_profile(mode);
+    if (profile == nullptr) {
+        err = "no profile '" + mode + "' in this root";
+        if (!root.profiles.empty()) {
+            err += " (available:";
+            for (const auto& p : root.profiles) err += " " + p.name;
+            err += ")";
+        }
+        return out;
+    }
+    for (const auto& id : profile->shard_ids) {
+        const casvfs::RootShard* shard = root.find_shard(id);
+        if (shard != nullptr) out.push_back(*shard);
+    }
+    return out;
+}
+
 std::vector<casvfs::RootShard> shards_for_run(const casvfs::CasVfs& vfs,
                                               const casvfs::RootManifest& root,
                                               const casvfs::SyncFilter& filter) {
@@ -650,6 +734,11 @@ bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offse
 int cmd_plan(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
+    // --mode <profile> answers "what would a <name> client pull" using the root's own
+    // profile list instead of the local subscription. --cdn lets a missing shard manifest
+    // be read straight from the packs, so the data half is known before anything syncs.
+    std::string mode;
+    std::string cdn_dir;
     casvfs::SyncPlanOptions opts{};
     casvfs::SyncFilter filter{};
     bool verbose = false;
@@ -668,6 +757,12 @@ int cmd_plan(int argc, char** argv) {
         } else if (a == "--manifest") {
             const char* v = need_val(); if (!v) return 1;
             manifest_path = v;
+        } else if (a == "--mode") {
+            const char* v = need_val(); if (!v) return 1;
+            mode = v;
+        } else if (a == "--cdn") {
+            const char* v = need_val(); if (!v) return 1;
+            cdn_dir = v;
         } else if (a == "--tag") {
             const char* v = need_val(); if (!v) return 1;
             filter.tags.emplace_back(v);
@@ -721,68 +816,123 @@ int cmd_plan(int argc, char** argv) {
         // A sharded release needs two downloads: the shard manifests, then the data their
         // plans point at. The second half cannot be planned until the first is in the
         // store, so this says honestly which half is missing.
-        const auto planned = shards_for_run(vfs, release.root, filter);
+        std::string mode_error;
+        const auto planned = mode.empty() ? shards_for_run(vfs, release.root, filter)
+                                          : shards_for_mode(release.root, mode, mode_error);
+        if (!mode.empty() && planned.empty()) {
+            std::cerr << mode_error << '\n';
+            return 1;
+        }
         if (planned.empty()) {
             std::cerr << "No shard of v" << release.root.version
                       << " matches the subscription or the filter; subscribe a tag first\n";
             return 1;
         }
-        std::vector<casvfs::MountedShard> shard_manifests;
-        const bool have_manifests = vfs.load_shard_manifests(planned, shard_manifests);
+        // Plan shard by shard, so a partial update still gets a number.
+        //
+        // A client upgrading from the previous version already holds the manifests of the
+        // shards that did not change; only the ones whose image changed have to be fetched.
+        // Bailing out as soon as *any* manifest was missing meant the data half of an update
+        // was never reported at all - which is exactly the case this command exists for.
+        uint64_t manifest_bytes = 0;   // shard images this client must fetch
+        uint64_t payload_bytes  = 0;   // distinct chunk payload behind them
+        uint64_t cdn_read_bytes = 0;   // what the CDN actually serves: whole range spans
+        size_t   missing_images = 0;
+        size_t   planned_ready  = 0;   // shards whose plan could be computed here
+        size_t   total_ranges   = 0;
+        std::vector<casvfs::MergedRangeRequest> all_ranges;
+        // Two shards can reference the same chunk (CAS dedup across a release), so payload
+        // bytes are counted once even though both plans list the chunk.
+        std::unordered_set<casvfs::Hash32, casvfs::Hash32Hash> counted_chunks;
+
         if (!json_out) {
             std::cout << "Root v" << release.root.version << ": " << planned.size() << " of "
                       << release.root.shards.size() << " shard(s) selected\n";
         }
-        uint64_t payload_missing = 0;
+
         for (const auto& shard : planned) {
-            if (vfs.store().has_chunk(shard.shard_chunk_id)) {
-                if (!json_out) std::cout << "  " << shard.shard_id << "  manifest: present\n";
-            } else {
+            std::vector<casvfs::MountedShard> mounted;
+            if (!vfs.store().has_chunk(shard.shard_chunk_id)) {
+                ++missing_images;
+                manifest_bytes += shard.comp_len;
+                cdn_read_bytes += shard.comp_len; // the image is read as a range of its pack
                 if (!json_out) {
                     std::cout << "  " << shard.shard_id << "  manifest: MISSING ("
                               << shard.comp_len << " B)\n";
                 }
-                payload_missing += shard.comp_len;
-            }
-        }
-        if (!have_manifests) {
-            // --json still has to produce a document, and the interesting fact here is
-            // exactly that the second half of the plan cannot be computed yet.
-            if (json_out) {
-                std::cout << "{\"version\": " << release.root.version
-                          << ", \"missing_shard_payloads\": true"
-                          << ", \"payload_bytes\": " << payload_missing << "}\n";
+                // With --cdn the manifest does not have to be in the store: it is a public
+                // chunk, so read it from the pack, verify it and plan against it without
+                // committing anything. Without this, an update's data volume is only known
+                // after a sync - i.e. after it has already been paid for.
+                if (cdn_dir.empty()) continue;
+                std::vector<uint8_t> image;
+                if (!read_cdn_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset,
+                                    shard.comp_len, image)) {
+                    return 1;
+                }
+                if (casvfs::blake3_hash(image.data(), image.size()) != shard.shard_chunk_id) {
+                    std::cerr << "Shard '" << shard.shard_id
+                              << "' payload does not match the root's hash\n";
+                    return 1;
+                }
+                std::vector<uint8_t> raw_image;
+                if (!casvfs::smart_decompress(image.data(), image.size(), shard.flags,
+                                              shard.raw_len, raw_image)) {
+                    std::cerr << "Shard '" << shard.shard_id
+                              << "' payload does not decompress\n";
+                    return 1;
+                }
+                casvfs::MountedShard from_cdn{};
+                from_cdn.shard_id = shard.shard_id;
+                from_cdn.shard_chunk_id = shard.shard_chunk_id;
+                if (!casvfs::deserialize_manifest(raw_image.data(), raw_image.size(),
+                                                  from_cdn.manifest)) {
+                    std::cerr << "Shard '" << shard.shard_id
+                              << "' payload is not a manifest\n";
+                    return 1;
+                }
+                mounted.push_back(std::move(from_cdn));
             } else {
-                std::cout << "Shard payloads missing: " << human_size(payload_missing)
-                          << " to fetch before the data plan can be computed\n";
+                if (!json_out) std::cout << "  " << shard.shard_id << "  manifest: present\n";
+                std::vector<casvfs::RootShard> one{shard};
+                if (!vfs.load_shard_manifests(one, mounted)) {
+                    // Present but unreadable is a different problem from absent; say so
+                    // instead of quietly reporting a plan that covers less than the release.
+                    if (!json_out) {
+                        std::cout << "  " << shard.shard_id
+                                  << "  manifest: present but unreadable\n";
+                    }
+                    continue;
+                }
             }
-            return 0;
-        }
-        // A shard manifest has to be planned as a shard: its envelopes are bound to the
-        // shard id, so the plain overload would treat every one as locked and report
-        // nothing missing.
-        uint64_t total_missing = payload_missing;
-        uint64_t total_ranges  = 0;
-        std::vector<casvfs::MergedRangeRequest> all_ranges;
-        // Two shards can reference the same chunk (CAS dedup across a release), so the bytes
-        // are counted once even though both plans list them.
-        std::unordered_set<casvfs::Hash32, casvfs::Hash32Hash> counted_chunks;
-        for (const auto& sub : shard_manifests) {
-            const auto missing = vfs.compute_missing_chunks(sub, filter);
-            const auto ranges  = vfs.build_range_sync_plan(sub, filter, opts);
+            ++planned_ready;
+            // A shard manifest has to be planned as a shard: its envelopes are bound to the
+            // shard id, so the plain overload would treat every one as locked and report
+            // nothing missing.
+            const auto missing = vfs.compute_missing_chunks(mounted[0], filter);
+            const auto ranges  = vfs.build_range_sync_plan(mounted[0], filter, opts);
             for (const auto& c : missing) {
-                if (counted_chunks.insert(c.chunk_id).second) total_missing += c.comp_len;
+                if (counted_chunks.insert(c.chunk_id).second) payload_bytes += c.comp_len;
+            }
+            for (const auto& r : ranges) {
+                cdn_read_bytes += r.end_offset - r.start_offset + 1;
             }
             total_ranges += ranges.size();
             all_ranges.insert(all_ranges.end(), ranges.begin(), ranges.end());
             if (verbose && !json_out) {
-                std::cout << "  shard " << sub.shard_id << ": " << missing.size()
+                std::cout << "  shard " << mounted[0].shard_id << ": " << missing.size()
                           << " chunk(s) missing, " << ranges.size() << " range(s)\n";
             }
         }
+
         if (json_out) {
             std::cout << "{\"version\": " << release.root.version
-                      << ", \"missing_bytes\": " << total_missing
+                      << ", \"shards_selected\": " << planned.size()
+                      << ", \"shard_manifests_missing\": " << missing_images
+                      << ", \"shard_manifest_bytes\": " << manifest_bytes
+                      << ", \"shards_plannable\": " << planned_ready
+                      << ", \"payload_bytes\": " << payload_bytes
+                      << ", \"cdn_read_bytes\": " << cdn_read_bytes
                       << ", \"merged_ranges\": " << total_ranges
                       << ", \"ranges\": [";
             for (size_t i = 0; i < all_ranges.size(); ++i) {
@@ -794,8 +944,27 @@ int cmd_plan(int argc, char** argv) {
             std::cout << "]}\n";
             return 0;
         }
-        std::cout << "Missing: " << human_size(total_missing) << "  in " << total_ranges
-                  << " range(s)\n";
+
+        // The headline number is what `sync` will actually pull: the CDN serves whole ranges,
+        // so gap bytes count too, and every shard manifest is a range of its own pack.
+        // (The "Root vN: M of K shard(s) selected" header is printed above, before the
+        // per-shard lines.)
+        std::cout << "  shard manifests: " << human_size(manifest_bytes) << "  ("
+                  << missing_images << " of " << planned.size() << " to fetch)\n";
+        std::cout << "  data payload:    " << human_size(payload_bytes);
+        if (planned_ready != planned.size()) {
+            std::cout << "  (only " << planned_ready << " of " << planned.size()
+                      << " shard(s) could be planned)";
+        }
+        std::cout << "\n";
+        std::cout << "  CDN read:        " << human_size(cdn_read_bytes) << "  in "
+                  << total_ranges << " range(s)\n";
+        // Only true without --cdn: when the manifests are read from the packs, the data half
+        // above is already complete.
+        if (missing_images > 0 && cdn_dir.empty()) {
+            std::cout << "  note: a missing manifest hides its data; add --cdn <dir> (or sync"
+                         " once) for the complete figure\n";
+        }
         return 0;
     }
 
@@ -898,6 +1067,8 @@ int cmd_plan(int argc, char** argv) {
 int cmd_sync(int argc, char** argv) {
     std::string store_dir;
     std::string cdn_dir;
+    // Same selection knob as plan: pull exactly what the named profile covers.
+    std::string profile_mode;
     std::string manifest_path;
     casvfs::SyncPlanOptions plan_opts{};
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
@@ -936,6 +1107,9 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--manifest") {
             const char* v = need_val(); if (!v) return 1;
             manifest_path = v;
+        } else if (a == "--mode") {
+            const char* v = need_val(); if (!v) return 1;
+            profile_mode = v;
         } else if (a == "--tag") {
             const char* v = need_val(); if (!v) return 1;
             filter.tags.emplace_back(v);
@@ -1024,7 +1198,15 @@ int cmd_sync(int argc, char** argv) {
     std::vector<casvfs::RootShard>    planned_shards;
     std::vector<casvfs::MountedShard> shard_manifests;
     if (sharded) {
-        planned_shards = shards_for_run(vfs, release.root, filter);
+        {
+            std::string mode_error;
+            planned_shards = profile_mode.empty() ? shards_for_run(vfs, release.root, filter)
+                                           : shards_for_mode(release.root, profile_mode, mode_error);
+            if (!profile_mode.empty() && planned_shards.empty()) {
+                std::cerr << mode_error << (char)10;
+                return 1;
+            }
+        }
         if (planned_shards.empty()) {
             std::cerr << "No shard of v" << release.root.version
                       << " matches the subscription or the filter; subscribe a tag first"
@@ -1440,8 +1622,10 @@ int cmd_dump(int argc, char** argv) {
             std::cout.write(reinterpret_cast<const char*>(buf.data()), n);
             pos += static_cast<uint64_t>(n);
         }
-        if (pos != total || hasher.finalize() != h->entry->file_hash) {
-            std::cerr << "Integrity check failed for " << vpath << "\n";
+        // The per-file digest is gone (fmt 5): integrity is established chunk by chunk on
+        // every AEAD open, so only the byte count is left to confirm here.
+        if (pos != total) {
+            std::cerr << "Integrity check failed for " << vpath << " (short read)" << '\n';
             return 1;
         }
         return 0;
@@ -1454,7 +1638,7 @@ int cmd_dump(int argc, char** argv) {
 
     std::cout << "Dumped \"" << vpath << "\" -> " << out_path
               << " (" << h->entry->raw_size << " B, " << h->entry->chunks.size()
-              << " chunks, BLAKE3=" << casvfs::to_hex(h->entry->file_hash) << " OK)\n";
+              << " chunks)" << '\n';
     return 0;
 }
 
@@ -1507,7 +1691,7 @@ int cmd_ls(int argc, char** argv) {
         if (!h) continue; // lost a race with a key removal
         std::cout << "  " << f << "  (" << h->entry->raw_size << " B, "
                   << h->entry->chunks.size() << " chunks, blake3="
-                  << casvfs::to_hex(h->entry->file_hash).substr(0, 16) << "...";
+                  << h->entry->chunks.size() << " chunks";
         if (show_status) {
             // Availability is per file, not per tag: a subscribed file can still be
             // incomplete after an interrupted sync.
@@ -1605,6 +1789,89 @@ int cmd_profile(int argc, char** argv) {
     if (!pinned.empty()) {
         std::cout << "Kept " << pinned.size() << " pinned file(s)\n";
     }
+    return 0;
+}
+
+// `subscript`: the one command that decides what this client subscribes to.
+//
+// plan and sync both read subscriptions.bin, so setting it here is what makes "run plan, then
+// run sync" apply to exactly the same shard set - no per-command flags to keep in step.
+//
+//   subscript --store <dir> [--list]
+//   subscript --store <dir> --manifest <root.bin> --profile <name>
+int cmd_subscript(int argc, char** argv) {
+    std::string store_dir;
+    std::string manifest_path;
+    std::string profile_name;
+    bool list = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
+        else if ((a == "--profile" || a == "--name") && i + 1 < argc) profile_name = argv[++i];
+        else if (a == "--list") list = true;
+        else {
+            std::cerr << "Unknown option for subscript: " << a << "\n";
+            return 1;
+        }
+    }
+    if (store_dir.empty()) {
+        std::cerr << "Usage: casvfs_cli subscript --store <dir> [--list]\n"
+                     "       casvfs_cli subscript --store <dir> --manifest <root.bin>"
+                     " --profile <name>\n"
+                     "  --list prints what this store subscribes to; --profile writes the\n"
+                     "  profile's tag union into subscriptions.bin, which plan and sync then\n"
+                     "  follow as usual.\n";
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    casvfs::CasVfs vfs(cfg);
+    if (!vfs.init()) {
+        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        return 1;
+    }
+
+    if (profile_name.empty()) {
+        const auto tags = vfs.subscribed_tags();
+        std::cout << "Subscribed:";
+        for (const auto& t : tags) std::cout << ' ' << t;
+        std::cout << "\n";
+        const auto pinned = vfs.pinned_files();
+        if (!pinned.empty()) std::cout << "Pinned: " << pinned.size() << " file(s)\n";
+        const auto prefetch = vfs.prefetch_shards();
+        if (!prefetch.empty()) {
+            std::cout << "Prefetch:";
+            for (const auto& id : prefetch) std::cout << ' ' << id;
+            std::cout << "\n";
+        }
+        if (!list) {
+            std::cerr << "Nothing to change: pass --profile <name> with --manifest <root.bin>\n";
+            return 1;
+        }
+        return 0;
+    }
+
+    if (manifest_path.empty()) {
+        std::cerr << "--profile needs --manifest <root.bin> to expand the name\n";
+        return 1;
+    }
+    ReleaseTarget release{};
+    if (!load_release_target(manifest_path, release) || !release.sharded) {
+        std::cerr << "Not a sharded release (a root.bin is required): " << manifest_path << "\n";
+        return 1;
+    }
+    if (!vfs.set_download_profile(release.root, profile_name)) {
+        std::cerr << "Profile '" << profile_name << "' is not defined by " << manifest_path << "\n";
+        return 1;
+    }
+    const auto now = vfs.subscribed_tags();
+    std::cout << "Profile '" << profile_name << "' applied; subscription is now:";
+    for (const auto& t : now) std::cout << ' ' << t;
+    std::cout << "\n";
+    const auto pinned = vfs.pinned_files();
+    if (!pinned.empty()) std::cout << "Kept " << pinned.size() << " pinned file(s)\n";
     return 0;
 }
 
@@ -2720,6 +2987,7 @@ int main(int argc, char** argv) {
     if (cmd == "gc")            return cmd_gc(argc, argv);
     if (cmd == "subscribe")     return cmd_subscribe(argc, argv);
     if (cmd == "profile")       return cmd_profile(argc, argv);
+    if (cmd == "subscript")     return cmd_subscript(argc, argv);
     if (cmd == "prefetch")      return cmd_prefetch(argc, argv);
     if (cmd == "unsubscribe")   return cmd_unsubscribe(argc, argv);
     if (cmd == "pin")           return cmd_pin(argc, argv);

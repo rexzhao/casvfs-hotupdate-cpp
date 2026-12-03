@@ -52,7 +52,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
-        {"read-threads", true},
+        {"read-threads", true},   {"ab-rewrite", false},
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
         // Both are flags of a single command, but a config file is parsed before the command
@@ -73,7 +73,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
         "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
-        "shard", "profile", "min", "avg", "max", "level", "read-threads",
+        "shard", "profile", "min", "avg", "max", "level", "read-threads", "ab-rewrite",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
@@ -119,6 +119,11 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "diff-dedup")    return &diff;
     if (command == "subscribe")     return &subscribe;
     if (command == "unsubscribe")   return &unsubscribe;
+    // `subscript` writes the same subscription as `profile --name`, so it accepts the same
+    // options (plus --list).
+    static const std::vector<std::string> subscript = {"store", "manifest", "profile", "name",
+                                                       "list"};
+    if (command == "subscript")     return &subscript;
     if (command == "profile")       return &profile;
     if (command == "prefetch")      return &prefetch;
     if (command == "pin")           return &pin;

@@ -89,6 +89,22 @@ struct IngestOptions {
     // A previous manifest with a different salt_id can never share chunks, so the
     // pack would silently publish a full baseline. Require an explicit opt-in.
     bool        allow_salt_change = false;
+    // Optional transform applied to a file's bytes after they are read and before they are
+    // chunked, hashed and encrypted: what gets packed is what this hands back.
+    //
+    // Runs inside the reader threads, so it must be thread-safe and a pure function of
+    // (virtual path, bytes) - the packer's dedup and delta reuse assume the same input
+    // always yields the same output, and a non-deterministic transform would silently
+    // invalidate every later release's chunk reuse.
+    //
+    // Returning false aborts the run with `err`. Leaving `data` untouched is how a
+    // transform says "nothing to do".
+    //
+    // Intended use: rewriting UnityFS asset bundles to their uncompressed form before
+    // packaging, so a small edit inside a bundle stops reshuffling its compressed blocks
+    // (and therefore stops invalidating chunks for the whole bundle).
+    std::function<bool(const std::string& virtual_path, std::vector<uint8_t>& data,
+                       std::string& err)> content_transform;
     // Concurrent file readers used by the chunk pass. 0 = pick from the machine (4-6).
     // Reads are independent, so overlapping them hides a user-mode file system's per-file
     // latency; chunking, hashing and emission stay on one thread and in file order, so the

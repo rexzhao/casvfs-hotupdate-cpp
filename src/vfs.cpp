@@ -1606,7 +1606,6 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     // Per-writer staging name: concurrent exports to the same destination must
     // not interleave into one shared file.
     const std::string tmp_path = VolumeStore::staging_path_for(dest_path);
-    Blake3Hasher file_hasher;
     {
         std::ofstream ofs(fsutf8::path_from_utf8(tmp_path), std::ios::binary | std::ios::trunc);
         if (!ofs) {
@@ -1626,7 +1625,6 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
                 return false;
             }
             if (n == 0) break;
-            file_hasher.update(buf.data(), static_cast<size_t>(n));
             ofs.write(reinterpret_cast<const char*>(buf.data()), n);
             if (!ofs) {
                 ofs.close();
@@ -1643,11 +1641,9 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
         }
     }
 
-    // Verify whole-file plaintext BLAKE3 hash before exposing materialized file
-    if (file_hasher.finalize() != h->entry->file_hash) {
-        fs::remove(fsutf8::path_from_utf8(tmp_path), ec);
-        return false;
-    }
+    // Content integrity is already established chunk by chunk: every chunk id is
+    // BLAKE3(ciphertext) and every chunk is AEAD-authenticated on the way out, so a
+    // whole-file digest would only re-hash bytes that have already been verified.
 
     // fsync the payload, then replace atomically with the store's transient-
     // contention retry, and finally persist the parent directory entry.

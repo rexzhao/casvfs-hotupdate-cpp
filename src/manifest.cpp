@@ -37,8 +37,8 @@ constexpr size_t kKeyringEntryBytes      = 4 + 32;
 constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4;
 constexpr size_t kMinEnvelopeEntryBytes  = 4 + 4 + 1 + 4 + 4;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
-// + file_hash(32) + file_tag_count(2) + chunk_count(4).
-constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 32 + 2 + 4;
+// + file_tag_count(2) + chunk_count(4).
+constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 2 + 4;
 // Tags are addressed by a u16 index, so an envelope cannot carry more than this many.
 constexpr size_t kMaxTagsPerEnvelope     = 0xFFFFu;
 
@@ -176,7 +176,6 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     for (const auto& fe : entries) {
         w.write_string(fe.virtual_path);
         w.write_u64(fe.raw_size);
-        w.write_bytes(fe.file_hash.data(), 32);
         w.write_u16(static_cast<uint16_t>(fe.tags.size()));
         for (const auto& tag : fe.tags) {
             uint16_t idx = 0;
@@ -240,7 +239,6 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
         uint32_t ccount = 0;
         if (!r.read_string(fe.virtual_path) ||
             !r.read_u64(fe.raw_size) ||
-            !r.read_bytes(fe.file_hash.data(), 32) ||
             !r.read_u16(tcount)) {
             return false;
         }

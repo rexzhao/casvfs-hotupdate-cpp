@@ -613,7 +613,6 @@ void test_security_and_crash_hardening() {
         FileEntry fe{};
         fe.virtual_path = "cfg/old.json";
         fe.raw_size = payload.size();
-        fe.file_hash = blake3_hash(payload.data(), payload.size());
         ChunkRef ref{};
         ref.chunk_id = enc.chunk_id;
         ref.enc_key  = enc.enc_key;
@@ -847,7 +846,6 @@ TestVersion make_test_version(uint32_t version, uint8_t value) {
     FileEntry file{};
     file.virtual_path = "asset.bin";
     file.raw_size = result.plaintext.size();
-    file.file_hash = blake3_hash(result.plaintext.data(), result.plaintext.size());
     ChunkRef ref{};
     ref.chunk_id = encrypted.chunk_id;
     ref.enc_key = encrypted.enc_key;
@@ -1182,7 +1180,6 @@ void test_pending_download_does_not_switch_version() {
         FileEntry fe{};
         fe.virtual_path = "ab/scene.ab";
         fe.raw_size = payload.size();
-        fe.file_hash = blake3_hash(payload.data(), payload.size());
         ChunkRef ref{};
         ref.chunk_id   = mle.chunk_id;
         ref.enc_key    = mle.enc_key;
@@ -1463,7 +1460,6 @@ void test_review_regressions() {
             FileEntry fe{};
             fe.virtual_path = "asset";
             fe.raw_size     = raw->size();
-            fe.file_hash    = blake3_hash(raw->data(), raw->size());
             ChunkRef ref{};
             ref.chunk_id  = enc.chunk_id;
             ref.enc_key   = enc.enc_key;
@@ -1547,7 +1543,6 @@ void test_review_regressions() {
             FileEntry fe{};
             fe.virtual_path = "asset";
             fe.raw_size     = raw_len;
-            fe.file_hash    = blake3_hash(nullptr, 0); // not verified on this path
             ChunkRef ref{};
             ref.chunk_id = enc.chunk_id;
             ref.enc_key  = enc.enc_key;
@@ -1599,7 +1594,6 @@ void test_unreadable_manifest_blocks_gc() {
     FileEntry fe{};
     fe.virtual_path = "asset";
     fe.raw_size     = raw.size();
-    fe.file_hash    = blake3_hash(raw.data(), raw.size());
     ChunkRef ref{};
     ref.chunk_id = enc.chunk_id;
     ref.enc_key  = enc.enc_key;
@@ -1663,7 +1657,6 @@ void test_init_failure_latch_and_reentry() {
     FileEntry fe{};
     fe.virtual_path = "asset";
     fe.raw_size     = raw.size();
-    fe.file_hash    = blake3_hash(raw.data(), raw.size());
     ChunkRef ref{};
     ref.chunk_id = enc.chunk_id;
     ref.enc_key  = enc.enc_key;
@@ -1765,7 +1758,6 @@ void test_init_failure_latch_and_reentry() {
             FileEntry fe{};
             fe.virtual_path = "asset";
             fe.raw_size     = raw.size();
-            fe.file_hash    = blake3_hash(raw.data(), raw.size());
             ChunkRef ref{};
             ref.chunk_id = enc.chunk_id;
             ref.enc_key  = enc.enc_key;
@@ -2013,7 +2005,6 @@ void test_manifest_v3_wire_format() {
         fe.raw_size += ref.raw_len;
         fe.chunks.push_back(ref);
     }
-    fe.file_hash = blake3_hash(nullptr, 0);
 
     Manifest m{};
     m.version = 1;
@@ -2027,7 +2018,9 @@ void test_manifest_v3_wire_format() {
     check(serialize_file_entries({fe}, m.download_plan, payload), "serialize_file_entries failed");
     size_t tag_table_bytes = 2;
     for (const auto& tag : fe.tags) tag_table_bytes += 4 + tag.size();
-    const size_t fixed = tag_table_bytes + 4 + 4 + fe.virtual_path.size() + 8 + 32 +
+    // A FileEntry header is path + raw_size(8) + tag count(2) + tag indices(2 each) +
+    // chunk count(4); the whole-file hash is gone as of fmt 5.
+    const size_t fixed = tag_table_bytes + 4 + 4 + fe.virtual_path.size() + 8 +
                          2 + fe.tags.size() * 2 + 4;
     check(payload.size() - fixed == fe.chunks.size() * kChunkRefWireBytes,
           "ChunkRef wire size is not 41 bytes");
@@ -5279,7 +5272,7 @@ void test_full_pack_tail_clustering() {
             std::vector<uint8_t> out(fe.raw_size);
             check(vfs.read_at(*handle, 0, out.data(), out.size()) == static_cast<int64_t>(out.size()),
                   ("updated client cannot read " + fe.virtual_path).c_str());
-            check(blake3_hash(out.data(), out.size()) == fe.file_hash,
+            check(out == read_file(src / fe.virtual_path),
                   ("updated client read wrong bytes for " + fe.virtual_path).c_str());
         }
     }
@@ -5309,7 +5302,7 @@ void test_full_pack_tail_clustering() {
             std::vector<uint8_t> out(fe.raw_size);
             check(vfs.read_at(*handle, 0, out.data(), out.size()) == static_cast<int64_t>(out.size()),
                   ("fresh install cannot read " + fe.virtual_path).c_str());
-            check(blake3_hash(out.data(), out.size()) == fe.file_hash,
+            check(out == read_file(src / fe.virtual_path),
                   ("fresh install read wrong bytes for " + fe.virtual_path).c_str());
         }
         check(vfs.store().has_chunk(tail.front().chunk_id),
@@ -5490,7 +5483,7 @@ void test_base_and_delta_modes() {
             std::vector<uint8_t> out(fe.raw_size);
             check(vfs.read_at(*handle, 0, out.data(), out.size()) == static_cast<int64_t>(out.size()),
                   ("cannot read " + fe.virtual_path).c_str());
-            check(blake3_hash(out.data(), out.size()) == fe.file_hash,
+            check(out == read_file(src / fe.virtual_path),
                   ("wrong bytes for " + fe.virtual_path).c_str());
         }
     }

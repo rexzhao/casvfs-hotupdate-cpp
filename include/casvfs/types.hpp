@@ -45,7 +45,9 @@ struct DownloadPlanEntry {
 // See docs/casvfs_tag_and_manifest_v2_design.md.
 // 4: the envelope's plain_flags/plain_raw_len are covered by the AEAD AAD. A v3 manifest
 // cannot be read any more (the format is bumped rather than kept compatible on purpose).
-constexpr uint32_t kManifestFmtVer = 4u;
+// 5: FileEntry no longer carries a whole-file BLAKE3 (chunk ids + Poly1305 already
+//    authenticate the content, and a per-file hash cost a second pass over every byte).
+constexpr uint32_t kManifestFmtVer = 5u;
 
 // Tag given to a file that the packager did not classify. Clients subscribe to it by
 // default, so "no tag" can never mean "never downloaded" (see kDefaultTag below).
@@ -85,7 +87,6 @@ struct ChunkRef {
 struct FileEntry {
     std::string           virtual_path;
     uint64_t              raw_size = 0;
-    Hash32                file_hash{}; // BLAKE3(original plaintext)
     // Routing tags carried by the manifest's tag table (sorted, unique). A file with
     // no tags is treated as belonging to kDefaultTag, so an unclassified entry can
     // never be silently excluded from every subscription.

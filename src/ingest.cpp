@@ -362,8 +362,12 @@ public:
     // pin that much memory per worker for no benefit (large files hide their own latency).
     static constexpr uint64_t kMaxPrefetchBytes = 64ull << 20;
 
-    FilePrefetcher(const std::vector<std::pair<std::string, fs::path>>& files, size_t readers)
-        : files_(files) {
+    using Transform = std::function<bool(const std::string&, std::vector<uint8_t>&,
+                                        std::string&)>;
+
+    FilePrefetcher(const std::vector<std::pair<std::string, fs::path>>& files, size_t readers,
+                   const Transform* transform = nullptr)
+        : files_(files), transform_(transform) {
         if (files_.size() < 2) return; // nothing to overlap
         readers_ = std::max<size_t>(1, std::min<size_t>(readers, files_.size()));
         slots_.resize(readers_);
@@ -427,10 +431,28 @@ private:
         std::vector<uint8_t> data;
     };
 
+    // Reads one file, then applies the caller's transform - in the worker, so a decompressing
+    // transform (an asset bundle, say) overlaps the main thread's chunking instead of
+    // serialising in front of it.
+    bool read_file(size_t index, std::vector<uint8_t>& data, bool& too_large, std::string& err) {
+        const fs::path& path = files_[index].second;
+        bool ok = read_raw(path, data, too_large, err);
+        // An empty std::function is not a null pointer: calling one throws bad_function_call,
+        // which is exactly what a run without a transform hit.
+        if (!ok || too_large || transform_ == nullptr || !*transform_) return ok;
+        std::string transform_error;
+        if (!(*transform_)(files_[index].first, data, transform_error)) {
+            err = transform_error.empty() ? "content transform failed" : transform_error;
+            data.clear();
+            return false;
+        }
+        return true;
+    }
+
     // Reads one file. Shared by the workers and by the inline path so both report the same
     // errors; `data` is left empty when the file is too large to prefetch.
-    static bool read_file(const fs::path& path, std::vector<uint8_t>& data, bool& too_large,
-                          std::string& err) {
+    static bool read_raw(const fs::path& path, std::vector<uint8_t>& data, bool& too_large,
+                         std::string& err) {
         too_large = false;
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) {
@@ -462,7 +484,7 @@ private:
     bool read_inline(size_t index, std::vector<uint8_t>& out, std::string& err) {
         bool too_large = false;
         std::vector<uint8_t> data;
-        if (!read_file(files_[index].second, data, too_large, err)) return false;
+        if (!read_file(index, data, too_large, err)) return false;
         if (too_large) {
             // Re-read without the prefetch cap.
             std::ifstream in(files_[index].second, std::ios::binary | std::ios::ate);
@@ -509,7 +531,7 @@ private:
             }
 
             Slot& slot = slots_[index % readers_];
-            const bool ok = read_file(files_[index].second, slot.data, slot.too_large, slot.error);
+            const bool ok = read_file(index, slot.data, slot.too_large, slot.error);
 
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -536,6 +558,7 @@ private:
     }
 
     const std::vector<std::pair<std::string, fs::path>>& files_;
+    const Transform*             transform_ = nullptr;
     size_t                       readers_ = 0;
     std::vector<Slot>            slots_;
     std::vector<std::thread>     threads_;
@@ -994,7 +1017,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (opts.read_threads != 0) {
         reader_count = std::max(1u, std::min(64u, opts.read_threads));
     }
-    FilePrefetcher prefetcher(files, reader_count);
+    FilePrefetcher prefetcher(files, reader_count, &opts.content_transform);
 
     for (size_t fi = 0; fi < files.size(); ++fi) {
         const std::string& vpath = files[fi].first;
@@ -1052,10 +1075,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         FileEntry fe{};
         fe.virtual_path = vpath;
         fe.tags = std::move(tags);
-        Blake3Hasher file_hasher;
 
         auto emit_chunk = [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
-                file_hasher.update(data, len);
                 fe.raw_size += len;
                 out_report.total_raw_bytes += len;
                 out_report.total_chunks++;
@@ -1168,7 +1189,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             out_error = "Failed to chunk file: " + fsutf8::utf8_from_path(full_path);
             return false;
         }
-        fe.file_hash = file_hasher.finalize();
         if (sharded) {
             ShardBuild& sb = shard_builds[shard_index];
             for (const auto& tag : fe.tags) sb.tags.insert(tag);
