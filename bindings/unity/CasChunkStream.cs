@@ -158,6 +158,45 @@ namespace CasVfs.Unity
             out UIntPtr outTotalRequests,
             out UIntPtr outTotalChunks);
 
+        // ---- Patch hotfix stack ----
+        //
+        // The native side takes an array of patch images, because a stack is the general case
+        // and one patch is just count == 1. Managed wrappers below marshal byte[][] into the
+        // pointer array the ABI expects.
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_patches_ranges_bytes(
+            IntPtr engine,
+            IntPtr[] patchBufs,
+            UIntPtr[] patchLens,
+            UIntPtr patchCount,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tagsNl,
+            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] filesNl,
+            int includeAllWhenEmpty,
+            ulong maxGapBytes,
+            ulong maxRangeBytes,
+            IntPtr outRequests,
+            UIntPtr maxRequests,
+            out UIntPtr outTotalRequests,
+            out UIntPtr outTotalChunks);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_register_pending_patches_bytes(
+            IntPtr engine, IntPtr[] patchBufs, UIntPtr[] patchLens, UIntPtr patchCount);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_activate_patches_bytes(
+            IntPtr engine, IntPtr[] patchBufs, UIntPtr[] patchLens, UIntPtr patchCount,
+            int persistAtomic);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_clear_patches(IntPtr engine, int persistAtomic);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_current_patches_info(
+            IntPtr engine, out uint outBaseVersion, uint[] outPatchIds, UIntPtr cap,
+            out UIntPtr outCount);
+
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_plan_prefetch_shards_bytes(
             IntPtr engine,
@@ -493,6 +532,114 @@ namespace CasVfs.Unity
                     engine, rootBytes, (UIntPtr)rootBytes.Length, NativeMethods.Utf8(shardId), NativeMethods.Utf8(tagsNl), NativeMethods.Utf8(filesNl),
                     includeAllWhenEmpty ? 1 : 0, maxGapBytes, maxRangeBytes, reqs, cap,
                     out totalRanges, out totalChunks));
+        }
+
+        // ---- Patch hotfix stack ----
+
+        // Pins each patch image for the duration of the call. Marshal.AllocHGlobal copies, so the
+        // managed arrays can be collected while native code still reads them otherwise.
+        private sealed class PinnedPatches : IDisposable
+        {
+            public IntPtr[] Bufs { get; private set; }
+            public UIntPtr[] Lens { get; private set; }
+
+            public PinnedPatches(byte[][] patches)
+            {
+                int n = patches == null ? 0 : patches.Length;
+                Bufs = new IntPtr[n];
+                Lens = new UIntPtr[n];
+                for (int i = 0; i < n; ++i)
+                {
+                    if (patches[i] == null || patches[i].Length == 0)
+                        throw new ArgumentException("patch " + i + " is empty");
+                    Bufs[i] = Marshal.AllocHGlobal(patches[i].Length);
+                    Marshal.Copy(patches[i], 0, Bufs[i], patches[i].Length);
+                    Lens[i] = (UIntPtr)(ulong)patches[i].Length;
+                }
+            }
+
+            public void Dispose()
+            {
+                for (int i = 0; i < Bufs.Length; ++i)
+                {
+                    if (Bufs[i] != IntPtr.Zero) Marshal.FreeHGlobal(Bufs[i]);
+                    Bufs[i] = IntPtr.Zero;
+                }
+            }
+        }
+
+        // What a stack still needs. Same three-step shape as PlanRangesCore: probe for sizes,
+        // allocate, then read the result.
+        public static CasVfsRange[] PlanPatchRanges(IntPtr engine, byte[][] patches,
+                                                    string tagsNl = null, string filesNl = null,
+                                                    bool includeAllWhenEmpty = true,
+                                                    ulong maxGapBytes = 64UL * 1024UL,
+                                                    ulong maxRangeBytes = 4UL * 1024UL * 1024UL)
+        {
+            if (patches == null || patches.Length == 0) return Array.Empty<CasVfsRange>();
+            using (var pinned = new PinnedPatches(patches))
+            {
+                return PlanRangesCore((IntPtr reqs, UIntPtr cap, out UIntPtr totalRanges,
+                                       out UIntPtr totalChunks) =>
+                    NativeMethods.casvfs_plan_patches_ranges_bytes(
+                        engine, pinned.Bufs, pinned.Lens, (UIntPtr)(ulong)patches.Length,
+                        NativeMethods.Utf8(tagsNl), NativeMethods.Utf8(filesNl),
+                        includeAllWhenEmpty ? 1 : 0, maxGapBytes, maxRangeBytes, reqs, cap,
+                        out totalRanges, out totalChunks));
+            }
+        }
+
+        public static void RegisterPendingPatches(IntPtr engine, byte[][] patches)
+        {
+            if (patches == null || patches.Length == 0)
+                throw new ArgumentException("patches is empty");
+            using (var pinned = new PinnedPatches(patches))
+            {
+                Check(NativeMethods.casvfs_register_pending_patches_bytes(
+                    engine, pinned.Bufs, pinned.Lens, (UIntPtr)(ulong)patches.Length));
+            }
+        }
+
+        // Mounts the stack in one step. An empty array is the declared "no hotfix" state, which
+        // is the same thing ClearPatches() does - reached through the same call, so a host does
+        // not need two code paths depending on what the server sent.
+        public static void ActivatePatches(IntPtr engine, byte[][] patches,
+                                           bool persistAtomic = true)
+        {
+            if (patches == null || patches.Length == 0)
+            {
+                Check(NativeMethods.casvfs_clear_patches(engine, persistAtomic ? 1 : 0));
+                return;
+            }
+            using (var pinned = new PinnedPatches(patches))
+            {
+                Check(NativeMethods.casvfs_activate_patches_bytes(
+                    engine, pinned.Bufs, pinned.Lens, (UIntPtr)(ulong)patches.Length,
+                    persistAtomic ? 1 : 0));
+            }
+        }
+
+        public static void ClearPatches(IntPtr engine, bool persistAtomic = true)
+        {
+            Check(NativeMethods.casvfs_clear_patches(engine, persistAtomic ? 1 : 0));
+        }
+
+        // The mounted stack, in coverage order. Patch ids are identifiers, not sequence numbers:
+        // callers must not compare them to decide which is newer.
+        public static uint[] GetCurrentPatches(IntPtr engine, out uint baseVersion)
+        {
+            Check(NativeMethods.casvfs_current_patches_info(
+                engine, out baseVersion, null, UIntPtr.Zero, out UIntPtr count));
+            int n = checked((int)count.ToUInt64());
+            if (n == 0) return Array.Empty<uint>();
+            var ids = new uint[n];
+            Check(NativeMethods.casvfs_current_patches_info(
+                engine, out baseVersion, ids, (UIntPtr)(ulong)ids.Length, out count));
+            int got = checked((int)count.ToUInt64());
+            if (got == n) return ids;
+            var trimmed = new uint[got];
+            Array.Copy(ids, trimmed, got);
+            return trimmed;
         }
 
         private static string[] Decode(byte[] buffer, UIntPtr length)

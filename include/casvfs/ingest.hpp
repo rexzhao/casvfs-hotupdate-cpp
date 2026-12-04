@@ -1,6 +1,7 @@
 #pragma once
 
 #include "casvfs/fastcdc.hpp"
+#include "casvfs/patch.hpp"
 #include "casvfs/root_manifest.hpp"
 #include "casvfs/types.hpp"
 #include <functional>
@@ -195,6 +196,56 @@ bool read_base_record(const std::string& dir, BaseRecord& out);
 //   PackMode::Delta  only chunks no previous manifest published go into the pack; the
 //                    manifest references the historical packs for everything else
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error);
+
+// Packs a hotfix into a CPAT patch (docs/casvfs_patch_design.md §4).
+//
+// A patch is an ordinary pack of the changed files plus a tombstone list, sealed under its own
+// AAD. `previous_manifests` is a pure size optimisation - reusing a chunk the release already
+// published means the patch does not carry it - and deliberately not a collision check: the
+// release script owns patch_id/pack_id allocation and the CDN directory. The one thing checked
+// here is a caller contradicting itself, which costs nothing because the manifests are already
+// in memory.
+struct PatchIngestOptions {
+    std::string input_dir;      // only the changed/new files, or paired with include_files
+    std::string output_dir;
+    uint32_t    base_version = 0; // the release this patch edits; must be > 0
+    uint32_t    patch_id     = 0; // release-script assigned; unique within one base_version
+    uint32_t    salt_id      = 1;
+    uint32_t    pack_id      = 1;
+    Key32       global_salt{};
+    std::unordered_map<uint32_t, Key32> envelope_keys;
+    std::vector<EnvelopeRule> rules;
+    FastCdcConfig cdc_config{};
+    int         compression_level = 3;
+    std::vector<Manifest> previous_manifests; // reuse only; never required
+    std::vector<std::string> include_files;
+    std::vector<std::string> deleted_paths;
+    std::function<bool(const std::string&, std::vector<uint8_t>&, std::string&)> content_transform;
+    std::function<bool(const std::string&, std::vector<std::string>&)> tag_resolver;
+    std::string default_tag = kDefaultTag;
+    uint32_t    read_threads = 0;
+};
+
+struct PatchIngestReport {
+    uint64_t total_files        = 0;
+    uint64_t deleted_count      = 0;
+    // Files that landed on default_tag because tag_resolver did not classify them. A hotfix
+    // meant for a subset of players but shipped on the default tag reaches everyone, so the
+    // number is reported rather than left to be discovered later.
+    uint64_t default_tag_files  = 0;
+    uint64_t total_raw_bytes    = 0;
+    uint64_t total_chunks       = 0;
+    uint64_t reused_chunks      = 0;
+    uint64_t new_unique_chunks  = 0;
+    uint64_t new_pack_bytes     = 0;
+    std::string patch_path;   // patch_vNNNN_pMMMM.bin; always written
+    std::string pack_path;    // cdn_pack_vXXXX.bin; empty when every chunk was reused
+};
+
+// Returns false on a malformed request (zero ids, an invalid tombstone, a caller whose
+// previous_manifests already point at this pack_id) or on I/O failure.
+bool run_patch_ingest(const PatchIngestOptions& opts, PatchIngestReport& out_report,
+                      std::string& out_error);
 
 // Loads one manifest file, or every older manifest in a directory. Pass a release
 // output directory to start from the earliest base version: the chain is closed

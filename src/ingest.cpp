@@ -2220,4 +2220,346 @@ bool compare_fastcdc_reuse(const std::string& old_path,
     return true;
 }
 
+// ============================================================================
+// Patch packing (docs/casvfs_patch_design.md §4)
+// ============================================================================
+namespace {
+
+std::string patch_file_name(uint32_t base_version, uint32_t patch_id) {
+    std::ostringstream oss;
+    oss << "patch_v" << std::setw(4) << std::setfill('0') << base_version << "_p"
+        << std::setw(4) << std::setfill('0') << patch_id << ".bin";
+    return oss.str();
+}
+
+// Walks `input_dir` honouring include_files exactly like run_ingest: a whitelist replaces the
+// scan, ".." is rejected on the raw parts, and the virtual path is normalized. Matching the rules
+// matters more than sharing the code - a patch that packed a different set of paths than a
+// release would be impossible to reason about.
+bool collect_patch_inputs(const PatchIngestOptions& opts,
+                          std::vector<std::pair<std::string, fs::path>>& files,
+                          std::string& out_error) {
+    const fs::path root = fsutf8::path_from_utf8(opts.input_dir);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec) {
+        out_error = "Input directory does not exist: " + opts.input_dir;
+        return false;
+    }
+
+    if (!opts.include_files.empty()) {
+        std::set<std::string> seen;
+        for (const auto& raw_path : opts.include_files) {
+            if (raw_path.empty()) {
+                out_error = "Whitelist entry is empty";
+                return false;
+            }
+            const fs::path as_path = fsutf8::path_from_utf8(raw_path);
+            if (as_path.is_absolute() || as_path.has_root_name() ||
+                as_path.has_root_directory()) {
+                out_error = "Whitelist entry escapes the input directory: " + raw_path;
+                return false;
+            }
+            for (const auto& part : as_path) {
+                if (part == "..") {
+                    out_error = "Whitelist entry escapes the input directory: " + raw_path;
+                    return false;
+                }
+            }
+            const fs::path normalized_path = as_path.lexically_normal();
+            const std::string vpath = normalize_vpath(normalized_path);
+            if (vpath.empty()) {
+                out_error = "Whitelist entry is empty: " + raw_path;
+                return false;
+            }
+            if (!seen.insert(vpath).second) {
+                out_error = "Whitelist entry listed twice: " + raw_path;
+                return false;
+            }
+            const fs::path full = root / normalized_path;
+            if (!fs::is_regular_file(full, ec) || ec) {
+                out_error = "Whitelisted file does not exist: " + raw_path;
+                return false;
+            }
+            files.emplace_back(vpath, full);
+        }
+    } else {
+        for (fs::recursive_directory_iterator it(root,
+                                                 fs::directory_options::skip_permission_denied,
+                                                 ec),
+             end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code stat_ec;
+            if (!it->is_regular_file(stat_ec)) {
+                if (stat_ec) {
+                    out_error = "Cannot stat " + casvfs::fsutf8::utf8_from_path(it->path());
+                    return false;
+                }
+                continue;
+            }
+            const fs::path rel = fs::relative(it->path(), root, stat_ec);
+            if (stat_ec) {
+                out_error = "Cannot relativize " + casvfs::fsutf8::utf8_from_path(it->path());
+                return false;
+            }
+            files.emplace_back(normalize_vpath(rel), it->path());
+        }
+        if (ec) {
+            out_error = "Cannot scan " + opts.input_dir;
+            return false;
+        }
+    }
+    // Deterministic order: the same input tree must produce the same patch bytes.
+    std::sort(files.begin(), files.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return true;
+}
+
+} // namespace
+
+bool run_patch_ingest(const PatchIngestOptions& opts, PatchIngestReport& out_report,
+                      std::string& out_error) {
+    out_report = PatchIngestReport{};
+
+    // Validate before touching the disk: a rejected run must not leave a half-written patch that
+    // looks publishable.
+    if (opts.base_version == 0) {
+        out_error = "base_version must be > 0";
+        return false;
+    }
+    if (opts.patch_id == 0) {
+        out_error = "patch_id must be > 0";
+        return false;
+    }
+    if (opts.envelope_keys.empty()) {
+        out_error = "at least one envelope key is required";
+        return false;
+    }
+    // Tombstones share the parser's rules, so a patch this run produces can always be read back,
+    // and a tombstone that could never match a FileEntry is refused at the source.
+    std::set<std::string> deleted;
+    for (const auto& path : opts.deleted_paths) {
+        if (!is_valid_patch_delete_path(path)) {
+            out_error = "Invalid delete path (must be a normalized relative virtual path): " + path;
+            return false;
+        }
+        if (!deleted.insert(path).second) {
+            out_error = "Delete path listed twice: " + path;
+            return false;
+        }
+    }
+
+    // The one contradiction a caller can hand us for free: previous manifests that already place
+    // chunks in the pack this run is about to write. Pure memory check, no directory scan - CDN
+    // naming belongs to the release script (design §4.1.1).
+    for (const auto& pm : opts.previous_manifests) {
+        for (const auto& dp : pm.download_plan) {
+            if (dp.remote_pack_id != opts.pack_id) continue;
+            out_error = "Previous manifest v" + std::to_string(pm.version) +
+                        " locates chunks in pack " + std::to_string(opts.pack_id) +
+                        ", which this patch would overwrite; pick a different pack id";
+            return false;
+        }
+    }
+
+    std::vector<std::pair<std::string, fs::path>> files;
+    if (!collect_patch_inputs(opts, files, out_error)) return false;
+
+    // Everything previously published, by chunk id, so an unchanged chunk is not carried again.
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
+    for (const auto& pm : opts.previous_manifests) {
+        if (pm.salt_id != opts.salt_id) {
+            out_error = "Previous manifest v" + std::to_string(pm.version) +
+                        " uses salt_id=" + std::to_string(pm.salt_id) +
+                        ", this patch uses salt_id=" + std::to_string(opts.salt_id) +
+                        "; chunk reuse would be zero";
+            return false;
+        }
+        for (const auto& dp : pm.download_plan) known_chunks[dp.chunk_id] = dp;
+    }
+
+    const uint32_t key_id = opts.envelope_keys.begin()->first;
+    const Key32&   key    = opts.envelope_keys.begin()->second;
+    const Key32    content_key = derive_content_key(key);
+
+    PatchManifest patch{};
+    patch.base_version     = opts.base_version;
+    patch.patch_id         = opts.patch_id;
+    patch.deleted_paths    = std::vector<std::string>(deleted.begin(), deleted.end());
+    patch.manifest.version = opts.base_version;
+    patch.manifest.salt_id = opts.salt_id;
+
+    // Only chunks no previous release published land in this pack, at fresh offsets. Reused
+    // chunks keep the location they were published at, which is what makes a warm hotfix cheap.
+    const FastCdcChunker chunker(opts.cdc_config);
+    std::ostringstream pack_body;
+    uint64_t pack_cursor = 0;
+    std::unordered_set<Hash32, Hash32Hash> emitted;
+    std::vector<FileEntry> entries;
+
+    for (const auto& entry : files) {
+        const std::string& vpath = entry.first;
+        // A path cannot be both hidden and supplied by the same layer; which one won would
+        // depend on the order inside the layer, so refuse rather than pick.
+        if (deleted.count(vpath) != 0) {
+            out_error = "File '" + vpath +
+                        "' is both provided and deleted by this patch; drop one of them";
+            return false;
+        }
+
+        std::vector<uint8_t> data;
+        {
+            std::ifstream in(entry.second, std::ios::binary | std::ios::ate);
+            if (!in) {
+                out_error = "Cannot open " + casvfs::fsutf8::utf8_from_path(entry.second);
+                return false;
+            }
+            const std::streamoff end = in.tellg();
+            if (end < 0) {
+                out_error = "Cannot size " + casvfs::fsutf8::utf8_from_path(entry.second);
+                return false;
+            }
+            in.seekg(0, std::ios::beg);
+            data.resize(static_cast<size_t>(end));
+            if (end > 0 && !in.read(reinterpret_cast<char*>(data.data()), end)) {
+                out_error = "Short read from " + casvfs::fsutf8::utf8_from_path(entry.second);
+                return false;
+            }
+        }
+        if (opts.content_transform && !opts.content_transform(vpath, data, out_error)) {
+            if (out_error.empty()) out_error = "Content transform failed for " + vpath;
+            return false;
+        }
+
+        std::vector<std::string> tags;
+        if (opts.tag_resolver && !opts.tag_resolver(vpath, tags)) {
+            out_error = "Tag resolver rejected " + vpath;
+            return false;
+        }
+        std::sort(tags.begin(), tags.end());
+        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+        if (tags.empty()) {
+            // Reported, not just applied: a hotfix meant for a subset of players but shipped on
+            // the default tag reaches everyone.
+            tags.push_back(opts.default_tag.empty() ? std::string(kDefaultTag) : opts.default_tag);
+            out_report.default_tag_files++;
+        }
+
+        FileEntry fe{};
+        fe.virtual_path = vpath;
+        fe.tags         = tags;
+        fe.content_key  = content_key;
+
+        // Same chunker and config as a release, so a patch edits exactly the chunks a new release
+        // would - which is what lets the release reuse them afterwards.
+        std::vector<ChunkSpan> spans = chunker.chunk_buffer(data.data(), data.size());
+        if (spans.empty()) {
+            ChunkSpan whole{};
+            whole.offset = 0;
+            whole.length = 0;
+            spans.push_back(whole);
+        }
+
+        for (const auto& span : spans) {
+            const uint8_t* p = data.data() + span.offset;
+            const size_t len = span.length;
+            fe.raw_size += len;
+            out_report.total_raw_bytes += len;
+            out_report.total_chunks++;
+
+            const CompressResult cr = smart_compress(p, len, opts.compression_level);
+            const MleEncryptedChunk mle =
+                mle_encrypt_chunk(content_key, opts.global_salt, cr.payload.data(),
+                                  cr.payload.size());
+
+            ChunkRef ref{};
+            ref.chunk_id   = mle.chunk_id;
+            ref.raw_offset = span.offset;
+            ref.raw_len    = static_cast<uint32_t>(len);
+            ref.comp_len   = static_cast<uint32_t>(mle.ciphertext.size());
+            ref.flags      = cr.flags;
+            fe.chunks.push_back(ref);
+
+            DownloadPlanEntry dp{};
+            dp.chunk_id = mle.chunk_id;
+            dp.comp_len = static_cast<uint32_t>(mle.ciphertext.size());
+            const auto known = known_chunks.find(mle.chunk_id);
+            if (known != known_chunks.end()) {
+                // Already on the CDN: point at where it already lives.
+                dp.remote_pack_id = known->second.remote_pack_id;
+                dp.remote_offset  = known->second.remote_offset;
+                out_report.reused_chunks++;
+            } else if (!emitted.insert(mle.chunk_id).second) {
+                // Repeated inside this patch; the first occurrence already assigned a location.
+                const auto it = std::find_if(patch.manifest.download_plan.begin(),
+                                             patch.manifest.download_plan.end(),
+                                             [&](const DownloadPlanEntry& e) {
+                                                 return e.chunk_id == mle.chunk_id;
+                                             });
+                dp.remote_pack_id = it->remote_pack_id;
+                dp.remote_offset  = it->remote_offset;
+                out_report.reused_chunks++;
+            } else {
+                dp.remote_pack_id = opts.pack_id;
+                dp.remote_offset  = pack_cursor;
+                pack_body.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                                static_cast<std::streamsize>(mle.ciphertext.size()));
+                pack_cursor += mle.ciphertext.size();
+                out_report.new_unique_chunks++;
+            }
+            patch.manifest.download_plan.push_back(dp);
+        }
+        entries.push_back(std::move(fe));
+        out_report.total_files++;
+    }
+
+    // Sealed once, over the complete entry list, under the AAD that binds it to this patch.
+    patch.manifest.envelopes.push_back(
+        seal_envelope(key_id, patch_envelope_aad(opts.base_version, opts.patch_id, key_id), key,
+                      entries, patch.manifest.download_plan, opts.compression_level));
+    if (patch.manifest.envelopes.front().cipher_blob.empty()) {
+        out_error = "Failed to seal the patch envelope";
+        return false;
+    }
+
+    // Publish. The stack file is written last so a reader never sees a patch whose pack is
+    // missing; both go through the same staged-write path a release uses.
+    const fs::path out_dir = fsutf8::path_from_utf8(opts.output_dir);
+    std::error_code dir_ec;
+    fs::create_directories(out_dir, dir_ec);
+    if (dir_ec) {
+        out_error = "Cannot create " + opts.output_dir + ": " + dir_ec.message();
+        return false;
+    }
+
+    if (pack_cursor > 0) {
+        const std::string pack_path = pack_file_path(opts.output_dir, opts.pack_id);
+        StagedArtifact staged(pack_path, pack_path);
+        const std::string body = pack_body.str();
+        std::ofstream ofs(fsutf8::path_from_utf8(staged.stage_path), std::ios::binary);
+        if (!ofs) {
+            out_error = "Cannot create " + staged.stage_path;
+            return false;
+        }
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+        ofs.flush();
+        if (!ofs) {
+            out_error = "Cannot write " + staged.stage_path;
+            return false;
+        }
+        ofs.close();
+        if (!commit_artifact(staged, out_error)) return false;
+        out_report.pack_path = pack_path;
+        out_report.new_pack_bytes = pack_cursor;
+    }
+
+    const std::string patch_path = (out_dir / patch_file_name(opts.base_version, opts.patch_id)).string();
+    if (!save_patch_manifest_file(patch_path, patch)) {
+        out_error = "Cannot write " + patch_path;
+        return false;
+    }
+    out_report.patch_path = patch_path;
+    out_report.deleted_count = patch.deleted_paths.size();
+    return true;
+}
+
 } // namespace casvfs

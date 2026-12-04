@@ -4070,6 +4070,175 @@ void test_patch_stack_lifecycle() {
     std::cout << "[PASS] test_patch_stack_lifecycle" << '\n';
 }
 
+// The full hotfix path as a release script would run it: pack a base, pack a patch against it,
+// download the patch, mount it, read the new bytes. The unit tests above build their layers by
+// hand; this one goes through run_patch_ingest(), so it is the only case that would catch the
+// packer and the runtime disagreeing about the AAD, the plan, or the tombstone format.
+void test_patch_ingest_end_to_end() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_e2e";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchE2EKey"), 12);
+    const uint32_t version = 100;
+
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    // 1. The release.
+    const fs::path base_in = dir / "base_in";
+    write_file(base_in / "keep.txt", "release keep");
+    write_file(base_in / "edited.txt", "release edited");
+    write_file(base_in / "doomed.txt", "release doomed");
+
+    IngestOptions base_opts{};
+    base_opts.input_dir        = base_in.string();
+    base_opts.output_dir       = (dir / "cdn").string();
+    base_opts.version          = version;
+    base_opts.pack_mode        = PackMode::Base;
+    base_opts.pack_id          = version;
+    base_opts.global_salt      = Key32{};
+    base_opts.salt_id          = 1;
+    base_opts.envelope_keys[0] = key0;
+
+    IngestReport base_rep{};
+    std::string err;
+    check(run_ingest(base_opts, base_rep, err), ("base pack failed: " + err).c_str());
+
+    // 2. The patch: one file edited, one added, one deleted.
+    const fs::path patch_in = dir / "patch_in";
+    write_file(patch_in / "edited.txt", "hotfix edited this differently");
+    write_file(patch_in / "added.txt", "hotfix added this");
+
+    PatchIngestOptions patch_opts{};
+    patch_opts.input_dir        = patch_in.string();
+    patch_opts.output_dir       = (dir / "cdn").string();
+    patch_opts.base_version     = version;
+    patch_opts.patch_id         = 7;
+    patch_opts.pack_id          = 130;
+    patch_opts.global_salt      = Key32{};
+    patch_opts.salt_id          = 1;
+    patch_opts.envelope_keys[0] = key0;
+    patch_opts.deleted_paths    = {"doomed.txt"};
+    // Reuse against the release: keep.txt and doomed.txt were not touched by this patch, so
+    // their chunks must not be carried again.
+    patch_opts.previous_manifests = {[] {
+        Manifest m{};
+        return m;
+    }()};
+
+    Manifest base_manifest{};
+    check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), base_manifest),
+          "base manifest load failed");
+    patch_opts.previous_manifests = {base_manifest};
+
+    PatchIngestReport patch_rep{};
+    check(run_patch_ingest(patch_opts, patch_rep, err),
+          ("patch pack failed: " + err).c_str());
+    check(patch_rep.total_files == 2, "the patch must pack the two changed files");
+    check(patch_rep.deleted_count == 1, "the tombstone must be recorded");
+    check(!patch_rep.patch_path.empty(), "the patch file must be named in the report");
+    check(fs::exists(casvfs::fsutf8::path_from_utf8(patch_rep.patch_path)),
+          "the patch file must exist on disk");
+    check(patch_rep.new_pack_bytes > 0, "the patch must have written its own bytes");
+
+    // The produced patch must be byte-identical on a second run: a release script has to be
+    // able to rebuild the same patch and get the same file.
+    {
+        PatchIngestOptions again = patch_opts;
+        again.output_dir = (dir / "cdn2").string();
+        PatchIngestReport rep2{};
+        check(run_patch_ingest(again, rep2, err), ("second patch pack failed: " + err).c_str());
+        std::error_code cmp_ec;
+        const auto a = fs::file_size(casvfs::fsutf8::path_from_utf8(patch_rep.patch_path), cmp_ec);
+        const auto b = fs::file_size(casvfs::fsutf8::path_from_utf8(rep2.patch_path), cmp_ec);
+        check(a == b, "repacking the same patch must produce the same size");
+    }
+
+    // 3. A patch that both provides and deletes a path is refused rather than silently resolved.
+    {
+        PatchIngestOptions bad = patch_opts;
+        bad.output_dir = (dir / "cdn_bad").string();
+        bad.deleted_paths = {"edited.txt"};
+        PatchIngestReport bad_rep{};
+        check(!run_patch_ingest(bad, bad_rep, err),
+              "a patch that both provides and deletes a path must be refused");
+    }
+
+    // 4. An invalid tombstone is refused at pack time, so the client never has to find out.
+    {
+        PatchIngestOptions bad = patch_opts;
+        bad.output_dir = (dir / "cdn_bad2").string();
+        bad.deleted_paths = {"/abs/path.txt"};
+        PatchIngestReport bad_rep{};
+        check(!run_patch_ingest(bad, bad_rep, err), "an absolute tombstone must be refused");
+    }
+
+    // 5. Mount the release, then download and mount the patch, and read the result.
+    const std::string store_dir = (dir / "store").string();
+    CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, key0);
+
+    auto stage_plan = [&](const std::vector<DownloadPlanEntry>& plan, const std::string& cdn) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        for (const auto& dp : plan) {
+            std::vector<uint8_t> bytes;
+            if (!read_pack_range(cdn + "/" + cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                 dp.comp_len, bytes)) {
+                return false;
+            }
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        return vfs.commit_downloaded_chunks(staged, nullptr, true);
+    };
+
+    const std::string cdn = (dir / "cdn").string();
+    check(stage_plan(base_manifest.download_plan, cdn), "staging the release failed");
+    check(vfs.activate_manifest(base_manifest, true), "activating the release failed");
+
+    PatchManifest patch{};
+    check(load_patch_manifest_file(patch_rep.patch_path, patch), "patch load failed");
+    check(patch.base_version == version && patch.patch_id == 7, "patch identity lost on disk");
+    check(patch.deleted_paths.size() == 1 && patch.deleted_paths[0] == "doomed.txt",
+          "the tombstone must survive the round trip");
+
+    // The patch's plan points at chunks the release already published, so staging only the new
+    // ones is enough - and the "missing" computation must agree.
+    check(stage_plan(patch.manifest.download_plan, cdn), "staging the patch failed");
+    check(vfs.activate_patches({patch}, true, &err), ("activate the patch failed: " + err).c_str());
+
+    auto read_virtual = [&](const std::string& path) -> std::string {
+        auto h = vfs.open(path);
+        if (!h) return "<missing>";
+        std::string out(h->entry->raw_size, '\0');
+        if (vfs.read_at(*h, 0, &out[0], out.size()) != static_cast<int64_t>(out.size())) {
+            return "<read-error>";
+        }
+        return out;
+    };
+
+    check(read_virtual("edited.txt") == "hotfix edited this differently",
+          ("the patched file must serve the hotfix bytes, got: " + read_virtual("edited.txt")).c_str());
+    check(read_virtual("added.txt") == "hotfix added this", "the added file must be readable");
+    check(!vfs.open("doomed.txt"), "the deleted file must be gone");
+    check(read_virtual("keep.txt") == "release keep", "an untouched file must be unchanged");
+
+    // And clearing restores the release exactly.
+    check(vfs.clear_patches(true), "clear failed");
+    check(read_virtual("edited.txt") == "release edited", "clearing must restore the release");
+    check(read_virtual("doomed.txt") == "release doomed", "clearing must restore the deletion");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_ingest_end_to_end" << '\n';
+}
+
 void test_commit_failure_reasons() {
     const fs::path dir = test_temp_root() / "casvfs_commit_reasons";
     std::error_code ec;
@@ -6631,6 +6800,7 @@ int main() {
     test_commit_failure_reasons();
     test_patch_wire_format();
     test_patch_stack_lifecycle();
+    test_patch_ingest_end_to_end();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();

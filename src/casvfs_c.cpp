@@ -465,6 +465,136 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
     }
 }
 
+// ---- Patch hotfix stack ----
+
+namespace {
+
+// Parses the caller's patch array into manifests. Returns a C ABI status: an argument mistake
+// and bytes that arrived but failed to parse are different answers, and a host reacts to them
+// differently (fix the call vs. re-download the patch).
+int32_t load_patches(const uint8_t* const* bufs, const size_t* lens, size_t count,
+                     std::vector<casvfs::PatchManifest>& out) {
+    if (count > 0 && (!bufs || !lens)) return CASVFS_ERR_INVALID_ARG;
+    if (count > casvfs::kMaxActivePatches) return CASVFS_ERR_INVALID_ARG;
+    out.clear();
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!bufs[i] || lens[i] == 0) return CASVFS_ERR_INVALID_ARG;
+        casvfs::PatchManifest pm{};
+        if (!casvfs::deserialize_patch_manifest(bufs[i], lens[i], pm)) return CASVFS_ERR_CORRUPT;
+        out.push_back(std::move(pm));
+    }
+    return CASVFS_OK;
+}
+
+} // namespace
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_patches_ranges_bytes(
+    casvfs_engine_t* engine, const uint8_t* const* patch_bufs, const size_t* patch_lens,
+    size_t patch_count, const char* tags_nl, const char* files_nl, int32_t include_all_when_empty,
+    uint64_t max_gap_bytes, uint64_t max_range_bytes, casvfs_range_request_t* out_requests,
+    size_t max_requests, size_t* out_total_requests, size_t* out_total_chunks) {
+    if (!engine || !engine->impl || !out_total_requests || patch_count == 0) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    try {
+        std::vector<casvfs::PatchManifest> patches;
+        const int32_t loaded = load_patches(patch_bufs, patch_lens, patch_count, patches);
+        if (loaded != CASVFS_OK) return loaded;
+
+        const casvfs::SyncFilter filter =
+            make_filter(tags_nl, files_nl, include_all_when_empty);
+        casvfs::SyncPlanOptions opts{};
+        apply_range_options(max_gap_bytes, max_range_bytes, opts);
+        // The array overload merges every layer's plan before filtering, so a chunk shared by
+        // two layers is one entry and the ranges merge across layers.
+        const auto plan = engine->impl->build_range_sync_plan(patches, filter, opts);
+        return fill_range_plan(plan, out_requests, max_requests, out_total_requests,
+                               out_total_chunks);
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_patches_bytes(
+    casvfs_engine_t* engine, const uint8_t* const* patch_bufs, const size_t* patch_lens,
+    size_t patch_count) {
+    if (!engine || !engine->impl || patch_count == 0) return CASVFS_ERR_INVALID_ARG;
+    try {
+        std::vector<casvfs::PatchManifest> patches;
+        const int32_t loaded = load_patches(patch_bufs, patch_lens, patch_count, patches);
+        if (loaded != CASVFS_OK) return loaded;
+        std::string why;
+        if (!engine->impl->register_pending_patches(patches, &why)) {
+            // An inconsistent stack is the caller's data being wrong, not an I/O failure; the
+            // distinction matters because only one of them is worth retrying.
+            return why.find("could not write") != std::string::npos ? CASVFS_ERR_IO
+                                                                    : CASVFS_ERR_INVALID_ARG;
+        }
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_patches_bytes(
+    casvfs_engine_t* engine, const uint8_t* const* patch_bufs, const size_t* patch_lens,
+    size_t patch_count, int32_t persist_atomic) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        // count == 0 is the declared-empty stack, which means "no hotfix": the same thing
+        // clear_patches() does, reached through the usual entry point.
+        if (patch_count == 0) {
+            return engine->impl->clear_patches(persist_atomic != 0) ? CASVFS_OK : CASVFS_ERR_IO;
+        }
+        std::vector<casvfs::PatchManifest> patches;
+        const int32_t loaded = load_patches(patch_bufs, patch_lens, patch_count, patches);
+        if (loaded != CASVFS_OK) return loaded;
+
+        std::string why;
+        if (!engine->impl->activate_patches(patches, persist_atomic != 0, &why)) {
+            return why.find("could not write") != std::string::npos ? CASVFS_ERR_IO
+                                                                    : CASVFS_ERR_INVALID_ARG;
+        }
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_clear_patches(casvfs_engine_t* engine,
+                                                    int32_t persist_atomic) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return engine->impl->clear_patches(persist_atomic != 0) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_current_patches_info(casvfs_engine_t* engine,
+                                                           uint32_t* out_base_version,
+                                                           uint32_t* out_patch_ids, size_t cap,
+                                                           size_t* out_count) {
+    if (!engine || !engine->impl || !out_count) return CASVFS_ERR_INVALID_ARG;
+    try {
+        const auto patches = engine->impl->current_patches();
+        *out_count = patches.size();
+        if (out_base_version) {
+            *out_base_version = patches.empty() ? 0 : patches.front().base_version;
+        }
+        // cap == 0 with a non-null buffer means "size only", which lets a host avoid a
+        // two-call dance when it already knows the bound.
+        if (out_patch_ids && cap > 0) {
+            const size_t n = std::min(cap, patches.size());
+            for (size_t i = 0; i < n; ++i) out_patch_ids[i] = patches[i].patch_id;
+        }
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     casvfs_engine_t* engine,
     double compaction_threshold,

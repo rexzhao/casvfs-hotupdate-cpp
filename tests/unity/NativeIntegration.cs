@@ -47,7 +47,9 @@ internal static class NativeIntegration
             // A non-ASCII store path: the native side takes it as LPUTF8Str, so this also
             // covers the marshaling of the storage directory itself.
             DriveStore(fx, Path.Combine(work, "存储"));
+            DrivePatches(fx, Path.Combine(work, "存储_patch"));
             Console.WriteLine("[PASS] native integration: plan -> commit -> activate -> stream -> gc");
+            Console.WriteLine("[PASS] patch integration: plan -> commit -> activate patches -> stream -> clear");
         }
         finally
         {
@@ -60,6 +62,10 @@ internal static class NativeIntegration
         internal byte[] Manifest = Array.Empty<byte>();
         internal string CdnDir = string.Empty;
         internal Dictionary<string, byte[]> Files = new Dictionary<string, byte[]>();
+        // A hotfix layer on top of Manifest: a.bin gets new bytes, added.bin appears.
+        internal byte[] Patch = Array.Empty<byte>();
+        internal byte[] PatchedA = Array.Empty<byte>();
+        internal byte[] AddedFile = Array.Empty<byte>();
 
         internal static Fixture Build(string cli, string work)
         {
@@ -105,7 +111,170 @@ internal static class NativeIntegration
                     throw new Exception("casvfs_cli pack failed: " + stderr + stdout);
             }
             f.Manifest = File.ReadAllBytes(Path.Combine(cdn, "manifest_v0007.bin"));
+
+            // The hotfix: one changed file plus one added file, built by the same CLI so the C#
+            // side sees exactly what a release pipeline would publish.
+            string hotfix = Path.Combine(work, "hotfix");
+            Directory.CreateDirectory(hotfix);
+            var patchedA = new byte[120 * 1024];
+            new Random(4242).NextBytes(patchedA);
+            File.WriteAllBytes(Path.Combine(hotfix, "a.bin"), patchedA);
+            var added = new byte[64 * 1024];
+            new Random(9999).NextBytes(added);
+            File.WriteAllBytes(Path.Combine(hotfix, "added.bin"), added);
+            f.PatchedA = patchedA;
+            f.AddedFile = added;
+
+            string hotfixList = Path.Combine(work, "hotfix_list.txt");
+            File.WriteAllText(hotfixList, "a.bin = core\nadded.bin = core\n");
+
+            var psi2 = new ProcessStartInfo(cli)
+            {
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+            };
+            foreach (var arg in new[]
+            {
+                "pack-patch", "--in", hotfix, "--out", cdn, "--base-version", "7", "--patch", "3",
+                "--pack-id", "703", "--salt", SaltHex, "--key", "0:" + KeyHex,
+                "--file-list", hotfixList, "--prev-manifest", cdn,
+            })
+            {
+                psi2.ArgumentList.Add(arg);
+            }
+            using (var p = Process.Start(psi2) ?? throw new Exception("cannot start casvfs_cli"))
+            {
+                var stderrTask = p.StandardError.ReadToEndAsync();
+                string stdout = p.StandardOutput.ReadToEnd();
+                string stderr = stderrTask.GetAwaiter().GetResult();
+                p.WaitForExit();
+                if (p.ExitCode != 0)
+                    throw new Exception("casvfs_cli pack-patch failed: " + stderr + stdout);
+            }
+            f.Patch = File.ReadAllBytes(Path.Combine(cdn, "patch_v0007_p0003.bin"));
             return f;
+        }
+    }
+
+    // The hotfix path through the same P/Invoke surface: plan a stack's ranges, commit them,
+    // activate the stack, read the patched bytes, then clear it and read the release bytes back.
+    // Done on a fresh store so the two tests cannot mask each other's state.
+    private static void DrivePatches(Fixture fx, string storeDir)
+    {
+        IntPtr engine = NativeMethods.casvfs_create(NativeMethods.Utf8(storeDir), 0, 0);
+        if (engine == IntPtr.Zero) throw new Exception("casvfs_create failed");
+        try
+        {
+            var key = Convert.FromHexString(KeyHex);
+            int rc = NativeMethods.casvfs_add_key(engine, 0, key);
+            if (rc != 0) throw new Exception("casvfs_add_key failed: " + rc);
+
+            // 1. The release. Same three-step flow as DriveStore, without the streaming detail.
+            CasVfsRange[] baseRanges = CasVfsLists.PlanRanges(engine, fx.Manifest, 0, 4 * 1024 * 1024);
+            CommitRanges(engine, fx.CdnDir, baseRanges);
+            rc = NativeMethods.casvfs_activate_manifest_bytes(
+                engine, fx.Manifest, (UIntPtr)(ulong)fx.Manifest.Length, 1);
+            if (rc != 0) throw new Exception("activate release failed: " + rc);
+
+            // 2. The patch. Its plan must be planned as a stack (count == 1 here), not with the
+            //    single-manifest entry point: the envelope AAD differs.
+            var patches = new[] { fx.Patch };
+            CasVfsRange[] patchRanges = CasVfsLists.PlanPatchRanges(engine, patches);
+            CommitRanges(engine, fx.CdnDir, patchRanges);
+
+            // 3. Activate, then read the changed and the added file.
+            CasVfsLists.ActivatePatches(engine, patches, true);
+            uint[] ids = CasVfsLists.GetCurrentPatches(engine, out uint baseVersion);
+            if (baseVersion != 7) throw new Exception("patch base version lost: " + baseVersion);
+            if (ids.Length != 1 || ids[0] != 3)
+                throw new Exception("the mounted stack does not report patch 3");
+
+            ReadAndCompare(engine, "a.bin", fx.PatchedA, "the patched file did not serve the hotfix bytes");
+            ReadAndCompare(engine, "added.bin", fx.AddedFile, "the file added by the patch is missing");
+            ReadAndCompare(engine, "b.bin", fx.Files["b.bin"], "an untouched file changed");
+
+            // 4. Clearing restores the release exactly.
+            CasVfsLists.ClearPatches(engine, true);
+            ids = CasVfsLists.GetCurrentPatches(engine, out baseVersion);
+            if (ids.Length != 0 || baseVersion != 0)
+                throw new Exception("clearing did not empty the stack");
+            ReadAndCompare(engine, "a.bin", fx.Files["a.bin"], "clearing did not restore a.bin");
+        }
+        finally
+        {
+            NativeMethods.casvfs_destroy(engine);
+        }
+    }
+
+    // Streams one file through CasChunkStream and compares it byte for byte.
+    private static void ReadAndCompare(IntPtr engine, string path, byte[] expected, string what)
+    {
+        using (var s = new CasChunkStream(engine, path))
+        {
+            if (s.Length != expected.Length)
+                throw new Exception(what + ": length " + s.Length + " != " + expected.Length);
+            var got = new byte[expected.Length];
+            int read = 0;
+            while (read < got.Length)
+            {
+                int n = s.Read(got, read, got.Length - read);
+                if (n <= 0) throw new Exception(what + ": short read");
+                read += n;
+            }
+            for (int i = 0; i < got.Length; ++i)
+            {
+                if (got[i] != expected[i])
+                    throw new Exception(what + ": byte " + i + " differs");
+            }
+        }
+    }
+
+    // Commits every chunk of a plan straight from the local CDN pack file, which is what a host's
+    // downloader does with the bytes it fetched.
+    private static void CommitRanges(IntPtr engine, string cdnDir, CasVfsRange[] ranges)
+    {
+        var payloads = new List<(byte[] Id, byte[] Cipher)>();
+        foreach (var r in ranges)
+        {
+            string packPath = Path.Combine(cdnDir,
+                "cdn_pack_v" + r.RemotePackId.ToString("D4") + ".bin");
+            byte[] pack = File.ReadAllBytes(packPath);
+            foreach (var c in r.Chunks)
+            {
+                int start = checked((int)c.RemoteOffset);
+                var cipher = new byte[c.CompLen];
+                Buffer.BlockCopy(pack, start, cipher, 0, cipher.Length);
+                payloads.Add((c.ChunkId, cipher));
+            }
+        }
+        if (payloads.Count == 0) return;
+
+        // The ABI takes a struct array whose Ciphertext is a raw pointer, so each payload is
+        // pinned for the duration of the call and released in the finally block.
+        var handles = new List<IntPtr>();
+        var inputs = new CasVfsChunkInput[payloads.Count];
+        try
+        {
+            for (int i = 0; i < payloads.Count; ++i)
+            {
+                IntPtr mem = Marshal.AllocHGlobal(payloads[i].Cipher.Length);
+                Marshal.Copy(payloads[i].Cipher, 0, mem, payloads[i].Cipher.Length);
+                handles.Add(mem);
+                inputs[i] = new CasVfsChunkInput
+                {
+                    ChunkId = payloads[i].Id,
+                    Ciphertext = mem,
+                    CompLen = (uint)payloads[i].Cipher.Length,
+                };
+            }
+            int rc = NativeMethods.casvfs_commit_chunks(engine, inputs, (UIntPtr)inputs.Length,
+                                                        null, UIntPtr.Zero);
+            if (rc != 0) throw new Exception("commit chunks failed: " + rc);
+        }
+        finally
+        {
+            foreach (IntPtr mem in handles) Marshal.FreeHGlobal(mem);
         }
     }
 
