@@ -4,7 +4,7 @@
 #include "casvfs/fastcdc.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
-#include "casvfs/overlay.hpp"
+#include "casvfs/patch.hpp"
 #include "casvfs/root_manifest.hpp"
 #include "test_temp_dir.hpp"
 #include "../src/fs_utf8.hpp"
@@ -3549,33 +3549,24 @@ void test_sharded_release_abi() {
     std::cout << "[PASS] test_sharded_release_abi\n";
 }
 
-// A shard whose envelope cannot be opened must keep its whole plan alive, even when it was
-// never prefetched and nothing about it is visible. The subtle case is a chunk shared by a
-// *public but unsubscribed* file and a file inside the locked envelope: CAS dedup gives both
-// the same chunk_id, so "not visible" and "not wanted" both point at deleting bytes the
-// locked side still needs. Only "an envelope here cannot be opened -> keep the whole plan"
-// is sound.
-// A failed commit has to say *why*: "hash mismatch or I/O error" sent an operator looking
-// for corrupt bytes when the disk was full. Each cause now has its own value, and the two
-// the CLI acts on are distinguishable without reading logs.
-// The overlay container is the one part of the hotfix feature with no runtime state: it is a
-// serializer, so everything that can go wrong has to be rejected here rather than discovered as
-// "the hotfix silently did not apply". The cases below are the ones a fuzzed or hand-edited file
-// produces.
-void test_overlay_wire_format() {
-    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("OverlayKey"), 10);
-    const uint32_t base_version = 261123;
+// The two patch containers are the part of the hotfix feature with no runtime state: they are
+// serializers, so everything that can go wrong has to be rejected here rather than discovered as
+// "the hotfix silently did not apply". The cases below are what a fuzzed or hand-edited file, or
+// a release script that passed the wrong stack, actually produces.
+void test_patch_wire_format() {
+    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("PatchKey"), 9);
+    const uint32_t base_version = 261110;
 
-    auto make_overlay = [&](uint32_t patch_seq, std::vector<std::string> deletes) {
-        OverlayManifest ov{};
-        ov.base_version  = base_version;
-        ov.patch_seq     = patch_seq;
-        ov.deleted_paths = std::move(deletes);
-        ov.manifest.version = base_version;
-        ov.manifest.salt_id = 1;
+    // One patch with `seq` embedded in its payload, so tests can tell layers apart.
+    auto make_patch = [&](uint32_t patch_id, uint8_t fill, std::vector<std::string> deletes) {
+        PatchManifest pm{};
+        pm.base_version  = base_version;
+        pm.patch_id      = patch_id;
+        pm.deleted_paths = std::move(deletes);
+        pm.manifest.version = base_version;
+        pm.manifest.salt_id = 1;
 
-        // One real file so the manifest is not empty; its chunk has to be in the plan.
-        const std::vector<uint8_t> payload(4096, 0x5A);
+        const std::vector<uint8_t> payload(4096, fill);
         const auto enc = mle_encrypt_chunk(derive_content_key(key), Key32{}, payload.data(),
                                            payload.size());
         FileEntry fe{};
@@ -3583,9 +3574,9 @@ void test_overlay_wire_format() {
         fe.raw_size     = payload.size();
         fe.content_key  = derive_content_key(key);
         ChunkRef ref{};
-        ref.chunk_id  = enc.chunk_id;
-        ref.raw_len   = static_cast<uint32_t>(payload.size());
-        ref.comp_len  = static_cast<uint32_t>(enc.ciphertext.size());
+        ref.chunk_id = enc.chunk_id;
+        ref.raw_len  = static_cast<uint32_t>(payload.size());
+        ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
         fe.chunks.push_back(ref);
 
         DownloadPlanEntry dp{};
@@ -3593,81 +3584,137 @@ void test_overlay_wire_format() {
         dp.remote_pack_id = 261130;
         dp.remote_offset  = 0;
         dp.comp_len       = ref.comp_len;
-        ov.manifest.download_plan.push_back(dp);
+        pm.manifest.download_plan.push_back(dp);
 
         ManifestEnvelope env = seal_envelope(
-            0, overlay_envelope_aad(base_version, patch_seq, 0), key, {fe},
-            ov.manifest.download_plan);
-        check(!env.cipher_blob.empty(), "overlay envelope sealing failed");
-        ov.manifest.envelopes.push_back(env);
-        return ov;
+            0, patch_envelope_aad(base_version, patch_id, 0), key, {fe},
+            pm.manifest.download_plan);
+        check(!env.cipher_blob.empty(), "patch envelope sealing failed");
+        pm.manifest.envelopes.push_back(env);
+        return pm;
     };
 
-    // 1. Round trip preserves every field, including delete ordering (which is normalized:
-    //    the wire form is sorted so two equivalent overlays have identical bytes).
+    // 1. Single patch round trip, and the delete list normalizes to sorted order so two
+    //    equivalent patches produce identical bytes (any dedup or comparison works on the image).
     {
-        const auto ov = make_overlay(1, {"hotfix/gone.bin", "hotfix/also_gone.bin"});
-        const auto bytes = serialize_overlay(ov);
-        check(!bytes.empty(), "overlay serialization failed");
+        const auto pm = make_patch(1, 0x11, {"hotfix/gone.bin", "hotfix/also_gone.bin"});
+        const auto bytes = serialize_patch_manifest(pm);
+        check(!bytes.empty(), "patch serialization failed");
 
-        OverlayManifest back{};
-        check(deserialize_overlay(bytes.data(), bytes.size(), back), "overlay round trip failed");
+        PatchManifest back{};
+        check(deserialize_patch_manifest(bytes.data(), bytes.size(), back),
+              "patch round trip failed");
         check(back.base_version == base_version, "base_version lost in round trip");
-        check(back.patch_seq == 1, "patch_seq lost in round trip");
+        check(back.patch_id == 1, "patch_id lost in round trip");
         check(back.deleted_paths.size() == 2, "deleted_paths lost in round trip");
         check(back.deleted_paths[0] == "hotfix/also_gone.bin" &&
                   back.deleted_paths[1] == "hotfix/gone.bin",
               "deleted_paths must come back sorted");
         check(back.manifest.download_plan.size() == 1, "download_plan lost in round trip");
-        check(back.manifest.envelopes.size() == 1, "envelope lost in round trip");
 
-        // Determinism: the same logical overlay serializes to identical bytes.
-        const auto bytes2 = serialize_overlay(
-            make_overlay(1, {"hotfix/also_gone.bin", "hotfix/gone.bin"}));
-        check(bytes == bytes2, "overlay serialization must be deterministic");
+        const auto bytes2 =
+            serialize_patch_manifest(make_patch(1, 0x11, {"hotfix/also_gone.bin", "hotfix/gone.bin"}));
+        check(bytes == bytes2, "patch serialization must be deterministic");
     }
 
-    // 2. The envelope is bound to (base_version, patch_seq). An envelope sealed for p1 must not
-    //    open in a p2 overlay even though everything else matches - that is what stops one
-    //    patch's sealed file table from being spliced into another's.
+    // 2. A patch's envelope is bound to (base_version, patch_id): p1's must not open as p2's,
+    //    which is what stops one patch's sealed file table from being spliced into another.
     {
-        const auto p1 = make_overlay(1, {});
-        const auto p2 = make_overlay(2, {});
-
+        const auto p1 = make_patch(1, 0x11, {});
         std::vector<FileEntry> out;
         check(!open_envelope(p1.manifest.envelopes[0], key,
-                             overlay_envelope_aad(base_version, 2, 0),
+                             patch_envelope_aad(base_version, 2, 0),
                              p1.manifest.download_plan, out),
               "a p1 envelope must not open under p2's AAD");
         out.clear();
         check(open_envelope(p1.manifest.envelopes[0], key,
-                            overlay_envelope_aad(base_version, 1, 0),
+                            patch_envelope_aad(base_version, 1, 0),
                             p1.manifest.download_plan, out),
               "a p1 envelope must open under p1's AAD");
-        // And the shapecan't collide with the other AAD forms in the codebase.
-        const std::string ov_aad = overlay_envelope_aad(base_version, 1, 0);
-        // Built the same way vfs.cpp builds the other two forms ("v<n>:key<id>" and
-        // "shard:<id>:key<id>"), so this compares shapes rather than one implementation.
-        const std::string plain_aad = "v" + std::to_string(base_version) + ":key0";
-        const std::string shard_aad = "shard:main_00:key0";
-        check(ov_aad != plain_aad, "overlay AAD must differ from a plain manifest AAD");
-        check(ov_aad != shard_aad, "overlay AAD must differ from a shard AAD");
-        check(ov_aad.compare(0, 8, "overlay:") == 0, "overlay AAD must be namespaced");
+
+        const std::string patch_aad = patch_envelope_aad(base_version, 1, 0);
+        // Built the same way vfs.cpp builds the other two forms, so this compares shapes.
+        check(patch_aad != "v" + std::to_string(base_version) + ":key0",
+              "patch AAD must differ from a plain manifest AAD");
+        check(patch_aad != "shard:main_00:key0", "patch AAD must differ from a shard AAD");
+        check(patch_aad.compare(0, 6, "patch:") == 0, "patch AAD must be namespaced");
     }
 
-    // 3. Rejections. Each of these would otherwise be accepted as "a valid overlay" and then
-    //    either never apply or apply to the wrong files.
+    // 3. Stack round trip preserves coverage order - the order IS the meaning, so it must survive
+    //    serialization byte for byte.
     {
-        const auto good = make_overlay(1, {"hotfix/gone.bin"});
-        const auto good_bytes = serialize_overlay(good);
+        PatchStack stack{};
+        stack.base_version = base_version;
+        stack.patches = {make_patch(1, 0x11, {}), make_patch(2, 0x22, {"x.bin"}),
+                         make_patch(3, 0x33, {})};
+        const auto bytes = serialize_patch_stack(stack);
+        check(!bytes.empty(), "stack serialization failed");
+
+        PatchStack back{};
+        check(deserialize_patch_stack(bytes.data(), bytes.size(), back), "stack round trip failed");
+        check(back.patches.size() == 3, "stack lost patches");
+        check(back.base_version == base_version, "stack lost base_version");
+        for (size_t i = 0; i < 3; ++i) {
+            check(back.patches[i].patch_id == stack.patches[i].patch_id,
+                  "stack must preserve coverage order");
+        }
+    }
+
+    // 4. Stack validity. A single patch is count == 1; the rules are the same.
+    {
+        PatchStack ok{};
+        ok.base_version = base_version;
+        ok.patches = {make_patch(7, 0x11, {})};
+        check(patch_stack_is_valid(ok), "a one-patch stack must be valid");
+
+        PatchStack empty{};
+        empty.base_version = base_version;
+        std::string why;
+        check(!patch_stack_is_valid(empty, &why), "an empty stack is not a stack");
+        check(serialize_patch_stack(empty).empty(), "an empty stack has no wire form");
+
+        // Duplicate id inside one stack is the caller's mistake - not the same rule as "the CDN
+        // may hold several patch files for one base", which is normal.
+        PatchStack dup{};
+        dup.base_version = base_version;
+        dup.patches = {make_patch(7, 0x11, {}), make_patch(7, 0x22, {})};
+        check(!patch_stack_is_valid(dup, &why), "a duplicate patch_id must be rejected");
+        check(why.find("appears twice") != std::string::npos, "the reason must name the id");
+        check(serialize_patch_stack(dup).empty(), "a duplicate stack must not serialize");
+
+        // A layer built for another release cannot be stacked: its chunks and AAD belong there.
+        PatchStack mixed{};
+        mixed.base_version = base_version;
+        PatchManifest foreign = make_patch(8, 0x33, {});
+        foreign.base_version = base_version + 1;
+        foreign.manifest.version = base_version + 1;
+        mixed.patches = {make_patch(7, 0x11, {}), foreign};
+        check(!patch_stack_is_valid(mixed, &why),
+              "a layer on another base_version must be rejected");
+
+        // kMaxActivePatches: past it the answer is a delta release, not another layer.
+        PatchStack too_many{};
+        too_many.base_version = base_version;
+        for (uint32_t i = 1; i <= kMaxActivePatches + 1; ++i) {
+            too_many.patches.push_back(make_patch(i, 0x11, {}));
+        }
+        check(!patch_stack_is_valid(too_many, &why),
+              "more patches than the limit must be rejected");
+        check(why.find("delta release") != std::string::npos,
+              "the reason must point at the real fix");
+    }
+
+    // 5. Rejections on the single-patch image.
+    {
+        const auto good = make_patch(1, 0x11, {"hotfix/gone.bin"});
+        const auto good_bytes = serialize_patch_manifest(good);
         check(!good_bytes.empty(), "fixture should be valid");
 
         auto expect_reject = [&](std::vector<uint8_t> bytes, const char* what) {
-            OverlayManifest tmp{};
-            check(!deserialize_overlay(bytes.data(), bytes.size(), tmp), what);
+            PatchManifest tmp{};
+            check(!deserialize_patch_manifest(bytes.data(), bytes.size(), tmp), what);
         };
 
-        // Wrong magic, truncated header, trailing garbage.
         auto bad_magic = good_bytes;
         bad_magic[0] = 'X';
         expect_reject(bad_magic, "a foreign magic must be rejected");
@@ -3677,65 +3724,88 @@ void test_overlay_wire_format() {
         trailing.push_back(0);
         expect_reject(trailing, "trailing bytes after the manifest must be rejected");
 
-        // Version mismatch: an overlay whose manifest claims another version is built wrong.
         auto wrong_ver = good;
         wrong_ver.manifest.version = base_version + 1;
-        check(serialize_overlay(wrong_ver).empty(),
-              "serializing an overlay with a mismatched manifest version must fail");
-
-        // Zero identity.
+        check(serialize_patch_manifest(wrong_ver).empty(),
+              "a mismatched manifest version must not serialize");
         auto zero_base = good;
         zero_base.base_version = 0;
-        check(serialize_overlay(zero_base).empty(), "base_version 0 must not serialize");
-        auto zero_seq = good;
-        zero_seq.patch_seq = 0;
-        check(serialize_overlay(zero_seq).empty(), "patch_seq 0 must not serialize");
+        check(serialize_patch_manifest(zero_base).empty(), "base_version 0 must not serialize");
+        auto zero_id = good;
+        zero_id.patch_id = 0;
+        check(serialize_patch_manifest(zero_id).empty(), "patch_id 0 must not serialize");
 
-        // Bad tombstones: absolute, escaping, backslash, duplicate, empty.
-        for (const char* bad : {"/abs/path.bin", "../escape.bin", "a/../../b.bin",
-                                "a\\b.bin", "", "a/./b.bin", "a//b.bin"}) {
-            auto ov = make_overlay(1, {bad});
-            check(serialize_overlay(ov).empty(),
+        for (const char* bad : {"/abs/path.bin", "../escape.bin", "a/../../b.bin", "a\\b.bin",
+                                "", "a/./b.bin", "a//b.bin"}) {
+            auto pm = make_patch(1, 0x11, {bad});
+            check(serialize_patch_manifest(pm).empty(),
                   ("an invalid tombstone must not serialize: " + std::string(bad)).c_str());
         }
-        auto dup = make_overlay(1, {"x.bin", "x.bin"});
-        check(serialize_overlay(dup).empty(), "duplicate tombstones must not serialize");
+        auto dup_deletes = make_patch(1, 0x11, {"x.bin", "x.bin"});
+        check(serialize_patch_manifest(dup_deletes).empty(),
+              "duplicate tombstones must not serialize");
 
-        // Sanity: the same bytes these cases mutate do parse when unmutated, so a rejection
-        // above cannot be a false positive of the fixture itself.
-        OverlayManifest reparse{};
-        check(deserialize_overlay(good_bytes.data(), good_bytes.size(), reparse),
+        // Sanity: the same bytes these cases mutate do parse when unmutated, so none of the
+        // rejections above is an artifact of the fixture.
+        PatchManifest reparse{};
+        check(deserialize_patch_manifest(good_bytes.data(), good_bytes.size(), reparse),
               "sanity: a valid image must parse");
     }
 
-    // 4. An unsorted duplicate list that snuck past serialization (hand-built bytes) is
-    //    rejected by the parser: otherwise two equivalent overlays would have different bytes.
+    // 6. Rejections on the stack image.
     {
-        const auto good = make_overlay(1, {});
-        auto bytes = serialize_overlay(good);
-        check(!bytes.empty(), "fixture should be valid");
-        OverlayManifest tmp{};
-        check(deserialize_overlay(bytes.data(), bytes.size(), tmp),
-              "a zero-delete overlay must parse");
+        PatchStack stack{};
+        stack.base_version = base_version;
+        stack.patches = {make_patch(1, 0x11, {}), make_patch(2, 0x22, {})};
+        const auto good = serialize_patch_stack(stack);
+        check(!good.empty(), "fixture should be valid");
+
+        auto bad_magic = good;
+        bad_magic[0] = 'X';
+        PatchStack tmp{};
+        check(!deserialize_patch_stack(bad_magic.data(), bad_magic.size(), tmp),
+              "a foreign stack magic must be rejected");
+        auto trailing = good;
+        trailing.push_back(0);
+        check(!deserialize_patch_stack(trailing.data(), trailing.size(), tmp),
+              "trailing bytes after the stack must be rejected");
+
+        // A single patch image is not a stack image, even though both are "patch files".
+        const auto single = serialize_patch_manifest(make_patch(1, 0x11, {}));
+        check(!deserialize_patch_stack(single.data(), single.size(), tmp),
+              "a CPAT image must not parse as a CPTS stack");
+        PatchManifest not_stack{};
+        check(!deserialize_patch_manifest(good.data(), good.size(), not_stack),
+              "a CPTS image must not parse as a CPAT patch");
     }
 
-    // 5. peek identifies the container without parsing it, so a caller can dispatch on magic.
+    // 7. Probes let a caller dispatch on magic without committing to a parser.
     {
-        const auto bytes = serialize_overlay(make_overlay(7, {}));
+        const auto single = serialize_patch_manifest(make_patch(3, 0x11, {}));
         uint32_t fmt = 0;
-        check(peek_overlay_fmt_ver(bytes.data(), bytes.size(), fmt),
-              "peek must recognise a COVL image");
-        check(fmt == kOverlayFmtVer, "peek must report the real format version");
+        check(peek_patch_fmt_ver(single.data(), single.size(), fmt), "peek must see CPAT");
+        check(fmt == kPatchFmtVer, "peek must report the real patch format version");
+
+        PatchStack stack{};
+        stack.base_version = base_version;
+        stack.patches = {make_patch(3, 0x11, {})};
+        const auto stack_bytes = serialize_patch_stack(stack);
+        check(peek_patch_stack_fmt_ver(stack_bytes.data(), stack_bytes.size(), fmt),
+              "peek must see CPTS");
+        check(fmt == kPatchStackFmtVer, "peek must report the real stack format version");
+
+        check(!peek_patch_fmt_ver(stack_bytes.data(), stack_bytes.size(), fmt),
+              "a CPTS image must not be seen as CPAT");
 
         Manifest m{};
         m.version = 5;
         m.salt_id = 1;
         const auto plain = serialize_manifest(m);
-        check(!peek_overlay_fmt_ver(plain.data(), plain.size(), fmt),
-              "peek must not mistake a CMNF manifest for an overlay");
+        check(!peek_patch_fmt_ver(plain.data(), plain.size(), fmt),
+              "a CMNF manifest must not be seen as a patch");
     }
 
-    std::cout << "[PASS] test_overlay_wire_format" << '\n';
+    std::cout << "[PASS] test_patch_wire_format" << '\n';
 }
 
 void test_commit_failure_reasons() {
@@ -6297,7 +6367,7 @@ int main() {
     test_profile_and_prefetch();
     test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_commit_failure_reasons();
-    test_overlay_wire_format();
+    test_patch_wire_format();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();

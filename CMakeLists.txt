@@ -27,7 +27,7 @@ set(CASVFS_SOURCES
     src/fastcdc.cpp
     src/codec.cpp
     src/manifest.cpp
-    src/overlay.cpp
+    src/patch.cpp
     src/root_manifest.cpp
     src/subscriptions.cpp
     src/volume_store.cpp
