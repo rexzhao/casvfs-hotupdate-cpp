@@ -1,7 +1,35 @@
 CXX      ?= g++
+CC       ?= gcc
 AR       ?= ar
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -fPIC -fvisibility=hidden -Iinclude
+# The vendored codecs under third_party/abconv are C and are not warning-clean at -Wextra.
+CFLAGS   ?= -O2 -w -fPIC
 LDFLAGS  ?= -pthread
+
+# zstd is the wire default (CMakeLists.txt says why): the packer writes zstd chunks and zstd
+# sub-manifest images, and a reader without it cannot open a single envelope. Detect it here
+# instead of making every caller pass CXXFLAGS/LDFLAGS by hand - the previous setup produced
+# two kinds of binary that looked identical and disagreed on every pack.
+#
+# ZSTD_DIR points at an install prefix; without it the compiler's own include/lib path is
+# used, which is where MSYS2 and distro packages put it. ZSTD=0 forces the LZ77-only build.
+ZSTD ?= auto
+ifeq ($(ZSTD),auto)
+ZSTD_HEADER := $(firstword $(wildcard $(if $(ZSTD_DIR),$(ZSTD_DIR)/include/)zstd.h \
+                                        /c/msys64/ucrt64/include/zstd.h \
+                                        /usr/include/zstd.h))
+ZSTD := $(if $(ZSTD_HEADER),1,0)
+ifeq ($(ZSTD),0)
+# Say it once, loudly, but only on the automatic path: ZSTD=0 asked for on purpose is not a
+# mistake. A silent LZ77-only build looks identical at the command line and then fails on
+# every current pack with "needs the zstd codec", which reads like a corrupt release.
+$(warning zstd.h not found: building the LZ77-only client. That client can read older packs but not the zstd packs this pipeline produces. Install zstd (apt install libzstd-dev / pacman -S mingw-w64-ucrt-x86_64-zstd) or set ZSTD_DIR=<prefix>.)
+endif
+endif
+ifeq ($(ZSTD),1)
+ZSTD_CPPFLAGS := -DCASVFS_USE_ZSTD=1 $(if $(ZSTD_DIR),-I$(ZSTD_DIR)/include)
+ZSTD_LDFLAGS  := $(if $(ZSTD_DIR),-L$(ZSTD_DIR)/lib) -lzstd
+endif
 
 # The tools read the process command line with GetCommandLineW + CommandLineToArgvW
 # (tools/utf8_argv.hpp) so non-ANSI paths survive. MinGW links shell32 by default, but naming
@@ -21,7 +49,18 @@ SHARED_LIB := $(BUILD_DIR)/libcasvfs.so
 STATIC_LIB := $(BUILD_DIR)/libcasvfs.a
 INGEST_BIN := $(BUILD_DIR)/casvfs_ingest
 CLI_BIN    := $(BUILD_DIR)/casvfs_cli
+ABCONV_BIN := $(BUILD_DIR)/abconv
 TEST_BIN   := $(BUILD_DIR)/casvfs_tests
+
+# abconv is standalone: it links the vendored LZ4/LZMA codecs, not libcasvfs.
+# The parser (ab_bundle.cpp) and the in-memory rewriter (ab_rewrite.cpp) are their own objects
+# so `casvfs_cli pack --ab-rewrite` can link the same code without going through the CLI.
+ABCONV_TP    := third_party/abconv
+ABCONV_CSRC  := $(ABCONV_TP)/lz4.c $(ABCONV_TP)/lz4hc.c $(ABCONV_TP)/LzmaDec.c
+ABCONV_COBJS := $(patsubst $(ABCONV_TP)/%.c,$(BUILD_DIR)/abconv_obj/%.o,$(ABCONV_CSRC))
+ABCONV_LIB_OBJS := $(BUILD_DIR)/abconv_obj/ab_bundle.o $(BUILD_DIR)/abconv_obj/ab_rewrite.o
+ABCONV_HDRS  := tools/ab_bundle.hpp tools/ab_rewrite.hpp
+
 # CLI option-table / config-file tests: includes tools/cli_config.hpp, needs no library.
 CLI_TEST_BIN := $(BUILD_DIR)/casvfs_cli_config_tests
 
@@ -62,7 +101,7 @@ RUN_ENV = $(if $(CXX_BINDIR),PATH="$(CXX_BINDIR):$$PATH" ,)
 
 .PHONY: all test clean
 
-all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(TEST_BINS)
+all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(ABCONV_BIN) $(TEST_BINS)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR) $(NEEDS_BUILD_TMP)
@@ -72,15 +111,15 @@ $(BUILD_DIR):
 # keeps running - a class that grew a member then has two different sizes, and the result is
 # a heap corruption that looks like a logic bug in whatever ran last. It cost three wrong
 # diagnoses before it was tracked.
-DEPS := $(LIB_OBJS:.o=.d)
+DEPS := $(LIB_OBJS:.o=.d) $(ABCONV_LIB_OBJS:.o=.d)
 
 $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_EXPORTS -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_EXPORTS -c $< -o $@
 
 -include $(DEPS)
 
 $(SHARED_LIB): $(LIB_OBJS)
-	$(CXX) -shared -o $@ $^ $(LDFLAGS)
+	$(CXX) -shared -o $@ $^ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(STATIC_LIB): $(LIB_OBJS)
 	$(AR) rcs $@ $^
@@ -88,18 +127,35 @@ $(STATIC_LIB): $(LIB_OBJS)
 # The tools include their headers from this directory (quoted includes resolve next to
 # the source), so track them as prerequisites or a header edit leaves a stale binary.
 TOOL_HEADERS := $(wildcard tools/*.hpp)
-
 $(INGEST_BIN): tools/casvfs_ingest.cpp $(TOOL_HEADERS) $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
-$(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+# casvfs_cli also carries the UnityFS rewriter, so `pack --ab-rewrite` needs no extra binary.
+$(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB) $(ABCONV_LIB_OBJS) $(ABCONV_COBJS)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools -I$(ABCONV_TP) $< $(STATIC_LIB) \
+		$(ABCONV_LIB_OBJS) $(ABCONV_COBJS) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
+
+# Not $(BUILD_DIR)/abconv/: that path is the binary itself, and make would then treat
+# the executable's name as a directory.
+$(BUILD_DIR)/abconv_obj/%.o: $(ABCONV_TP)/%.c | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/abconv_obj/%.o: tools/%.cpp $(ABCONV_HDRS) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -I$(ABCONV_TP) -c $< -o $@
+
+$(ABCONV_BIN): tools/abconv.cpp $(ABCONV_HDRS) $(ABCONV_LIB_OBJS) $(ABCONV_COBJS)
+	$(CXX) $(CXXFLAGS) -Itools -I$(ABCONV_TP) -o $@ tools/abconv.cpp \
+		$(ABCONV_LIB_OBJS) $(ABCONV_COBJS) $(LDFLAGS)
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
+		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.hpp $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -Itools -DCASVFS_STATIC $< $(STATIC_LIB) \
+		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 ifneq ($(DURABILITY_TEST_BIN),)
 $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)

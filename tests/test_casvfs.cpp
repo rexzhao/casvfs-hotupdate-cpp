@@ -176,6 +176,34 @@ void test_fastcdc_and_codec() {
     check((cr2.flags & kChunkFlagCompressed) == 0 && cr2.payload.size() == 64 * 1024,
           "Incompressible chunk did not fall back to raw");
 
+    // A codec the build lacks must be named, not silently reported as corruption: the payload
+    // is fine, only the decoder is (maybe) missing, which is the case that used to surface as
+    // "a shard manifest is missing or does not match the root".
+    {
+        const uint8_t zstd_flags = static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecZstd);
+        const char* missing = missing_codec_name(zstd_flags);
+        if (casvfs::kHasZstdCodec) {
+            check(missing == nullptr, "a build with zstd must not report zstd as missing");
+        } else {
+            check(missing != nullptr && std::string(missing) == "zstd",
+                  "a build without zstd must name the missing codec");
+        }
+        // Raw chunks and LZ77 chunks are never "missing": the LZ77 decoder is unconditional.
+        check(missing_codec_name(0) == nullptr, "a raw chunk must not report a missing codec");
+        check(missing_codec_name(static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecLz77)) ==
+                  nullptr,
+              "an LZ77 chunk must be decodable by every build");
+        // A build without zstd cannot decode zstd bytes, and must fail cleanly instead of
+        // handing back a truncated buffer.
+        if (!casvfs::kHasZstdCodec) {
+            std::vector<uint8_t> out;
+            check(!smart_decompress(cr1.payload.data(), cr1.payload.size(), zstd_flags, rep.size(),
+                                    out) &&
+                      out.empty(),
+                  "a zstd-labelled chunk must fail cleanly without zstd");
+        }
+    }
+
     std::cout << "[PASS] test_fastcdc_and_codec (shift reuse=" << (ratio * 100.0)
               << "%, codec=" << active_codec_name() << ")\n";
 }

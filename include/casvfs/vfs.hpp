@@ -166,8 +166,10 @@ public:
     // The result carries the shard id with each manifest: a caller that passes a bare
     // Manifest to compute_missing_chunks()/build_range_sync_plan() would read every
     // envelope as unopenable (the AAD is bound to the shard) and plan nothing.
+    // `why`, when given, names the first shard that failed and the reason it failed.
     bool load_shard_manifests(const std::vector<RootShard>& shards,
-                              std::vector<MountedShard>& out) const;
+                              std::vector<MountedShard>& out,
+                              std::string* why = nullptr) const;
 
     // Root of the mounted release, when it is sharded. Returns false for a monolithic one,
     // which is what a caller needs to tell "this install is sharded" from "it is not".

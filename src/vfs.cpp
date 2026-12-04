@@ -736,7 +736,16 @@ bool CasVfs::load_mounted_shard(const RootShard& shard, MountedShard& out,
     }
     std::vector<uint8_t> plain;
     if (!smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len, plain)) {
-        if (why) *why = "its manifest payload cannot be decompressed";
+        if (why) {
+            // Name the codec when this build simply does not have it: the payload passed its
+            // hash check, so "cannot be decompressed" alone sends the reader looking for
+            // corruption that is not there.
+            const char* missing = missing_codec_name(shard.flags);
+            *why = missing != nullptr
+                       ? std::string("its manifest payload needs the ") + missing +
+                             " codec, which this build does not have"
+                       : std::string("its manifest payload cannot be decompressed");
+        }
         return false;
     }
     Manifest sub{};
@@ -846,12 +855,14 @@ bool CasVfs::pending_root(uint32_t version, RootManifest& out) const {
 }
 
 bool CasVfs::load_shard_manifests(const std::vector<RootShard>& shards,
-                                  std::vector<MountedShard>& out) const {
+                                  std::vector<MountedShard>& out, std::string* why) const {
     out.clear();
     out.reserve(shards.size());
     for (const auto& shard : shards) {
         MountedShard mounted{};
-        if (!load_mounted_shard(shard, mounted, nullptr)) {
+        std::string failure;
+        if (!load_mounted_shard(shard, mounted, why != nullptr ? &failure : nullptr)) {
+            if (why != nullptr) *why = "shard " + shard.shard_id + ": " + failure;
             // All or nothing: a caller planning a download from a partial set would fetch
             // the wrong chunks and then fail activation anyway.
             out.clear();

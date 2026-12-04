@@ -20,11 +20,22 @@ struct Hash32Hash {
     }
 };
 
-// Chunk flags bit definitions
+// Chunk flags bit definitions. These bits are also written into ManifestEnvelope::plain_flags,
+// so a reader that lacks a codec loses more than a chunk: it cannot decrypt a single envelope.
 constexpr uint8_t kChunkFlagCompressed = 0x01; // bit0: 1=Compressed, 0=Raw
 constexpr uint8_t kChunkFlagCodecMask  = 0x06; // bits 1..2: codec ID
-constexpr uint8_t kChunkCodecZstd      = 0x00; // 00 = Zstd (when libzstd enabled)
+constexpr uint8_t kChunkCodecZstd      = 0x00; // 00 = Zstd
 constexpr uint8_t kChunkCodecLz77      = 0x02; // 01 = Built-in zero-dep LZ77 frame codec
+
+// zstd is the default codec on both sides of the wire, so its *decoder* is mandatory; the
+// built-in LZ77 encoder is compiled out when zstd is available and only its decoder remains,
+// which is what keeps packs written before the switch readable.
+constexpr bool kHasZstdCodec =
+#if defined(CASVFS_USE_ZSTD)
+    true;
+#else
+    false;
+#endif
 
 // Volume container constants
 constexpr uint32_t kVolumeMagic = 0x56534143u; // "CASV" little-endian

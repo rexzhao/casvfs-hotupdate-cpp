@@ -2,8 +2,9 @@
 #include <algorithm>
 #include <cstring>
 
-#if defined(CASVFS_USE_ZSTD)
+#if defined(CASVFS_USE_ZSTD) || defined(CASVFS_HAVE_ZSTD)
 #include <zstd.h>
+#define CASVFS_ZSTD_AVAILABLE 1
 #endif
 
 namespace casvfs {
@@ -31,9 +32,10 @@ inline uint32_t hash4(uint32_t v) noexcept {
     return (v * 2654435761u) >> (32u - kHashLog);
 }
 
-// Only the built-in LZ77 configuration compresses with this; with zstd selected the
-// encoder is dead weight while the *decoder* stays in use, because packs written by an
-// earlier build still contain LZ77 chunks.
+// The built-in LZ77 encoder is the fallback for builds without zstd, so it is the *encoder*
+// that goes away once zstd is available; its decoder is compiled unconditionally, because
+// packs written before the codec switch still contain LZ77 chunks and a client that cannot
+// read the previous release is not a client.
 [[maybe_unused]] bool lz77_compress(const uint8_t* src, size_t src_len,
                                     std::vector<uint8_t>& out) {
     out.clear();
@@ -102,7 +104,7 @@ inline uint32_t hash4(uint32_t v) noexcept {
     return out.size() < src_len;
 }
 
-bool lz77_decompress(const uint8_t* src, size_t src_len,
+[[maybe_unused]] bool lz77_decompress(const uint8_t* src, size_t src_len,
                      size_t expected_raw_len, std::vector<uint8_t>& out) {
     out.clear();
     out.reserve(expected_raw_len);
@@ -166,6 +168,18 @@ const char* active_codec_name() noexcept {
 #endif
 }
 
+const char* missing_codec_name(uint8_t flags) noexcept {
+    if ((flags & kChunkFlagCompressed) == 0) return nullptr;
+    const uint8_t codec = flags & kChunkFlagCodecMask;
+    if (codec == kChunkCodecLz77) return nullptr;
+#if defined(CASVFS_ZSTD_AVAILABLE)
+    (void)codec;
+    return nullptr;
+#else
+    return codec == kChunkCodecZstd ? "zstd" : "unknown";
+#endif
+}
+
 CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level) {
     CompressResult res{};
     if (raw_len == 0) {
@@ -173,17 +187,24 @@ CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level) {
         return res;
     }
 
-#if defined(CASVFS_USE_ZSTD)
-    const size_t bound = ZSTD_compressBound(raw_len);
-    std::vector<uint8_t> comp(bound);
-    const size_t csize = ZSTD_compress(comp.data(), comp.size(), raw, raw_len, level);
-    if (!ZSTD_isError(csize) && csize < raw_len) {
-        comp.resize(csize);
-        res.payload = std::move(comp);
-        res.flags   = static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecZstd);
-        return res;
+#if defined(CASVFS_ZSTD_AVAILABLE)
+    {
+        const size_t bound = ZSTD_compressBound(raw_len);
+        std::vector<uint8_t> comp(bound);
+        const size_t csize = ZSTD_compress(comp.data(), comp.size(), raw, raw_len, level);
+        // zstd can legitimately return >= raw_len on incompressible data; the raw fallback
+        // below is smaller, so it wins in that case.
+        if (!ZSTD_isError(csize) && csize < raw_len) {
+            comp.resize(csize);
+            res.payload = std::move(comp);
+            res.flags   = static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecZstd);
+            return res;
+        }
     }
-#else
+#endif
+#if !defined(CASVFS_USE_ZSTD)
+    // Only a build without zstd still writes LZ77. A zstd build keeps the encoder out so a
+    // given input can never produce two different flags depending on build flags.
     (void)level;
     std::vector<uint8_t> comp;
     if (lz77_compress(raw, raw_len, comp) && comp.size() < raw_len) {
@@ -212,8 +233,7 @@ bool smart_decompress(const uint8_t* payload, size_t payload_len,
     if (codec == kChunkCodecLz77) {
         return lz77_decompress(payload, payload_len, expected_raw_len, out_raw);
     }
-
-#if defined(CASVFS_USE_ZSTD)
+#if defined(CASVFS_ZSTD_AVAILABLE)
     if (codec == kChunkCodecZstd) {
         out_raw.resize(expected_raw_len);
         const size_t dsize = ZSTD_decompress(out_raw.data(), expected_raw_len, payload, payload_len);
@@ -224,6 +244,7 @@ bool smart_decompress(const uint8_t* payload, size_t payload_len,
         return true;
     }
 #endif
+    out_raw.clear();
     return false;
 }
 

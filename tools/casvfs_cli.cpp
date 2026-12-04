@@ -1309,8 +1309,11 @@ int cmd_sync(int argc, char** argv) {
             std::cout << "Shard manifests: " << count << " fetched, "
                       << human_size(payload_bytes) << char(10);
         }
-        if (!vfs.load_shard_manifests(planned_shards, shard_manifests)) {
-            std::cerr << "A shard manifest is missing or does not match the root" << char(10);
+        std::string shard_why;
+        if (!vfs.load_shard_manifests(planned_shards, shard_manifests, &shard_why)) {
+            // The old text ("missing or does not match the root") guessed at the two causes
+            // that existed before the codec became a build option. Now it can say which.
+            std::cerr << "Could not load a shard manifest: " << shard_why << char(10);
             return 1;
         }
         // When there is nothing to prefetch, Step B below is skipped entirely, so the

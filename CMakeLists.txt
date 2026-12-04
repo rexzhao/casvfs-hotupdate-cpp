@@ -10,7 +10,12 @@ option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
 option(CASVFS_BUILD_STATIC "Build static library (.a / .lib)" ON)
 option(CASVFS_BUILD_TOOLS  "Build offline casvfs_ingest and casvfs_cli tools" ON)
 option(CASVFS_BUILD_TESTS  "Build unit and end-to-end tests" ON)
-option(CASVFS_USE_ZSTD     "Link system libzstd instead of built-in LZ77 fallback" OFF)
+# zstd is the wire default: the packer writes zstd chunks and zstd sub-manifest images, and a
+# reader without it cannot even open an envelope. So it is ON unless asked off - the old OFF
+# default produced clients that failed on every current pack with a message about shard
+# manifests. Turning it off still builds: those clients write and read LZ77 only, which is what
+# a platform with no zstd available (and no packs from this pipeline) would want.
+option(CASVFS_USE_ZSTD     "Use zstd as the chunk and manifest codec (LZ77 decode stays available)" ON)
 
 # Hide internal symbols by default on POSIX/Android/iOS/macOS so only CASVFS_API C ABI is exported
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -47,8 +52,16 @@ if(CASVFS_USE_ZSTD)
         get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_shared
                             INTERFACE_INCLUDE_DIRECTORIES)
     else()
-        find_library(ZSTD_LIB NAMES zstd libzstd REQUIRED)
-        find_path(ZSTD_INC NAMES zstd.h REQUIRED)
+        find_library(ZSTD_LIB NAMES zstd libzstd)
+        find_path(ZSTD_INC NAMES zstd.h)
+        if(NOT ZSTD_LIB OR NOT ZSTD_INC)
+            message(FATAL_ERROR
+                "CASVFS_USE_ZSTD=ON (the default) but libzstd was not found. zstd is the "
+                "codec current packs are written with, so a client built without it cannot "
+                "read them at all. Install zstd (vcpkg install zstd / apt install libzstd-dev / "
+                "pacman -S mingw-w64-ucrt-x86_64-zstd) or configure with "
+                "-DCASVFS_USE_ZSTD=OFF to build the LZ77-only client.")
+        endif()
         list(APPEND CASVFS_EXTRA_LIBS ${ZSTD_LIB})
         include_directories(${ZSTD_INC})
         set(CASVFS_ZSTD_INCLUDES ${ZSTD_INC})
