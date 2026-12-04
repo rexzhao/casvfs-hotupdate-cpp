@@ -3,7 +3,11 @@
 ####### Any changes to this file will be overwritten by the next CMake run ####
 ####### The input file was zstdConfig.cmake.in                            ########
 
-get_filename_component(PACKAGE_PREFIX_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../" ABSOLUTE)
+get_filename_component(PACKAGE_PREFIX_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../../" ABSOLUTE)
+# Relocated from its install prefix into third_party/msvc-zstd: the generated file used
+# "lib/cmake/zstd", which is three levels below the prefix only when the layout is exactly
+# <prefix>/lib/cmake/zstd. This copy sits at <repo>/third_party/msvc-zstd/lib/cmake/zstd,
+# and PACKAGE_PREFIX_DIR has to remain the directory that contains include/ and lib/.
 
 macro(set_and_check _var _file)
   set(${_var} "${_file}")
