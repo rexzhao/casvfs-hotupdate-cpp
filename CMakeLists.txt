@@ -144,6 +144,52 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
         target_link_libraries(casvfs_ingest PRIVATE shell32)
         target_link_libraries(casvfs_cli PRIVATE shell32)
     endif()
+
+    # UnityFS AssetBundle probe / decompressor / uncompressed-rewriter.
+    #
+    # Split in two so `casvfs_cli pack --ab-rewrite` and the abconv CLI share ONE parser and
+    # ONE decode path: abconv_rewrite holds the implementation, abconv is just the front end.
+    #
+    # enable_language(C) lives here rather than in project(): the vendored codecs are C, but
+    # nothing else in the tree is, and a library-only build should not require a C compiler.
+    enable_language(C)
+    add_library(abconv_rewrite STATIC
+        tools/ab_bundle.cpp
+        tools/ab_rewrite.cpp
+        third_party/abconv/lz4.c
+        third_party/abconv/lz4hc.c
+        third_party/abconv/LzmaDec.c
+    )
+    target_include_directories(abconv_rewrite PUBLIC third_party/abconv tools)
+    target_compile_definitions(abconv_rewrite PRIVATE LZ4_STATIC_LINKING_ONLY _CRT_SECURE_NO_WARNINGS)
+    if(MSVC)
+        target_compile_options(abconv_rewrite PRIVATE /W4 /utf-8)
+        # lz4.c / LzmaDec.c are third-party C and do not survive /W4 cleanly.
+        set_source_files_properties(
+            third_party/abconv/lz4.c third_party/abconv/lz4hc.c third_party/abconv/LzmaDec.c
+            PROPERTIES COMPILE_OPTIONS "/w")
+    else()
+        target_compile_options(abconv_rewrite PRIVATE -Wall -Wextra)
+        set_source_files_properties(
+            third_party/abconv/lz4.c third_party/abconv/lz4hc.c third_party/abconv/LzmaDec.c
+            PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+
+    add_executable(abconv tools/abconv.cpp)
+    target_link_libraries(abconv PRIVATE abconv_rewrite)
+    # casvfs_cli already links casvfs_static; add the rewriter next to it.
+    target_link_libraries(casvfs_cli PRIVATE abconv_rewrite)
+    if(MSVC)
+        target_compile_options(abconv PRIVATE /W4 /utf-8)
+        # Same reason as abconv_rewrite above: the front end uses the _wfopen/_wremove pair to
+        # reach non-ANSI paths, which MSVC flags as deprecated.
+        target_compile_definitions(abconv PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(abconv PRIVATE -Wall -Wextra)
+    endif()
+    if(WIN32)
+        target_link_libraries(abconv PRIVATE shell32)
+    endif()
 endif()
 
 # Tests
@@ -194,4 +240,7 @@ if(TARGET casvfs_ingest)
 endif()
 if(TARGET casvfs_cli)
     install(TARGETS casvfs_cli RUNTIME DESTINATION bin)
+endif()
+if(TARGET abconv)
+    install(TARGETS abconv RUNTIME DESTINATION bin)
 endif()
