@@ -1056,6 +1056,9 @@ int cmd_plan(int argc, char** argv) {
     casvfs::SyncFilter filter{};
     bool verbose = false;
     bool json_out = false;
+    // Hotfix layers, priced like any other download: what a stack still needs on top of the
+    // release that is already mounted.
+    std::vector<std::string> patch_paths;
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
 
     for (int i = 2; i < argc; ++i) {
@@ -1064,7 +1067,10 @@ int cmd_plan(int argc, char** argv) {
             if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
             return argv[++i];
         };
-        if (a == "--store") {
+        if (a == "--patch") {
+            const char* v = need_val(); if (!v) return 1;
+            patch_paths.emplace_back(v);
+        } else if (a == "--store") {
             const char* v = need_val(); if (!v) return 1;
             store_dir = v;
         } else if (a == "--manifest") {
@@ -1278,6 +1284,45 @@ int cmd_plan(int argc, char** argv) {
             std::cout << "  note: a missing manifest hides its data; add --cdn <dir> (or sync"
                          " once) for the complete figure\n";
         }
+        return 0;
+    }
+
+    // A patch stack is priced on its own, against the release already mounted: it is an edit to
+    // that release, and its plan may point into packs the release published. This runs before
+    // the whole-manifest branch because a stack is not a release and has no root or shards.
+    if (!patch_paths.empty()) {
+        if (release.path.empty()) {
+            std::cerr << "--patch needs --manifest naming the release it edits\n";
+            return 1;
+        }
+        std::vector<casvfs::PatchManifest> patches;
+        for (const auto& path : patch_paths) {
+            casvfs::PatchManifest pm{};
+            if (!casvfs::load_patch_manifest_file(path, pm)) {
+                std::cerr << "Cannot read patch " << path << "\n";
+                return 1;
+            }
+            patches.push_back(std::move(pm));
+        }
+        const auto patch_missing = vfs.compute_missing_chunks(patches, filter);
+        const auto patch_ranges  = vfs.build_range_sync_plan(patches, filter, opts);
+
+        uint64_t payload = 0;
+        for (const auto& c : patch_missing) payload += c.comp_len;
+        uint64_t read_bytes = 0;
+        for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
+
+        std::cout << "Patch stack: " << patches.size() << " layer(s) on base v"
+                  << patches.front().base_version << "\n"
+                  << "  deleted paths:   ";
+        for (const auto& p : patches) {
+            for (const auto& d : p.deleted_paths) std::cout << d << ' ';
+        }
+        std::cout << "\n"
+                  << "  missing chunks:  " << patch_missing.size() << "\n"
+                  << "  data payload:    " << human_size(payload) << "\n"
+                  << "  CDN read:        " << human_size(read_bytes) << "  in "
+                  << patch_ranges.size() << " range(s)\n";
         return 0;
     }
 
