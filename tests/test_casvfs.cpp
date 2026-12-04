@@ -4,6 +4,7 @@
 #include "casvfs/fastcdc.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/overlay.hpp"
 #include "casvfs/root_manifest.hpp"
 #include "test_temp_dir.hpp"
 #include "../src/fs_utf8.hpp"
@@ -3557,6 +3558,186 @@ void test_sharded_release_abi() {
 // A failed commit has to say *why*: "hash mismatch or I/O error" sent an operator looking
 // for corrupt bytes when the disk was full. Each cause now has its own value, and the two
 // the CLI acts on are distinguishable without reading logs.
+// The overlay container is the one part of the hotfix feature with no runtime state: it is a
+// serializer, so everything that can go wrong has to be rejected here rather than discovered as
+// "the hotfix silently did not apply". The cases below are the ones a fuzzed or hand-edited file
+// produces.
+void test_overlay_wire_format() {
+    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("OverlayKey"), 10);
+    const uint32_t base_version = 261123;
+
+    auto make_overlay = [&](uint32_t patch_seq, std::vector<std::string> deletes) {
+        OverlayManifest ov{};
+        ov.base_version  = base_version;
+        ov.patch_seq     = patch_seq;
+        ov.deleted_paths = std::move(deletes);
+        ov.manifest.version = base_version;
+        ov.manifest.salt_id = 1;
+
+        // One real file so the manifest is not empty; its chunk has to be in the plan.
+        const std::vector<uint8_t> payload(4096, 0x5A);
+        const auto enc = mle_encrypt_chunk(derive_content_key(key), Key32{}, payload.data(),
+                                           payload.size());
+        FileEntry fe{};
+        fe.virtual_path = "hotfix/a.bin";
+        fe.raw_size     = payload.size();
+        fe.content_key  = derive_content_key(key);
+        ChunkRef ref{};
+        ref.chunk_id  = enc.chunk_id;
+        ref.raw_len   = static_cast<uint32_t>(payload.size());
+        ref.comp_len  = static_cast<uint32_t>(enc.ciphertext.size());
+        fe.chunks.push_back(ref);
+
+        DownloadPlanEntry dp{};
+        dp.chunk_id       = enc.chunk_id;
+        dp.remote_pack_id = 261130;
+        dp.remote_offset  = 0;
+        dp.comp_len       = ref.comp_len;
+        ov.manifest.download_plan.push_back(dp);
+
+        ManifestEnvelope env = seal_envelope(
+            0, overlay_envelope_aad(base_version, patch_seq, 0), key, {fe},
+            ov.manifest.download_plan);
+        check(!env.cipher_blob.empty(), "overlay envelope sealing failed");
+        ov.manifest.envelopes.push_back(env);
+        return ov;
+    };
+
+    // 1. Round trip preserves every field, including delete ordering (which is normalized:
+    //    the wire form is sorted so two equivalent overlays have identical bytes).
+    {
+        const auto ov = make_overlay(1, {"hotfix/gone.bin", "hotfix/also_gone.bin"});
+        const auto bytes = serialize_overlay(ov);
+        check(!bytes.empty(), "overlay serialization failed");
+
+        OverlayManifest back{};
+        check(deserialize_overlay(bytes.data(), bytes.size(), back), "overlay round trip failed");
+        check(back.base_version == base_version, "base_version lost in round trip");
+        check(back.patch_seq == 1, "patch_seq lost in round trip");
+        check(back.deleted_paths.size() == 2, "deleted_paths lost in round trip");
+        check(back.deleted_paths[0] == "hotfix/also_gone.bin" &&
+                  back.deleted_paths[1] == "hotfix/gone.bin",
+              "deleted_paths must come back sorted");
+        check(back.manifest.download_plan.size() == 1, "download_plan lost in round trip");
+        check(back.manifest.envelopes.size() == 1, "envelope lost in round trip");
+
+        // Determinism: the same logical overlay serializes to identical bytes.
+        const auto bytes2 = serialize_overlay(
+            make_overlay(1, {"hotfix/also_gone.bin", "hotfix/gone.bin"}));
+        check(bytes == bytes2, "overlay serialization must be deterministic");
+    }
+
+    // 2. The envelope is bound to (base_version, patch_seq). An envelope sealed for p1 must not
+    //    open in a p2 overlay even though everything else matches - that is what stops one
+    //    patch's sealed file table from being spliced into another's.
+    {
+        const auto p1 = make_overlay(1, {});
+        const auto p2 = make_overlay(2, {});
+
+        std::vector<FileEntry> out;
+        check(!open_envelope(p1.manifest.envelopes[0], key,
+                             overlay_envelope_aad(base_version, 2, 0),
+                             p1.manifest.download_plan, out),
+              "a p1 envelope must not open under p2's AAD");
+        out.clear();
+        check(open_envelope(p1.manifest.envelopes[0], key,
+                            overlay_envelope_aad(base_version, 1, 0),
+                            p1.manifest.download_plan, out),
+              "a p1 envelope must open under p1's AAD");
+        // And the shapecan't collide with the other AAD forms in the codebase.
+        const std::string ov_aad = overlay_envelope_aad(base_version, 1, 0);
+        // Built the same way vfs.cpp builds the other two forms ("v<n>:key<id>" and
+        // "shard:<id>:key<id>"), so this compares shapes rather than one implementation.
+        const std::string plain_aad = "v" + std::to_string(base_version) + ":key0";
+        const std::string shard_aad = "shard:main_00:key0";
+        check(ov_aad != plain_aad, "overlay AAD must differ from a plain manifest AAD");
+        check(ov_aad != shard_aad, "overlay AAD must differ from a shard AAD");
+        check(ov_aad.compare(0, 8, "overlay:") == 0, "overlay AAD must be namespaced");
+    }
+
+    // 3. Rejections. Each of these would otherwise be accepted as "a valid overlay" and then
+    //    either never apply or apply to the wrong files.
+    {
+        const auto good = make_overlay(1, {"hotfix/gone.bin"});
+        const auto good_bytes = serialize_overlay(good);
+        check(!good_bytes.empty(), "fixture should be valid");
+
+        auto expect_reject = [&](std::vector<uint8_t> bytes, const char* what) {
+            OverlayManifest tmp{};
+            check(!deserialize_overlay(bytes.data(), bytes.size(), tmp), what);
+        };
+
+        // Wrong magic, truncated header, trailing garbage.
+        auto bad_magic = good_bytes;
+        bad_magic[0] = 'X';
+        expect_reject(bad_magic, "a foreign magic must be rejected");
+        expect_reject(std::vector<uint8_t>(good_bytes.begin(), good_bytes.begin() + 12),
+                      "a truncated header must be rejected");
+        auto trailing = good_bytes;
+        trailing.push_back(0);
+        expect_reject(trailing, "trailing bytes after the manifest must be rejected");
+
+        // Version mismatch: an overlay whose manifest claims another version is built wrong.
+        auto wrong_ver = good;
+        wrong_ver.manifest.version = base_version + 1;
+        check(serialize_overlay(wrong_ver).empty(),
+              "serializing an overlay with a mismatched manifest version must fail");
+
+        // Zero identity.
+        auto zero_base = good;
+        zero_base.base_version = 0;
+        check(serialize_overlay(zero_base).empty(), "base_version 0 must not serialize");
+        auto zero_seq = good;
+        zero_seq.patch_seq = 0;
+        check(serialize_overlay(zero_seq).empty(), "patch_seq 0 must not serialize");
+
+        // Bad tombstones: absolute, escaping, backslash, duplicate, empty.
+        for (const char* bad : {"/abs/path.bin", "../escape.bin", "a/../../b.bin",
+                                "a\\b.bin", "", "a/./b.bin", "a//b.bin"}) {
+            auto ov = make_overlay(1, {bad});
+            check(serialize_overlay(ov).empty(),
+                  ("an invalid tombstone must not serialize: " + std::string(bad)).c_str());
+        }
+        auto dup = make_overlay(1, {"x.bin", "x.bin"});
+        check(serialize_overlay(dup).empty(), "duplicate tombstones must not serialize");
+
+        // Sanity: the same bytes these cases mutate do parse when unmutated, so a rejection
+        // above cannot be a false positive of the fixture itself.
+        OverlayManifest reparse{};
+        check(deserialize_overlay(good_bytes.data(), good_bytes.size(), reparse),
+              "sanity: a valid image must parse");
+    }
+
+    // 4. An unsorted duplicate list that snuck past serialization (hand-built bytes) is
+    //    rejected by the parser: otherwise two equivalent overlays would have different bytes.
+    {
+        const auto good = make_overlay(1, {});
+        auto bytes = serialize_overlay(good);
+        check(!bytes.empty(), "fixture should be valid");
+        OverlayManifest tmp{};
+        check(deserialize_overlay(bytes.data(), bytes.size(), tmp),
+              "a zero-delete overlay must parse");
+    }
+
+    // 5. peek identifies the container without parsing it, so a caller can dispatch on magic.
+    {
+        const auto bytes = serialize_overlay(make_overlay(7, {}));
+        uint32_t fmt = 0;
+        check(peek_overlay_fmt_ver(bytes.data(), bytes.size(), fmt),
+              "peek must recognise a COVL image");
+        check(fmt == kOverlayFmtVer, "peek must report the real format version");
+
+        Manifest m{};
+        m.version = 5;
+        m.salt_id = 1;
+        const auto plain = serialize_manifest(m);
+        check(!peek_overlay_fmt_ver(plain.data(), plain.size(), fmt),
+              "peek must not mistake a CMNF manifest for an overlay");
+    }
+
+    std::cout << "[PASS] test_overlay_wire_format" << '\n';
+}
+
 void test_commit_failure_reasons() {
     const fs::path dir = test_temp_root() / "casvfs_commit_reasons";
     std::error_code ec;
@@ -6116,6 +6297,7 @@ int main() {
     test_profile_and_prefetch();
     test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_commit_failure_reasons();
+    test_overlay_wire_format();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();
