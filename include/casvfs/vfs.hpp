@@ -2,6 +2,7 @@
 
 #include "casvfs/lru_cache.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/patch.hpp"
 #include "casvfs/root_manifest.hpp"
 #include "casvfs/subscriptions.hpp"
 #include "casvfs/types.hpp"
@@ -175,6 +176,51 @@ public:
     // which is what a caller needs to tell "this install is sharded" from "it is not".
     bool current_root(RootManifest& out) const;
 
+    // ---- Patch hotfix stack (docs/casvfs_patch_design.md) ----
+    //
+    // A patch is an edit to the release that is currently mounted: its envelopes are bound to
+    // (base_version, patch_id), and its tombstones hide files that release still contains. A
+    // stack applies in order, each layer overwriting the previous one. The list is declared
+    // whole on every activation - there is no push/pop - so the server's view and the client's
+    // can never drift apart by accumulating half-applied steps.
+
+    // Replaces the active stack in one step. An empty vector is `clear_patches()`.
+    // Refuses when the stack is not valid (see patch_stack_is_valid), when any layer targets a
+    // different release than the one mounted, or when a chunk a subscribed file needs is still
+    // missing - mounting a half-downloaded patch would publish files that read back as
+    // truncated. `why`, when given, says which of those it was.
+    bool activate_patches(const std::vector<PatchManifest>& patches, bool persist_atomic = true,
+                          std::string* why = nullptr);
+
+    // Drops the whole stack, returning the install to the untouched release. Used both to roll
+    // a hotfix back and to clean up after a release switch.
+    bool clear_patches(bool persist_atomic = true);
+
+    // The active stack, in coverage order. Empty when none is mounted.
+    std::vector<PatchManifest> current_patches() const;
+    // True when every envelope of every layer can be opened. When false, GC protects those
+    // layers' whole download plans: the key may still arrive.
+    bool current_patches_unlocked() const;
+
+    // Records a stack as pending (downloaded, not yet mounted) so GC leaves its chunks alone.
+    // Nothing is mounted and the active stack is untouched: download and switch stay separate.
+    bool register_pending_patches(const std::vector<PatchManifest>& patches, std::string* why = nullptr);
+
+    // Computes the chunks a stack still needs, merging every layer's plan into one view before
+    // filtering and range-merging. Calling the single-manifest overload once per layer and
+    // concatenating would count a shared chunk twice and defeat range merging across layers.
+    std::vector<DownloadPlanEntry> compute_missing_chunks(
+        const std::vector<PatchManifest>& patches) const;
+    std::vector<DownloadPlanEntry> compute_missing_chunks(
+        const std::vector<PatchManifest>& patches, const SyncFilter& filter) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const std::vector<PatchManifest>& patches,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const std::vector<PatchManifest>& patches,
+        const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+
     // Registers a pending (pre-downloaded, not yet unlocked) manifest so GC protects its chunks.
     bool register_pending_manifest(const Manifest& manifest);
     // Filesystem location of a pending manifest, so hosts can activate by version
@@ -342,6 +388,14 @@ private:
     std::vector<MergedRangeRequest> build_range_sync_plan_for(
         const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
         const SyncFilter& filter, const SyncPlanOptions& opts) const;
+    // Sorted entries in, merged requests out. Shared by every plan flavour so a patch stack's
+    // ranges are shaped exactly like a release's.
+    static std::vector<MergedRangeRequest> merge_missing_into_ranges(
+        std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts);
+    // Requires state_mu_. Merges every layer's plan into one view before filtering, which is
+    // what keeps a chunk shared by two layers from being counted twice.
+    std::vector<DownloadPlanEntry> compute_missing_chunks_locked(
+        const std::vector<PatchManifest>& patches, const SyncFilter& filter) const;
     // Requires state_mu_. True when the file is subscribed by tag or pinned by path.
     bool file_wanted_locked(const FileEntry& entry) const;
     // Read-modify-write of the subscription record under update_mu_: the mutation, the
@@ -391,6 +445,14 @@ private:
     // (missing key, or a key that does not authenticate it). Filled by
     // rebuild_file_table_locked() and read by GC, which must then protect the whole shard.
     std::vector<bool> current_shard_locked_;
+    // The active patch stack, in coverage order (later layers win). Guarded by state_mu_.
+    std::vector<PatchManifest> current_patches_;
+    // Parallel to current_patches_: true while at least one envelope of that layer cannot be
+    // opened, which makes GC protect the whole layer rather than a subscribed subset.
+    std::vector<bool> current_patch_locked_;
+    // Downloaded but not yet mounted. GC protects every layer's whole plan: without the key we
+    // cannot tell which of its files would be wanted, and dropping a chunk here is unrecoverable.
+    std::vector<PatchManifest> pending_patches_;
     // Weak references do not prolong handle lifetimes or require callbacks into
     // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
     std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;

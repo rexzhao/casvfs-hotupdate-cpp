@@ -3808,6 +3808,268 @@ void test_patch_wire_format() {
     std::cout << "[PASS] test_patch_wire_format" << '\n';
 }
 
+// The patch stack is the first feature that changes what a mounted release serves without
+// changing the release. The cases below are the ones a real hotfix cycle actually produces:
+// stacking, overwriting, resurrecting a deleted path, rolling back, and a release switch that
+// silently ends every hotfix.
+void test_patch_stack_lifecycle() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_lifecycle";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchLifeKey"), 12);
+    const uint32_t version = 100;
+
+    // A base release with three files.
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    const fs::path in = dir / "in";
+    write_file(in / "keep.txt", "release version of keep");
+    write_file(in / "edited.txt", "release version of edited");
+    write_file(in / "doomed.txt", "release version of doomed");
+
+    IngestOptions opts{};
+    opts.input_dir        = in.string();
+    opts.output_dir       = (dir / "cdn").string();
+    opts.version          = version;
+    opts.pack_mode        = PackMode::Base;
+    opts.global_salt      = Key32{};
+    opts.salt_id          = 1;
+    opts.envelope_keys[0] = key0;
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("base pack failed: " + err).c_str());
+
+    const std::string store_dir = (dir / "store").string();
+    CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, key0);
+
+    auto mount_release = [&]() {
+        Manifest m{};
+        check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m),
+              "manifest load failed");
+        std::vector<VolumeStore::PendingChunk> staged;
+        for (const auto& dp : m.download_plan) {
+            std::vector<uint8_t> bytes;
+            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                  dp.comp_len, bytes),
+                  "cannot read a planned chunk");
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
+        // Persisted: the restart cases below read the mounted release back from disk, and a
+        // runtime-only activation never writes it there.
+        check(vfs.activate_manifest(m, true), "activate failed");
+    };
+    mount_release();
+
+    // Chunks staged by make_patch() so activation's readiness check passes. Declared before the
+    // lambda because a reference capture has to name something that already exists.
+    std::vector<VolumeStore::PendingChunk> staged_chunks;
+
+    // Builds a one-file patch layer. `deletes` are tombstoned, `files` are added or overwritten;
+    // each file gets a payload derived from `tag_byte` so layers are distinguishable.
+    auto make_patch = [&](uint32_t patch_id, uint8_t tag_byte,
+                          const std::vector<std::pair<std::string, std::string>>& files,
+                          const std::vector<std::string>& deletes) {
+        PatchManifest pm{};
+        pm.base_version  = version;
+        pm.patch_id      = patch_id;
+        pm.deleted_paths = deletes;
+        pm.manifest.version = version;
+        pm.manifest.salt_id = 1;
+
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> built;
+        for (const auto& kv : files) {
+            std::vector<uint8_t> bytes(kv.second.begin(), kv.second.end());
+            bytes.push_back(tag_byte);  // keeps each layer's chunk unique
+            built.emplace_back(kv.first, std::move(bytes));
+        }
+        std::sort(built.begin(), built.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::vector<FileEntry> entries;
+        for (const auto& kv : built) {
+            const auto enc = mle_encrypt_chunk(derive_content_key(key0), Key32{}, kv.second.data(),
+                                               kv.second.size());
+            FileEntry fe{};
+            fe.virtual_path = kv.first;
+            fe.raw_size     = kv.second.size();
+            fe.content_key  = derive_content_key(key0);
+            ChunkRef ref{};
+            ref.chunk_id = enc.chunk_id;
+            ref.raw_len  = static_cast<uint32_t>(kv.second.size());
+            ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+            fe.chunks.push_back(ref);
+
+            DownloadPlanEntry dp{};
+            dp.chunk_id       = enc.chunk_id;
+            dp.remote_pack_id = 200;  // a patch pack id, not the release's
+            dp.remote_offset  = pm.manifest.download_plan.size() * 4096;
+            dp.comp_len       = ref.comp_len;
+            pm.manifest.download_plan.push_back(dp);
+            entries.push_back(std::move(fe));
+
+            // Stage the chunk so activation's readiness check passes.
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = enc.chunk_id;
+            pc.ciphertext = enc.ciphertext;
+            staged_chunks.push_back(std::move(pc));
+        }
+        ManifestEnvelope env = seal_envelope(0, patch_envelope_aad(version, patch_id, 0), key0,
+                                             entries, pm.manifest.download_plan);
+        check(!env.cipher_blob.empty(), "patch sealing failed");
+        pm.manifest.envelopes.push_back(env);
+        return pm;
+    };
+
+    // Commits whatever make_patch() staged so far. Every layer's chunks are committed before the
+    // stack that references them is activated.
+    auto commit_staged = [&]() {
+        if (staged_chunks.empty()) return true;
+        const bool ok = vfs.commit_downloaded_chunks(staged_chunks, nullptr, true);
+        staged_chunks.clear();
+        return ok;
+    };
+
+    auto read_virtual = [&](const std::string& path) -> std::string {
+        auto h = vfs.open(path);
+        if (!h) return "<missing>";
+        std::string out(h->entry->raw_size, '\0');
+        if (vfs.read_at(*h, 0, &out[0], out.size()) != static_cast<int64_t>(out.size())) {
+            return "<read-error>";
+        }
+        return out;
+    };
+
+    // 1. A single layer overwrites one file and deletes another.
+    PatchManifest p1 = make_patch(1, 0xA1,
+                                  {{"edited.txt", "hotfix 1 edits this"},
+                                   {"added.txt", "hotfix 1 adds this"}},
+                                  {"doomed.txt"});
+    check(commit_staged(), "committing p1 chunks failed");
+    check(vfs.activate_patches({p1}, false, &err), ("activate p1 failed: " + err).c_str());
+    check(read_virtual("edited.txt").rfind("hotfix 1 edits this", 0) == 0,
+          "an overwritten file must serve the patch bytes");
+    check(read_virtual("added.txt").rfind("hotfix 1 adds this", 0) == 0,
+          "a file added by a patch must be readable");
+    check(!vfs.open("doomed.txt"), "a deleted file must not be openable");
+    check(read_virtual("keep.txt") == "release version of keep",
+          "an untouched file must keep serving the release bytes");
+
+    // 2. A second layer stacks on top: it overwrites p1's file and resurrects p1's tombstone.
+    PatchManifest p2 = make_patch(2, 0xA2,
+                                  {{"edited.txt", "hotfix 2 edits this"},
+                                   {"added.txt", "hotfix 2 adds this"},
+                                   {"doomed.txt", "hotfix 2 brings this back"}},
+                                  {});
+    check(commit_staged(), "committing p2 chunks failed");
+    check(vfs.activate_patches({p1, p2}, false, &err), ("stack p1+p2 failed: " + err).c_str());
+    check(read_virtual("edited.txt").rfind("hotfix 2 edits this", 0) == 0,
+          "a later layer must win over an earlier one");
+    check(read_virtual("added.txt").rfind("hotfix 2 adds this", 0) == 0,
+          "a later layer must be able to overwrite a file an earlier layer added");
+    check(read_virtual("doomed.txt").rfind("hotfix 2 brings this back", 0) == 0,
+          "a later layer must be able to resurrect a path an earlier layer deleted");
+
+    // 3. Order is the meaning: the same two layers reversed give p1's bytes back.
+    check(vfs.activate_patches({p2, p1}, false, &err), ("reversed stack failed: " + err).c_str());
+    check(read_virtual("edited.txt").rfind("hotfix 1 edits this", 0) == 0,
+          "reversing the stack must reverse which layer wins");
+    check(!vfs.open("doomed.txt"),
+          "a tombstone applied last must still hide the release's file");
+
+    // 4. A non-monotonic switch is legal: p3 then back to p1 alone.
+    PatchManifest p3 = make_patch(3, 0xA3, {{"edited.txt", "hotfix 3 edits this"}}, {});
+    check(commit_staged(), "committing p3 chunks failed");
+    check(vfs.activate_patches({p3}, false, &err), "activate p3 failed");
+    check(read_virtual("edited.txt").rfind("hotfix 3 edits this", 0) == 0, "p3 must win");
+    check(vfs.activate_patches({p1}, false, &err), "switching back to p1 must be allowed");
+    check(read_virtual("edited.txt").rfind("hotfix 1 edits this", 0) == 0,
+          "switching back to p1 must restore p1's bytes");
+
+    // 5. A layer built for another release is refused, not silently ignored.
+    PatchManifest foreign = p1;
+    foreign.base_version   = version + 1;
+    foreign.manifest.version = version + 1;
+    check(!vfs.activate_patches({foreign}, false, &err),
+          "a patch for another release must be refused");
+    check(err.find("v101") != std::string::npos || err.find("targets base") != std::string::npos,
+          ("the refusal must name the mismatch: " + err).c_str());
+
+    // 6. clear_patches returns the install to the untouched release.
+    check(vfs.clear_patches(false), "clear_patches failed");
+    check(vfs.current_patches().empty(), "the stack must be empty after clear");
+    check(read_virtual("edited.txt") == "release version of edited",
+          "clearing must restore the release bytes");
+    check(vfs.open("doomed.txt") != nullptr, "clearing must restore a deleted file");
+    check(!vfs.open("added.txt"), "clearing must hide a patch-added file");
+
+    // 7. GC keeps a mounted stack's chunks, then releases them once the stack is gone.
+    check(vfs.activate_patches({p1}, false, &err), "reactivate p1 failed");
+    const Hash32 patch_chunk = p1.manifest.download_plan.front().chunk_id;
+    check(vfs.store().has_chunk(patch_chunk), "the patch chunk should be staged");
+    vfs.run_gc(0.0, 3);
+    check(vfs.store().has_chunk(patch_chunk), "GC must keep a mounted patch's chunks");
+    check(vfs.clear_patches(false), "clear before the reclaim check failed");
+    vfs.run_gc(0.0, 3);
+    check(!vfs.store().has_chunk(patch_chunk),
+          "GC must be able to reclaim an unmounted patch's chunks");
+
+    // 8. Persistence: an activation with persist_atomic survives a restart in order.
+    //    The GC in step 7 reclaimed p1's chunks, so the layers are rebuilt (same patch ids and
+    //    same content, therefore the same chunk ids) and staged again.
+    p1 = make_patch(1, 0xA1,
+                    {{"edited.txt", "hotfix 1 edits this"}, {"added.txt", "hotfix 1 adds this"}},
+                    {"doomed.txt"});
+    p2 = make_patch(2, 0xA2,
+                    {{"edited.txt", "hotfix 2 edits this"},
+                     {"added.txt", "hotfix 2 adds this"},
+                     {"doomed.txt", "hotfix 2 brings this back"}},
+                    {});
+    check(commit_staged(), "restaging for the persistence test failed");
+    check(vfs.activate_patches({p1, p2}, true, &err), "persisted activation failed");
+    {
+        CasVfs reopened(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+        check(reopened.init(), "reopening the store failed");
+        reopened.add_key(0, key0);
+        const auto restored = reopened.current_patches();
+        check(restored.size() == 2, "the stack must survive a restart");
+        check(restored[0].patch_id == 1 && restored[1].patch_id == 2,
+              "the stack must come back in coverage order");
+        auto h = reopened.open("edited.txt");
+        check(h != nullptr, "a restored stack must serve its files");
+        std::string got(h->entry->raw_size, '\0');
+        check(reopened.read_at(*h, 0, &got[0], got.size()) == static_cast<int64_t>(got.size()) &&
+                  got.rfind("hotfix 2 edits this", 0) == 0,
+              "a restored stack must serve the winning layer's bytes");
+    }
+
+    // 9. Switching to an official release ends the stack, including on disk.
+    p1 = make_patch(1, 0xA1,
+                    {{"edited.txt", "hotfix 1 edits this"}, {"added.txt", "hotfix 1 adds this"}},
+                    {"doomed.txt"});
+    check(commit_staged(), "restaging for the switch test failed");
+    check(vfs.activate_patches({p1}, true, &err), "re-activate p1 for the switch test failed");
+    check(fs::exists(dir / "store" / "current_patches.bin"), "the stack file should be on disk");
+    mount_release();  // an explicit activate of the official release
+    check(vfs.current_patches().empty(), "mounting an official release must drop the stack");
+    check(!fs::exists(dir / "store" / "current_patches.bin"),
+          "mounting an official release must remove the stack file");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_stack_lifecycle" << '\n';
+}
+
 void test_commit_failure_reasons() {
     const fs::path dir = test_temp_root() / "casvfs_commit_reasons";
     std::error_code ec;
@@ -6368,6 +6630,7 @@ int main() {
     test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_commit_failure_reasons();
     test_patch_wire_format();
+    test_patch_stack_lifecycle();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();

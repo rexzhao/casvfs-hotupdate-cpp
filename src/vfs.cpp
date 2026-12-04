@@ -31,6 +31,13 @@ std::string pending_manifest_path(const std::string& storage_dir, uint32_t versi
 
 // Where the release-level state files live. Declared here and defined next to the shard
 // code because init() needs them before that block.
+// Patch stack locations. Defined here, next to the other state-file names, because init()
+// reads them long before the patch API below is reachable.
+std::string patches_state_path(const std::string& dir) { return dir + "/current_patches.bin"; }
+std::string pending_patches_path(const std::string& dir) {
+    return pending_manifest_dir(dir) + "/pending_patches.bin";
+}
+
 std::string root_state_path(const std::string& storage_dir, bool rollback);
 
 std::string expected_envelope_aad(uint32_t manifest_version, uint32_t key_id) {
@@ -272,6 +279,33 @@ bool CasVfs::init() {
         return fail();
     }
 
+    // The active patch stack. A file that exists but cannot be read fails init for the same
+    // reason a broken manifest does: its chunks look unreferenced to the next GC, and reclaiming
+    // a live hotfix is unrecoverable. A stack built for another release is different - it is the
+    // residue of a release switch that crashed between the two writes, so it is ignored here and
+    // removed by the next activation or clear_patches().
+    std::vector<PatchManifest> next_patches;
+    std::vector<PatchManifest> next_pending_patches;
+    {
+        const std::string patch_path = patches_state_path(cfg_.storage_dir);
+        std::error_code patch_ec;
+        if (fs::exists(fsutf8::path_from_utf8(patch_path), patch_ec) || patch_ec) {
+            PatchStack loaded{};
+            if (!load_patch_stack_file(patch_path, loaded)) return fail();
+            if (has_next_release && loaded.base_version == next_release.version) {
+                next_patches = std::move(loaded.patches);
+            }
+        }
+        const std::string pending_patch_path = pending_patches_path(cfg_.storage_dir);
+        if (fs::exists(fsutf8::path_from_utf8(pending_patch_path), patch_ec) || patch_ec) {
+            PatchStack loaded{};
+            if (!load_patch_stack_file(pending_patch_path, loaded)) return fail();
+            // Pending is protected by GC even when it targets a release that is not mounted
+            // yet: the whole point is to pre-download for a switch that has not happened.
+            next_pending_patches = std::move(loaded.patches);
+        }
+    }
+
     // Subscriptions decide what activation, planning and GC treat as "wanted", so a
     // corrupted file must not degrade to the default: silently dropping to {core}
     // would let the next GC reclaim every optional package the player downloaded.
@@ -303,6 +337,8 @@ bool CasVfs::init() {
         has_rollback_release_   = has_next_rollback_release;
         pending_releases_.clear();
         pending_releases_ = std::move(next_pending);
+        current_patches_       = std::move(next_patches);
+        pending_patches_       = std::move(next_pending_patches);
         subscriptions_          = std::move(next_subscriptions);
         normalize_subscriptions(subscriptions_);
         // The keyring was just re-read, so no session-scoped marking can still apply.
@@ -477,6 +513,45 @@ void CasVfs::rebuild_file_table_locked() {
         }
       }
     }
+
+    // Patches apply on top of the release, in coverage order. Each layer deletes first and then
+    // adds, so one layer can both remove a file the release had and re-add one an earlier layer
+    // removed - which is the only reason a later patch can resurrect a path.
+    current_patch_locked_.assign(current_patches_.size(), false);
+    if (current_patches_.empty()) return;
+    // A stack built for another release must not be merged. init() already drops one it finds
+    // on disk, but a runtime-only switch could leave the vectors disagreeing; merging then would
+    // silently show hotfix files that belong to a version this install no longer has.
+    if (!has_current_release_ || current_patches_.front().base_version != current_release_.version) {
+        return;
+    }
+    for (size_t pi = 0; pi < current_patches_.size(); ++pi) {
+        const PatchManifest& patch = current_patches_[pi];
+        for (const auto& del : patch.deleted_paths) {
+            file_table_.erase(del);
+        }
+        for (const auto& env : patch.manifest.envelopes) {
+            Key32 k{};
+            if (!keyring_.get_key(env.key_id, k)) {
+                current_patch_locked_[pi] = true;
+                continue;
+            }
+            std::vector<FileEntry> entries;
+            // The AAD binds each envelope to (base_version, patch_id): a layer sealed for one
+            // patch cannot be opened as another, which is what keeps layers from being swapped.
+            if (!open_envelope(env, k, patch_envelope_aad(patch.base_version, patch.patch_id, env.key_id),
+                               patch.manifest.download_plan, entries)) {
+                current_patch_locked_[pi] = true;
+                continue;
+            }
+            for (auto& fe : entries) {
+                std::string path = fe.virtual_path;
+                auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
+                file_snapshots_.emplace_back(snapshot);
+                file_table_[std::move(path)] = std::move(snapshot);
+            }
+        }
+    }
 }
 
 bool CasVfs::activate_manifest(const Manifest& manifest, bool persist_atomic) {
@@ -602,6 +677,26 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
             manifest_persistence_uncertain_ = true;
             return false;
         }
+        // Switching to an official release ends every hotfix by definition: the stack was an
+        // edit to the release it named, and that release is no longer what is mounted. This
+        // happens even when the version number is unchanged (an explicit activate always means
+        // "this is the release to serve").
+        //
+        // Only the file is unlinked here; the in-memory drop happens with the rest of the state
+        // below so a failure above cannot leave memory and disk disagreeing about the stack.
+        stale_paths.push_back(patches_state_path(cfg_.storage_dir));
+        // A pending stack for a different release would be activated into a mismatch that
+        // activate_patches() can only refuse; drop it now while we are already writing.
+        if (!pending_patches_.empty() && pending_patches_.front().base_version != release.version) {
+            const std::string stale_pending = pending_patches_path(cfg_.storage_dir);
+            std::error_code pp_ec;
+            if (fs::exists(fsutf8::path_from_utf8(stale_pending), pp_ec) && !pp_ec) {
+                fs::remove(fsutf8::path_from_utf8(stale_pending), pp_ec);
+                if (pp_ec || !VolumeStore::fsync_directory(pending_manifest_dir(cfg_.storage_dir))) {
+                    manifest_persistence_uncertain_ = true;
+                }
+            }
+        }
         bool removed_any = false;
         for (const auto& stale_path : stale_paths) {
             std::error_code stale_ec;
@@ -633,6 +728,14 @@ bool CasVfs::activate_release_locked(const MountedRelease& release, bool persist
     }
     current_release_     = release;
     has_current_release_ = true;
+    // The stack was an edit to the release it named; that release is no longer the one being
+    // served, so it ends here. Cleared in memory at the same point on disk above, so a failure
+    // part-way cannot leave the two disagreeing.
+    current_patches_.clear();
+    current_patch_locked_.clear();
+    if (!pending_patches_.empty() && pending_patches_.front().base_version != release.version) {
+        pending_patches_.clear();
+    }
 
     // A switch that deliberately skipped the on-disk manifests leaves the pair
     // current_manifest.bin/rollback_manifest.bin pointing at versions this process
@@ -1043,6 +1146,153 @@ bool CasVfs::read_persisted_live_roots(std::vector<MountedRelease>& out) const {
     return !ec;
 }
 
+// ============================================================================
+// Patch hotfix stack
+// ============================================================================
+
+std::vector<PatchManifest> CasVfs::current_patches() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return current_patches_;
+}
+
+bool CasVfs::current_patches_unlocked() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    for (bool locked : current_patch_locked_) {
+        if (!locked) return false;
+    }
+    return true;
+}
+
+bool CasVfs::activate_patches(const std::vector<PatchManifest>& patches, bool persist_atomic,
+                              std::string* why) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    auto fail = [&](std::string message) {
+        if (why) *why = std::move(message);
+        return false;
+    };
+    // Declaring an empty stack is how a caller rolls back; there is no separate "remove the
+    // last layer" operation, because that would let the client's stack drift from the server's.
+    if (patches.empty()) {
+        if (!clear_patches(persist_atomic)) return fail("could not clear the patch stack");
+        return true;
+    }
+
+    PatchStack stack{};
+    stack.base_version = patches.front().base_version;
+    stack.patches      = patches;
+    std::string stack_why;
+    if (!patch_stack_is_valid(stack, &stack_why)) return fail(stack_why);
+
+    // Readiness is checked against the same view a reader would get: every layer whose
+    // envelopes this keyring can open must have its subscribed chunks present. A layer we
+    // cannot open contributes nothing here (there is no file table to ask), and GC protects it
+    // wholesale once mounted - a half-downloaded accessible layer, by contrast, would publish
+    // files that read back as truncated.
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (!has_current_release_) return fail("no release is mounted to patch");
+        if (stack.base_version != current_release_.version) {
+            return fail("the patch stack targets base v" + std::to_string(stack.base_version) +
+                        " but v" + std::to_string(current_release_.version) + " is mounted");
+        }
+        SyncFilter filter{};
+        filter.tags = subscriptions_.tags;
+        for (const auto& tag : subscriptions_.tags) filter.tags.push_back(tag);
+        filter.virtual_paths   = subscriptions_.pinned_files;
+        filter.include_all_when_empty = false;
+        const std::vector<DownloadPlanEntry> missing = compute_missing_chunks_locked(patches, filter);
+        if (!missing.empty()) {
+            return fail("the patch stack is missing " + std::to_string(missing.size()) +
+                        " chunk(s); download it before activating");
+        }
+    }
+
+    // Persist before touching memory: a failed write must leave the install exactly as it was.
+    if (persist_atomic) {
+        const std::string path = patches_state_path(cfg_.storage_dir);
+        if (!save_patch_stack_file(path, stack)) {
+            manifest_persistence_uncertain_ = true;
+            return fail("could not write " + path);
+        }
+        // The pending stack has now been consumed by the activation; leaving it behind would
+        // keep its chunks alive for a purpose that no longer exists.
+        const std::string pending_path = pending_patches_path(cfg_.storage_dir);
+        std::error_code rm_ec;
+        if (fs::exists(fsutf8::path_from_utf8(pending_path), rm_ec) && !rm_ec) {
+            fs::remove(fsutf8::path_from_utf8(pending_path), rm_ec);
+            if (rm_ec || !VolumeStore::fsync_directory(pending_manifest_dir(cfg_.storage_dir))) {
+                manifest_persistence_uncertain_ = true;
+            }
+        }
+    } else {
+        // A runtime-only mount that does not match the disk. GC must then protect both views.
+        runtime_mount_diverged_ = true;
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        current_patches_ = patches;
+        pending_patches_.clear();
+        rebuild_file_table_locked();
+    }
+    return true;
+}
+
+bool CasVfs::clear_patches(bool persist_atomic) {
+    // Callers may already hold update_mu_ (activate_patches delegates here), so this cannot
+    // take it again - a non-recursive mutex would deadlock.
+    if (persist_atomic) {
+        const std::string path = patches_state_path(cfg_.storage_dir);
+        std::error_code ec;
+        bool removed_any = false;
+        if (fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) {
+            fs::remove(fsutf8::path_from_utf8(path), ec);
+            if (ec) manifest_persistence_uncertain_ = true;
+            else removed_any = true;
+        }
+        if (removed_any && !VolumeStore::fsync_directory(cfg_.storage_dir)) {
+            manifest_persistence_uncertain_ = true;
+        }
+    } else {
+        runtime_mount_diverged_ = true;
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        current_patches_.clear();
+        current_patch_locked_.clear();
+        rebuild_file_table_locked();
+    }
+    return true;
+}
+
+bool CasVfs::register_pending_patches(const std::vector<PatchManifest>& patches, std::string* why) {
+    auto fail = [&](std::string message) {
+        if (why) *why = std::move(message);
+        return false;
+    };
+    PatchStack stack{};
+    stack.base_version = patches.empty() ? 0 : patches.front().base_version;
+    stack.patches      = patches;
+    std::string stack_why;
+    if (!patch_stack_is_valid(stack, &stack_why)) return fail(stack_why);
+
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    // Deliberately does not look at the mounted release: a caller may pre-download a stack for
+    // the release it is about to switch to. Only the stack's own consistency matters here.
+    if (!VolumeStore::create_directories_durable(pending_manifest_dir(cfg_.storage_dir))) {
+        return fail("could not create the pending manifest directory");
+    }
+    if (!save_patch_stack_file(pending_patches_path(cfg_.storage_dir), stack)) {
+        manifest_persistence_uncertain_ = true;
+        return fail("could not write the pending patch stack");
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        pending_patches_ = patches;
+    }
+    return true;
+}
+
 bool CasVfs::register_pending_manifest(const Manifest& manifest) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     return register_pending_release_locked(wrap_manifest(manifest));
@@ -1152,6 +1402,108 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
     return missing_chunks_for(shard.manifest, 0, shard.shard_id, filter);
 }
 
+// Multi-layer missing-chunk computation (docs/casvfs_patch_design.md §3.5.1).
+//
+// The layers cannot be planned one call at a time and concatenated: a chunk may appear in more
+// than one layer's plan, and range merging done per layer cannot be merged again afterwards.
+// The algorithm therefore is - build one merged view of everything the stack needs, then filter
+// once, then range-merge once.
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
+    const std::vector<PatchManifest>& patches, const SyncFilter& filter) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return compute_missing_chunks_locked(patches, filter);
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(
+    const std::vector<PatchManifest>& patches) const {
+    return compute_missing_chunks(patches, SyncFilter{});
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks_locked(
+    const std::vector<PatchManifest>& patches, const SyncFilter& filter) const {
+    std::vector<DownloadPlanEntry> missing;
+    if (patches.empty()) return missing;
+
+    // Coverage order matters only for which plan entry wins; a shared chunk_id always describes
+    // the same bytes (the id is BLAKE3 of the ciphertext), so the last writer is equivalent.
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> merged;
+    for (const auto& patch : patches) {
+        for (const auto& dp : patch.manifest.download_plan) merged[dp.chunk_id] = dp;
+    }
+
+    const bool has_selector = !filter.tags.empty() || !filter.virtual_paths.empty();
+    if (!has_selector) {
+        // Unfiltered: everything the whole stack references, including chunks behind envelopes
+        // this client cannot open. That is the silent pre-download path, same as a manifest.
+        if (!filter.include_all_when_empty) return missing;
+        for (const auto& kv : merged) {
+            if (!store_.has_chunk(kv.first)) missing.push_back(kv.second);
+        }
+    } else {
+        const std::set<std::string> tags(filter.tags.begin(), filter.tags.end());
+        const std::set<std::string> paths(filter.virtual_paths.begin(), filter.virtual_paths.end());
+        auto wanted = [&](const FileEntry& fe) {
+            if (paths.count(fe.virtual_path) != 0) return true;
+            if (fe.tags.empty()) return tags.count(kDefaultTag) != 0;
+            for (const auto& tag : fe.tags) {
+                if (tags.count(tag) != 0) return true;
+            }
+            return false;
+        };
+
+        std::unordered_set<Hash32, Hash32Hash> seen;
+        for (const auto& patch : patches) {
+            for (const auto& env : patch.manifest.envelopes) {
+                Key32 key{};
+                if (!keyring_.get_key(env.key_id, key)) continue;
+                std::vector<FileEntry> entries;
+                if (!open_envelope(env, key,
+                                   patch_envelope_aad(patch.base_version, patch.patch_id,
+                                                      env.key_id),
+                                   patch.manifest.download_plan, entries)) {
+                    continue;
+                }
+                for (const auto& fe : entries) {
+                    if (!wanted(fe)) continue;
+                    for (const auto& c : fe.chunks) {
+                        if (!seen.insert(c.chunk_id).second) continue;
+                        const auto it = merged.find(c.chunk_id);
+                        if (it == merged.end()) continue;
+                        if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
+                    }
+                }
+            }
+        }
+    }
+
+    // Not sorted here: merge_missing_into_ranges() sorts the whole stack at once, so an
+    // unfiltered plan that never goes through it still returns a deterministic order from the
+    // map walk above.
+    return missing;
+}
+
+// Pre-download a stack: declared whole, like an activation, so "what is pending" is always a
+// single well-defined answer rather than an accumulated set of half-applied steps.
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
+    const std::vector<PatchManifest>& patches, const SyncPlanOptions& opts) const {
+    return build_range_sync_plan(patches, SyncFilter{},
+                                 SyncPlanOptions{opts.max_gap_bytes, opts.max_range_bytes});
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
+    const std::vector<PatchManifest>& patches, const SyncFilter& filter,
+    const SyncPlanOptions& opts) const {
+    // The filtered overload needs the layers' file tables, and this is the one place that has
+    // the sync options alongside them; merging ranges is a pure function of the entry list.
+    std::vector<DownloadPlanEntry> missing;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        missing = compute_missing_chunks_locked(patches, filter);
+    }
+
+    return merge_missing_into_ranges(std::move(missing), opts);
+}
+
 std::vector<DownloadPlanEntry> CasVfs::missing_chunks_for(
     const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
     const SyncFilter& filter) const {
@@ -1246,6 +1598,15 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_for(
     auto missing = missing_chunks_for(target_manifest, version, shard_id, filter);
     if (missing.empty()) return {};
 
+    return merge_missing_into_ranges(missing, opts);
+}
+
+// Merging is a pure function of the sorted entry list, shared by every plan flavour. Keeping it
+// in one place is what makes a patch stack's ranges identical in shape to a release's: the
+// alternative (a second implementation) drifts the moment one of them learns a new guard.
+std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
+    std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts) {
+    if (missing.empty()) return {};
     std::sort(missing.begin(), missing.end(),
               [](const DownloadPlanEntry& a, const DownloadPlanEntry& b) {
                   if (a.remote_pack_id != b.remote_pack_id) {
@@ -1788,6 +2149,36 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                         live_set.insert(dp.chunk_id);
                     }
                 }
+            }
+
+            // Patch layers, treated exactly like a shard: what is visible and wanted may be
+            // trimmed, but a layer with any sealed envelope keeps its whole plan (same CAS
+            // dedup reasoning as above - a shared chunk visible through an unwanted file must
+            // not be reclaimed while a locked layer still needs it).
+            //
+            // A layer is only merged when it belongs to the mounted release. init() drops a
+            // stale stack, but a runtime-only switch can leave the vectors disagreeing, and
+            // protecting a foreign layer's chunks forever is a leak rather than a safety win.
+            if (has_current_release_ && !current_patches_.empty() &&
+                current_patches_.front().base_version == current_release_.version) {
+                // file_table_ already reflects the full stack, so "visible" is complete here;
+                // each layer only needs its own plan walked to find what the table trimmed.
+                for (size_t pi = 0; pi < current_patches_.size(); ++pi) {
+                    const PatchManifest& patch = current_patches_[pi];
+                    const bool any_locked = pi < current_patch_locked_.size() &&
+                                            current_patch_locked_[pi];
+                    for (const auto& dp : patch.manifest.download_plan) {
+                        if (any_locked || visible.find(dp.chunk_id) == visible.end()) {
+                            live_set.insert(dp.chunk_id);
+                        }
+                    }
+                }
+            }
+            // A pending stack is protected wholesale for the same reason a prefetched shard is:
+            // its keys may not have arrived, so there is nothing to narrow the plan by, and the
+            // download that paid for those bytes already happened.
+            for (const auto& patch : pending_patches_) {
+                for (const auto& dp : patch.manifest.download_plan) live_set.insert(dp.chunk_id);
             }
 
             // Snapshots normally cover entries evicted from the table by a version
