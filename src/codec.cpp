@@ -2,7 +2,12 @@
 #include <algorithm>
 #include <cstring>
 
-#if defined(CASVFS_USE_ZSTD) || defined(CASVFS_HAVE_ZSTD)
+// Two different questions, deliberately two names:
+//   CASVFS_USE_ZSTD  - this build *writes* zstd (the default; -DCASVFS_USE_ZSTD=0 opts out)
+//   CASVFS_ZSTD_AVAILABLE - this build *can decode* zstd, which only holds when it can write it,
+//                           because libzstd is one library. The LZ77 decoder stays compiled in
+//                           either way so packs from before the switch remain readable.
+#if defined(CASVFS_USE_ZSTD)
 #include <zstd.h>
 #define CASVFS_ZSTD_AVAILABLE 1
 #endif
@@ -187,6 +192,9 @@ CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level) {
         return res;
     }
 
+    // Exactly one encoder per build, written as one either/or so an input can never produce
+    // two different flags depending on build options. Decoding is a separate question (see
+    // smart_decompress): the LZ77 decoder stays compiled in even here.
 #if defined(CASVFS_ZSTD_AVAILABLE)
     {
         const size_t bound = ZSTD_compressBound(raw_len);
@@ -201,16 +209,15 @@ CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level) {
             return res;
         }
     }
-#endif
-#if !defined(CASVFS_USE_ZSTD)
-    // Only a build without zstd still writes LZ77. A zstd build keeps the encoder out so a
-    // given input can never produce two different flags depending on build flags.
+#else
     (void)level;
-    std::vector<uint8_t> comp;
-    if (lz77_compress(raw, raw_len, comp) && comp.size() < raw_len) {
-        res.payload = std::move(comp);
-        res.flags   = static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecLz77);
-        return res;
+    {
+        std::vector<uint8_t> comp;
+        if (lz77_compress(raw, raw_len, comp) && comp.size() < raw_len) {
+            res.payload = std::move(comp);
+            res.flags   = static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecLz77);
+            return res;
+        }
     }
 #endif
 

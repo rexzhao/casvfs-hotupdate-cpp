@@ -179,8 +179,10 @@ $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.
 
 ifneq ($(DURABILITY_TEST_BIN),)
 $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) \
-		-Wl,--wrap=fsync -Wl,--wrap=rename
+	# $(ZSTD_CPPFLAGS)/$(ZSTD_LDFLAGS) are not optional here: this links the zstd-enabled
+	# libcasvfs.a, so without -lzstd the link fails with "undefined reference to ZSTD_compress".
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) \
+		$(ZSTD_LDFLAGS) -Wl,--wrap=fsync -Wl,--wrap=rename
 endif
 
 # The CLI end-to-end cases exec the real binary. On Windows that goes through cmd.exe,
@@ -204,8 +206,8 @@ ASSERT_FLAGS := -O1 -g -D_GLIBCXX_ASSERTIONS
 
 assert-test:
 	@mkdir -p $(BUILD_DIR)/tmp
-	$(CXX) $(CXXFLAGS) $(ASSERT_FLAGS) -DCASVFS_STATIC -o $(ASSERT_BIN) \
-		$(LIB_SRCS) tests/test_casvfs.cpp $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(ASSERT_FLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC -o $(ASSERT_BIN) \
+		$(LIB_SRCS) tests/test_casvfs.cpp $(LDFLAGS) $(ZSTD_LDFLAGS)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(ASSERT_BIN)
 
 clean:
