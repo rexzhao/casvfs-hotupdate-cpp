@@ -76,6 +76,15 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "shard", "profile", "min", "avg", "max", "level", "read-threads", "ab-rewrite",
     };
+    // pack-patch: the same inputs as pack, minus pack-mode (a patch is always a layer) and plus
+    // the two identifiers that define it. --delete repeats, so it is an "option with value".
+    static const std::vector<std::string> pack_patch = {
+        "in", "out", "base-version", "base-manifest", "patch", "pack-id", "salt", "salt-id",
+        "key", "rule", "domain-rule", "prev-manifest", "file-list", "tag", "tags",
+        "tag-prefix", "exclude-tags", "min", "avg", "max", "level", "read-threads",
+        "ab-rewrite", "delete",
+    };
+    static const std::vector<std::string> clear_patches = {"store", "key"};
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
         // --cdn reads the missing sub-manifests out of a pack so the plan can be priced before
@@ -96,7 +105,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
-    static const std::vector<std::string> retain = {"cdn", "out", "verbose"};
+    static const std::vector<std::string> retain = {"cdn", "out", "base-version", "verbose"};
     static const std::vector<std::string> verify = {"manifest", "cdn", "out"};
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
     static const std::vector<std::string> subscribe = {"store", "tag"};
@@ -108,6 +117,8 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> unpin = {"store", "file"};
 
     if (command == "pack")          return &pack;
+    if (command == "pack-patch")    return &pack_patch;
+    if (command == "clear-patches") return &clear_patches;
     if (command == "plan")          return &plan;
     if (command == "sync")          return &sync;
     if (command == "dump")          return &dump;

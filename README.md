@@ -17,6 +17,7 @@
 | **极简 C ABI & Unity** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp`, `bindings/unity/CasChunkStream.cs` | 隐藏内部符号，仅导出 `CASVFS_API` C 接口，直接对接 Unity 2019 `AssetBundle.LoadFromStream / LoadFromStreamAsync` |
 | **全流程测试 CLI** | `tools/casvfs_cli.cpp` | 一站式端到端测试工具：`pack`、`plan`（生成下载列表/Range 计划）、`sync`（直读本地 CDN 块包替代 HTTP 执行下载提交）、`dump`（按虚拟路径导出明文文件并校验哈希）、`ls`、`add-key`、`activate`、`gc`、`subscribe`/`unsubscribe`/`pin`/`unpin`、`rebuild-index`、`inspect`、`diff-dedup`、`genkey` |
 | **离线打包 CLI** | `tools/casvfs_ingest.cpp`, `tools/file_list.hpp` | `pack`（含 `--file-list` 白名单与 Tag 映射）、`inspect`、`diff-dedup`、`genkey` |
+| **AB 压缩判定与解压** | `tools/abconv.cpp`, `third_party/abconv/` | `probe`（判定 UnityFS / LZ4·LZ4HC·LZMA·None、块统计、布局）、`extract`（只解压出数据流）、`rewrite`（重封为未压缩 UnityFS，与 Unity `UncompressedAssetBundle` 产物同布局）、`batch`（从 stdin 读 `in<TAB>out`，并行调度交给脚本）。同一份实现也以 `ab_rewrite_memory()`（`tools/ab_rewrite.hpp`）暴露给 `pack --ab-rewrite` 内存内解压；解码器来自 Unity 2019.4.25f1 源码树，详见 [`docs/abconv.md`](docs/abconv.md) |
 
 ## 跨平台构建指南（.so / .dll / .dylib / .a）
 
@@ -66,7 +67,7 @@ REM 产物位置：dist\windows-x64\casvfs.dll
 python3 scripts/build_all.py --target windows --arch x64
 ```
 
-### 3. Linux（生成 `libcasvfs.so` / `libcasvfs.a` / `casvfs_cli` / `casvfs_ingest`）
+### 3. Linux（生成 `libcasvfs.so` / `libcasvfs.a` / `casvfs_cli` / `casvfs_ingest` / `abconv`）
 
 ```bash
 ./scripts/build_linux.sh
@@ -88,6 +89,21 @@ make all && make test
 ```bash
 python3 scripts/build_all.py --target linux --use-zstd
 ```
+
+## Unity AB 预处理工具（`abconv`）
+
+热更包上线前通常要把 Unity 打出来的 LZ4/LZMA 压缩 `AssetBundle` 解成未压缩/纯数据流
+再交给 `casvfs_ingest pack`。`abconv` 就是这一步的离线工具，**只做单文件的判定与解压**，
+遍历与并行由脚本负责：
+
+```bash
+./build/make/abconv probe   D:/vfs/update/261110/common/animations/ani_01.prefab
+./build/make/abconv rewrite <in> <out>              # 未压缩 UnityFS
+./build/make/abconv extract <in> <out.raw>          # 纯数据流
+./build/make/abconv batch   rewrite < list.tsv       # 每行 "in<TAB>out"
+```
+
+> 格式细节、退出码、输出字段与验证记录见 **[docs/abconv.md](docs/abconv.md)**。
 
 ## 端到端测试命令行工具（`casvfs_cli`）使用示例
 

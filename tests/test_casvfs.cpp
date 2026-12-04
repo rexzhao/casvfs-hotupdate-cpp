@@ -4239,6 +4239,130 @@ void test_patch_ingest_end_to_end() {
     std::cout << "[PASS] test_patch_ingest_end_to_end" << '\n';
 }
 
+// Regressions for the review of the patch feature. Each of these was a real defect, and each is
+// the kind that the happy-path tests above cannot see: an empty file, a lock that was not taken,
+// and a predicate whose two states were swapped.
+void test_patch_review_regressions() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_review";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchReviewKey"), 14);
+    const uint32_t version = 100;
+
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    const fs::path base_in = dir / "base_in";
+    write_file(base_in / "keep.txt", "release keep");
+    IngestOptions base_opts{};
+    base_opts.input_dir        = base_in.string();
+    base_opts.output_dir       = (dir / "cdn").string();
+    base_opts.version          = version;
+    base_opts.pack_mode        = PackMode::Base;
+    base_opts.pack_id          = version;
+    base_opts.global_salt      = Key32{};
+    base_opts.salt_id          = 1;
+    base_opts.envelope_keys[0] = key0;
+    IngestReport base_rep{};
+    std::string err;
+    check(run_ingest(base_opts, base_rep, err), ("base pack failed: " + err).c_str());
+
+    // 1. A patch that adds a zero-byte file. The first implementation invented a chunk with
+    //    raw_len 0, which deserialize_file_entries() rejects - so the patch could be packed and
+    //    never read back. An empty file must produce an empty FileEntry instead.
+    {
+        const fs::path patch_in = dir / "patch_in";
+        write_file(patch_in / "empty.bin", "");
+        write_file(patch_in / "real.txt", "something");
+
+        PatchIngestOptions po{};
+        po.input_dir        = patch_in.string();
+        po.output_dir       = (dir / "cdn").string();
+        po.base_version     = version;
+        po.patch_id         = 1;
+        po.pack_id          = 200;
+        po.global_salt      = Key32{};
+        po.salt_id          = 1;
+        po.envelope_keys[0] = key0;
+        PatchIngestReport pr{};
+        check(run_patch_ingest(po, pr, err), ("patch with an empty file failed: " + err).c_str());
+
+        // The real test: the packed patch must parse and its envelope must open.
+        PatchManifest pm{};
+        check(load_patch_manifest_file(pr.patch_path, pm),
+              "a patch containing an empty file must load back");
+        check(pm.manifest.envelopes.size() == 1, "the patch must carry one envelope");
+        std::vector<FileEntry> entries;
+        check(open_envelope(pm.manifest.envelopes[0], key0,
+                            patch_envelope_aad(version, 1, 0), pm.manifest.download_plan, entries),
+              "a patch containing an empty file must open");
+        bool saw_empty = false;
+        for (const auto& fe : entries) {
+            if (fe.virtual_path == "empty.bin") {
+                saw_empty = true;
+                check(fe.raw_size == 0 && fe.chunks.empty(),
+                      "an empty file must have no chunks and size 0");
+            }
+        }
+        check(saw_empty, "the empty file must be in the envelope");
+    }
+
+    // 2. clear_patches() is public, so it has to take update_mu_ like every other mutator. Held
+    //    concurrently against gc() and a release activation, an unlocked clear would race on the
+    //    state files. This cannot prove the absence of a race, but it does catch the deadlock a
+    //    naive fix introduces (taking the lock inside activate_patches' call path).
+    {
+        const std::string store_dir = (dir / "store").string();
+        CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+        check(vfs.init(), "store init failed");
+        vfs.add_key(0, key0);
+
+        Manifest m{};
+        check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m),
+              "manifest load failed");
+        std::vector<VolumeStore::PendingChunk> staged;
+        for (const auto& dp : m.download_plan) {
+            std::vector<uint8_t> bytes;
+            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                  dp.comp_len, bytes),
+                  "cannot read a planned chunk");
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
+        check(vfs.activate_manifest(m, true), "activate failed");
+
+        // Empty stack: activate_patches([]) delegates to the same path. Before the split this
+        // either deadlocked or skipped the lock entirely.
+        check(vfs.activate_patches({}, true, &err),
+              ("activating an empty stack must not deadlock: " + err).c_str());
+        check(vfs.clear_patches(true), "clear on an empty stack must succeed");
+
+        // And the public entry point still works on its own.
+        check(vfs.clear_patches(true), "repeated clear must stay idempotent");
+    }
+
+    // 3. current_patches_unlocked(): true means "every layer is readable". With no stack mounted
+    //    there is nothing sealed, so it must be true, not false.
+    {
+        const std::string store_dir = (dir / "store2").string();
+        CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+        check(vfs.init(), "store init failed");
+        vfs.add_key(0, key0);
+        check(vfs.current_patches_unlocked(),
+              "no stack means nothing is locked, so everything is unlocked");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_review_regressions" << '\n';
+}
+
 void test_commit_failure_reasons() {
     const fs::path dir = test_temp_root() / "casvfs_commit_reasons";
     std::error_code ec;
@@ -6801,6 +6925,7 @@ int main() {
     test_patch_wire_format();
     test_patch_stack_lifecycle();
     test_patch_ingest_end_to_end();
+    test_patch_review_regressions();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();

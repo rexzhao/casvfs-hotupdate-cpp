@@ -1157,8 +1157,10 @@ std::vector<PatchManifest> CasVfs::current_patches() const {
 
 bool CasVfs::current_patches_unlocked() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
+    // current_patch_locked_[i] == true means layer i is SEALED. "Everything unlocked" is
+    // therefore "no layer is locked", which is the opposite of what the loop used to say.
     for (bool locked : current_patch_locked_) {
-        if (!locked) return false;
+        if (locked) return false;
     }
     return true;
 }
@@ -1173,7 +1175,10 @@ bool CasVfs::activate_patches(const std::vector<PatchManifest>& patches, bool pe
     // Declaring an empty stack is how a caller rolls back; there is no separate "remove the
     // last layer" operation, because that would let the client's stack drift from the server's.
     if (patches.empty()) {
-        if (!clear_patches(persist_atomic)) return fail("could not clear the patch stack");
+        // Already holding update_mu_: call the locked form, not the public one.
+        if (!clear_patches_locked(persist_atomic)) {
+            return fail("could not clear the patch stack");
+        }
         return true;
     }
 
@@ -1196,9 +1201,8 @@ bool CasVfs::activate_patches(const std::vector<PatchManifest>& patches, bool pe
                         " but v" + std::to_string(current_release_.version) + " is mounted");
         }
         SyncFilter filter{};
-        filter.tags = subscriptions_.tags;
-        for (const auto& tag : subscriptions_.tags) filter.tags.push_back(tag);
-        filter.virtual_paths   = subscriptions_.pinned_files;
+        filter.tags          = subscriptions_.tags;
+        filter.virtual_paths = subscriptions_.pinned_files;
         filter.include_all_when_empty = false;
         const std::vector<DownloadPlanEntry> missing = compute_missing_chunks_locked(patches, filter);
         if (!missing.empty()) {
@@ -1239,8 +1243,15 @@ bool CasVfs::activate_patches(const std::vector<PatchManifest>& patches, bool pe
 }
 
 bool CasVfs::clear_patches(bool persist_atomic) {
-    // Callers may already hold update_mu_ (activate_patches delegates here), so this cannot
-    // take it again - a non-recursive mutex would deadlock.
+    // The public entry point, so it has to take the lock that everything else mutating state
+    // takes. activate_patches() runs under update_mu_ already and calls the _locked form; a
+    // single function trying to serve both would either double-lock or not lock at all, and the
+    // unguarded version races GC and activation over the state files.
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    return clear_patches_locked(persist_atomic);
+}
+
+bool CasVfs::clear_patches_locked(bool persist_atomic) {
     if (persist_atomic) {
         const std::string path = patches_state_path(cfg_.storage_dir);
         std::error_code ec;
@@ -2034,7 +2045,21 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     // roots to the mark set. This deliberately does not touch the mounted state: a
     // runtime mount stays visible until the process exits.
     std::vector<MountedRelease> disk_roots;
-    if (runtime_mount_diverged_ && !read_persisted_live_roots(disk_roots)) return {};
+    // The same reasoning applies to the patch stack: a runtime-only activation wrote neither
+    // current_patches.bin nor its removal, so the file may still name the stack that was mounted
+    // before. Mark both views. An unreadable stack is treated like an unreadable manifest -
+    // collect nothing this pass rather than guess what it referenced.
+    std::vector<PatchManifest> disk_patches;
+    if (runtime_mount_diverged_) {
+        if (!read_persisted_live_roots(disk_roots)) return {};
+        const std::string patch_path = patches_state_path(cfg_.storage_dir);
+        std::error_code patch_ec;
+        if (fs::exists(fsutf8::path_from_utf8(patch_path), patch_ec) && !patch_ec) {
+            PatchStack on_disk{};
+            if (!load_patch_stack_file(patch_path, on_disk)) return {};
+            disk_patches = std::move(on_disk.patches);
+        }
+    }
     // The prefetched shards have to be read from the store, and a private shard's manifest
     // can be a few hundred KB. Reading it while holding a lock would stall every open() - and
     // even a shared lock blocks add_key(), which needs it exclusively. So the lock only
@@ -2078,6 +2103,18 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
     std::unordered_set<Hash32, Hash32Hash> live_set;
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
+        // A pending patch stack is protected wholesale, and OUTSIDE the has_current_release_
+        // branch below: a stack can be registered before any release is mounted (that is what
+        // pre-downloading for a switch looks like), and skipping it there would let GC reclaim
+        // bytes the download already paid for.
+        for (const auto& patch : pending_patches_) {
+            for (const auto& dp : patch.manifest.download_plan) live_set.insert(dp.chunk_id);
+        }
+        // The stack the disk still names, when memory and disk diverged. Inserting here (rather
+        // than after the lock) keeps it in the same mark set the rest of the sweep reads.
+        for (const auto& patch : disk_patches) {
+            for (const auto& dp : patch.manifest.download_plan) live_set.insert(dp.chunk_id);
+        }
         auto mark_manifest = [&](const Manifest& m) {
             for (const auto& dp : m.download_plan) {
                 live_set.insert(dp.chunk_id);
@@ -2173,12 +2210,6 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                         }
                     }
                 }
-            }
-            // A pending stack is protected wholesale for the same reason a prefetched shard is:
-            // its keys may not have arrived, so there is nothing to narrow the plan by, and the
-            // download that paid for those bytes already happened.
-            for (const auto& patch : pending_patches_) {
-                for (const auto& dp : patch.manifest.download_plan) live_set.insert(dp.chunk_id);
             }
 
             // Snapshots normally cover entries evicted from the table by a version

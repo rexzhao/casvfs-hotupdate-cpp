@@ -2451,13 +2451,12 @@ bool run_patch_ingest(const PatchIngestOptions& opts, PatchIngestReport& out_rep
 
         // Same chunker and config as a release, so a patch edits exactly the chunks a new release
         // would - which is what lets the release reuse them afterwards.
+        //
+        // An empty file yields no spans, and that is the correct result: a chunk with raw_len 0
+        // is rejected by deserialize_file_entries(), so inventing one here would produce a patch
+        // the client cannot open. An empty FileEntry (raw_size 0, no chunks) is what run_ingest
+        // writes for the same input.
         std::vector<ChunkSpan> spans = chunker.chunk_buffer(data.data(), data.size());
-        if (spans.empty()) {
-            ChunkSpan whole{};
-            whole.offset = 0;
-            whole.length = 0;
-            spans.push_back(whole);
-        }
 
         for (const auto& span : spans) {
             const uint8_t* p = data.data() + span.offset;
@@ -2533,7 +2532,9 @@ bool run_patch_ingest(const PatchIngestOptions& opts, PatchIngestReport& out_rep
 
     if (pack_cursor > 0) {
         const std::string pack_path = pack_file_path(opts.output_dir, opts.pack_id);
-        StagedArtifact staged(pack_path, pack_path);
+        // A distinct staging name: writing straight to the final path and then renaming it
+        // onto itself would make the staged-write guard remove the real pack on any failure.
+        StagedArtifact staged(pack_path, pack_path + ".tmp");
         const std::string body = pack_body.str();
         std::ofstream ofs(fsutf8::path_from_utf8(staged.stage_path), std::ios::binary);
         if (!ofs) {
@@ -2552,7 +2553,10 @@ bool run_patch_ingest(const PatchIngestOptions& opts, PatchIngestReport& out_rep
         out_report.new_pack_bytes = pack_cursor;
     }
 
-    const std::string patch_path = (out_dir / patch_file_name(opts.base_version, opts.patch_id)).string();
+    // utf8_from_path, not .string(): on Windows the latter is ANSI, and the file API this feeds
+    // decodes strictly as UTF-8, so a non-ASCII --out would fail at publish time.
+    const std::string patch_path =
+        fsutf8::utf8_from_path(out_dir / patch_file_name(opts.base_version, opts.patch_id));
     if (!save_patch_manifest_file(patch_path, patch)) {
         out_error = "Cannot write " + patch_path;
         return false;

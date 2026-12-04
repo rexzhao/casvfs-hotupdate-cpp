@@ -388,6 +388,8 @@ private:
     std::vector<MergedRangeRequest> build_range_sync_plan_for(
         const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
         const SyncFilter& filter, const SyncPlanOptions& opts) const;
+    // clear_patches() without taking update_mu_. For callers that already hold it.
+    bool clear_patches_locked(bool persist_atomic);
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch stack's
     // ranges are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(

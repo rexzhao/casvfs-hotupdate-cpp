@@ -679,6 +679,19 @@ int cmd_clear_patches(int argc, char** argv) {
     return 0;
 }
 
+// Declared here, ahead of pack-patch: that command reads --base-manifest through the same
+// loader, and a sharded release's version lives in its root rather than in any sub-manifest.
+struct ReleaseTarget {
+    bool                  sharded = false;
+    casvfs::RootManifest  root{};
+    casvfs::Manifest      manifest{};
+    std::string           path;
+
+    uint32_t version() const { return sharded ? root.version : manifest.version; }
+};
+bool load_release_target(const std::string& path, ReleaseTarget& out);
+bool file_is_root_manifest(const std::string& path);
+
 // ---------------------------------------------------------------------------
 // pack-patch: a hotfix layer on top of one release
 // ---------------------------------------------------------------------------
@@ -804,11 +817,17 @@ int cmd_pack_patch(int argc, char** argv) {
         // Fill base_version and salt_id from the release the patch edits. A mismatch between
         // what the caller typed and what the release says is exactly the mistake this exists
         // to prevent, so the manifest wins and the discrepancy is reported.
+        // load_release_target handles both forms: a monolithic manifest and a sharded root.
+        // A sharded release keeps its version in the root, not in any sub-manifest, so reading
+        // it with load_manifest_file() would reject the very file the caller has.
+        ReleaseTarget base_target{};
+        if (!load_release_target(base_manifest, base_target)) return 1;
         casvfs::Manifest release{};
-        if (!casvfs::load_manifest_file(base_manifest, release)) {
-            std::cerr << "Cannot read " << base_manifest
-                      << " (pass --base-version instead for a sharded release)\n";
-            return 1;
+        if (base_target.sharded) {
+            release.version = base_target.root.version;
+            release.salt_id = base_target.root.salt_id;
+        } else {
+            release = base_target.manifest;
         }
         if (opts.base_version != 0 && opts.base_version != release.version) {
             std::cerr << "--base-version " << opts.base_version << " disagrees with "
@@ -945,15 +964,6 @@ bool file_is_root_manifest(const std::string& path) {
     uint32_t fmt = 0;
     return casvfs::peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
 }
-
-struct ReleaseTarget {
-    bool                  sharded = false;
-    casvfs::RootManifest  root{};
-    casvfs::Manifest      manifest{};
-    std::string           path;
-
-    uint32_t version() const { return sharded ? root.version : manifest.version; }
-};
 
 bool load_release_target(const std::string& path, ReleaseTarget& out) {
     out = ReleaseTarget{};
@@ -1111,16 +1121,20 @@ int cmd_plan(int argc, char** argv) {
         }
     }
 
-    if (store_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli plan --store <dir> --manifest <path> [--tag T...] [--file P...]\n"
+    // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
+    if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
+        std::cerr << "Usage: casvfs_cli plan --store <dir> [--manifest <path>] [--patch <path>]... "
+                     "[--tag T...] [--file P...]\n"
                      "        [--key id:64hex...] [--max-gap N] [--max-range N] [--verbose] [--json]\n"
                      "  --tag/--file need --key (or a populated keyring): a locked envelope has no\n"
                      "  readable file table, so its files cannot be matched by tag or path.\n";
         return 1;
     }
 
+    // Only load a release when one was named: a pure hotfix plan is priced against what the
+    // store already has mounted, and an empty --manifest is not an error there.
     ReleaseTarget release{};
-    if (!load_release_target(manifest_path, release)) return 1;
+    if (!manifest_path.empty() && !load_release_target(manifest_path, release)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
@@ -1130,6 +1144,50 @@ int cmd_plan(int argc, char** argv) {
         return 1;
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+
+    // A patch stack is priced on its own, against the release already mounted: it is an edit to
+    // that release, and its plan may point into packs the release published. This runs BEFORE
+    // the sharded branch, which returns early - a stack has no root and no shards, so the
+    // sharded path must not be the one that decides whether --patch is honoured.
+    if (!patch_paths.empty()) {
+        // --manifest is optional: without it the stack is priced against whatever release this
+        // store has mounted, which is what "apply a hotfix now" means. With it, the operator is
+        // asking about a release they have not switched to yet.
+        if (release.path.empty() && vfs.current_version() == 0) {
+            std::cerr << "plan --patch needs either --manifest naming the base release, or a store "
+                         "with a mounted version\n";
+            return 1;
+        }
+        std::vector<casvfs::PatchManifest> patches;
+        for (const auto& path : patch_paths) {
+            casvfs::PatchManifest pm{};
+            if (!casvfs::load_patch_manifest_file(path, pm)) {
+                std::cerr << "Cannot read patch " << path << "\n";
+                return 1;
+            }
+            patches.push_back(std::move(pm));
+        }
+        const auto patch_missing = vfs.compute_missing_chunks(patches, filter);
+        const auto patch_ranges  = vfs.build_range_sync_plan(patches, filter, opts);
+
+        uint64_t payload = 0;
+        for (const auto& c : patch_missing) payload += c.comp_len;
+        uint64_t read_bytes = 0;
+        for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
+
+        std::cout << "Patch stack: " << patches.size() << " layer(s) on base v"
+                  << patches.front().base_version << "\n"
+                  << "  deleted paths:   ";
+        for (const auto& p : patches) {
+            for (const auto& d : p.deleted_paths) std::cout << d << ' ';
+        }
+        std::cout << "\n"
+                  << "  missing chunks:  " << patch_missing.size() << "\n"
+                  << "  data payload:    " << human_size(payload) << "\n"
+                  << "  CDN read:        " << human_size(read_bytes) << "  in "
+                  << patch_ranges.size() << " range(s)\n";
+        return 0;
+    }
 
     if (release.sharded) {
         // A sharded release needs two downloads: the shard manifests, then the data their
@@ -1284,45 +1342,6 @@ int cmd_plan(int argc, char** argv) {
             std::cout << "  note: a missing manifest hides its data; add --cdn <dir> (or sync"
                          " once) for the complete figure\n";
         }
-        return 0;
-    }
-
-    // A patch stack is priced on its own, against the release already mounted: it is an edit to
-    // that release, and its plan may point into packs the release published. This runs before
-    // the whole-manifest branch because a stack is not a release and has no root or shards.
-    if (!patch_paths.empty()) {
-        if (release.path.empty()) {
-            std::cerr << "--patch needs --manifest naming the release it edits\n";
-            return 1;
-        }
-        std::vector<casvfs::PatchManifest> patches;
-        for (const auto& path : patch_paths) {
-            casvfs::PatchManifest pm{};
-            if (!casvfs::load_patch_manifest_file(path, pm)) {
-                std::cerr << "Cannot read patch " << path << "\n";
-                return 1;
-            }
-            patches.push_back(std::move(pm));
-        }
-        const auto patch_missing = vfs.compute_missing_chunks(patches, filter);
-        const auto patch_ranges  = vfs.build_range_sync_plan(patches, filter, opts);
-
-        uint64_t payload = 0;
-        for (const auto& c : patch_missing) payload += c.comp_len;
-        uint64_t read_bytes = 0;
-        for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
-
-        std::cout << "Patch stack: " << patches.size() << " layer(s) on base v"
-                  << patches.front().base_version << "\n"
-                  << "  deleted paths:   ";
-        for (const auto& p : patches) {
-            for (const auto& d : p.deleted_paths) std::cout << d << ' ';
-        }
-        std::cout << "\n"
-                  << "  missing chunks:  " << patch_missing.size() << "\n"
-                  << "  data payload:    " << human_size(payload) << "\n"
-                  << "  CDN read:        " << human_size(read_bytes) << "  in "
-                  << patch_ranges.size() << " range(s)\n";
         return 0;
     }
 
@@ -1523,8 +1542,13 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
-    if (store_dir.empty() || cdn_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> --manifest <path> "
+    // --manifest is optional when --patch is given: "download this hotfix onto what I have" is a
+    // complete request on its own. Everything else still needs a release to sync.
+    const bool patch_only = !patch_paths.empty() && manifest_path.empty();
+    if (store_dir.empty() || cdn_dir.empty() ||
+        (manifest_path.empty() && !patch_only)) {
+        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
+                     "[--patch <path>]... "
                      "[--key id:64hex...] [--activate] [--pending] "
                      "[--tag T...] [--file PATH...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
@@ -1535,6 +1559,79 @@ int cmd_sync(int argc, char** argv) {
                      "  active version is left alone; a first install (no active version yet)\n"
                      "  does switch, since there is nothing to protect.\n";
         return 1;
+    }
+
+    // Pure hotfix: no release to sync, just the layers on top of what is already mounted. Kept
+    // as its own short path because everything below assumes a release was loaded.
+    if (patch_only) {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir     = store_dir;
+        cfg.max_volume_size = max_volume_size;
+        casvfs::CasVfs vfs(cfg);
+        if (!vfs.init()) {
+            std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+            return 1;
+        }
+        for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+        if (!keys.empty() && !vfs.save_keyring()) {
+            std::cerr << "Failed to save keyring\n";
+            return 1;
+        }
+        if (vfs.current_version() == 0) {
+            std::cerr << "A patch needs a mounted release: pass --manifest to install one, or\n"
+                         "  activate your current version first\n";
+            return 1;
+        }
+        std::vector<casvfs::PatchManifest> stack;
+        for (const auto& path : patch_paths) {
+            casvfs::PatchManifest pm{};
+            if (!casvfs::load_patch_manifest_file(path, pm)) {
+                std::cerr << "Cannot read patch " << path << char(10);
+                return 1;
+            }
+            stack.push_back(std::move(pm));
+        }
+        std::string why;
+        // Registered before anything is fetched, so a concurrent gc() cannot reclaim the stack
+        // between "chunks committed" and "stack recorded".
+        if (!vfs.register_pending_patches(stack, &why)) {
+            std::cerr << "Cannot register the patch stack: " << why << char(10);
+            return 1;
+        }
+        const auto ranges = vfs.build_range_sync_plan(stack, filter, plan_opts);
+        std::vector<casvfs::VolumeStore::PendingChunk> chunks;
+        uint64_t fetched = 0;
+        for (const auto& r : ranges) {
+            for (const auto& dp : r.chunks) {
+                if (vfs.store().has_chunk(dp.chunk_id)) continue;
+                std::vector<uint8_t> bytes;
+                if (!read_cdn_slice(cdn_dir, dp.remote_pack_id, dp.remote_offset, dp.comp_len,
+                                    bytes)) {
+                    return 1;
+                }
+                fetched += bytes.size();
+                casvfs::VolumeStore::PendingChunk pc{};
+                pc.chunk_id   = dp.chunk_id;
+                pc.ciphertext = std::move(bytes);
+                chunks.push_back(std::move(pc));
+            }
+        }
+        if (!chunks.empty() && !vfs.commit_downloaded_chunks(chunks, nullptr, true)) {
+            std::cerr << "Failed to commit the patch chunks" << char(10);
+            return 1;
+        }
+        if (activate_now) {
+            if (!vfs.activate_patches(stack, true, &why)) {
+                std::cerr << "Cannot activate the patch stack: " << why << char(10);
+                return 1;
+            }
+            std::cout << "Patches: " << stack.size() << " layer(s) applied (" << fetched
+                      << " B fetched)" << char(10);
+        } else {
+            std::cout << "Patches: " << stack.size() << " layer(s) pending (" << fetched
+                      << " B fetched; run with --activate to apply)" << char(10);
+        }
+        return 0;
     }
 
     ReleaseTarget release{};
@@ -1869,8 +1966,10 @@ int cmd_sync(int argc, char** argv) {
         // completes the picture. Report it as pending instead of failing the run.
     }
 
-    // Step 4: the hotfix stack, applied on top of the release that just landed. Only meaningful
-    // once a release is mounted - a patch edits one - so this runs after the switch above.
+    // Step 4: the hotfix stack. It edits a release, so it needs one mounted; with --manifest the
+    // switch above just provided it, and without --manifest the store already has one - which is
+    // what "apply a hotfix to what is installed" means, and why a pure `sync --patch p1.bin`
+    // has to work.
     std::vector<casvfs::PatchManifest> patch_stack;
     uint64_t patch_bytes = 0;
     if (!patch_paths.empty()) {
@@ -1882,49 +1981,68 @@ int cmd_sync(int argc, char** argv) {
             }
             patch_stack.push_back(std::move(pm));
         }
-        if (!activated) {
-            std::cerr << "A patch needs a mounted release: activate the release first"
+        if (!activated && !vfs.current_patches().empty() && !explicit_activate) {
+            // Nothing to do: the stack is already what the caller asked for.
+            std::cout << "Patches: unchanged (" << patch_stack.size() << " layer(s) already active)"
                       << char(10);
-            return 1;
+            patch_stack.clear();
         }
+        if (!patch_stack.empty()) {
+            if (vfs.current_version() == 0) {
+                std::cerr << "A patch needs a mounted release: pass --manifest to install one, or "
+                             "activate your current version first" << char(10);
+                return 1;
+            }
 
-        // Fetch whatever the stack needs and this store does not have. A patch normally points
-        // at chunks the release already published, so this is often empty.
-        const auto patch_ranges = vfs.build_range_sync_plan(patch_stack, filter, plan_opts);
-        std::vector<casvfs::VolumeStore::PendingChunk> patch_chunks;
-        for (const auto& r : patch_ranges) {
-            for (const auto& dp : r.chunks) {
-                if (vfs.store().has_chunk(dp.chunk_id)) continue;
-                std::vector<uint8_t> bytes;
-                if (!read_cdn_slice(cdn_dir, dp.remote_pack_id, dp.remote_offset, dp.comp_len,
-                                    bytes)) {
+            // Registered first, so GC protects the stack for the whole download: committing the
+            // chunks and only then recording the stack leaves a window where a concurrent gc()
+            // sees freshly written chunks that nothing references.
+            std::string patch_why;
+            if (!vfs.register_pending_patches(patch_stack, &patch_why)) {
+                std::cerr << "Cannot register the patch stack: " << patch_why << char(10);
+                return 1;
+            }
+
+            // Fetch whatever the stack needs and this store does not have. A patch normally
+            // points at chunks the release already published, so this is often empty.
+            const auto patch_ranges = vfs.build_range_sync_plan(patch_stack, filter, plan_opts);
+            std::vector<casvfs::VolumeStore::PendingChunk> patch_chunks;
+            for (const auto& r : patch_ranges) {
+                for (const auto& dp : r.chunks) {
+                    if (vfs.store().has_chunk(dp.chunk_id)) continue;
+                    std::vector<uint8_t> bytes;
+                    if (!read_cdn_slice(cdn_dir, dp.remote_pack_id, dp.remote_offset, dp.comp_len,
+                                        bytes)) {
+                        return 1;
+                    }
+                    patch_bytes += bytes.size();
+                    casvfs::VolumeStore::PendingChunk pc{};
+                    pc.chunk_id   = dp.chunk_id;
+                    pc.ciphertext = std::move(bytes);
+                    patch_chunks.push_back(std::move(pc));
+                }
+            }
+            if (!patch_chunks.empty() &&
+                !vfs.commit_downloaded_chunks(patch_chunks, nullptr, true)) {
+                std::cerr << "Failed to commit the patch chunks" << char(10);
+                return 1;
+            }
+
+            // Same rule as a release: download and switch are separate unless --activate says
+            // otherwise. Without it the stack stays pending, which is what a staged rollout wants.
+            if (activate_now) {
+                if (!vfs.activate_patches(patch_stack, true, &patch_why)) {
+                    std::cerr << "Cannot activate the patch stack: " << patch_why << char(10);
                     return 1;
                 }
-                patch_bytes += bytes.size();
-                casvfs::VolumeStore::PendingChunk pc{};
-                pc.chunk_id   = dp.chunk_id;
-                pc.ciphertext = std::move(bytes);
-                patch_chunks.push_back(std::move(pc));
+                std::cout << "Patches: " << patch_stack.size() << " layer(s) applied ("
+                          << patch_bytes << " B fetched)" << char(10);
+            } else {
+                std::cout << "Patches: " << patch_stack.size() << " layer(s) pending ("
+                          << patch_bytes << " B fetched; run with --activate to apply)"
+                          << char(10);
             }
         }
-        if (!patch_chunks.empty() &&
-            !vfs.commit_downloaded_chunks(patch_chunks, nullptr, true)) {
-            std::cerr << "Failed to commit the patch chunks" << char(10);
-            return 1;
-        }
-        // Registered before activation so GC protects the bytes even if the switch below is
-        // refused for an unrelated reason.
-        std::string patch_why;
-        if (!vfs.register_pending_patches(patch_stack, &patch_why)) {
-            std::cerr << "Cannot register the patch stack: " << patch_why << char(10);
-            return 1;
-        }
-        if (!vfs.activate_patches(patch_stack, true, &patch_why)) {
-            std::cerr << "Cannot activate the patch stack: " << patch_why << char(10);
-            return 1;
-        }
-        std::cout << "Patches: " << patch_stack.size() << " layer(s) applied ("
-                  << patch_bytes << " B fetched)" << char(10);
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
