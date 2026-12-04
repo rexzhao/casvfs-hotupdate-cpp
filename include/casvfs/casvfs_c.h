@@ -332,6 +332,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
  * the packs those releases describe. Applying one is a manifest operation, so nothing here
  * writes to disk and nothing survives a restart: the merged table lives in memory for this
  * process, and a caller that still wants the hotfix after a restart re-applies it.
+ *
+ * HOST CONTRACT: on a fresh start, apply the patch BEFORE calling casvfs_run_gc(). GC marks
+ * from what is mounted, so a patch applied afterwards has no protection and its chunks may be
+ * reclaimed - not corruption, but the next apply downloads them again.
  */
 
 /* Plans the ranges a patch still needs. The filter follows the usual rule: with tags/files

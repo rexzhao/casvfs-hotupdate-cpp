@@ -351,6 +351,7 @@ bool load_release_snapshot(const std::string& manifest_path, const std::string& 
         }
         out.version = m.version;
         out.salt_id = m.salt_id;
+        out.download_plan = m.download_plan;
         return absorb_manifest(m, "manifest", manifest_path, m.version, keys, out, err);
     }
 
@@ -394,6 +395,8 @@ bool load_release_snapshot(const std::string& manifest_path, const std::string& 
             err = "shard '" + shard.shard_id + "' payload is not a valid manifest";
             return false;
         }
+        out.download_plan.insert(out.download_plan.end(), sub.download_plan.begin(),
+                                 sub.download_plan.end());
         if (!absorb_manifest(sub, "shard", shard.shard_id, root.version, keys, out, err)) {
             return false;
         }
@@ -428,71 +431,6 @@ std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint3
 
 } // namespace
 
-namespace {
-
-// The chunk -> location map of one release, merged over all of its shards. open_envelope() only
-// rehydrates ids, so the patch needs the plan itself to know where a chunk lives; this is that
-// plan, read the same way load_release_snapshot() reads the file table.
-bool collect_release_plan(const std::string& manifest_path, const std::string& cdn_dir,
-                          std::vector<DownloadPlanEntry>& out, std::string& err) {
-    out.clear();
-    bool is_root = false;
-    {
-        std::ifstream probe(fsutf8::path_from_utf8(manifest_path), std::ios::binary);
-        if (!probe) {
-            err = "cannot open " + manifest_path;
-            return false;
-        }
-        uint8_t head[8] = {0};
-        if (probe.read(reinterpret_cast<char*>(head), sizeof(head))) {
-            uint32_t fmt = 0;
-            is_root = peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
-        }
-    }
-    if (!is_root) {
-        Manifest m{};
-        if (!load_manifest_file(manifest_path, m)) {
-            err = "cannot read manifest " + manifest_path;
-            return false;
-        }
-        out = std::move(m.download_plan);
-        return true;
-    }
-
-    RootManifest root{};
-    if (!load_root_manifest_file(manifest_path, root)) {
-        err = "cannot read root manifest " + manifest_path;
-        return false;
-    }
-    for (const auto& shard : root.shards) {
-        std::vector<uint8_t> stored;
-        if (!read_pack_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset, shard.comp_len,
-                             stored, err)) {
-            err = "shard '" + shard.shard_id + "': " + err;
-            return false;
-        }
-        const Hash32 digest = blake3_hash(stored.data(), stored.size());
-        if (digest != shard.shard_chunk_id) {
-            err = "shard '" + shard.shard_id + "' payload does not match the hash in the root";
-            return false;
-        }
-        std::vector<uint8_t> plain;
-        if (!smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len, plain)) {
-            err = "shard '" + shard.shard_id + "' payload does not decompress";
-            return false;
-        }
-        Manifest sub{};
-        if (!deserialize_manifest(plain.data(), plain.size(), sub)) {
-            err = "shard '" + shard.shard_id + "' payload is not a valid manifest";
-            return false;
-        }
-        out.insert(out.end(), sub.download_plan.begin(), sub.download_plan.end());
-    }
-    return true;
-}
-
-} // namespace
-
 bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, std::string& err) {
     out = PatchBuildReport{};
 
@@ -508,9 +446,11 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     }
     out.version_from = from.version;
     out.version_to   = to.version;
-    if (from.version == to.version && from.files.size() == to.files.size()) {
+    if (from.version == to.version) {
         // Same version twice would produce a patch whose base_version equals the release it
-        // targets, which no client can apply meaningfully.
+        // targets, which no client can apply meaningfully. Comparing file counts as well would
+        // let a same-version pair through whenever the two happened to differ, and the default
+        // patch id (the target version) would then collide with its own base.
         err = "the two releases are the same version (v" + std::to_string(from.version) + ")";
         return false;
     }
@@ -526,7 +466,13 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         if (it == from.files.end()) {
             ++out.files_added;
             changed.push_back(kv.second);
-        } else if (!same_file(it->second.entry, kv.second.entry)) {
+            continue;
+        }
+        // key_id is part of "the same file": a file re-sealed under another key is served from a
+        // different envelope, so a client holding the old release must be given it again. It
+        // matters most for an empty file, where the chunk comparison has nothing to look at.
+        if (it->second.key_id != kv.second.key_id ||
+            !same_file(it->second.entry, kv.second.entry)) {
             ++out.files_changed;
             changed.push_back(kv.second);
         } else {
@@ -563,14 +509,11 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     patch.manifest.version = from.version;
     patch.manifest.salt_id = to.salt_id;
 
-    // The target release's own plan is the authority for where a chunk lives: read before
-    // anything is sealed, so a chunk with no known location fails the build rather than being
-    // silently dropped from the patch.
-    std::vector<DownloadPlanEntry> to_plan;
-    if (!collect_release_plan(opts.to_manifest, opts.cdn_dir, to_plan, err)) return false;
+    // The target release's own plan is the authority for where a chunk lives. It came out of the
+    // snapshot read above, so this does not touch the packs a second time.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> to_locations;
-    to_locations.reserve(to_plan.size());
-    for (const auto& dp : to_plan) to_locations[dp.chunk_id] = dp;
+    to_locations.reserve(to.download_plan.size());
+    for (const auto& dp : to.download_plan) to_locations[dp.chunk_id] = dp;
 
     std::unordered_map<Hash32, size_t, Hash32Hash> plan_index;
     auto locate = [&](const Hash32& id) -> bool {

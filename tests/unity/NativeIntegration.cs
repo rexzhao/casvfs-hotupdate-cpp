@@ -49,12 +49,33 @@ internal static class NativeIntegration
             DriveStore(fx, Path.Combine(work, "存储"));
             DrivePatches(fx, Path.Combine(work, "存储_patch"));
             Console.WriteLine("[PASS] native integration: plan -> commit -> activate -> stream -> gc");
-            Console.WriteLine("[PASS] patch integration: plan -> commit -> activate patches -> stream -> clear");
+            Console.WriteLine("[PASS] patch integration: plan -> commit -> apply patch -> stream -> revert");
         }
         finally
         {
             try { Directory.Delete(work, true); } catch (IOException) { }
         }
+    }
+
+    // Runs casvfs_cli and fails the test with its output if it does not succeed. Both pipes are
+    // drained concurrently: read in sequence, a chatty stderr fills its buffer while this thread
+    // waits on stdout and the two deadlock.
+    private static void RunCli(string cli, string[] args, string what)
+    {
+        var psi = new ProcessStartInfo(cli)
+        {
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi) ?? throw new Exception("cannot start casvfs_cli");
+        var stderrTask = p.StandardError.ReadToEndAsync();
+        string stdout = p.StandardOutput.ReadToEnd();
+        string stderr = stderrTask.GetAwaiter().GetResult();
+        p.WaitForExit();
+        if (p.ExitCode != 0)
+            throw new Exception("casvfs_cli " + what + " failed: " + stderr + stdout);
     }
 
     private sealed class Fixture
@@ -112,54 +133,47 @@ internal static class NativeIntegration
             }
             f.Manifest = File.ReadAllBytes(Path.Combine(cdn, "manifest_v0007.bin"));
 
-            // The hotfix: one changed file plus one added file, built by the same CLI so the C#
-            // side sees exactly what a release pipeline would publish.
-            string hotfix = Path.Combine(work, "hotfix");
-            Directory.CreateDirectory(hotfix);
+            // A hotfix, in the shape the model wants: two releases that differ by one changed and
+            // one added file, and a patch derived from them by the CLI. Nothing is packed twice -
+            // the patch references the chunks v0008's own pack already holds.
+            string v8assets = Path.Combine(work, "assets_v8");
+            Directory.CreateDirectory(v8assets);
             var patchedA = new byte[120 * 1024];
             new Random(4242).NextBytes(patchedA);
-            File.WriteAllBytes(Path.Combine(hotfix, "a.bin"), patchedA);
+            File.WriteAllBytes(Path.Combine(v8assets, "a.bin"), patchedA);
             var added = new byte[64 * 1024];
             new Random(9999).NextBytes(added);
-            File.WriteAllBytes(Path.Combine(hotfix, "added.bin"), added);
+            File.WriteAllBytes(Path.Combine(v8assets, "added.bin"), added);
+            // b.bin is unchanged, so it must come through the patch untouched.
+            File.WriteAllBytes(Path.Combine(v8assets, "b.bin"), f.Files["b.bin"]);
             f.PatchedA = patchedA;
             f.AddedFile = added;
 
-            string hotfixList = Path.Combine(work, "hotfix_list.txt");
-            File.WriteAllText(hotfixList, "a.bin = core\nadded.bin = core\n");
+            string v8list = Path.Combine(work, "v8_list.txt");
+            File.WriteAllText(v8list, "a.bin = core\nb.bin = core\nadded.bin = core\n");
+            RunCli(cli, new[]
+            {
+                "pack", "--in", v8assets, "--out", cdn, "--version", "8", "--pack-mode", "base",
+                "--pack-id", "8", "--salt", SaltHex, "--key", "0:" + KeyHex,
+                "--file-list", v8list,
+            }, "pack v8");
 
-            var psi2 = new ProcessStartInfo(cli)
+            RunCli(cli, new[]
             {
-                RedirectStandardError = true,
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-            };
-            foreach (var arg in new[]
-            {
-                "pack-patch", "--in", hotfix, "--out", cdn, "--base-version", "7", "--patch", "3",
-                "--pack-id", "703", "--salt", SaltHex, "--key", "0:" + KeyHex,
-                "--file-list", hotfixList, "--prev-manifest", cdn,
-            })
-            {
-                psi2.ArgumentList.Add(arg);
-            }
-            using (var p = Process.Start(psi2) ?? throw new Exception("cannot start casvfs_cli"))
-            {
-                var stderrTask = p.StandardError.ReadToEndAsync();
-                string stdout = p.StandardOutput.ReadToEnd();
-                string stderr = stderrTask.GetAwaiter().GetResult();
-                p.WaitForExit();
-                if (p.ExitCode != 0)
-                    throw new Exception("casvfs_cli pack-patch failed: " + stderr + stdout);
-            }
+                "make-patch",
+                "--from", Path.Combine(cdn, "manifest_v0007.bin"),
+                "--to", Path.Combine(cdn, "manifest_v0008.bin"),
+                "--cdn", cdn, "--patch", "3", "--key", "0:" + KeyHex,
+            }, "make-patch");
             f.Patch = File.ReadAllBytes(Path.Combine(cdn, "patch_v0007_p0003.bin"));
+
             return f;
         }
     }
 
-    // The hotfix path through the same P/Invoke surface: plan a stack's ranges, commit them,
-    // activate the stack, read the patched bytes, then clear it and read the release bytes back.
-    // Done on a fresh store so the two tests cannot mask each other's state.
+    // The hotfix path through the same P/Invoke surface: plan the patch's ranges, commit them,
+    // apply it, read the patched bytes, then revert and read the release bytes back. Done on a
+    // fresh store so the two tests cannot mask each other's state.
     private static void DrivePatches(Fixture fx, string storeDir)
     {
         IntPtr engine = NativeMethods.casvfs_create(NativeMethods.Utf8(storeDir), 0, 0);

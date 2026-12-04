@@ -53,7 +53,10 @@ inline const std::vector<OptionSpec>& all_options() {
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
         {"read-threads", true},   {"ab-rewrite", false},   {"mode", true},
-        {"patch", true},           {"base-version", true},
+        // make-patch reads two releases and writes the delta; these three name them and
+        // bound the result.
+        {"patch", true},           {"base-version", true},  {"from", true},
+        {"to", true},              {"max-files", true},
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
         // Both are flags of a single command, but a config file is parsed before the command
@@ -81,7 +84,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> make_patch = {
         "from", "to", "cdn", "out", "patch", "max-files", "level", "key",
     };
-    static const std::vector<std::string> revert_patch = {"store", "key"};
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
         // --cdn reads the missing sub-manifests out of a pack so the plan can be priced before
@@ -115,7 +117,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
 
     if (command == "pack")          return &pack;
     if (command == "make-patch")    return &make_patch;
-    if (command == "revert-patch")  return &revert_patch;
     if (command == "plan")          return &plan;
     if (command == "sync")          return &sync;
     if (command == "dump")          return &dump;

@@ -18,6 +18,15 @@ Patch 里没有新数据块：它引用的一切字节都已在 CDN 上——新
 1. **不持久化。** 合并后的文件表只活在当前进程。重启回到 `current_root.bin` 指向的版本，
    调用方若仍需要热修就重新 apply。没有 `current_patches.bin`、没有启动恢复、没有
    「过期栈」这种状态要推理。
+
+   **宿主启动顺序的硬约束**：因为 patch 只在内存里，重启后**必须先 `apply_patch` 再跑
+   `run_gc`**。反过来做，GC 看不到那份 patch，会把它的块当成无引用块回收——数据不会坏，
+   但下次 apply 要重新下载。这条约束只在首次 apply 之前成立，apply 之后 GC 会按
+   `applied_patch_` 正常标活。
+
+   同理，**独立的 `casvfs_cli revert-patch` 子命令没有意义**：每次调用都是新进程，`init()`
+   时没有任何 patch 被应用，它只能回答「没有 patch」。`revert_patch()` 是给常驻宿主用的
+   运行时能力（C ABI 与 Unity 绑定都暴露了），不是 CLI 命令。
 2. **不做补丁链。** 一份 patch 直接覆盖 A→B 的全部差异。`v100 → v101 → v102` 是对各自
    相邻版本的一次 apply，不是叠加。`apply_patch` 不接受第二个 patch。
 3. **数据块走既有路径。** 缺块计算、下载、BLAKE3 与 Poly1305 校验全部沿用 `plan` /

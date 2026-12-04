@@ -154,9 +154,7 @@ void print_usage(const char* prog) {
         << "Active codec: " << casvfs::active_codec_name() << "\n\n"
         << "Commands:\n"
         << "  pack          Package an input directory into CDN pack + version manifest\n"
-        << "  pack-patch    Package a hotfix layer on top of one release (CPAT)\n"
         << "  make-patch    Derive a hotfix layer from two published releases\n"
-        << "  revert-patch  Drop the applied patch, back to the mounted release\n"
         << "  plan          Compare local CAS store against a manifest and print download plan\n"
         << "  sync          Download missing chunks from local CDN pack files (simulated HTTP Range) & commit\n"
         << "  dump          Extract/dump a virtual file from local CAS store (with BLAKE3 verification)\n"
@@ -747,327 +745,6 @@ int cmd_make_patch(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------------------
-// revert-patch: drop the applied patch
-// ---------------------------------------------------------------------------
-
-int cmd_revert_patch(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) {
-            store_dir = argv[++i];
-        } else if (a == "--key" && i + 1 < argc) {
-            uint32_t kid = 0;
-            casvfs::Key32 k{};
-            if (!parse_key_arg(argv[++i], kid, k)) {
-                std::cerr << "Invalid --key (expect id:64hex)\n";
-                return 1;
-            }
-            keys.emplace_back(kid, k);
-        } else {
-            std::cerr << "Usage: casvfs_cli revert-patch --store <dir> [--key id:64hex]...\n";
-            return 2;
-        }
-    }
-    if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli revert-patch --store <dir> [--key id:64hex]...\n";
-        return 2;
-    }
-
-    casvfs::CasVfs vfs(casvfs::VfsConfig{store_dir, casvfs::kDefaultMaxVolumeSize,
-                                         0});
-    // A store that never had a version is not an error here: there is simply nothing to clear,
-    // and reporting success matches what the caller asked for.
-    if (!vfs.init()) {
-        std::cerr << "Cannot open store " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-
-    const auto applied = vfs.current_patch();
-    if (applied.base_version == 0) {
-        std::cout << "No patch is applied" << char(10);
-        return 0;
-    }
-    if (!vfs.revert_patch()) {
-        std::cerr << "Failed to revert the patch\n";
-        return 1;
-    }
-    std::cout << "Reverted patch p" << applied.patch_id << " (base v" << applied.base_version
-              << ")" << char(10);
-    return 0;
-}
-
-// Declared here, ahead of pack-patch: that command reads --base-manifest through the same
-// loader, and a sharded release's version lives in its root rather than in any sub-manifest.
-struct ReleaseTarget {
-    bool                  sharded = false;
-    casvfs::RootManifest  root{};
-    casvfs::Manifest      manifest{};
-    std::string           path;
-
-    uint32_t version() const { return sharded ? root.version : manifest.version; }
-};
-bool load_release_target(const std::string& path, ReleaseTarget& out);
-bool file_is_root_manifest(const std::string& path);
-
-// ---------------------------------------------------------------------------
-// pack-patch: a hotfix layer on top of one release
-// ---------------------------------------------------------------------------
-
-int cmd_pack_patch(int argc, char** argv) {
-    casvfs::PatchIngestOptions opts{};
-    bool has_salt = false;
-    std::string prev_manifest;
-    std::string base_manifest;
-    bool ab_rewrite = false;
-    std::string file_list_path;
-    std::vector<std::string> tag_args;
-    int level = 3;
-
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        const auto need = [&](const char* name) -> const char* {
-            if (i + 1 >= argc) {
-                std::cerr << name << " requires a value\n";
-                return nullptr;
-            }
-            return argv[++i];
-        };
-        if (a == "--in") {
-            const char* v = need("--in");
-            if (!v) return 1;
-            opts.input_dir = v;
-        } else if (a == "--out") {
-            const char* v = need("--out");
-            if (!v) return 1;
-            opts.output_dir = v;
-        } else if (a == "--base-version") {
-            const char* v = need("--base-version");
-            if (!v || !parse_u32(v, opts.base_version)) {
-                std::cerr << "Invalid --base-version\n";
-                return 1;
-            }
-        } else if (a == "--base-manifest") {
-            // Convenience: the base version and salt_id live in the release manifest, so a
-            // caller that has the manifest should not have to repeat them by hand.
-            const char* v = need("--base-manifest");
-            if (!v) return 1;
-            base_manifest = v;
-        } else if (a == "--patch") {
-            const char* v = need("--patch");
-            if (!v || !parse_u32(v, opts.patch_id)) {
-                std::cerr << "Invalid --patch\n";
-                return 1;
-            }
-        } else if (a == "--pack-id") {
-            const char* v = need("--pack-id");
-            if (!v || !parse_u32(v, opts.pack_id)) {
-                std::cerr << "Invalid --pack-id\n";
-                return 1;
-            }
-        } else if (a == "--salt") {
-            const char* v = need("--salt");
-            if (!v || !casvfs::from_hex(v, opts.global_salt)) {
-                std::cerr << "Invalid --salt (expect 64 hex chars)\n";
-                return 1;
-            }
-            has_salt = true;
-        } else if (a == "--salt-id") {
-            const char* v = need("--salt-id");
-            if (!v || !parse_u32(v, opts.salt_id)) {
-                std::cerr << "Invalid --salt-id\n";
-                return 1;
-            }
-        } else if (a == "--key") {
-            const char* v = need("--key");
-            if (!v) return 1;
-            uint32_t kid = 0;
-            casvfs::Key32 k{};
-            if (!parse_key_arg(v, kid, k)) {
-                std::cerr << "Invalid --key (expect id:64hex)\n";
-                return 1;
-            }
-            opts.envelope_keys[kid] = k;
-        } else if (a == "--delete") {
-            const char* v = need("--delete");
-            if (!v) return 1;
-            opts.deleted_paths.emplace_back(v);
-        } else if (a == "--prev-manifest") {
-            const char* v = need("--prev-manifest");
-            if (!v) return 1;
-            prev_manifest = v;
-        } else if (a == "--file-list") {
-            const char* v = need("--file-list");
-            if (!v) return 1;
-            file_list_path = v;
-        } else if (a == "--tag") {
-            const char* v = need("--tag");
-            if (!v) return 1;
-            tag_args.emplace_back(v);
-        } else if (a == "--ab-rewrite") {
-            ab_rewrite = true;
-        } else if (a == "--read-threads") {
-            const char* v = need("--read-threads");
-            if (!v || !parse_u32(v, opts.read_threads)) {
-                std::cerr << "Invalid --read-threads\n";
-                return 1;
-            }
-        } else if (a == "--level") {
-            const char* v = need("--level");
-            if (!v || !parse_int(v, level)) {
-                std::cerr << "Invalid --level\n";
-                return 1;
-            }
-        } else {
-            std::cerr << "Unknown option: " << a << "\n";
-            return 1;
-        }
-    }
-
-    if (opts.input_dir.empty() || opts.output_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli pack-patch --in <dir> --out <cdn> --base-version <n> "
-                     "--patch <id> --salt <64hex> --key 0:<64hex> "
-                     "[--pack-id <n>] [--prev-manifest <dir|file>] [--delete <path>]... "
-                     "[--file-list <file>] [--tag name=path:prefix]...\n";
-        return 2;
-    }
-    if (!base_manifest.empty()) {
-        // Fill base_version and salt_id from the release the patch edits. A mismatch between
-        // what the caller typed and what the release says is exactly the mistake this exists
-        // to prevent, so the manifest wins and the discrepancy is reported.
-        // load_release_target handles both forms: a monolithic manifest and a sharded root.
-        // A sharded release keeps its version in the root, not in any sub-manifest, so reading
-        // it with load_manifest_file() would reject the very file the caller has.
-        ReleaseTarget base_target{};
-        if (!load_release_target(base_manifest, base_target)) return 1;
-        casvfs::Manifest release{};
-        if (base_target.sharded) {
-            release.version = base_target.root.version;
-            release.salt_id = base_target.root.salt_id;
-        } else {
-            release = base_target.manifest;
-        }
-        if (opts.base_version != 0 && opts.base_version != release.version) {
-            std::cerr << "--base-version " << opts.base_version << " disagrees with "
-                      << base_manifest << " (v" << release.version << ")\n";
-            return 1;
-        }
-        opts.base_version = release.version;
-        if (opts.salt_id == 1 && release.salt_id != 1) opts.salt_id = release.salt_id;
-    }
-    if (opts.base_version == 0) {
-        std::cerr << "pack-patch needs --base-version or --base-manifest\n";
-        return 1;
-    }
-    if (opts.patch_id == 0) {
-        std::cerr << "pack-patch needs --patch <id>\n";
-        return 1;
-    }
-    if (!has_salt) {
-        std::cerr << "pack-patch needs --salt\n";
-        return 1;
-    }
-    if (opts.envelope_keys.empty()) {
-        std::cerr << "pack-patch needs at least one --key\n";
-        return 1;
-    }
-    opts.compression_level = level;
-
-    // Same whitelist handling as `pack`: --file-list is a strict whitelist and carries the tag
-    // of each entry, so a patch classifies its files exactly the way the release did.
-    std::string err;
-    if (!file_list_path.empty()) {
-        std::vector<file_list::Entry> listed;
-        if (!file_list::load(file_list_path, listed, err)) {
-            std::cerr << err << "\n";
-            return 1;
-        }
-        auto tags_by_path = std::make_shared<std::map<std::string, std::vector<std::string>>>();
-        for (const auto& entry : listed) {
-            opts.include_files.push_back(entry.path);
-            (*tags_by_path)[entry.path] = entry.tags;
-        }
-        opts.tag_resolver = [tags_by_path](const std::string& virtual_path,
-                                           std::vector<std::string>& out_tags) {
-            const auto it = tags_by_path->find(virtual_path);
-            if (it == tags_by_path->end()) return false;
-            out_tags = it->second;
-            return true;
-        };
-    } else if (!tag_args.empty()) {
-        std::cerr << "--tag needs --file-list\n";
-        return 1;
-    }
-
-    // Reuse is a size optimisation only (design §4.1.1), so a caller without history still gets
-    // a correct patch - just a bigger one.
-    if (!prev_manifest.empty()) {
-        if (!casvfs::load_previous_manifest_chain(prev_manifest, opts.previous_manifests, err)) {
-            std::cerr << err << "\n";
-            return 1;
-        }
-    }
-
-    if (ab_rewrite) {
-        AbRewriteOptions ab_opts{};
-        ab_opts.raw_blocks_info  = true;  // same fixed choice as `pack`, so a patch and a release
-                                          // rewrite bundles identically
-        ab_opts.max_input_bytes  = size_t(64) << 20;
-        opts.content_transform = [ab_opts](const std::string& vpath, std::vector<uint8_t>& data,
-                                           std::string& out_err) {
-            std::vector<uint8_t> out;
-            std::string why;
-            switch (ab_rewrite_memory(data.data(), data.size(), ab_opts, out, why)) {
-                case AbRewriteResult::Rewritten:
-                    data = std::move(out);
-                    return true;
-                case AbRewriteResult::AlreadyPlain:
-                case AbRewriteResult::NotABundle:
-                case AbRewriteResult::TooLarge:
-                    return true;
-                case AbRewriteResult::Unsupported:
-                    out_err = "unsupported asset bundle " + vpath + (why.empty() ? "" : ": " + why);
-                    return false;
-                case AbRewriteResult::Corrupt:
-                    // Never pass a truncated bundle through: a patch that only breaks when a
-                    // player opens that screen is worse than a failed pack.
-                    out_err = "corrupt asset bundle " + vpath + (why.empty() ? "" : ": " + why);
-                    return false;
-            }
-            return false;
-        };
-    }
-
-    casvfs::PatchIngestReport rep{};
-    if (!casvfs::run_patch_ingest(opts, rep, err)) {
-        std::cerr << "pack-patch failed: " << err << "\n";
-        return 1;
-    }
-
-    std::cout << "Patch succeeded (base v" << opts.base_version << ", patch " << opts.patch_id
-              << ", codec=" << casvfs::active_codec_name() << ")\n"
-              << "  Patch:           " << rep.patch_path << "\n"
-              << "  Pack:            " << (rep.pack_path.empty() ? "(none: every chunk reused)" : rep.pack_path) << "\n"
-              << "  Files:           " << rep.total_files << "\n"
-              << "  Deleted:         " << rep.deleted_count << "\n"
-              << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
-              << "  Total Chunks:    " << rep.total_chunks << "\n"
-              << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
-              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
-              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
-    if (rep.default_tag_files > 0) {
-        // Worth a warning rather than a quiet counter: a hotfix meant for a subset of players
-        // that lands on the default tag reaches everyone.
-        std::cout << "  On default tag:  " << rep.default_tag_files
-                  << " file(s) were not classified and will reach every subscriber of '"
-                  << (opts.default_tag.empty() ? casvfs::kDefaultTag : opts.default_tag) << "'\n";
-    }
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
 // Release targets
 // ---------------------------------------------------------------------------
 //
@@ -1084,6 +761,15 @@ bool file_is_root_manifest(const std::string& path) {
     uint32_t fmt = 0;
     return casvfs::peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
 }
+
+struct ReleaseTarget {
+    bool                  sharded = false;
+    casvfs::RootManifest  root{};
+    casvfs::Manifest      manifest{};
+    std::string           path;
+
+    uint32_t version() const { return sharded ? root.version : manifest.version; }
+};
 
 bool load_release_target(const std::string& path, ReleaseTarget& out) {
     out = ReleaseTarget{};
@@ -3700,9 +3386,7 @@ int main(int argc, char** argv) {
 
     std::string cmd = argv[1];
     if (cmd == "pack")          return cmd_pack(argc, argv);
-    if (cmd == "pack-patch")    return cmd_pack_patch(argc, argv);
     if (cmd == "make-patch")    return cmd_make_patch(argc, argv);
-    if (cmd == "revert-patch")  return cmd_revert_patch(argc, argv);
     if (cmd == "plan")          return cmd_plan(argc, argv);
     if (cmd == "sync")          return cmd_sync(argc, argv);
     if (cmd == "dump")          return cmd_dump(argc, argv);

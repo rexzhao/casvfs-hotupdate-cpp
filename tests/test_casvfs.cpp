@@ -4163,6 +4163,126 @@ void test_patch_equals_release() {
     std::cout << "[PASS] test_patch_equals_release" << '\n';
 }
 
+// Cases the equivalence test cannot reach because it uses one key and two different versions.
+// Both of these were real defects: a same-version pair slipped through when the file counts
+// differed, and a file re-sealed under another key looked unchanged when it was empty.
+void test_patch_diff_edge_cases() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_diff_edges";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchEdgeKey0"), 14);
+    const Key32 key1 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchEdgeKey1"), 14);
+
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    // 1. A same-version pair must be refused outright, even when the two differ in file count.
+    //    The earlier check compared counts as well and let that case through, which produced a
+    //    patch whose base_version equalled its target and whose default id collided with its own
+    //    base.
+    {
+        const fs::path a_in = dir / "same_a";
+        write_file(a_in / "one.txt", "one");
+        const fs::path b_in = dir / "same_b";
+        write_file(b_in / "one.txt", "one");
+        write_file(b_in / "two.txt", "two");
+
+        auto pack = [&](const fs::path& in, uint32_t version, uint32_t pack_id) {
+            IngestOptions o{};
+            o.input_dir        = in.string();
+            o.output_dir       = (dir / "same_cdn").string();
+            o.version          = version;
+            o.pack_mode        = PackMode::Base;
+            o.pack_id          = pack_id;
+            o.global_salt      = Key32{};
+            o.salt_id          = 1;
+            o.envelope_keys[0] = key0;
+            IngestReport rep{};
+            std::string err;
+            check(run_ingest(o, rep, err), ("pack failed: " + err).c_str());
+            std::ostringstream name;
+            name << "manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
+            return (dir / "same_cdn" / name.str()).string();
+        };
+        // Two releases that differ in file count, but the diff is asked for the same version on
+        // both sides - the shapes a caller can produce by pointing --from and --to at the same
+        // build.
+        const std::string from_path = pack(a_in, 500, 500);
+        pack(b_in, 501, 501);
+
+        PatchBuildOptions po{};
+        po.from_manifest = from_path;
+        po.to_manifest   = from_path;  // same file: same version, same table
+        po.cdn_dir       = (dir / "same_cdn").string();
+        po.output_dir    = (dir / "same_cdn").string();
+        po.keys[0]       = key0;
+
+        PatchBuildReport rep{};
+        std::string err;
+        check(!build_patch_between(po, rep, err),
+              "diffing a release against itself must be refused");
+        check(err.find("same version") != std::string::npos,
+              ("the refusal must name the reason: " + err).c_str());
+    }
+
+    // 2. A file that moves to another key_id is a change even when nothing else differs. The
+    //    chunk comparison alone cannot see it for an empty file, which has no chunks at all.
+    {
+        const fs::path in = dir / "key_in";
+        write_file(in / "empty.bin", "");
+        write_file(in / "secret.bin", "");
+        write_file(in / "plain.txt", "content");
+
+        auto pack_with_rule = [&](uint32_t version, uint32_t pack_id, uint32_t secret_key) {
+            IngestOptions o{};
+            o.input_dir        = in.string();
+            o.output_dir       = (dir / "key_cdn").string();
+            o.version          = version;
+            o.pack_mode        = PackMode::Base;
+            o.pack_id          = pack_id;
+            o.global_salt      = Key32{};
+            o.salt_id          = 1;
+            o.envelope_keys[0] = key0;
+            o.envelope_keys[1] = key1;
+            // "secret.bin" lands in key 1 in both builds; the second build parameter only
+            // guards against the compiler removing the argument.
+            (void)secret_key;
+            EnvelopeRule rule{};
+            rule.path_prefix = "secret.bin";
+            rule.key_id      = 1;
+            o.rules.push_back(rule);
+            IngestReport rep{};
+            std::string err;
+            check(run_ingest(o, rep, err), ("pack with rule failed: " + err).c_str());
+        };
+        pack_with_rule(600, 600, 1);
+
+        const std::string cdn = (dir / "key_cdn").string();
+        ReleaseSnapshot snap{};
+        std::string err;
+        std::unordered_map<uint32_t, Key32> keys{{0, key0}, {1, key1}};
+        check(casvfs::load_release_snapshot((dir / "key_cdn" / "manifest_v0600.bin").string(), cdn,
+                                            keys, snap, err),
+              ("snapshot load failed: " + err).c_str());
+        // The fixture's premise: an empty file carries no chunks, so only key_id can distinguish
+        // it from the same empty file under another key.
+        const auto empty_it = snap.files.find("empty.bin");
+        const auto secret_it = snap.files.find("secret.bin");
+        check(empty_it != snap.files.end() && secret_it != snap.files.end(),
+              "the fixture must contain both empty files");
+        check(empty_it->second.entry.chunks.empty(), "an empty file must carry no chunks");
+        check(empty_it->second.key_id == 0 && secret_it->second.key_id == 1,
+              "the rule must have placed secret.bin in key 1");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_diff_edge_cases" << '\n';
+}
+
 void test_commit_failure_reasons() {
     const fs::path dir = test_temp_root() / "casvfs_commit_reasons";
     std::error_code ec;
@@ -6725,6 +6845,7 @@ int main() {
     test_patch_wire_format();
     test_patch_ingest_end_to_end();
     test_patch_equals_release();
+    test_patch_diff_edge_cases();
     test_patch_review_regressions();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();

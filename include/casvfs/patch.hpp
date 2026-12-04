@@ -88,6 +88,11 @@ struct ReleaseSnapshot {
     uint32_t version = 0;
     uint32_t salt_id = 0;
     std::map<std::string, ReleaseFile> files;
+    // The release's chunk -> location map, merged over its shards. Read in the same pass as the
+    // file table: a sharded release has to have every sub-manifest image pulled out of a pack and
+    // decompressed to get either one, and doing that twice costs a second full pass over 37
+    // shards on a real release.
+    std::vector<DownloadPlanEntry> download_plan;
 };
 
 // Reads a release's file table out of its manifest, resolving whatever the manifest needs:
