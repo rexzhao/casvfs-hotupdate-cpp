@@ -7,6 +7,9 @@ dist/
 *.dylib
 *.a
 *.lib
+# ...except the bundled dependency libraries: these are meant to be committed so a clone
+# can build without fetching or installing anything (see third_party/msvc-zstd).
+!third_party/*/lib/*.lib
 *.exe
 .DS_Store
 Thumbs.db
