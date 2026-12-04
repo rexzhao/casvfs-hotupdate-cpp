@@ -3623,8 +3623,147 @@ void test_commit_failure_reasons() {
               "a successful commit must reset the failure reason");
     }
 
+    // 4. An index that cannot be persisted must report the errno of that failure, not 0. The
+    //    ordering bug this pins down was `errno = 0` *after* the failing call, which cleared
+    //    the value it was about to report - every IndexPersist failure looked like "no cause".
+    {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir = (dir / "store_index").string();
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "store init failed");
+        vfs.add_key(0, key0);
+
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.ciphertext = {6, 6, 6, 6};
+        pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
+
+        // A directory where local_index.bin belongs: the volume append succeeds, the index
+        // rename onto that path does not.
+        fs::remove(dir / "store_index" / "local_index.bin", ec);
+        fs::create_directories(dir / "store_index" / "local_index.bin", ec);
+        casvfs::VolumeStore::CommitError why{};
+        const bool committed = vfs.commit_downloaded_chunks({pc}, nullptr, true, &why);
+        if (!committed) {
+            check(why.reason == casvfs::VolumeStore::CommitFailure::IndexPersist,
+                  "a blocked index write must be reported as IndexPersist");
+#ifdef _WIN32
+            // Windows reports this through a stream/rename error whose errno the CRT does not
+            // reliably set, so the value is not asserted there - only that it is not a stale
+            // random one.
+            (void)why.sys_errno;
+#else
+            check(why.sys_errno != 0,
+                  "an IndexPersist failure must carry the errno of the failing call");
+#endif
+        }
+        // If the platform let the commit through, there is nothing to assert about the
+        // failure path; the ordering is covered by the POSIX run either way.
+        fs::remove_all(dir / "store_index" / "local_index.bin", ec);
+    }
+
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_commit_failure_reasons" << '\n';
+}
+
+// The prefetch cap (64 MiB) bounds the worker queue, not the transform. A file above it takes
+// the inline path, which used to skip content_transform: the same bundle would ship rewritten
+// or raw depending only on its size, and ab_stats.too_large would never see the large ones.
+void test_content_transform_applies_above_the_prefetch_cap() {
+    const fs::path dir = test_temp_root() / "casvfs_transform_cap";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    // Two files: one tiny, one well past the cap. Both must come out transformed.
+    const size_t kBig = 65u * 1024u * 1024;
+    {
+        std::ofstream small(dir / "in" / "small.bin", std::ios::binary);
+        small << "small";
+    }
+    {
+        std::ofstream big(dir / "in" / "big.bin", std::ios::binary);
+        std::vector<char> block(1u << 20, 'B');
+        for (size_t i = 0; i < kBig / block.size(); ++i) big.write(block.data(), block.size());
+    }
+
+    std::vector<std::string> seen;
+    std::mutex seen_mu;
+
+    auto options = [&]() {
+        IngestOptions o{};
+        o.input_dir        = (dir / "in").string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = 1;
+        o.pack_mode        = PackMode::Base;
+        o.global_salt      = Key32{};
+        o.salt_id          = 1;
+        o.envelope_keys[0] = Key32{};
+        o.read_threads     = 2;
+        // Appends a marker so "was it transformed" is visible in the packed bytes without
+        // depending on the bundle format.
+        o.content_transform = [&](const std::string& vpath, std::vector<uint8_t>& data,
+                                  std::string&) {
+            {
+                std::lock_guard<std::mutex> lock(seen_mu);
+                seen.push_back(vpath);
+            }
+            data.push_back(0x7F);
+            return true;
+        };
+        return o;
+    };
+
+    IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(options(), rep, err), ("big-file ingest failed: " + err).c_str());
+
+    {
+        std::lock_guard<std::mutex> lock(seen_mu);
+        check(std::find(seen.begin(), seen.end(), "small.bin") != seen.end(),
+              "the transform must run for a small file");
+        check(std::find(seen.begin(), seen.end(), "big.bin") != seen.end(),
+              "the transform must run for a file above the prefetch cap too");
+    }
+
+    // ...and the transformed bytes must be what got packed.
+    casvfs::CasVfs vfs(casvfs::VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u,
+                                         512u * 1024u * 1024u});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, Key32{});
+    // A pack is published as a root manifest even without configured shards, so mount that:
+    // activate_manifest() takes a monolithic Manifest, which is not what run_ingest writes.
+    // No shard config in this fixture, so run_ingest writes a monolithic manifest.
+    casvfs::Manifest manifest{};
+    check(casvfs::load_manifest_file((dir / "cdn" / "manifest_v0001.bin").string(), manifest),
+          "manifest load failed");
+
+    // Activation refuses a release whose wanted chunks are absent (that state reads back as
+    // truncation), so stage every planned chunk out of the pack first - the same thing sync
+    // does, without the network.
+    {
+        std::vector<casvfs::VolumeStore::PendingChunk> staged;
+        for (const auto& dp : manifest.download_plan) {
+            std::vector<uint8_t> bytes;
+            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                  dp.comp_len, bytes),
+                  "cannot read a planned chunk from the pack");
+            casvfs::VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
+    }
+    check(vfs.activate_manifest(manifest, false), "activate failed");
+    auto h = vfs.open("big.bin");
+    check(h != nullptr, "big.bin missing after activation");
+    check(h->entry->raw_size == kBig + 1,
+          ("a file above the prefetch cap was packed untransformed: raw_size=" +
+           std::to_string(h->entry->raw_size) + ", expected " + std::to_string(kBig + 1))
+              .c_str());
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_content_transform_applies_above_the_prefetch_cap" << '\n';
 }
 
 void test_gc_keeps_locked_shard_plan_and_shared_chunks() {
@@ -5977,6 +6116,7 @@ int main() {
     test_profile_and_prefetch();
     test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_commit_failure_reasons();
+    test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();
     test_gc_keeps_the_disk_root_alive();
     test_root_activation_and_restart();

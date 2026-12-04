@@ -439,14 +439,8 @@ private:
         bool ok = read_raw(path, data, too_large, err);
         // An empty std::function is not a null pointer: calling one throws bad_function_call,
         // which is exactly what a run without a transform hit.
-        if (!ok || too_large || transform_ == nullptr || !*transform_) return ok;
-        std::string transform_error;
-        if (!(*transform_)(files_[index].first, data, transform_error)) {
-            err = transform_error.empty() ? "content transform failed" : transform_error;
-            data.clear();
-            return false;
-        }
-        return true;
+        if (!ok || too_large) return ok;
+        return apply_transform(index, data, err);
     }
 
     // Reads one file. Shared by the workers and by the inline path so both report the same
@@ -482,33 +476,53 @@ private:
     }
 
     bool read_inline(size_t index, std::vector<uint8_t>& out, std::string& err) {
-        bool too_large = false;
         std::vector<uint8_t> data;
-        if (!read_file(index, data, too_large, err)) return false;
-        if (too_large) {
-            // Re-read without the prefetch cap.
-            std::ifstream in(files_[index].second, std::ios::binary | std::ios::ate);
-            if (!in) {
-                err = "cannot open";
-                return false;
-            }
-            const std::streamoff end = in.tellg();
-            if (end < 0) {
-                err = "cannot determine its size";
-                return false;
-            }
-            in.seekg(0, std::ios::beg);
-            data.resize(static_cast<size_t>(end));
-            if (end > 0) {
-                in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(end));
-                if (in.gcount() != static_cast<std::streamsize>(end)) {
-                    err = "short read";
-                    return false;
-                }
-            }
-        }
+        // The prefetch cap is a memory bound for the worker queue, not a decision about the
+        // file: a large file is read here instead, on the main thread, and must still be
+        // transformed. Returning it raw would make content_transform silently depend on file
+        // size - a bundle over the cap would ship compressed while pretending to be rewritten.
+        if (!read_file_uncapped(index, data, err)) return false;
         out = std::move(data);
         return true;
+    }
+
+    // Applies the transform to a buffer that was read outside read_file(), so both paths share
+    // one place that decides what "transformed" means.
+    bool apply_transform(size_t index, std::vector<uint8_t>& data, std::string& err) {
+        if (transform_ == nullptr || !*transform_) return true;
+        std::string transform_error;
+        if (!(*transform_)(files_[index].first, data, transform_error)) {
+            err = transform_error.empty() ? "content transform failed" : transform_error;
+            data.clear();
+            return false;
+        }
+        return true;
+    }
+
+    // Reads a file without the prefetch cap, then transforms it. Used by the inline path for
+    // files the workers refused as too large.
+    bool read_file_uncapped(size_t index, std::vector<uint8_t>& data, std::string& err) {
+        std::ifstream in(files_[index].second, std::ios::binary | std::ios::ate);
+        if (!in) {
+            err = "cannot open";
+            return false;
+        }
+        const std::streamoff end = in.tellg();
+        if (end < 0) {
+            err = "cannot determine its size";
+            return false;
+        }
+        in.seekg(0, std::ios::beg);
+        data.resize(static_cast<size_t>(end));
+        if (end > 0) {
+            in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(end));
+            if (in.gcount() != static_cast<std::streamsize>(end)) {
+                err = "short read";
+                data.clear();
+                return false;
+            }
+        }
+        return apply_transform(index, data, err);
     }
 
     void run() {

@@ -723,11 +723,16 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         if (it != index_.end()) previous.emplace_back(kv.first, it->second);
         index_[kv.first] = kv.second;
     }
+    // Same ordering as append_frame_locked() above: clear before, capture immediately after,
+    // and only then do anything that touches files. Reporting errno *after* the rollback would
+    // report 0 every time, because the `errno = 0` meant to clear a stale value would instead
+    // wipe the one the failure just set.
+    errno = 0;
     if (!save_index_file_locked()) {
+        const int saved_errno = errno;
         for (const auto& kv : new_entries) index_.erase(kv.first);
         for (const auto& kv : previous) index_[kv.first] = kv.second;
-        errno = 0;
-        return fail(CommitFailure::IndexPersist, errno);
+        return fail(CommitFailure::IndexPersist, saved_errno);
     }
     return true;
 }

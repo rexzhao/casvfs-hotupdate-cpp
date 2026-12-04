@@ -13,6 +13,7 @@
 #include "utf8_argv.hpp"
 #include "../src/fs_utf8.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -308,8 +309,15 @@ int cmd_pack(int argc, char** argv) {
     // --ab-rewrite: decompress UnityFS bundles in memory before packing, so a small edit no
     // longer reshuffles their compressed blocks (which is what makes a delta large today).
     bool ab_rewrite = false;
+    // The transform below runs on the prefetcher's worker threads (IngestOptions requires it
+    // to be thread-safe), so every counter is atomic: a plain uint64_t incremented from several
+    // threads is a data race, which is UB and loses counts.
     struct AbStats {
-        uint64_t rewritten = 0, already_plain = 0, not_bundle = 0, too_large = 0, failed = 0;
+        std::atomic<uint64_t> rewritten{0};
+        std::atomic<uint64_t> already_plain{0};
+        std::atomic<uint64_t> not_bundle{0};
+        std::atomic<uint64_t> too_large{0};
+        std::atomic<uint64_t> failed{0};
     } ab_stats;
     casvfs::IngestOptions opts{};
     bool has_salt = false;
@@ -524,26 +532,26 @@ int cmd_pack(int argc, char** argv) {
             switch (ab_rewrite_memory(data.data(), data.size(), ab_opts, out, why)) {
                 case AbRewriteResult::Rewritten:
                     data = std::move(out);
-                    ++ab_stats.rewritten;
+                    ab_stats.rewritten.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 case AbRewriteResult::AlreadyPlain:
-                    ++ab_stats.already_plain;
+                    ab_stats.already_plain.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 case AbRewriteResult::NotABundle:
-                    ++ab_stats.not_bundle;
+                    ab_stats.not_bundle.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 case AbRewriteResult::TooLarge:
                     // Pass through and say so: one oversized bundle must not stop a release.
-                    ++ab_stats.too_large;
+                    ab_stats.too_large.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 case AbRewriteResult::Unsupported:
-                    ++ab_stats.failed;
+                    ab_stats.failed.fetch_add(1, std::memory_order_relaxed);
                     err = "unsupported asset bundle " + vpath + (why.empty() ? "" : ": " + why);
                     return false;
                 case AbRewriteResult::Corrupt:
                     // Never pass a truncated bundle through: it would ship a package that only
                     // breaks when a player opens that screen.
-                    ++ab_stats.failed;
+                    ab_stats.failed.fetch_add(1, std::memory_order_relaxed);
                     err = "corrupt asset bundle " + vpath + (why.empty() ? "" : ": " + why);
                     return false;
             }
@@ -601,9 +609,15 @@ int cmd_pack(int argc, char** argv) {
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
             std::sort(packs.begin(), packs.end());
             if (ab_rewrite) {
-                std::cout << "  AB Rewrite:      " << ab_stats.rewritten << " rewritten, "
-                          << ab_stats.already_plain << " already plain, " << ab_stats.not_bundle
-                          << " not a bundle, " << ab_stats.too_large << " too large\n";
+                // .load() so the line reads a value: operator<< has no atomic
+                // overload, and reading it through the implicit conversion would
+                // only compile by accident of the value type.
+                const auto rel = std::memory_order_relaxed;
+                std::cout << "  AB Rewrite:      "
+                          << ab_stats.rewritten.load(rel) << " rewritten, "
+                          << ab_stats.already_plain.load(rel) << " already plain, "
+                          << ab_stats.not_bundle.load(rel) << " not a bundle, "
+                          << ab_stats.too_large.load(rel) << " too large" << "\n";
             }
             std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);

@@ -52,7 +52,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
-        {"read-threads", true},   {"ab-rewrite", false},
+        {"read-threads", true},   {"ab-rewrite", false},   {"mode", true},
         {"delay", true},
         {"clear-pending", false},  {"verbose", false},        {"json", false},
         // Both are flags of a single command, but a config file is parsed before the command
@@ -77,10 +77,13 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
+        // --cdn reads the missing sub-manifests out of a pack so the plan can be priced before
+        // downloading anything; --mode selects the shard set without writing a subscription.
+        "mode", "cdn",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "manifest", "key", "activate", "pending", "no-pin",
-        "max-gap", "max-range", "max-vol", "delay", "tag", "file",
+        "max-gap", "max-range", "max-vol", "delay", "tag", "file", "mode",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "status"};
