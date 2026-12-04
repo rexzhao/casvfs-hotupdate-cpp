@@ -3640,71 +3640,7 @@ void test_patch_wire_format() {
         check(patch_aad.compare(0, 6, "patch:") == 0, "patch AAD must be namespaced");
     }
 
-    // 3. Stack round trip preserves coverage order - the order IS the meaning, so it must survive
-    //    serialization byte for byte.
-    {
-        PatchStack stack{};
-        stack.base_version = base_version;
-        stack.patches = {make_patch(1, 0x11, {}), make_patch(2, 0x22, {"x.bin"}),
-                         make_patch(3, 0x33, {})};
-        const auto bytes = serialize_patch_stack(stack);
-        check(!bytes.empty(), "stack serialization failed");
-
-        PatchStack back{};
-        check(deserialize_patch_stack(bytes.data(), bytes.size(), back), "stack round trip failed");
-        check(back.patches.size() == 3, "stack lost patches");
-        check(back.base_version == base_version, "stack lost base_version");
-        for (size_t i = 0; i < 3; ++i) {
-            check(back.patches[i].patch_id == stack.patches[i].patch_id,
-                  "stack must preserve coverage order");
-        }
-    }
-
-    // 4. Stack validity. A single patch is count == 1; the rules are the same.
-    {
-        PatchStack ok{};
-        ok.base_version = base_version;
-        ok.patches = {make_patch(7, 0x11, {})};
-        check(patch_stack_is_valid(ok), "a one-patch stack must be valid");
-
-        PatchStack empty{};
-        empty.base_version = base_version;
-        std::string why;
-        check(!patch_stack_is_valid(empty, &why), "an empty stack is not a stack");
-        check(serialize_patch_stack(empty).empty(), "an empty stack has no wire form");
-
-        // Duplicate id inside one stack is the caller's mistake - not the same rule as "the CDN
-        // may hold several patch files for one base", which is normal.
-        PatchStack dup{};
-        dup.base_version = base_version;
-        dup.patches = {make_patch(7, 0x11, {}), make_patch(7, 0x22, {})};
-        check(!patch_stack_is_valid(dup, &why), "a duplicate patch_id must be rejected");
-        check(why.find("appears twice") != std::string::npos, "the reason must name the id");
-        check(serialize_patch_stack(dup).empty(), "a duplicate stack must not serialize");
-
-        // A layer built for another release cannot be stacked: its chunks and AAD belong there.
-        PatchStack mixed{};
-        mixed.base_version = base_version;
-        PatchManifest foreign = make_patch(8, 0x33, {});
-        foreign.base_version = base_version + 1;
-        foreign.manifest.version = base_version + 1;
-        mixed.patches = {make_patch(7, 0x11, {}), foreign};
-        check(!patch_stack_is_valid(mixed, &why),
-              "a layer on another base_version must be rejected");
-
-        // kMaxActivePatches: past it the answer is a delta release, not another layer.
-        PatchStack too_many{};
-        too_many.base_version = base_version;
-        for (uint32_t i = 1; i <= kMaxActivePatches + 1; ++i) {
-            too_many.patches.push_back(make_patch(i, 0x11, {}));
-        }
-        check(!patch_stack_is_valid(too_many, &why),
-              "more patches than the limit must be rejected");
-        check(why.find("delta release") != std::string::npos,
-              "the reason must point at the real fix");
-    }
-
-    // 5. Rejections on the single-patch image.
+    // 3. Rejections on the single-patch image.
     {
         const auto good = make_patch(1, 0x11, {"hotfix/gone.bin"});
         const auto good_bytes = serialize_patch_manifest(good);
@@ -3752,33 +3688,6 @@ void test_patch_wire_format() {
               "sanity: a valid image must parse");
     }
 
-    // 6. Rejections on the stack image.
-    {
-        PatchStack stack{};
-        stack.base_version = base_version;
-        stack.patches = {make_patch(1, 0x11, {}), make_patch(2, 0x22, {})};
-        const auto good = serialize_patch_stack(stack);
-        check(!good.empty(), "fixture should be valid");
-
-        auto bad_magic = good;
-        bad_magic[0] = 'X';
-        PatchStack tmp{};
-        check(!deserialize_patch_stack(bad_magic.data(), bad_magic.size(), tmp),
-              "a foreign stack magic must be rejected");
-        auto trailing = good;
-        trailing.push_back(0);
-        check(!deserialize_patch_stack(trailing.data(), trailing.size(), tmp),
-              "trailing bytes after the stack must be rejected");
-
-        // A single patch image is not a stack image, even though both are "patch files".
-        const auto single = serialize_patch_manifest(make_patch(1, 0x11, {}));
-        check(!deserialize_patch_stack(single.data(), single.size(), tmp),
-              "a CPAT image must not parse as a CPTS stack");
-        PatchManifest not_stack{};
-        check(!deserialize_patch_manifest(good.data(), good.size(), not_stack),
-              "a CPTS image must not parse as a CPAT patch");
-    }
-
     // 7. Probes let a caller dispatch on magic without committing to a parser.
     {
         const auto single = serialize_patch_manifest(make_patch(3, 0x11, {}));
@@ -3786,17 +3695,8 @@ void test_patch_wire_format() {
         check(peek_patch_fmt_ver(single.data(), single.size(), fmt), "peek must see CPAT");
         check(fmt == kPatchFmtVer, "peek must report the real patch format version");
 
-        PatchStack stack{};
-        stack.base_version = base_version;
-        stack.patches = {make_patch(3, 0x11, {})};
-        const auto stack_bytes = serialize_patch_stack(stack);
-        check(peek_patch_stack_fmt_ver(stack_bytes.data(), stack_bytes.size(), fmt),
-              "peek must see CPTS");
-        check(fmt == kPatchStackFmtVer, "peek must report the real stack format version");
-
-        check(!peek_patch_fmt_ver(stack_bytes.data(), stack_bytes.size(), fmt),
-              "a CPTS image must not be seen as CPAT");
-
+        // A manifest must not be mistaken for a patch: the two are dispatched on magic, and a
+        // CMNF read as a CPAT would be parsed with the wrong layout.
         Manifest m{};
         m.version = 5;
         m.salt_id = 1;
@@ -3806,268 +3706,6 @@ void test_patch_wire_format() {
     }
 
     std::cout << "[PASS] test_patch_wire_format" << '\n';
-}
-
-// The patch stack is the first feature that changes what a mounted release serves without
-// changing the release. The cases below are the ones a real hotfix cycle actually produces:
-// stacking, overwriting, resurrecting a deleted path, rolling back, and a release switch that
-// silently ends every hotfix.
-void test_patch_stack_lifecycle() {
-    const fs::path dir = test_temp_root() / "casvfs_patch_lifecycle";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-
-    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchLifeKey"), 12);
-    const uint32_t version = 100;
-
-    // A base release with three files.
-    auto write_file = [](const fs::path& path, const std::string& text) {
-        fs::create_directories(path.parent_path());
-        std::ofstream out(path, std::ios::binary);
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    };
-
-    const fs::path in = dir / "in";
-    write_file(in / "keep.txt", "release version of keep");
-    write_file(in / "edited.txt", "release version of edited");
-    write_file(in / "doomed.txt", "release version of doomed");
-
-    IngestOptions opts{};
-    opts.input_dir        = in.string();
-    opts.output_dir       = (dir / "cdn").string();
-    opts.version          = version;
-    opts.pack_mode        = PackMode::Base;
-    opts.global_salt      = Key32{};
-    opts.salt_id          = 1;
-    opts.envelope_keys[0] = key0;
-
-    IngestReport rep{};
-    std::string err;
-    check(run_ingest(opts, rep, err), ("base pack failed: " + err).c_str());
-
-    const std::string store_dir = (dir / "store").string();
-    CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
-    check(vfs.init(), "store init failed");
-    vfs.add_key(0, key0);
-
-    auto mount_release = [&]() {
-        Manifest m{};
-        check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m),
-              "manifest load failed");
-        std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& dp : m.download_plan) {
-            std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
-                                  dp.comp_len, bytes),
-                  "cannot read a planned chunk");
-            VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = dp.chunk_id;
-            pc.ciphertext = std::move(bytes);
-            staged.push_back(std::move(pc));
-        }
-        check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
-        // Persisted: the restart cases below read the mounted release back from disk, and a
-        // runtime-only activation never writes it there.
-        check(vfs.activate_manifest(m, true), "activate failed");
-    };
-    mount_release();
-
-    // Chunks staged by make_patch() so activation's readiness check passes. Declared before the
-    // lambda because a reference capture has to name something that already exists.
-    std::vector<VolumeStore::PendingChunk> staged_chunks;
-
-    // Builds a one-file patch layer. `deletes` are tombstoned, `files` are added or overwritten;
-    // each file gets a payload derived from `tag_byte` so layers are distinguishable.
-    auto make_patch = [&](uint32_t patch_id, uint8_t tag_byte,
-                          const std::vector<std::pair<std::string, std::string>>& files,
-                          const std::vector<std::string>& deletes) {
-        PatchManifest pm{};
-        pm.base_version  = version;
-        pm.patch_id      = patch_id;
-        pm.deleted_paths = deletes;
-        pm.manifest.version = version;
-        pm.manifest.salt_id = 1;
-
-        std::vector<std::pair<std::string, std::vector<uint8_t>>> built;
-        for (const auto& kv : files) {
-            std::vector<uint8_t> bytes(kv.second.begin(), kv.second.end());
-            bytes.push_back(tag_byte);  // keeps each layer's chunk unique
-            built.emplace_back(kv.first, std::move(bytes));
-        }
-        std::sort(built.begin(), built.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        std::vector<FileEntry> entries;
-        for (const auto& kv : built) {
-            const auto enc = mle_encrypt_chunk(derive_content_key(key0), Key32{}, kv.second.data(),
-                                               kv.second.size());
-            FileEntry fe{};
-            fe.virtual_path = kv.first;
-            fe.raw_size     = kv.second.size();
-            fe.content_key  = derive_content_key(key0);
-            ChunkRef ref{};
-            ref.chunk_id = enc.chunk_id;
-            ref.raw_len  = static_cast<uint32_t>(kv.second.size());
-            ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
-            fe.chunks.push_back(ref);
-
-            DownloadPlanEntry dp{};
-            dp.chunk_id       = enc.chunk_id;
-            dp.remote_pack_id = 200;  // a patch pack id, not the release's
-            dp.remote_offset  = pm.manifest.download_plan.size() * 4096;
-            dp.comp_len       = ref.comp_len;
-            pm.manifest.download_plan.push_back(dp);
-            entries.push_back(std::move(fe));
-
-            // Stage the chunk so activation's readiness check passes.
-            VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = enc.chunk_id;
-            pc.ciphertext = enc.ciphertext;
-            staged_chunks.push_back(std::move(pc));
-        }
-        ManifestEnvelope env = seal_envelope(0, patch_envelope_aad(version, patch_id, 0), key0,
-                                             entries, pm.manifest.download_plan);
-        check(!env.cipher_blob.empty(), "patch sealing failed");
-        pm.manifest.envelopes.push_back(env);
-        return pm;
-    };
-
-    // Commits whatever make_patch() staged so far. Every layer's chunks are committed before the
-    // stack that references them is activated.
-    auto commit_staged = [&]() {
-        if (staged_chunks.empty()) return true;
-        const bool ok = vfs.commit_downloaded_chunks(staged_chunks, nullptr, true);
-        staged_chunks.clear();
-        return ok;
-    };
-
-    auto read_virtual = [&](const std::string& path) -> std::string {
-        auto h = vfs.open(path);
-        if (!h) return "<missing>";
-        std::string out(h->entry->raw_size, '\0');
-        if (vfs.read_at(*h, 0, &out[0], out.size()) != static_cast<int64_t>(out.size())) {
-            return "<read-error>";
-        }
-        return out;
-    };
-
-    // 1. A single layer overwrites one file and deletes another.
-    PatchManifest p1 = make_patch(1, 0xA1,
-                                  {{"edited.txt", "hotfix 1 edits this"},
-                                   {"added.txt", "hotfix 1 adds this"}},
-                                  {"doomed.txt"});
-    check(commit_staged(), "committing p1 chunks failed");
-    check(vfs.activate_patches({p1}, false, &err), ("activate p1 failed: " + err).c_str());
-    check(read_virtual("edited.txt").rfind("hotfix 1 edits this", 0) == 0,
-          "an overwritten file must serve the patch bytes");
-    check(read_virtual("added.txt").rfind("hotfix 1 adds this", 0) == 0,
-          "a file added by a patch must be readable");
-    check(!vfs.open("doomed.txt"), "a deleted file must not be openable");
-    check(read_virtual("keep.txt") == "release version of keep",
-          "an untouched file must keep serving the release bytes");
-
-    // 2. A second layer stacks on top: it overwrites p1's file and resurrects p1's tombstone.
-    PatchManifest p2 = make_patch(2, 0xA2,
-                                  {{"edited.txt", "hotfix 2 edits this"},
-                                   {"added.txt", "hotfix 2 adds this"},
-                                   {"doomed.txt", "hotfix 2 brings this back"}},
-                                  {});
-    check(commit_staged(), "committing p2 chunks failed");
-    check(vfs.activate_patches({p1, p2}, false, &err), ("stack p1+p2 failed: " + err).c_str());
-    check(read_virtual("edited.txt").rfind("hotfix 2 edits this", 0) == 0,
-          "a later layer must win over an earlier one");
-    check(read_virtual("added.txt").rfind("hotfix 2 adds this", 0) == 0,
-          "a later layer must be able to overwrite a file an earlier layer added");
-    check(read_virtual("doomed.txt").rfind("hotfix 2 brings this back", 0) == 0,
-          "a later layer must be able to resurrect a path an earlier layer deleted");
-
-    // 3. Order is the meaning: the same two layers reversed give p1's bytes back.
-    check(vfs.activate_patches({p2, p1}, false, &err), ("reversed stack failed: " + err).c_str());
-    check(read_virtual("edited.txt").rfind("hotfix 1 edits this", 0) == 0,
-          "reversing the stack must reverse which layer wins");
-    check(!vfs.open("doomed.txt"),
-          "a tombstone applied last must still hide the release's file");
-
-    // 4. A non-monotonic switch is legal: p3 then back to p1 alone.
-    PatchManifest p3 = make_patch(3, 0xA3, {{"edited.txt", "hotfix 3 edits this"}}, {});
-    check(commit_staged(), "committing p3 chunks failed");
-    check(vfs.activate_patches({p3}, false, &err), "activate p3 failed");
-    check(read_virtual("edited.txt").rfind("hotfix 3 edits this", 0) == 0, "p3 must win");
-    check(vfs.activate_patches({p1}, false, &err), "switching back to p1 must be allowed");
-    check(read_virtual("edited.txt").rfind("hotfix 1 edits this", 0) == 0,
-          "switching back to p1 must restore p1's bytes");
-
-    // 5. A layer built for another release is refused, not silently ignored.
-    PatchManifest foreign = p1;
-    foreign.base_version   = version + 1;
-    foreign.manifest.version = version + 1;
-    check(!vfs.activate_patches({foreign}, false, &err),
-          "a patch for another release must be refused");
-    check(err.find("v101") != std::string::npos || err.find("targets base") != std::string::npos,
-          ("the refusal must name the mismatch: " + err).c_str());
-
-    // 6. clear_patches returns the install to the untouched release.
-    check(vfs.clear_patches(false), "clear_patches failed");
-    check(vfs.current_patches().empty(), "the stack must be empty after clear");
-    check(read_virtual("edited.txt") == "release version of edited",
-          "clearing must restore the release bytes");
-    check(vfs.open("doomed.txt") != nullptr, "clearing must restore a deleted file");
-    check(!vfs.open("added.txt"), "clearing must hide a patch-added file");
-
-    // 7. GC keeps a mounted stack's chunks, then releases them once the stack is gone.
-    check(vfs.activate_patches({p1}, false, &err), "reactivate p1 failed");
-    const Hash32 patch_chunk = p1.manifest.download_plan.front().chunk_id;
-    check(vfs.store().has_chunk(patch_chunk), "the patch chunk should be staged");
-    vfs.run_gc(0.0, 3);
-    check(vfs.store().has_chunk(patch_chunk), "GC must keep a mounted patch's chunks");
-    check(vfs.clear_patches(false), "clear before the reclaim check failed");
-    vfs.run_gc(0.0, 3);
-    check(!vfs.store().has_chunk(patch_chunk),
-          "GC must be able to reclaim an unmounted patch's chunks");
-
-    // 8. Persistence: an activation with persist_atomic survives a restart in order.
-    //    The GC in step 7 reclaimed p1's chunks, so the layers are rebuilt (same patch ids and
-    //    same content, therefore the same chunk ids) and staged again.
-    p1 = make_patch(1, 0xA1,
-                    {{"edited.txt", "hotfix 1 edits this"}, {"added.txt", "hotfix 1 adds this"}},
-                    {"doomed.txt"});
-    p2 = make_patch(2, 0xA2,
-                    {{"edited.txt", "hotfix 2 edits this"},
-                     {"added.txt", "hotfix 2 adds this"},
-                     {"doomed.txt", "hotfix 2 brings this back"}},
-                    {});
-    check(commit_staged(), "restaging for the persistence test failed");
-    check(vfs.activate_patches({p1, p2}, true, &err), "persisted activation failed");
-    {
-        CasVfs reopened(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
-        check(reopened.init(), "reopening the store failed");
-        reopened.add_key(0, key0);
-        const auto restored = reopened.current_patches();
-        check(restored.size() == 2, "the stack must survive a restart");
-        check(restored[0].patch_id == 1 && restored[1].patch_id == 2,
-              "the stack must come back in coverage order");
-        auto h = reopened.open("edited.txt");
-        check(h != nullptr, "a restored stack must serve its files");
-        std::string got(h->entry->raw_size, '\0');
-        check(reopened.read_at(*h, 0, &got[0], got.size()) == static_cast<int64_t>(got.size()) &&
-                  got.rfind("hotfix 2 edits this", 0) == 0,
-              "a restored stack must serve the winning layer's bytes");
-    }
-
-    // 9. Switching to an official release ends the stack, including on disk.
-    p1 = make_patch(1, 0xA1,
-                    {{"edited.txt", "hotfix 1 edits this"}, {"added.txt", "hotfix 1 adds this"}},
-                    {"doomed.txt"});
-    check(commit_staged(), "restaging for the switch test failed");
-    check(vfs.activate_patches({p1}, true, &err), "re-activate p1 for the switch test failed");
-    check(fs::exists(dir / "store" / "current_patches.bin"), "the stack file should be on disk");
-    mount_release();  // an explicit activate of the official release
-    check(vfs.current_patches().empty(), "mounting an official release must drop the stack");
-    check(!fs::exists(dir / "store" / "current_patches.bin"),
-          "mounting an official release must remove the stack file");
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_patch_stack_lifecycle" << '\n';
 }
 
 // The full hotfix path as a release script would run it: pack a base, pack a patch against it,
@@ -4212,7 +3850,7 @@ void test_patch_ingest_end_to_end() {
     // The patch's plan points at chunks the release already published, so staging only the new
     // ones is enough - and the "missing" computation must agree.
     check(stage_plan(patch.manifest.download_plan, cdn), "staging the patch failed");
-    check(vfs.activate_patches({patch}, true, &err), ("activate the patch failed: " + err).c_str());
+    check(vfs.apply_patch(patch, &err), ("applying the patch failed: " + err).c_str());
 
     auto read_virtual = [&](const std::string& path) -> std::string {
         auto h = vfs.open(path);
@@ -4231,7 +3869,7 @@ void test_patch_ingest_end_to_end() {
     check(read_virtual("keep.txt") == "release keep", "an untouched file must be unchanged");
 
     // And clearing restores the release exactly.
-    check(vfs.clear_patches(true), "clear failed");
+    check(vfs.revert_patch(), "revert failed");
     check(read_virtual("edited.txt") == "release edited", "clearing must restore the release");
     check(read_virtual("doomed.txt") == "release doomed", "clearing must restore the deletion");
 
@@ -4311,10 +3949,10 @@ void test_patch_review_regressions() {
         check(saw_empty, "the empty file must be in the envelope");
     }
 
-    // 2. clear_patches() is public, so it has to take update_mu_ like every other mutator. Held
-    //    concurrently against gc() and a release activation, an unlocked clear would race on the
-    //    state files. This cannot prove the absence of a race, but it does catch the deadlock a
-    //    naive fix introduces (taking the lock inside activate_patches' call path).
+    // 2. apply_patch() and revert_patch() are public mutators, so both take update_mu_ like
+    //    everything else that changes mounted state. This cannot prove the absence of a race,
+    //    but it does catch the deadlock a naive locking fix introduces, and the no-op cases a
+    //    host hits on every start.
     {
         const std::string store_dir = (dir / "store").string();
         CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
@@ -4338,29 +3976,191 @@ void test_patch_review_regressions() {
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
         check(vfs.activate_manifest(m, true), "activate failed");
 
-        // Empty stack: activate_patches([]) delegates to the same path. Before the split this
-        // either deadlocked or skipped the lock entirely.
-        check(vfs.activate_patches({}, true, &err),
-              ("activating an empty stack must not deadlock: " + err).c_str());
-        check(vfs.clear_patches(true), "clear on an empty stack must succeed");
+        // Reverting with nothing applied is a success, not an error: a host calls it on every
+        // start without knowing whether a patch was ever there.
+        check(vfs.revert_patch(), "reverting with no patch applied must succeed");
+        check(vfs.current_patch().base_version == 0, "no patch means no reported patch");
 
-        // And the public entry point still works on its own.
-        check(vfs.clear_patches(true), "repeated clear must stay idempotent");
-    }
-
-    // 3. current_patches_unlocked(): true means "every layer is readable". With no stack mounted
-    //    there is nothing sealed, so it must be true, not false.
-    {
-        const std::string store_dir = (dir / "store2").string();
-        CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
-        check(vfs.init(), "store init failed");
-        vfs.add_key(0, key0);
-        check(vfs.current_patches_unlocked(),
-              "no stack means nothing is locked, so everything is unlocked");
+        // A patch for another release is refused, and the refusal must leave the install alone.
+        PatchManifest foreign{};
+        foreign.base_version     = version + 1;
+        foreign.patch_id         = 9;
+        foreign.manifest.version = version + 1;
+        check(!vfs.apply_patch(foreign, &err), "a patch for another release must be refused");
+        check(vfs.current_patch().base_version == 0,
+              "a refused patch must not be recorded as applied");
     }
 
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_patch_review_regressions" << '\n';
+}
+
+// The equivalence the whole model rests on: applying a patch to its base release must produce
+// exactly what installing the target release produces. Both clients run in one process because a
+// patch is not persisted - a restart goes back to the release current_root.bin names - so the
+// comparison has to happen while both are mounted.
+void test_patch_equals_release() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_equals";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchEqKey"), 12);
+    const uint32_t v_old = 100;
+    const uint32_t v_new = 101;
+
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    // Two releases: v101 edits one file, adds two, and drops one.
+    const fs::path old_in = dir / "in_old";
+    write_file(old_in / "keep.txt", "keep me");
+    write_file(old_in / "edited.txt", "old edited");
+    write_file(old_in / "doomed.txt", "goes away");
+    write_file(old_in / "sub" / "nested.txt", "nested old");
+
+    const fs::path new_in = dir / "in_new";
+    write_file(new_in / "keep.txt", "keep me");
+    write_file(new_in / "edited.txt", "new edited");
+    write_file(new_in / "sub" / "nested.txt", "nested new");
+    write_file(new_in / "added1.txt", "brand new one");
+    write_file(new_in / "added2.txt", "brand new two");
+
+    auto pack = [&](const fs::path& in, uint32_t version, const std::string& tag_list) {
+        IngestOptions o{};
+        o.input_dir        = in.string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = version;
+        o.pack_mode        = PackMode::Base;   // two self-contained releases: the diff must work
+        o.pack_id          = version;          // without leaning on delta reuse
+        o.global_salt      = Key32{};
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        // A tag per file would complicate the fixture; one resolver for everything is enough to
+        // exercise the merge, and the equality test is about content, not classification.
+        (void)tag_list;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("pack v" + std::to_string(version) + " failed: " + err).c_str());
+    };
+    pack(old_in, v_old, "");
+    pack(new_in, v_new, "");
+
+    // Build the patch from the two manifests - the operation a release script runs.
+    PatchBuildOptions po{};
+    po.from_manifest = (dir / "cdn" / "manifest_v0100.bin").string();
+    po.to_manifest   = (dir / "cdn" / "manifest_v0101.bin").string();
+    po.cdn_dir       = (dir / "cdn").string();
+    po.output_dir    = (dir / "cdn").string();
+    po.patch_id      = 1;
+    po.keys[0]       = key0;
+
+    PatchBuildReport prep{};
+    std::string err;
+    check(build_patch_between(po, prep, err), ("make-patch failed: " + err).c_str());
+    check(prep.files_added == 2, ("expected 2 added, got " + std::to_string(prep.files_added)).c_str());
+    check(prep.files_changed == 2, ("expected 2 changed, got " + std::to_string(prep.files_changed)).c_str());
+    check(prep.files_deleted == 1, ("expected 1 deleted, got " + std::to_string(prep.files_deleted)).c_str());
+    check(prep.files_unchanged == 1, "keep.txt must be reported as unchanged");
+    check(!prep.patch_path.empty(), "the patch file must be named");
+
+    PatchManifest patch{};
+    check(casvfs::load_patch_manifest_file(prep.patch_path, patch), "the patch must load back");
+
+    const std::string cdn = (dir / "cdn").string();
+    auto stage = [&](casvfs::CasVfs& vfs, const std::vector<DownloadPlanEntry>& plan) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        for (const auto& dp : plan) {
+            std::vector<uint8_t> bytes;
+            if (!read_pack_range(cdn + "/" + cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                 dp.comp_len, bytes)) {
+                return false;
+            }
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        return staged.empty() || vfs.commit_downloaded_chunks(staged, nullptr, true);
+    };
+
+    // Client A: the old release, then the patch.
+    CasVfs a(VfsConfig{(dir / "store_a").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+    check(a.init(), "A init failed");
+    a.add_key(0, key0);
+    {
+        Manifest m{};
+        check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m), "A manifest");
+        check(stage(a, m.download_plan), "A staging failed");
+        check(a.activate_manifest(m, true), "A activate failed");
+    }
+    // The patch's own chunks, then apply.
+    check(stage(a, patch.manifest.download_plan), "A patch staging failed");
+    check(a.apply_patch(patch, &err), ("A apply failed: " + err).c_str());
+    check(a.current_patch().patch_id == 1, "A must report the applied patch");
+
+    // Client B: the new release directly.
+    CasVfs b(VfsConfig{(dir / "store_b").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+    check(b.init(), "B init failed");
+    b.add_key(0, key0);
+    {
+        Manifest m{};
+        check(load_manifest_file((dir / "cdn" / "manifest_v0101.bin").string(), m), "B manifest");
+        check(stage(b, m.download_plan), "B staging failed");
+        check(b.activate_manifest(m, true), "B activate failed");
+    }
+
+    // The equivalence: identical file lists and identical bytes, file by file.
+    const auto files_a = a.list_files();
+    const auto files_b = b.list_files();
+    check(files_a == files_b,
+          ("A and B must expose the same files (A=" + std::to_string(files_a.size()) + ", B=" +
+           std::to_string(files_b.size()) + ")").c_str());
+
+    size_t compared = 0;
+    for (const auto& path : files_b) {
+        auto ha = a.open(path);
+        auto hb = b.open(path);
+        check(ha != nullptr && hb != nullptr, ("both clients must open " + path).c_str());
+        check(ha->entry->raw_size == hb->entry->raw_size,
+              ("size differs for " + path).c_str());
+        std::string ca(ha->entry->raw_size, '\0');
+        std::string cb(hb->entry->raw_size, '\0');
+        check(a.read_at(*ha, 0, &ca[0], ca.size()) == static_cast<int64_t>(ca.size()),
+              ("A short read on " + path).c_str());
+        check(b.read_at(*hb, 0, &cb[0], cb.size()) == static_cast<int64_t>(cb.size()),
+              ("B short read on " + path).c_str());
+        check(ca == cb, ("bytes differ for " + path).c_str());
+        ++compared;
+    }
+    check(compared >= 5, "the fixture should have at least five files to compare");
+
+    // A deleted file must be gone on both sides, and the patch must have taken it out of A.
+    check(a.open("doomed.txt") == nullptr, "A must not see the deleted file");
+    check(b.open("doomed.txt") == nullptr, "B must not see the deleted file");
+
+    // Reverting returns A to the old release exactly.
+    check(a.revert_patch(), "revert failed");
+    check(a.current_patch().base_version == 0, "no patch after revert");
+    check(a.list_files().size() == 4, "A must be back to its own four files after revert");
+    auto ha = a.open("edited.txt");
+    check(ha != nullptr, "the edited file must exist after revert");
+    std::string reverted(ha->entry->raw_size, '\0');
+    check(a.read_at(*ha, 0, &reverted[0], reverted.size()) ==
+              static_cast<int64_t>(reverted.size()) &&
+              reverted == "old edited",
+          "revert must restore the release bytes");
+
+    // And applying a patch for a different release is refused.
+    PatchManifest foreign = patch;
+    foreign.base_version     = v_new;
+    foreign.manifest.version = v_new;
+    check(!a.apply_patch(foreign, &err), "a patch for another release must be refused");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_equals_release" << '\n';
 }
 
 void test_commit_failure_reasons() {
@@ -6923,8 +6723,8 @@ int main() {
     test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_commit_failure_reasons();
     test_patch_wire_format();
-    test_patch_stack_lifecycle();
     test_patch_ingest_end_to_end();
+    test_patch_equals_release();
     test_patch_review_regressions();
     test_content_transform_applies_above_the_prefetch_cap();
     test_sharded_release_abi();

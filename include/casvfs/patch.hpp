@@ -16,6 +16,8 @@
 #pragma once
 
 #include "casvfs/types.hpp"
+#include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -23,16 +25,11 @@ namespace casvfs {
 
 constexpr uint32_t kPatchMagic      = 0x54415043u; // "CPAT" little-endian
 constexpr uint32_t kPatchFmtVer     = 1u;
-constexpr uint32_t kPatchStackMagic = 0x53545043u; // "CPTS" little-endian
-constexpr uint32_t kPatchStackFmtVer = 1u;
 
 // A tombstone list costs ~4 bytes per path plus the path, so hitting this bound means something
 // is wrong rather than that a legitimate hotfix was refused.
 constexpr size_t kMaxPatchDeletes = 65535u;
 
-// Past this many stacked patches the right answer is a real delta release, not another layer.
-// The bound exists so "keep stacking" cannot become the permanent way of shipping changes.
-constexpr size_t kMaxActivePatches = 32u;
 
 // One hotfix. (base_version, patch_id) identifies it; that identity is the release script's
 // business and is never compared or ordered here.
@@ -53,13 +50,6 @@ struct PatchManifest {
     Manifest manifest;
 };
 
-// An ordered stack of patches, each overwriting the ones before it.
-struct PatchStack {
-    uint32_t base_version = 0;
-    // Coverage order: patches[0] applies first, patches.back() wins.
-    std::vector<PatchManifest> patches;
-};
-
 // "patch:v<base>:p<id>:key<key_id>". Distinct from every other AAD form so an envelope cannot be
 // moved between a patch, a shard and a plain manifest.
 std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_t key_id);
@@ -69,30 +59,91 @@ std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_
 std::vector<uint8_t> serialize_patch_manifest(const PatchManifest& patch);
 bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& out);
 
-// ---- ordered stack ("CPTS") ----
-
-// Serializes the stack. An empty stack has no representation: `clear_patches` deletes the file
-// instead, so "no patches" can never be confused with "a file someone truncated".
-std::vector<uint8_t> serialize_patch_stack(const PatchStack& stack);
-bool deserialize_patch_stack(const uint8_t* data, size_t len, PatchStack& out);
-
 // ---- files ----
 
 bool save_patch_manifest_file(const std::string& path, const PatchManifest& patch);
 bool load_patch_manifest_file(const std::string& path, PatchManifest& out);
-bool save_patch_stack_file(const std::string& path, const PatchStack& stack);
-bool load_patch_stack_file(const std::string& path, PatchStack& out);
-
-// True when the stack is internally consistent: non-empty, within kMaxActivePatches, every layer
-// on the same base_version, and no duplicate patch_id. `why` names the first violation.
-bool patch_stack_is_valid(const PatchStack& stack, std::string* why = nullptr);
-
 // Cheap magic probes so a caller can tell CPAT / CPTS / CRMN / CMNF apart before parsing.
 bool peek_patch_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
-bool peek_patch_stack_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
 
 // Tombstone path rules, shared by the parser and the packer so both reject the same inputs.
 // Must stay in sync with the whitelist rules the packer applies to virtual paths.
 bool is_valid_patch_delete_path(const std::string& path);
+
+// ---- Deriving a patch from two published releases ----
+//
+// A patch is the file-table delta between two releases; the bytes it references are already on
+// the CDN. So building one needs no inputs, no chunking and no encryption beyond sealing the
+// entries it carries - the two manifests say everything.
+
+// One file of a release, as read back from its manifest.
+struct ReleaseFile {
+    uint32_t              key_id = 0;   // which envelope it came out of, so it is re-sealed into
+                                        // the same one in the patch
+    FileEntry             entry;
+};
+
+// A release's complete file table, keyed by virtual path.
+struct ReleaseSnapshot {
+    uint32_t version = 0;
+    uint32_t salt_id = 0;
+    std::map<std::string, ReleaseFile> files;
+};
+
+// Reads a release's file table out of its manifest, resolving whatever the manifest needs:
+// for a monolith its envelopes (each key_id must be present in `keys`), for a sharded root the
+// sub-manifest images out of the CDN packs in `cdn_dir` (not out of a client store - this runs
+// on a build machine). `keys` is only consulted for key_ids the release actually uses.
+//
+// An envelope that cannot be opened is an error, never a silent gap: a patch built from a
+// partial table would ship a tombstone list that hides files the release still has, or miss
+// deletions entirely. `err` names the key_id or the shard.
+bool load_release_snapshot(const std::string& manifest_path,
+                           const std::string& cdn_dir,
+                           const std::unordered_map<uint32_t, Key32>& keys,
+                           ReleaseSnapshot& out,
+                           std::string& err);
+
+struct PatchBuildOptions {
+    // The release the patch is applied to. Its file table is the "before" side.
+    std::string from_manifest;
+    // The release the patch turns it into. Its file table is the "after" side.
+    std::string to_manifest;
+    // Where the packs named by the two manifests live, so a sharded release's sub-manifests can
+    // be read and every referenced pack can be checked to exist.
+    std::string cdn_dir;
+    std::string output_dir;
+    // Identifies the patch. `to_snapshot.version` by default, which is unique as long as one
+    // patch per release is published - the release script owns that rule (design §2).
+    uint32_t    patch_id = 0;
+    // Envelope keys, by key_id. Only the ids the two releases use are required.
+    std::unordered_map<uint32_t, Key32> keys;
+    int         compression_level = 3;
+    // Safety valve: a "patch" touching more files than this is really a release, and shipping it
+    // as a hotfix would hide that. 0 disables the check.
+    size_t      max_files = 0;
+};
+
+struct PatchBuildReport {
+    uint32_t version_from = 0;
+    uint32_t version_to   = 0;
+    size_t   files_added   = 0;  // present in "to", absent in "from"
+    size_t   files_changed = 0;  // present in both, different content
+    size_t   files_deleted = 0;  // present in "from", absent in "to"
+    size_t   files_unchanged = 0;
+    uint64_t chunk_count   = 0;  // chunks the patch's plan describes
+    uint64_t new_bytes     = 0;  // bytes the client would fetch that it did not already have
+    std::string patch_path;
+    // Set when no patch was written, and why. Not an error: "nothing changed" and "too many
+    // files" are both legitimate answers a release script wants to see.
+    std::string skipped_reason;
+};
+
+// Builds patch_v<from>_p<id>.bin by diffing the two releases' file tables.
+//
+// Returns false only for a real failure (unreadable input, a key that does not open its
+// envelope, a malformed tombstone, I/O). A skipped patch returns true with `skipped_reason`
+// filled and `patch_path` empty.
+bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, std::string& err);
 
 } // namespace casvfs

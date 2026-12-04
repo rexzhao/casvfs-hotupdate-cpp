@@ -1,10 +1,17 @@
 #include "casvfs/patch.hpp"
 
+#include "casvfs/codec.hpp"
+#include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/root_manifest.hpp"
 #include "casvfs/volume_store.hpp"
 #include "fs_utf8.hpp"
 
 #include <algorithm>
+#include <iomanip>
+#include <map>
+#include <sstream>
+#include <unordered_map>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -212,99 +219,6 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
 }
 
 // ============================================================================
-// Ordered stack ("CPTS")
-// ============================================================================
-
-bool patch_stack_is_valid(const PatchStack& stack, std::string* why) {
-    auto fail = [&](std::string message) {
-        if (why) *why = std::move(message);
-        return false;
-    };
-    if (stack.patches.empty()) return fail("the patch stack is empty");
-    if (stack.patches.size() > kMaxActivePatches) {
-        return fail("the patch stack holds " + std::to_string(stack.patches.size()) +
-                    " patches, more than the limit of " + std::to_string(kMaxActivePatches) +
-                    "; ship a delta release instead of another layer");
-    }
-    if (stack.base_version == 0) return fail("the patch stack has base_version 0");
-    std::set<uint32_t> ids;
-    for (size_t i = 0; i < stack.patches.size(); ++i) {
-        const PatchManifest& p = stack.patches[i];
-        if (p.base_version != stack.base_version) {
-            return fail("patch " + std::to_string(p.patch_id) + " is built for base v" +
-                        std::to_string(p.base_version) + ", not v" +
-                        std::to_string(stack.base_version));
-        }
-        if (p.patch_id == 0) return fail("patch at position " + std::to_string(i) + " has id 0");
-        if (!ids.insert(p.patch_id).second) {
-            // Uniqueness is a stack-local rule, not a CDN rule: several patch files may exist
-            // for one base, but the same id twice in one stack is always a caller mistake.
-            return fail("patch id " + std::to_string(p.patch_id) +
-                        " appears twice in one stack");
-        }
-        if (p.manifest.version != p.base_version) {
-            return fail("patch " + std::to_string(p.patch_id) +
-                        " carries a manifest version that disagrees with its base_version");
-        }
-    }
-    return true;
-}
-
-std::vector<uint8_t> serialize_patch_stack(const PatchStack& stack) {
-    if (!patch_stack_is_valid(stack)) return {};
-
-    std::vector<std::vector<uint8_t>> encoded;
-    encoded.reserve(stack.patches.size());
-    for (const auto& p : stack.patches) {
-        encoded.push_back(serialize_patch_manifest(p));
-        if (encoded.back().empty()) return {};
-    }
-
-    Writer w;
-    w.u32(kPatchStackMagic);
-    w.u32(kPatchStackFmtVer);
-    w.u32(stack.base_version);
-    w.u32(static_cast<uint32_t>(encoded.size()));
-    for (const auto& bytes : encoded) {
-        w.u32(static_cast<uint32_t>(bytes.size()));
-        w.bytes(bytes.data(), bytes.size());
-    }
-    return w.take();
-}
-
-bool deserialize_patch_stack(const uint8_t* data, size_t len, PatchStack& out) {
-    if (!data || len < kStackHeaderBytes) return false;
-    Reader r(data, len);
-
-    uint32_t magic = 0, fmt = 0, base_version = 0, count = 0;
-    if (!r.u32(magic) || magic != kPatchStackMagic) return false;
-    if (!r.u32(fmt) || fmt != kPatchStackFmtVer) return false;
-    if (!r.u32(base_version) || !r.u32(count)) return false;
-    // An empty stack has no wire form: clear_patches deletes the file. Accepting count == 0
-    // would create a second way to express "no patches", and the two would drift apart.
-    if (base_version == 0 || count == 0 || count > kMaxActivePatches) return false;
-    if (static_cast<size_t>(count) > r.remaining() / 4) return false;
-
-    PatchStack stack{};
-    stack.base_version = base_version;
-    stack.patches.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t patch_len = 0;
-        if (!r.u32(patch_len)) return false;
-        if (patch_len == 0 || r.remaining() < patch_len) return false;
-        PatchManifest p{};
-        if (!deserialize_patch_manifest(r.current(), patch_len, p)) return false;
-        if (!r.skip(patch_len)) return false;
-        stack.patches.push_back(std::move(p));
-    }
-    if (r.remaining() != 0) return false;
-    if (!patch_stack_is_valid(stack)) return false;
-
-    out = std::move(stack);
-    return true;
-}
-
-// ============================================================================
 // Files and probes
 // ============================================================================
 
@@ -318,18 +232,6 @@ bool peek_patch_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) 
     return true;
 }
 
-bool peek_patch_stack_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
-    if (!data || len < 8) return false;
-    Reader r(data, len);
-    uint32_t magic = 0, fmt = 0;
-    if (!r.u32(magic) || magic != kPatchStackMagic) return false;
-    if (!r.u32(fmt)) return false;
-    out_fmt_ver = fmt;
-    return true;
-}
-
-namespace {
-
 bool read_whole_file(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream in(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!in) return false;
@@ -340,8 +242,6 @@ bool read_whole_file(const std::string& path, std::vector<uint8_t>& out) {
     if (end > 0 && !in.read(reinterpret_cast<char*>(out.data()), end)) return false;
     return true;
 }
-
-} // namespace
 
 bool save_patch_manifest_file(const std::string& path, const PatchManifest& patch) {
     const std::vector<uint8_t> bytes = serialize_patch_manifest(patch);
@@ -355,16 +255,378 @@ bool load_patch_manifest_file(const std::string& path, PatchManifest& out) {
     return deserialize_patch_manifest(bytes.data(), bytes.size(), out);
 }
 
-bool save_patch_stack_file(const std::string& path, const PatchStack& stack) {
-    const std::vector<uint8_t> bytes = serialize_patch_stack(stack);
-    if (bytes.empty()) return false;
-    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
+// Deriving a patch from two published releases
+// ============================================================================
+
+namespace {
+
+std::string pack_file_for(const std::string& cdn_dir, uint32_t pack_id) {
+    std::ostringstream oss;
+    oss << cdn_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
+    return oss.str();
 }
 
-bool load_patch_stack_file(const std::string& path, PatchStack& out) {
-    std::vector<uint8_t> bytes;
-    if (!read_whole_file(path, bytes)) return false;
-    return deserialize_patch_stack(bytes.data(), bytes.size(), out);
+// Reads [offset, offset+len) out of one CDN pack. Used to pull a shard's sub-manifest image,
+// which lives inside a pack and is not something a build machine has in a store.
+bool read_pack_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offset, uint32_t len,
+                     std::vector<uint8_t>& out, std::string& err) {
+    const std::string path = pack_file_for(cdn_dir, pack_id);
+    std::ifstream in(fsutf8::path_from_utf8(path), std::ios::binary);
+    if (!in) {
+        err = "cannot open " + path;
+        return false;
+    }
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    out.resize(len);
+    if (len > 0 && !in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(len))) {
+        err = "short read from " + path + " at " + std::to_string(offset);
+        return false;
+    }
+    return true;
+}
+
+// Opens every openable envelope of one manifest and merges the entries into `files`.
+// Unopenable is an error by design: see load_release_snapshot's comment.
+bool absorb_manifest(const Manifest& manifest, const std::string& aad_kind, const std::string& aad_id,
+                     uint32_t version, const std::unordered_map<uint32_t, Key32>& keys,
+                     ReleaseSnapshot& out, std::string& err) {
+    for (const auto& env : manifest.envelopes) {
+        const auto kit = keys.find(env.key_id);
+        if (kit == keys.end()) {
+            err = aad_kind + " " + aad_id + " has an envelope for key_id=" +
+                  std::to_string(env.key_id) + " but no --key provided for it";
+            return false;
+        }
+        std::vector<FileEntry> entries;
+        std::string aad;
+        if (aad_kind == "shard") {
+            aad = "shard:" + aad_id + ":key" + std::to_string(env.key_id);
+        } else {
+            aad = "v" + std::to_string(version) + ":key" + std::to_string(env.key_id);
+        }
+        if (!open_envelope(env, kit->second, aad, manifest.download_plan, entries)) {
+            err = aad_kind + " " + aad_id + ": key_id=" + std::to_string(env.key_id) +
+                  " does not open its envelope (wrong key, or the envelope was sealed for "
+                  "another release)";
+            return false;
+        }
+        for (auto& fe : entries) {
+            ReleaseFile rf{};
+            rf.key_id = env.key_id;
+            const std::string path = fe.virtual_path;
+            rf.entry = std::move(fe);
+            out.files[path] = std::move(rf);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool load_release_snapshot(const std::string& manifest_path, const std::string& cdn_dir,
+                           const std::unordered_map<uint32_t, Key32>& keys, ReleaseSnapshot& out,
+                           std::string& err) {
+    out = ReleaseSnapshot{};
+
+    // A root and a manifest are told apart by magic, so the caller passes whichever it has.
+    bool is_root = false;
+    {
+        std::ifstream probe(fsutf8::path_from_utf8(manifest_path), std::ios::binary);
+        if (!probe) {
+            err = "cannot open " + manifest_path;
+            return false;
+        }
+        uint8_t head[8] = {0};
+        if (probe.read(reinterpret_cast<char*>(head), sizeof(head))) {
+            uint32_t fmt = 0;
+            is_root = peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
+        }
+    }
+
+    if (!is_root) {
+        Manifest m{};
+        if (!load_manifest_file(manifest_path, m)) {
+            err = "cannot read manifest " + manifest_path;
+            return false;
+        }
+        out.version = m.version;
+        out.salt_id = m.salt_id;
+        return absorb_manifest(m, "manifest", manifest_path, m.version, keys, out, err);
+    }
+
+    RootManifest root{};
+    if (!load_root_manifest_file(manifest_path, root)) {
+        err = "cannot read root manifest " + manifest_path;
+        return false;
+    }
+    out.version = root.version;
+    out.salt_id = root.salt_id;
+    if (cdn_dir.empty()) {
+        err = "a sharded release needs --cdn so its sub-manifest images can be read out of the "
+              "packs";
+        return false;
+    }
+    for (const auto& shard : root.shards) {
+        // The image is a chunk in a pack; its id is the hash of the compressed bytes, so a
+        // wrong offset or a foreign pack is caught here rather than after parsing garbage.
+        std::vector<uint8_t> stored;
+        if (!read_pack_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset, shard.comp_len,
+                             stored, err)) {
+            err = "shard '" + shard.shard_id + "': " + err;
+            return false;
+        }
+        const Hash32 digest = blake3_hash(stored.data(), stored.size());
+        if (digest != shard.shard_chunk_id) {
+            err = "shard '" + shard.shard_id + "' payload does not match the hash in the root";
+            return false;
+        }
+        std::vector<uint8_t> plain;
+        if (!smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len, plain)) {
+            const char* missing = missing_codec_name(shard.flags);
+            err = missing != nullptr
+                      ? "shard '" + shard.shard_id + "' needs the " + std::string(missing) +
+                            " codec, which this build does not have"
+                      : "shard '" + shard.shard_id + "' payload does not decompress";
+            return false;
+        }
+        Manifest sub{};
+        if (!deserialize_manifest(plain.data(), plain.size(), sub)) {
+            err = "shard '" + shard.shard_id + "' payload is not a valid manifest";
+            return false;
+        }
+        if (!absorb_manifest(sub, "shard", shard.shard_id, root.version, keys, out, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+
+// Two entries are the same file when a client would read the same bytes: same size, same tags,
+// and the same chunk sequence. Comparing chunk ids (not offsets) is what makes this independent
+// of where the blocks happen to live - a delta repack that moved a chunk keeps it unchanged.
+bool same_file(const FileEntry& a, const FileEntry& b) {
+    if (a.raw_size != b.raw_size) return false;
+    if (a.tags != b.tags) return false;
+    if (a.chunks.size() != b.chunks.size()) return false;
+    for (size_t i = 0; i < a.chunks.size(); ++i) {
+        if (a.chunks[i].chunk_id != b.chunks[i].chunk_id) return false;
+        if (a.chunks[i].raw_offset != b.chunks[i].raw_offset) return false;
+        if (a.chunks[i].raw_len != b.chunks[i].raw_len) return false;
+        if (a.chunks[i].flags != b.chunks[i].flags) return false;
+    }
+    return true;
+}
+
+std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint32_t id) {
+    std::ostringstream oss;
+    oss << out_dir << "/patch_v" << std::setw(4) << std::setfill('0') << base << "_p"
+        << std::setw(4) << std::setfill('0') << id << ".bin";
+    return oss.str();
+}
+
+} // namespace
+
+namespace {
+
+// The chunk -> location map of one release, merged over all of its shards. open_envelope() only
+// rehydrates ids, so the patch needs the plan itself to know where a chunk lives; this is that
+// plan, read the same way load_release_snapshot() reads the file table.
+bool collect_release_plan(const std::string& manifest_path, const std::string& cdn_dir,
+                          std::vector<DownloadPlanEntry>& out, std::string& err) {
+    out.clear();
+    bool is_root = false;
+    {
+        std::ifstream probe(fsutf8::path_from_utf8(manifest_path), std::ios::binary);
+        if (!probe) {
+            err = "cannot open " + manifest_path;
+            return false;
+        }
+        uint8_t head[8] = {0};
+        if (probe.read(reinterpret_cast<char*>(head), sizeof(head))) {
+            uint32_t fmt = 0;
+            is_root = peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
+        }
+    }
+    if (!is_root) {
+        Manifest m{};
+        if (!load_manifest_file(manifest_path, m)) {
+            err = "cannot read manifest " + manifest_path;
+            return false;
+        }
+        out = std::move(m.download_plan);
+        return true;
+    }
+
+    RootManifest root{};
+    if (!load_root_manifest_file(manifest_path, root)) {
+        err = "cannot read root manifest " + manifest_path;
+        return false;
+    }
+    for (const auto& shard : root.shards) {
+        std::vector<uint8_t> stored;
+        if (!read_pack_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset, shard.comp_len,
+                             stored, err)) {
+            err = "shard '" + shard.shard_id + "': " + err;
+            return false;
+        }
+        const Hash32 digest = blake3_hash(stored.data(), stored.size());
+        if (digest != shard.shard_chunk_id) {
+            err = "shard '" + shard.shard_id + "' payload does not match the hash in the root";
+            return false;
+        }
+        std::vector<uint8_t> plain;
+        if (!smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len, plain)) {
+            err = "shard '" + shard.shard_id + "' payload does not decompress";
+            return false;
+        }
+        Manifest sub{};
+        if (!deserialize_manifest(plain.data(), plain.size(), sub)) {
+            err = "shard '" + shard.shard_id + "' payload is not a valid manifest";
+            return false;
+        }
+        out.insert(out.end(), sub.download_plan.begin(), sub.download_plan.end());
+    }
+    return true;
+}
+
+} // namespace
+
+bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, std::string& err) {
+    out = PatchBuildReport{};
+
+    ReleaseSnapshot from{};
+    ReleaseSnapshot to{};
+    if (!load_release_snapshot(opts.from_manifest, opts.cdn_dir, opts.keys, from, err)) {
+        err = "from release: " + err;
+        return false;
+    }
+    if (!load_release_snapshot(opts.to_manifest, opts.cdn_dir, opts.keys, to, err)) {
+        err = "to release: " + err;
+        return false;
+    }
+    out.version_from = from.version;
+    out.version_to   = to.version;
+    if (from.version == to.version && from.files.size() == to.files.size()) {
+        // Same version twice would produce a patch whose base_version equals the release it
+        // targets, which no client can apply meaningfully.
+        err = "the two releases are the same version (v" + std::to_string(from.version) + ")";
+        return false;
+    }
+
+    const uint32_t patch_id = opts.patch_id != 0 ? opts.patch_id : to.version;
+
+    // The diff. "changed" means "a client holding the from-release needs this entry from the
+    // patch"; everything else is already on its disk.
+    std::vector<ReleaseFile> changed;
+    std::vector<std::string> deleted;
+    for (const auto& kv : to.files) {
+        const auto it = from.files.find(kv.first);
+        if (it == from.files.end()) {
+            ++out.files_added;
+            changed.push_back(kv.second);
+        } else if (!same_file(it->second.entry, kv.second.entry)) {
+            ++out.files_changed;
+            changed.push_back(kv.second);
+        } else {
+            ++out.files_unchanged;
+        }
+    }
+    for (const auto& kv : from.files) {
+        if (to.files.find(kv.first) == to.files.end()) {
+            ++out.files_deleted;
+            deleted.push_back(kv.first);
+        }
+    }
+    std::sort(deleted.begin(), deleted.end());
+
+    if (changed.empty() && deleted.empty()) {
+        out.skipped_reason = "the two releases have identical file tables";
+        return true;
+    }
+    if (opts.max_files > 0 && changed.size() + deleted.size() > opts.max_files) {
+        out.skipped_reason = std::to_string(changed.size() + deleted.size()) +
+                             " file(s) differ, over the --max-files limit of " +
+                             std::to_string(opts.max_files) +
+                             "; this is a release, not a hotfix";
+        return true;
+    }
+
+    // The plan. Every chunk the changed entries reference is located where the TO release says
+    // it lives - in this release's own pack or in a historical one - so the patch adds no bytes
+    // and no new pack.
+    PatchManifest patch{};
+    patch.base_version     = from.version;
+    patch.patch_id         = patch_id;
+    patch.deleted_paths    = deleted;
+    patch.manifest.version = from.version;
+    patch.manifest.salt_id = to.salt_id;
+
+    // The target release's own plan is the authority for where a chunk lives: read before
+    // anything is sealed, so a chunk with no known location fails the build rather than being
+    // silently dropped from the patch.
+    std::vector<DownloadPlanEntry> to_plan;
+    if (!collect_release_plan(opts.to_manifest, opts.cdn_dir, to_plan, err)) return false;
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> to_locations;
+    to_locations.reserve(to_plan.size());
+    for (const auto& dp : to_plan) to_locations[dp.chunk_id] = dp;
+
+    std::unordered_map<Hash32, size_t, Hash32Hash> plan_index;
+    auto locate = [&](const Hash32& id) -> bool {
+        if (plan_index.find(id) != plan_index.end()) return true;
+        const auto it = to_locations.find(id);
+        if (it == to_locations.end()) return false;
+        plan_index[id] = patch.manifest.download_plan.size();
+        patch.manifest.download_plan.push_back(it->second);
+        out.new_bytes += it->second.comp_len;
+        return true;
+    };
+
+    std::map<uint32_t, std::vector<FileEntry>> by_key;
+    for (auto& rf : changed) {
+        for (const auto& c : rf.entry.chunks) {
+            if (!locate(c.chunk_id)) {
+                err = "chunk " + std::string("of ") + rf.entry.virtual_path +
+                      " is not described by the target release's plan";
+                return false;
+            }
+        }
+        by_key[rf.key_id].push_back(std::move(rf.entry));
+    }
+    out.chunk_count = patch.manifest.download_plan.size();
+
+    // Seal one envelope per key_id, under the patch AAD so it cannot be moved into a manifest.
+    for (auto& kv : by_key) {
+        const auto kit = opts.keys.find(kv.first);
+        if (kit == opts.keys.end()) {
+            err = "no --key for key_id=" + std::to_string(kv.first);
+            return false;
+        }
+        ManifestEnvelope env = seal_envelope(
+            kv.first, patch_envelope_aad(from.version, patch_id, kv.first), kit->second, kv.second,
+            patch.manifest.download_plan, opts.compression_level);
+        if (env.cipher_blob.empty()) {
+            err = "failed to seal the patch envelope for key_id=" + std::to_string(kv.first);
+            return false;
+        }
+        patch.manifest.envelopes.push_back(std::move(env));
+    }
+
+    const std::string out_dir = opts.output_dir.empty() ? opts.cdn_dir : opts.output_dir;
+    std::error_code dir_ec;
+    fs::create_directories(fsutf8::path_from_utf8(out_dir), dir_ec);
+    if (dir_ec) {
+        err = "cannot create " + out_dir + ": " + dir_ec.message();
+        return false;
+    }
+    const std::string path = patch_file_path_for(out_dir, from.version, patch_id);
+    if (!save_patch_manifest_file(path, patch)) {
+        err = "cannot write " + path;
+        return false;
+    }
+    out.patch_path = path;
+    return true;
 }
 
 } // namespace casvfs

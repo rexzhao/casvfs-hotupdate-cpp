@@ -326,26 +326,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_prefetch_shards(
 CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
     casvfs_engine_t* engine, const char* tag, char* buf, size_t cap, size_t* out_len);
 
-/* ---- Patch hotfix stack (docs/casvfs_patch_design.md) ----
+/* ---- Manifest patch (docs/casvfs_patch_design.md) ----
  *
- * A patch is an edit to the release that is currently mounted. The API always takes an array,
- * because a stack is the general case and a single patch is just count == 1 - there is no
- * separate single-patch entry point to drift away from this one.
+ * A patch is the file-table delta between two releases; the bytes it references are already in
+ * the packs those releases describe. Applying one is a manifest operation, so nothing here
+ * writes to disk and nothing survives a restart: the merged table lives in memory for this
+ * process, and a caller that still wants the hotfix after a restart re-applies it.
  */
 
-/* Plans the ranges still needed to complete `patch_count` patches applied in coverage order
- * (patch_bufs[0] first). Every layer's plan is merged before filtering, so a chunk shared by two
- * layers is counted once and the ranges are merged as a single stream.
- *
- * The filter follows the same rule as every other plan call: with tags/files given, only files
- * inside envelopes this engine can open are addressable; with include_all_when_empty and no
- * filter, the whole merged plan is returned, which is the pre-download path for a stack whose
- * keys have not arrived. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_patches_ranges_bytes(
+/* Plans the ranges a patch still needs. The filter follows the usual rule: with tags/files
+ * given, only files inside envelopes this engine can open are addressable; with no filter and
+ * include_all_when_empty, the whole plan is returned. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_patch_ranges_bytes(
     casvfs_engine_t* engine,
-    const uint8_t* const* patch_bufs,
-    const size_t* patch_lens,
-    size_t patch_count,
+    const uint8_t* patch_bytes,
+    size_t patch_len,
     const char* tags_nl,
     const char* files_nl,
     int32_t include_all_when_empty,
@@ -356,37 +351,20 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_patches_ranges_bytes(
     size_t* out_total_requests,
     size_t* out_total_chunks);
 
-/* Records a stack as pending (downloaded, not mounted) so GC protects its chunks. Recomputed
- * whole on every call: the pending stack is a declaration, not an accumulation. */
-CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_patches_bytes(
-    casvfs_engine_t* engine,
-    const uint8_t* const* patch_bufs,
-    const size_t* patch_lens,
-    size_t patch_count);
+/* Applies a patch on top of the mounted release. Refused (CASVFS_ERR_INVALID_ARG) when the
+ * patch targets another release or when a subscribed file's chunks are still missing; the engine
+ * is then left exactly as it was. CASVFS_ERR_CORRUPT means the bytes are not a valid patch. */
+CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(
+    casvfs_engine_t* engine, const uint8_t* patch_bytes, size_t patch_len);
 
-/* Mounts a stack in one step. Refuses (CASVFS_ERR_INVALID_ARGUMENT / CASVFS_ERR_IO) when a
- * layer targets another release or a chunk a subscribed file needs is missing; the engine is
- * left exactly as it was. patch_count == 0 clears the stack. */
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_patches_bytes(
-    casvfs_engine_t* engine,
-    const uint8_t* const* patch_bufs,
-    const size_t* patch_lens,
-    size_t patch_count,
-    int32_t persist_atomic);
+/* Drops the applied patch, returning the mounted release's own file table. */
+CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
 
-/* Drops the whole stack, returning the install to the untouched release. */
-CASVFS_API int32_t CASVFS_CALL casvfs_clear_patches(
-    casvfs_engine_t* engine, int32_t persist_atomic);
-
-/* Reports the mounted stack: base version (0 when none) and the patch ids in coverage order.
- * With out_patch_ids == NULL or cap == 0 only the count is written, which is how a caller sizes
- * its buffer first. Ids are identifiers, not sequence numbers: do not compare them. */
-CASVFS_API int32_t CASVFS_CALL casvfs_current_patches_info(
-    casvfs_engine_t* engine,
-    uint32_t* out_base_version,
-    uint32_t* out_patch_ids,
-    size_t cap,
-    size_t* out_count);
+/* Reports the applied patch. No patch writes 0 to both outputs, which is not an error - a host
+ * asks this on every start. The ids are identifiers, not sequence numbers: do not compare them
+ * to decide which is newer. */
+CASVFS_API int32_t CASVFS_CALL casvfs_current_patch_info(
+    casvfs_engine_t* engine, uint32_t* out_base_version, uint32_t* out_patch_id);
 
 /* Mark-Sweep-Compact Volume GC */
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(

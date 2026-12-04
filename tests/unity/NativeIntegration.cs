@@ -177,28 +177,26 @@ internal static class NativeIntegration
                 engine, fx.Manifest, (UIntPtr)(ulong)fx.Manifest.Length, 1);
             if (rc != 0) throw new Exception("activate release failed: " + rc);
 
-            // 2. The patch. Its plan must be planned as a stack (count == 1 here), not with the
-            //    single-manifest entry point: the envelope AAD differs.
-            var patches = new[] { fx.Patch };
-            CasVfsRange[] patchRanges = CasVfsLists.PlanPatchRanges(engine, patches);
+            // 2. The patch. It is planned with its own entry point because its envelopes carry
+            //    the patch AAD, which the manifest entry point would reject.
+            CasVfsRange[] patchRanges = CasVfsLists.PlanPatchRanges(engine, fx.Patch);
             CommitRanges(engine, fx.CdnDir, patchRanges);
 
-            // 3. Activate, then read the changed and the added file.
-            CasVfsLists.ActivatePatches(engine, patches, true);
-            uint[] ids = CasVfsLists.GetCurrentPatches(engine, out uint baseVersion);
+            // 3. Apply, then read the changed and the added file.
+            CasVfsLists.ApplyPatch(engine, fx.Patch);
+            CasVfsLists.GetCurrentPatch(engine, out uint baseVersion, out uint patchId);
             if (baseVersion != 7) throw new Exception("patch base version lost: " + baseVersion);
-            if (ids.Length != 1 || ids[0] != 3)
-                throw new Exception("the mounted stack does not report patch 3");
+            if (patchId != 3) throw new Exception("the applied patch is not reported as 3");
 
             ReadAndCompare(engine, "a.bin", fx.PatchedA, "the patched file did not serve the hotfix bytes");
             ReadAndCompare(engine, "added.bin", fx.AddedFile, "the file added by the patch is missing");
             ReadAndCompare(engine, "b.bin", fx.Files["b.bin"], "an untouched file changed");
 
-            // 4. Clearing restores the release exactly.
-            CasVfsLists.ClearPatches(engine, true);
-            ids = CasVfsLists.GetCurrentPatches(engine, out baseVersion);
-            if (ids.Length != 0 || baseVersion != 0)
-                throw new Exception("clearing did not empty the stack");
+            // 4. Reverting restores the release exactly.
+            CasVfsLists.RevertPatch(engine);
+            CasVfsLists.GetCurrentPatch(engine, out baseVersion, out patchId);
+            if (baseVersion != 0 || patchId != 0)
+                throw new Exception("reverting did not clear the applied patch");
             ReadAndCompare(engine, "a.bin", fx.Files["a.bin"], "clearing did not restore a.bin");
         }
         finally

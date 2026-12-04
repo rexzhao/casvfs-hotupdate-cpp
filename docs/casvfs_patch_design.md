@@ -2,7 +2,46 @@
 
 > 适用仓库：`rexzhao/casvfs-hotupdate-cpp`（基线 `0762183`，`fmt_ver = 5`）
 > 目标读者：负责代码实现、CLI / C ABI / Unity 绑定扩展及测试落地的开发 Agent
-> 版本口径：`v261110 patch 3`（多条叠加时如 `v261110 patches [1, 2, 3]`）
+> 版本口径：`v261110 patch 1`
+
+---
+
+## 0. 模型：Patch 是传输层的清单差量
+
+**`Manifest(A) + patch(A→B) = Manifest(B)`**
+
+Patch 里没有新数据块：它引用的一切字节都已在 CDN 上——新版本的块在它的 delta pack 里，
+没变的块在历史 pack 里。所以 patch 只做一件事：**把 A 的文件表改写成 B 的文件表**。
+
+由此推出四条约束，它们互相支撑，改动任何一条都会破坏模型：
+
+1. **不持久化。** 合并后的文件表只活在当前进程。重启回到 `current_root.bin` 指向的版本，
+   调用方若仍需要热修就重新 apply。没有 `current_patches.bin`、没有启动恢复、没有
+   「过期栈」这种状态要推理。
+2. **不做补丁链。** 一份 patch 直接覆盖 A→B 的全部差异。`v100 → v101 → v102` 是对各自
+   相邻版本的一次 apply，不是叠加。`apply_patch` 不接受第二个 patch。
+3. **数据块走既有路径。** 缺块计算、下载、BLAKE3 与 Poly1305 校验全部沿用 `plan` /
+   `sync` / `activate` 那套，patch 不重复实现任何存储逻辑。
+4. **服务端持有全部密钥。** 生成 patch 时两边的信封都必须能打开（否则差量不完整）；
+   客户端的密钥只决定它能看到 patch 里的哪部分，与生成无关。
+
+生成入口是独立命令 `make-patch --from --to`，不在 `pack` 里面：`pack` 产正式发布物，
+`make-patch` 读两份 manifest 产差量，两者没有共享参数，混在一起只会让 `pack` 的选项表
+长出第二套语义。
+
+### 为什么不能对密文做二进制差量
+
+清单的文件表存储链路是 `serialize → zstd → ChaCha20-Poly1305`，而 nonce 由**整个明文**
+派生（`nonce = BLAKE3_keyed(key, plaintext)[0..12]`）。明文改一个字节，nonce 就完全变，
+密文随之整体变成随机字节。任何 `bsdiff` / `zstd --patch-from` 在这种输入上都是纯噪声。
+
+所以差量必须在**语义层**做：解开两边的信封，逐条比对 `FileEntry`（`raw_size`、`tags`、
+每块 `chunk_id` / `raw_offset` / `raw_len` / `flags`），只保留变化的部分。这也是为什么一份
+33 MB 的清单元数据能压成几百 KB 的 patch——它比的是「哪些文件变了」，不是「哪些字节变了」。
+
+顺带一个实测结论：两份 `filelist.txt` 里 629 个「md5 变了」的文件，逐字节比对后只有 264 个
+内容真的变了，其余 365 个完全相同（打包工具重排了 bundle 元数据）。按 `chunk_id` 比对会
+自动排除这 365 个，按文件哈希比对不会——patch 因此比「整文件重下」的口径小得多。
 
 ---
 
