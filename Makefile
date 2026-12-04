@@ -113,6 +113,26 @@ $(BUILD_DIR):
 # diagnoses before it was tracked.
 DEPS := $(LIB_OBJS:.o=.d) $(ABCONV_LIB_OBJS:.o=.d)
 
+# -MMD tracks headers, not command lines: switching codec (ZSTD=1 <-> ZSTD=0) or ZSTD_DIR leaves
+# every object "up to date" while the binary silently stays on the previous codec. `make all`
+# after `make all ZSTD=0` then builds an LZ77 client from a zstd source tree, which is the exact
+# confusion this file's zstd section exists to prevent. A stamp file with the current flags
+# invalidates the objects whenever that prefix changes.
+# Kept next to build/ rather than inside it: $(file ...) is evaluated while the makefile is
+# parsed, which is before $(BUILD_DIR) is created (and after `make clean` removed it).
+CODEFLAGS_STAMP := $(BUILD_DIR)/.codecflags
+CODEFLAGS_CURRENT := $(ZSTD_CPPFLAGS) $(ZSTD_LDFLAGS)
+CODEFLAGS_PREVIOUS := $(shell cat $(CODEFLAGS_STAMP) 2>/dev/null)
+ifneq ($(CODEFLAGS_PREVIOUS),$(CODEFLAGS_CURRENT))
+# A timestamp is not enough: make compares mtimes, and the stamp gets rewritten during the same
+# run that already decided the objects were current. Deleting them is what actually makes a codec
+# switch take effect. Done at parse time so it happens before dependency resolution.
+$(shell rm -f $(LIB_OBJS) 2>/dev/null; mkdir -p $(BUILD_DIR) $(NEEDS_BUILD_TMP) && printf '%s' '$(CODEFLAGS_CURRENT)' > $(CODEFLAGS_STAMP))
+endif
+
+$(LIB_OBJS): | $(BUILD_DIR)
+
+
 $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_EXPORTS -c $< -o $@
 
@@ -189,4 +209,5 @@ assert-test:
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(ASSERT_BIN)
 
 clean:
+	@rm -f $(CODEFLAGS_STAMP)
 	rm -rf $(BUILD_DIR)

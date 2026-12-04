@@ -41,6 +41,14 @@ set(CASVFS_EXTRA_LIBS Threads::Threads)
 set(CASVFS_EXTRA_DEFS "")
 
 if(CASVFS_USE_ZSTD)
+    # A zstd built for MSVC ships in third_party/msvc-zstd (v1.5.7, static, x64). Prefer it when
+    # building with MSVC: MSYS2/distro zstd is built against another C runtime and MSVC cannot
+    # include its headers (the corecrt.h check below exists precisely for that). Without this,
+    # every MSVC user had to pass -Dzstd_DIR by hand or configure with zstd off.
+    if(MSVC AND NOT zstd_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/msvc-zstd/lib/cmake/zstd/zstdConfig.cmake")
+        set(zstd_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/msvc-zstd/lib/cmake/zstd"
+            CACHE PATH "zstd package for MSVC (bundled)" FORCE)
+    endif()
     find_package(zstd QUIET)
     set(CASVFS_ZSTD_INCLUDES "")
     if(TARGET zstd::libzstd_static)
@@ -135,7 +143,11 @@ if(CASVFS_BUILD_STATIC)
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
     )
-    target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC PRIVATE ${CASVFS_EXTRA_DEFS})
+    # CASVFS_EXTRA_DEFS must be PUBLIC, not PRIVATE: it carries CASVFS_USE_ZSTD, which decides
+    # kHasZstdCodec in types.hpp and which decoder codec.cpp compiles. A consumer that includes
+    # that header without the define disagrees with the library it links - the test build here
+    # reported "this build has no zstd" while linking a zstd-enabled library.
+    target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC ${CASVFS_EXTRA_DEFS})
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
     if(MSVC)
         target_compile_options(casvfs_static PRIVATE /W4 /utf-8)
