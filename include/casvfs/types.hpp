@@ -42,12 +42,24 @@ constexpr uint32_t kVolumeMagic = 0x56534143u; // "CASV" little-endian
 constexpr size_t   kVolumeFrameHeaderSize = 44; // Magic(4) + ChunkID(32) + CompLen(4) + CRC32(4)
 constexpr uint64_t kDefaultMaxVolumeSize = 256ULL * 1024ULL * 1024ULL; // 256 MB
 
-// Manifest download_plan entry (public / opaque)
+// Per-chunk bit in the plaintext download_plan.
+//
+// The plan is public by contract (design doc §0.0): it decides transfer, verification and GC for
+// a client that has no keys yet, so it can never be encrypted. This bit is the only thing about a
+// chunk that a keyless client may learn, and it deliberately says nothing about which file the
+// chunk belongs to - only "this one is allowed to arrive early".
+constexpr uint8_t kPlanFlagPre = 0x01;
+
+// Manifest download_plan entry (public / opaque for a keyless client)
 struct DownloadPlanEntry {
     Hash32   chunk_id{};       // BLAKE3(ciphertext)
     uint32_t remote_pack_id = 0;
     uint64_t remote_offset  = 0;
     uint32_t comp_len       = 0;
+    // fmt 6. Set when at least one file carrying the release's pre-tag references this chunk, so
+    // a client can pre-download exactly the content the operator decided may arrive before its
+    // key does - without being able to tell what it is.
+    uint8_t  flags          = 0;
 };
 
 // Manifest wire format version. Only the current version is accepted: v1 was slimmed
@@ -58,11 +70,22 @@ struct DownloadPlanEntry {
 // cannot be read any more (the format is bumped rather than kept compatible on purpose).
 // 5: FileEntry no longer carries a whole-file BLAKE3 (chunk ids + Poly1305 already
 //    authenticate the content, and a per-file hash cost a second pass over every byte).
-constexpr uint32_t kManifestFmtVer = 5u;
+// 6: the sharded layout is gone (one manifest describes the whole release), download_plan
+//    entries carry a flags byte, and the manifest carries named tag-set download profiles.
+//    A v5 tree cannot be read any more: the root/shard layer it depends on no longer exists.
+constexpr uint32_t kManifestFmtVer = 6u;
 
 // Tag given to a file that the packager did not classify. Clients subscribe to it by
 // default, so "no tag" can never mean "never downloaded" (see kDefaultTag below).
 inline constexpr const char* kDefaultTag = "core";
+
+// The tag a client subscribes to when it wants content that may arrive before its key does.
+//
+// It is a subscription in its own right, not a per-file property a client could read: the files
+// carrying it are inside envelopes the client may not be able to open, so the only thing it can
+// act on is the plaintext kPlanFlagPre bit in the download plan. Default off - pre-downloading
+// spends bandwidth, so a client opts in.
+inline constexpr const char* kPreDownloadTag = "pre";
 
 // Ser-invariant physical size of one ChunkRef on the wire: plan_index(4) +
 // enc_key(32) + raw_len(4) + flags(1). chunk_id/comp_len/raw_offset are no longer
@@ -110,10 +133,26 @@ struct FileEntry {
     std::vector<ChunkRef> chunks;
 };
 
+// A named tag set a client can subscribe to in one step ("standard", "full", ...).
+//
+// This replaces the shard-root profiles: a profile is now only a list of tags, because there are
+// no shards left to place. It travels in the manifest so a client can offer the same selection
+// the operator defined, without downloading anything else first.
+struct DownloadProfile {
+    std::string              name;
+    // Sorted and unique, and always contains kDefaultTag: a profile that dropped it would leave
+    // the install protecting nothing.
+    std::vector<std::string> tags;
+};
+
+constexpr size_t kMaxDownloadProfiles    = 256;
+constexpr size_t kMaxTagsPerProfile      = 256;
+
 // Complete version manifest
 struct Manifest {
     uint32_t                       version = 0;
     uint32_t                       salt_id = 0;
+    std::vector<DownloadProfile>   profiles;
     std::vector<DownloadPlanEntry> download_plan;
     std::vector<ManifestEnvelope>  envelopes;
 };

@@ -2,14 +2,11 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
-#include "casvfs/root_manifest.hpp"
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
 #include "file_list.hpp"
 #include "ab_rewrite.hpp"
 #include "progress.hpp"
-#include "root_manifest_util.hpp"
-#include "shard_spec.hpp"
 #include "utf8_argv.hpp"
 #include "../src/fs_utf8.hpp"
 #include <algorithm>
@@ -431,24 +428,27 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--exclude-tags") {
             const char* v = need_val(); if (!v) return 1;
             for (auto& p : file_list::detail::split_csv(v)) tag_filter.excludes.push_back(p);
-        } else if (a == "--shard") {
-            const char* v = need_val(); if (!v) return 1;
-            casvfs::ShardGroup g{};
-            std::string spec_err;
-            if (!shard_spec::parse_group(v, g, spec_err)) {
-                std::cerr << spec_err << "\n";
-                return 1;
-            }
-            opts.shard_groups.push_back(std::move(g));
         } else if (a == "--profile") {
+            // "name:tag1,tag2" - a profile is now just a named tag set. It is validated at
+            // pack time (sorted, unique, must contain the default tag), so a typo fails here
+            // rather than shipping a profile a client cannot use.
             const char* v = need_val(); if (!v) return 1;
-            casvfs::ShardProfile pr{};
-            std::string spec_err;
-            if (!shard_spec::parse_profile(v, pr, spec_err)) {
-                std::cerr << spec_err << "\n";
+            const std::string spec = v;
+            const size_t colon = spec.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
+                std::cerr << "Invalid --profile '" << spec
+                          << "' (expected <name>:<tag1,tag2,...>)\n";
                 return 1;
             }
-            opts.shard_profiles.push_back(std::move(pr));
+            casvfs::DownloadProfile profile{};
+            profile.name = spec.substr(0, colon);
+            for (auto& tag : file_list::detail::split_csv(spec.substr(colon + 1))) {
+                if (!tag.empty()) profile.tags.push_back(tag);
+            }
+            std::sort(profile.tags.begin(), profile.tags.end());
+            profile.tags.erase(std::unique(profile.tags.begin(), profile.tags.end()),
+                               profile.tags.end());
+            opts.profiles.push_back(std::move(profile));
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -508,8 +508,7 @@ int cmd_pack(int argc, char** argv) {
     // manifest file or the pack output directory both work, and the chain is
     // closed over each release index so the delta pack can reference history.
     for (const auto& p : prev_manifest_paths) {
-        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err,
-                                                  &opts.previous_roots)) {
+        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err)) {
             std::cerr << err << "\n";
             return 1;
         }
@@ -576,31 +575,19 @@ int cmd_pack(int argc, char** argv) {
     if (opts.pack_mode == casvfs::PackMode::Base) {
         std::cout << "  Base Index:      " << rep.base_index_path << "\n";
     }
-    std::cout << "  Manifest:        "
-              << (rep.root_path.empty() ? rep.manifest_path : std::string("(sharded: see Root)"))
-              << "\n";
-    if (!rep.root_path.empty()) {
-        std::cout << "  Root:            " << rep.root_path << "\n"
-                  << "  Shards:          " << rep.shard_count << "\n";
-    }
-    std::cout << "  Pack:            " << rep.pack_path << "\n"
+    std::cout << "  Manifest:        " << rep.manifest_path << "\n"
+              << "  Pack:            " << rep.pack_path << "\n"
               << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
               << "  Total Chunks:    " << rep.total_chunks << "\n"
               << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
               << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
-              << "  Pack Bytes:      " << (rep.new_pack_bytes + rep.shard_image_bytes) << "\n";
-    if (rep.shard_image_bytes > 0) {
-        std::cout << "  Shard Bytes:     " << rep.shard_image_bytes << "\n";
-    }
-    std::cout << "  Reused Chunks:   " << rep.reused_chunks << "\n";
+              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
 
-    // Operational aid: a release is only usable while the packs its manifest still
-    // references are on the CDN, so print that set. In Base mode it is just this pack.
-    // A sharded release has no whole-version manifest, so its references are collected
-    // through the root - two layers down, since an untouched shard keeps pointing at its
-    // original pack.
-    const std::string refs_source = rep.root_path.empty() ? rep.manifest_path : rep.root_path;
+    // Operational aid: a release is only usable while the packs its manifest still references
+    // are on the CDN, so print that set. In Base mode it is just this pack.
+    const std::string refs_source = rep.manifest_path;
     if (!refs_source.empty()) {
         ReleaseRefs refs{};
         std::string refs_err;
@@ -659,10 +646,6 @@ int cmd_make_patch(int argc, char** argv) {
             const char* v = need("--to");
             if (!v) return 1;
             opts.to_manifest = v;
-        } else if (a == "--cdn") {
-            const char* v = need("--cdn");
-            if (!v) return 1;
-            opts.cdn_dir = v;
         } else if (a == "--out") {
             const char* v = need("--out");
             if (!v) return 1;
@@ -749,94 +732,20 @@ int cmd_make_patch(int argc, char** argv) {
 // ---------------------------------------------------------------------------
 //
 // A release on disk is described by one file: manifest_vNNNN.bin (monolithic) or
-// manifest_vNNNN.root.bin (sharded). Every command that takes --manifest has to accept
-// both, so the detection lives here instead of being repeated per command.
-
-bool file_is_root_manifest(const std::string& path) {
-    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
-    if (!ifs) return false;
-    uint8_t head[8] = {0};
-    ifs.read(reinterpret_cast<char*>(head), sizeof(head));
-    if (ifs.gcount() != static_cast<std::streamsize>(sizeof(head))) return false;
-    uint32_t fmt = 0;
-    return casvfs::peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
-}
+// A release on disk is one file: manifest_vNNNN.bin. Every command that takes --manifest goes
+// through here, so a v5 tree (root plus shards) is refused in one place.
 
 struct ReleaseTarget {
-    bool                  sharded = false;
-    casvfs::RootManifest  root{};
-    casvfs::Manifest      manifest{};
-    std::string           path;
+    casvfs::Manifest manifest{};
+    std::string      path;
 
-    uint32_t version() const { return sharded ? root.version : manifest.version; }
+    uint32_t version() const { return manifest.version; }
 };
 
 bool load_release_target(const std::string& path, ReleaseTarget& out) {
     out = ReleaseTarget{};
     out.path = path;
-    if (file_is_root_manifest(path)) {
-        if (!casvfs::load_root_manifest_file(path, out.root)) {
-            std::cerr << "Failed to load root manifest: " << path << "\n";
-            return false;
-        }
-        out.sharded = true;
-        return true;
-    }
     return load_manifest_or_explain(path, out.manifest);
-}
-
-// Shards this run has to fetch: the subscribed ones, plus any the command line filter
-// names. A `--tag` that was never subscribed still has to pull the shard that carries it -
-// otherwise "sync --tag X" downloads nothing and says nothing about it. `--file` cannot be
-// mapped to a shard before the shard manifests are local, so it pulls all of them and lets
-// the per-shard plan do the narrowing.
-// Shard selection for `--mode <profile>`: exactly the shards the root's profile names, in
-// root order. Unlike `profile --name`, this only decides what *this run* reads - it writes
-// nothing, so plan/sync stay side-effect free.
-std::vector<casvfs::RootShard> shards_for_mode(const casvfs::RootManifest& root,
-                                               const std::string& mode, std::string& err) {
-    std::vector<casvfs::RootShard> out;
-    const casvfs::RootProfile* profile = root.find_profile(mode);
-    if (profile == nullptr) {
-        err = "no profile '" + mode + "' in this root";
-        if (!root.profiles.empty()) {
-            err += " (available:";
-            for (const auto& p : root.profiles) err += " " + p.name;
-            err += ")";
-        }
-        return out;
-    }
-    for (const auto& id : profile->shard_ids) {
-        const casvfs::RootShard* shard = root.find_shard(id);
-        if (shard != nullptr) out.push_back(*shard);
-    }
-    return out;
-}
-
-std::vector<casvfs::RootShard> shards_for_run(const casvfs::CasVfs& vfs,
-                                              const casvfs::RootManifest& root,
-                                              const casvfs::SyncFilter& filter) {
-    std::vector<casvfs::RootShard> out = vfs.plan_shards(root);
-    auto add = [&](const casvfs::RootShard& shard) {
-        for (const auto& existing : out) {
-            if (existing.shard_id == shard.shard_id) return;
-        }
-        out.push_back(shard);
-    };
-    const bool want_all = !filter.virtual_paths.empty();
-    for (const auto& shard : root.shards) {
-        if (want_all) {
-            add(shard);
-            continue;
-        }
-        for (const auto& tag : shard.tags) {
-            if (std::find(filter.tags.begin(), filter.tags.end(), tag) != filter.tags.end()) {
-                add(shard);
-                break;
-            }
-        }
-    }
-    return out;
 }
 
 // Fetches one (pack, offset, len) slice from the local CDN directory, the way a range GET
@@ -989,161 +898,6 @@ int cmd_plan(int argc, char** argv) {
         return 0;
     }
 
-    if (release.sharded) {
-        // A sharded release needs two downloads: the shard manifests, then the data their
-        // plans point at. The second half cannot be planned until the first is in the
-        // store, so this says honestly which half is missing.
-        std::string mode_error;
-        const auto planned = mode.empty() ? shards_for_run(vfs, release.root, filter)
-                                          : shards_for_mode(release.root, mode, mode_error);
-        if (!mode.empty() && planned.empty()) {
-            std::cerr << mode_error << '\n';
-            return 1;
-        }
-        if (planned.empty()) {
-            std::cerr << "No shard of v" << release.root.version
-                      << " matches the subscription or the filter; subscribe a tag first\n";
-            return 1;
-        }
-        // Plan shard by shard, so a partial update still gets a number.
-        //
-        // A client upgrading from the previous version already holds the manifests of the
-        // shards that did not change; only the ones whose image changed have to be fetched.
-        // Bailing out as soon as *any* manifest was missing meant the data half of an update
-        // was never reported at all - which is exactly the case this command exists for.
-        uint64_t manifest_bytes = 0;   // shard images this client must fetch
-        uint64_t payload_bytes  = 0;   // distinct chunk payload behind them
-        uint64_t cdn_read_bytes = 0;   // what the CDN actually serves: whole range spans
-        size_t   missing_images = 0;
-        size_t   planned_ready  = 0;   // shards whose plan could be computed here
-        size_t   total_ranges   = 0;
-        std::vector<casvfs::MergedRangeRequest> all_ranges;
-        // Two shards can reference the same chunk (CAS dedup across a release), so payload
-        // bytes are counted once even though both plans list the chunk.
-        std::unordered_set<casvfs::Hash32, casvfs::Hash32Hash> counted_chunks;
-
-        if (!json_out) {
-            std::cout << "Root v" << release.root.version << ": " << planned.size() << " of "
-                      << release.root.shards.size() << " shard(s) selected\n";
-        }
-
-        for (const auto& shard : planned) {
-            std::vector<casvfs::MountedShard> mounted;
-            if (!vfs.store().has_chunk(shard.shard_chunk_id)) {
-                ++missing_images;
-                manifest_bytes += shard.comp_len;
-                cdn_read_bytes += shard.comp_len; // the image is read as a range of its pack
-                if (!json_out) {
-                    std::cout << "  " << shard.shard_id << "  manifest: MISSING ("
-                              << shard.comp_len << " B)\n";
-                }
-                // With --cdn the manifest does not have to be in the store: it is a public
-                // chunk, so read it from the pack, verify it and plan against it without
-                // committing anything. Without this, an update's data volume is only known
-                // after a sync - i.e. after it has already been paid for.
-                if (cdn_dir.empty()) continue;
-                std::vector<uint8_t> image;
-                if (!read_cdn_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset,
-                                    shard.comp_len, image)) {
-                    return 1;
-                }
-                if (casvfs::blake3_hash(image.data(), image.size()) != shard.shard_chunk_id) {
-                    std::cerr << "Shard '" << shard.shard_id
-                              << "' payload does not match the root's hash\n";
-                    return 1;
-                }
-                std::vector<uint8_t> raw_image;
-                if (!casvfs::smart_decompress(image.data(), image.size(), shard.flags,
-                                              shard.raw_len, raw_image)) {
-                    std::cerr << "Shard '" << shard.shard_id
-                              << "' payload does not decompress\n";
-                    return 1;
-                }
-                casvfs::MountedShard from_cdn{};
-                from_cdn.shard_id = shard.shard_id;
-                from_cdn.shard_chunk_id = shard.shard_chunk_id;
-                if (!casvfs::deserialize_manifest(raw_image.data(), raw_image.size(),
-                                                  from_cdn.manifest)) {
-                    std::cerr << "Shard '" << shard.shard_id
-                              << "' payload is not a manifest\n";
-                    return 1;
-                }
-                mounted.push_back(std::move(from_cdn));
-            } else {
-                if (!json_out) std::cout << "  " << shard.shard_id << "  manifest: present\n";
-                std::vector<casvfs::RootShard> one{shard};
-                if (!vfs.load_shard_manifests(one, mounted)) {
-                    // Present but unreadable is a different problem from absent; say so
-                    // instead of quietly reporting a plan that covers less than the release.
-                    if (!json_out) {
-                        std::cout << "  " << shard.shard_id
-                                  << "  manifest: present but unreadable\n";
-                    }
-                    continue;
-                }
-            }
-            ++planned_ready;
-            // A shard manifest has to be planned as a shard: its envelopes are bound to the
-            // shard id, so the plain overload would treat every one as locked and report
-            // nothing missing.
-            const auto missing = vfs.compute_missing_chunks(mounted[0], filter);
-            const auto ranges  = vfs.build_range_sync_plan(mounted[0], filter, opts);
-            for (const auto& c : missing) {
-                if (counted_chunks.insert(c.chunk_id).second) payload_bytes += c.comp_len;
-            }
-            for (const auto& r : ranges) {
-                cdn_read_bytes += r.end_offset - r.start_offset + 1;
-            }
-            total_ranges += ranges.size();
-            all_ranges.insert(all_ranges.end(), ranges.begin(), ranges.end());
-            if (verbose && !json_out) {
-                std::cout << "  shard " << mounted[0].shard_id << ": " << missing.size()
-                          << " chunk(s) missing, " << ranges.size() << " range(s)\n";
-            }
-        }
-
-        if (json_out) {
-            std::cout << "{\"version\": " << release.root.version
-                      << ", \"shards_selected\": " << planned.size()
-                      << ", \"shard_manifests_missing\": " << missing_images
-                      << ", \"shard_manifest_bytes\": " << manifest_bytes
-                      << ", \"shards_plannable\": " << planned_ready
-                      << ", \"payload_bytes\": " << payload_bytes
-                      << ", \"cdn_read_bytes\": " << cdn_read_bytes
-                      << ", \"merged_ranges\": " << total_ranges
-                      << ", \"ranges\": [";
-            for (size_t i = 0; i < all_ranges.size(); ++i) {
-                if (i > 0) std::cout << ", ";
-                std::cout << "{\"pack_id\": " << all_ranges[i].remote_pack_id
-                          << ", \"start\": " << all_ranges[i].start_offset
-                          << ", \"end\": " << all_ranges[i].end_offset << "}";
-            }
-            std::cout << "]}\n";
-            return 0;
-        }
-
-        // The headline number is what `sync` will actually pull: the CDN serves whole ranges,
-        // so gap bytes count too, and every shard manifest is a range of its own pack.
-        // (The "Root vN: M of K shard(s) selected" header is printed above, before the
-        // per-shard lines.)
-        std::cout << "  shard manifests: " << human_size(manifest_bytes) << "  ("
-                  << missing_images << " of " << planned.size() << " to fetch)\n";
-        std::cout << "  data payload:    " << human_size(payload_bytes);
-        if (planned_ready != planned.size()) {
-            std::cout << "  (only " << planned_ready << " of " << planned.size()
-                      << " shard(s) could be planned)";
-        }
-        std::cout << "\n";
-        std::cout << "  CDN read:        " << human_size(cdn_read_bytes) << "  in "
-                  << total_ranges << " range(s)\n";
-        // Only true without --cdn: when the manifests are read from the packs, the data half
-        // above is already complete.
-        if (missing_images > 0 && cdn_dir.empty()) {
-            std::cout << "  note: a missing manifest hides its data; add --cdn <dir> (or sync"
-                         " once) for the complete figure\n";
-        }
-        return 0;
-    }
 
     casvfs::Manifest target = release.manifest;
     const auto missing = vfs.compute_missing_chunks(target, filter);
@@ -1446,7 +1200,6 @@ int cmd_sync(int argc, char** argv) {
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest target = release.manifest;
-    const bool sharded = release.sharded;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
@@ -1465,219 +1218,29 @@ int cmd_sync(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<casvfs::RootShard>    planned_shards;
-    std::vector<casvfs::MountedShard> shard_manifests;
-    if (sharded) {
-        {
-            std::string mode_error;
-            planned_shards = profile_mode.empty() ? shards_for_run(vfs, release.root, filter)
-                                           : shards_for_mode(release.root, profile_mode, mode_error);
-            if (!profile_mode.empty() && planned_shards.empty()) {
-                std::cerr << mode_error << (char)10;
-                return 1;
-            }
-        }
-        if (planned_shards.empty()) {
-            std::cerr << "No shard of v" << release.root.version
-                      << " matches the subscription or the filter; subscribe a tag first"
-                      << char(10);
-            return 1;
-        }
-    }
-
     // The pending record is what keeps this run's chunks alive: a sync that is interrupted
     // (disk full, OOM, signal, crash) leaves real data in the store, and without a pending
-    // entry GC may treat it as dead and reclaim it. A successful activation consumes the
-    // record, so the happy path costs one small atomic write.
-    //
-    // When it can be registered differs by mode, and getting that wrong is a hard failure,
-    // not a degradation:
-    //   - monolithic: register_pending_manifest() just records the manifest, so it goes
-    //     first, before any byte is written.
-    //   - sharded: register_pending_root() reads every listed shard's image chunk out of the
-    //     store (stage_shard_locked). Before those images are fetched it finds nothing,
-    //     drops every shard and returns false - "Failed to register pending root" on a
-    //     completely valid sync. It therefore has to run after the shard manifests land
-    //     (Steps A and B) and before the bulk data download.
-    std::vector<std::string> staged_ids;
-    // Computed once: this walks the root and the prefetch list, and the same answer is needed
-    // for the id set, the "nothing to prefetch" check and Step B itself.
-    const auto prefetch_plan = sharded ? vfs.plan_prefetch_shards(release.root)
-                                       : std::vector<casvfs::RootShard>{};
-    if (sharded) {
-        for (const auto& shard : planned_shards) staged_ids.push_back(shard.shard_id);
-        for (const auto& shard : prefetch_plan) {
-            if (std::find(staged_ids.begin(), staged_ids.end(), shard.shard_id) ==
-                staged_ids.end()) {
-                staged_ids.push_back(shard.shard_id);
-            }
-        }
+    // entry GC may treat it as dead and reclaim it. It goes first, before any byte is written,
+    // so there is no window where downloaded chunks look unreferenced.
+    if (!vfs.register_pending_manifest(target)) {
+        std::cerr << "Failed to register pending manifest" << char(10);
+        return 1;
     }
-    bool pending_registered = false;
-    if (!sharded) {
-        if (!vfs.register_pending_manifest(target)) {
-            std::cerr << "Failed to register pending manifest" << char(10);
-            return 1;
-        }
-        pending_registered = true;
-    }
-
-    // Records the pending root once every listed shard's image is in the store.
-    //
-    // The coverage check is not ceremony: register_pending_root() silently skips a shard
-    // whose payload is missing, so a partially staged run would register a record that
-    // protects less than this sync is about to download - and nothing re-registers later.
-    const auto register_pending_root_now = [&]() -> bool {
-        for (const auto& id : staged_ids) {
-            const casvfs::RootShard* shard = release.root.find_shard(id);
-            if (shard == nullptr) {
-                std::cerr << "Pending root lists unknown shard '" << id << "'" << char(10);
-                return false;
-            }
-            if (!vfs.store().has_chunk(shard->shard_chunk_id)) {
-                std::cerr << "Cannot register the pending root: shard '" << id
-                          << "' has not been staged" << char(10);
-                return false;
-            }
-        }
-        if (!vfs.register_pending_root(release.root, staged_ids)) {
-            std::cerr << "Failed to register pending root" << char(10);
-            return false;
-        }
-        pending_registered = true;
-        return true;
-    };
+    const bool pending_registered = true;
 
     // Chunks land in bounded batches: a first install is 12-43 GB, and buffering the whole
     // download before committing meant peak RSS equal to the release size.
     ChunkBatchCommitter batcher(vfs, "the downloaded chunks", size_t(64) << 20);
 
-    if (sharded) {
-        // Step A of a sharded sync: the shard manifests are chunks too, so they are fetched
-        // and verified exactly like data. Without them the data plan cannot be computed.
-        std::vector<casvfs::VolumeStore::PendingChunk> payloads;
-        uint64_t payload_bytes = 0;
-        for (const auto& shard : planned_shards) {
-            if (vfs.store().has_chunk(shard.shard_chunk_id)) continue;
-            std::vector<uint8_t> bytes;
-            if (!read_cdn_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset,
-                                shard.comp_len, bytes)) {
-                return 1;
-            }
-            payload_bytes += bytes.size();
-            casvfs::VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = shard.shard_chunk_id;
-            pc.ciphertext = std::move(bytes);
-            payloads.push_back(std::move(pc));
-        }
-        if (!payloads.empty()) {
-            const size_t count = payloads.size();
-            for (auto& pc : payloads) {
-                if (!batcher.add(std::move(pc))) return 1;
-            }
-            if (!batcher.flush()) return 1;
-            std::cout << "Shard manifests: " << count << " fetched, "
-                      << human_size(payload_bytes) << char(10);
-        }
-        std::string shard_why;
-        if (!vfs.load_shard_manifests(planned_shards, shard_manifests, &shard_why)) {
-            // The old text ("missing or does not match the root") guessed at the two causes
-            // that existed before the codec became a build option. Now it can say which.
-            std::cerr << "Could not load a shard manifest: " << shard_why << char(10);
-            return 1;
-        }
-        // When there is nothing to prefetch, Step B below is skipped entirely, so the
-        // registration has to happen here instead.
-        if (prefetch_plan.empty() && !register_pending_root_now()) {
-            return 1;
-        }
-
-        // Step B: the shards the operator asked to prefetch. They are not part of the
-        // subscription (their key has not arrived), so plan_shards() above never selected
-        // them - and without this step `prefetch --shard X` followed by `sync` would report
-        // success while downloading nothing.
-        const auto& prefetch_shards = prefetch_plan;
-        if (!prefetch_shards.empty()) {
-            std::vector<casvfs::VolumeStore::PendingChunk> prefetch_payloads;
-            uint64_t prefetch_bytes = 0;
-            std::vector<casvfs::RootShard> wanted;
-            for (const auto& shard : prefetch_shards) {
-                if (vfs.store().has_chunk(shard.shard_chunk_id)) {
-                    wanted.push_back(shard);
-                    continue;
-                }
-                std::vector<uint8_t> bytes;
-                if (!read_cdn_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset,
-                                    shard.comp_len, bytes)) {
-                    return 1;
-                }
-                prefetch_bytes += bytes.size();
-                casvfs::VolumeStore::PendingChunk pc{};
-                pc.chunk_id   = shard.shard_chunk_id;
-                pc.ciphertext = std::move(bytes);
-                prefetch_payloads.push_back(std::move(pc));
-                wanted.push_back(shard);
-            }
-            for (auto& pc : prefetch_payloads) {
-                if (!batcher.add(std::move(pc))) return 1;
-            }
-            if (!batcher.flush()) return 1;
-            std::vector<casvfs::MountedShard> prefetch_manifests;
-            if (!vfs.load_shard_manifests(wanted, prefetch_manifests)) {
-                std::cerr << "A prefetched shard manifest is missing or does not match the root"
-                          << char(10);
-                return 1;
-            }
-            // Every shard this run will touch now has its image in the store, so the
-            // pending record can be written and can actually cover them.
-            if (!register_pending_root_now()) return 1;
-
-            // Whole shard, no filter: an unopened envelope exposes no per-file tags, so
-            // there is nothing to narrow by (docs §3.1). Fed straight into the batcher: a
-            // prefetched event shard is hundreds of MB, and collecting it in a vector first
-            // would reintroduce the peak-RSS problem the batcher exists to remove.
-            for (const auto& sub : prefetch_manifests) {
-                for (const auto& dp : sub.manifest.download_plan) {
-                    if (vfs.store().has_chunk(dp.chunk_id)) continue;
-                    std::vector<uint8_t> bytes;
-                    if (!read_cdn_slice(cdn_dir, dp.remote_pack_id, dp.remote_offset,
-                                        dp.comp_len, bytes)) {
-                        return 1;
-                    }
-                    prefetch_bytes += bytes.size();
-                    casvfs::VolumeStore::PendingChunk pc{};
-                    pc.chunk_id   = dp.chunk_id;
-                    pc.ciphertext = std::move(bytes);
-                    if (!batcher.add(std::move(pc))) return 1;
-                }
-            }
-            if (!batcher.flush()) return 1;
-            if (prefetch_bytes > 0) {
-                std::cout << "Prefetch: " << prefetch_shards.size() << " shard(s), "
-                          << human_size(prefetch_bytes) << char(10);
-            }
-        }
-    }
-
-    // A store with no active version has nothing to protect, so a first install
-    // activates by default: leaving it on v0 would download every chunk and then
-    // serve an empty file table, which looks exactly like a broken install.
-    // An explicit --pending still opts out, and --activate still forces it.
+    // A store with no active version has nothing to protect, so a first install activates by
+    // default: leaving it on v0 would download every chunk and then serve an empty file table,
+    // which looks exactly like a broken install.
     const bool first_install = vfs.current_version() == 0;
     if (first_install && !force_pending) {
         activate_now = true;
     }
-    std::vector<casvfs::MergedRangeRequest> ranges;
-    if (sharded) {
-        // One plan per shard; a chunk two shards share is fetched twice, which the commit
-        // below collapses by chunk id.
-        for (const auto& sub : shard_manifests) {
-            const auto part = vfs.build_range_sync_plan(sub, filter, plan_opts);
-            ranges.insert(ranges.end(), part.begin(), part.end());
-        }
-    } else {
-        ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
-    }
+    const std::vector<casvfs::MergedRangeRequest> ranges =
+        vfs.build_range_sync_plan(target, filter, plan_opts);
     uint64_t bytes_fetched_from_cdn = 0;
     uint64_t chunk_payload_bytes = 0;
     uint64_t data_chunks = 0;
@@ -1749,8 +1312,7 @@ int cmd_sync(int argc, char** argv) {
     // Step 3: switch, when this run was supposed to.
     bool activated = false;
     if (activate_now) {
-        const bool switched = sharded ? vfs.activate_root(release.root, true)
-                                      : vfs.activate_manifest(target, true);
+        const bool switched = vfs.activate_manifest(target, true);
         if (switched) {
             activated = true;
         } else if (explicit_activate) {
@@ -1800,11 +1362,11 @@ int cmd_sync(int argc, char** argv) {
         mode = "pending (pre-download; run activate to switch)";
     }
 
-    std::cout << "Sync succeeded (" << (sharded ? "root" : "manifest") << " v"
+    std::cout << "Sync succeeded (manifest v"
               << release.version() << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
-              << batcher.committed_bytes() << " B ciphertext, shard manifests included)\n"
+              << batcher.committed_bytes() << " B ciphertext)\n"
               << "  Data Chunks:           " << data_chunks << " (" << chunk_payload_bytes
               << " B ciphertext)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
@@ -2013,45 +1575,27 @@ int cmd_profile(int argc, char** argv) {
         }
     }
     if (manifest_path.empty() || (!list && (store_dir.empty() || name.empty()))) {
-        std::cerr << "Usage: casvfs_cli profile --manifest <root.bin> --list\n"
-                     "       casvfs_cli profile --store <dir> --manifest <root.bin> --name <p>\n"
-                     "  --list prints the profiles the root defines; --name applies one to the\n"
+        std::cerr << "Usage: casvfs_cli profile --manifest <manifest.bin> --list\n"
+                     "       casvfs_cli profile --store <dir> --manifest <manifest.bin> --name <p>\n"
+                     "  --list prints the profiles the manifest defines; --name applies one to the\n"
                      "  store's subscription (pinned files are kept).\n";
         return 1;
     }
 
-    casvfs::RootManifest root{};
-    if (!casvfs::load_root_manifest_file(manifest_path, root)) {
-        std::cerr << "Not a root manifest: " << manifest_path << "\n";
+    casvfs::Manifest manifest{};
+    if (!casvfs::load_manifest_file(manifest_path, manifest)) {
+        std::cerr << "Cannot read manifest: " << manifest_path << "\n";
         return 1;
     }
 
     if (list) {
-        if (root.profiles.empty()) {
-            std::cout << "Root v" << root.version << " defines no profiles\n";
+        if (manifest.profiles.empty()) {
+            std::cout << "Manifest v" << manifest.version << " defines no profiles\n";
             return 0;
         }
-        for (const auto& p : root.profiles) {
+        for (const auto& p : manifest.profiles) {
             std::cout << p.name << ':';
-            std::vector<std::string> tags;
-            for (const auto& id : p.shard_ids) {
-                const casvfs::RootShard* shard = root.find_shard(id);
-                if (shard == nullptr) continue;
-                // Print the shard either way (the operator may want to see it listed), but
-                // only a public shard contributes tags, matching what applying the profile
-                // actually subscribes to.
-                std::cout << ' ' << id;
-                if (shard->key_id != 0) {
-                    std::cout << '[' << "private" << ']';
-                    continue;
-                }
-                for (const auto& t : shard->tags) {
-                    if (std::find(tags.begin(), tags.end(), t) == tags.end()) tags.push_back(t);
-                }
-            }
-            std::sort(tags.begin(), tags.end());
-            std::cout << "  -> tags:";
-            for (const auto& t : tags) std::cout << ' ' << t;
+            for (const auto& t : p.tags) std::cout << ' ' << t;
             std::cout << "\n";
         }
         return 0;
@@ -2064,7 +1608,7 @@ int cmd_profile(int argc, char** argv) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
-    if (!vfs.set_download_profile(root, name)) {
+    if (!vfs.set_download_profile(manifest, name)) {
         std::cerr << "Profile '" << name << "' is not defined by " << manifest_path << "\n";
         return 1;
     }
@@ -2127,29 +1671,23 @@ int cmd_subscript(int argc, char** argv) {
         std::cout << "\n";
         const auto pinned = vfs.pinned_files();
         if (!pinned.empty()) std::cout << "Pinned: " << pinned.size() << " file(s)\n";
-        const auto prefetch = vfs.prefetch_shards();
-        if (!prefetch.empty()) {
-            std::cout << "Prefetch:";
-            for (const auto& id : prefetch) std::cout << ' ' << id;
-            std::cout << "\n";
-        }
         if (!list) {
-            std::cerr << "Nothing to change: pass --profile <name> with --manifest <root.bin>\n";
+            std::cerr << "Nothing to change: pass --profile <name> with --manifest\n";
             return 1;
         }
         return 0;
     }
 
     if (manifest_path.empty()) {
-        std::cerr << "--profile needs --manifest <root.bin> to expand the name\n";
+        std::cerr << "--profile needs --manifest to expand the name\n";
         return 1;
     }
-    ReleaseTarget release{};
-    if (!load_release_target(manifest_path, release) || !release.sharded) {
-        std::cerr << "Not a sharded release (a root.bin is required): " << manifest_path << "\n";
+    casvfs::Manifest manifest{};
+    if (!casvfs::load_manifest_file(manifest_path, manifest)) {
+        std::cerr << "Cannot read manifest: " << manifest_path << "\n";
         return 1;
     }
-    if (!vfs.set_download_profile(release.root, profile_name)) {
+    if (!vfs.set_download_profile(manifest, profile_name)) {
         std::cerr << "Profile '" << profile_name << "' is not defined by " << manifest_path << "\n";
         return 1;
     }
@@ -2159,59 +1697,6 @@ int cmd_subscript(int argc, char** argv) {
     std::cout << "\n";
     const auto pinned = vfs.pinned_files();
     if (!pinned.empty()) std::cout << "Kept " << pinned.size() << " pinned file(s)\n";
-    return 0;
-}
-
-// Manages the private shards a client pre-downloads before their release key arrives.
-int cmd_prefetch(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::string> shard_ids;
-    bool clear = false;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--shard" && i + 1 < argc) shard_ids.emplace_back(argv[++i]);
-        else if (a == "--clear") clear = true;
-        else {
-            std::cerr << "Unknown option: " << a << "\n";
-            return 1;
-        }
-    }
-    if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli prefetch --store <dir> [--shard <id>]... [--clear]\n"
-                     "  With no --shard and no --clear it lists the current prefetch set.\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    if (clear) {
-        for (const auto& id : vfs.prefetch_shards()) {
-            if (!vfs.unsubscribe_prefetch_shard(id)) {
-                std::cerr << "Failed to remove prefetch shard: " << id << "\n";
-                return 1;
-            }
-        }
-    }
-    for (const auto& id : shard_ids) {
-        if (!vfs.subscribe_prefetch_shard(id)) {
-            std::cerr << "Failed to persist prefetch shard: " << id << "\n";
-            return 1;
-        }
-    }
-    const auto now = vfs.prefetch_shards();
-    if (now.empty()) {
-        std::cout << "No shard is set for prefetch\n";
-        return 0;
-    }
-    std::cout << "Prefetch:";
-    for (const auto& id : now) std::cout << ' ' << id;
-    std::cout << "\n";
     return 0;
 }
 
@@ -2475,9 +1960,8 @@ int cmd_activate(int argc, char** argv) {
         }
     }
 
-    // One store for the whole command: a sharded pending record is a container that has to
-    // be resolved through it, and a second CasVfs just to peek would open every file twice
-    // (and could disagree with the first if the store changed in between).
+    // One store for the whole command: a second CasVfs just to peek would open every file
+    // twice, and could disagree with the first if the store changed in between.
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
     casvfs::CasVfs vfs(cfg);
@@ -2487,41 +1971,12 @@ int cmd_activate(int argc, char** argv) {
     }
 
     ReleaseTarget release{};
-    if (has_version && !file_is_root_manifest(manifest_path)) {
-        if (vfs.pending_root(from_version, release.root)) {
-            release.sharded = true;
-            release.path    = manifest_path;
-        }
-    }
-    if (!release.sharded && !load_release_target(manifest_path, release)) {
-        return 1;
-    }
+    if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
     if (has_version && release.version() != from_version) {
         std::cerr << "Pending manifest holds v" << release.version() << ", not v"
                   << from_version << "\n";
         return 1;
-    }
-    if (release.sharded) {
-        // --version activates the recorded set: the operator already chose those shards when
-        // they ran the download, and re-selecting by subscription would drop a filtered
-        // pre-download (`sync --tag hd --pending`) on the floor.
-        const bool activated = has_version ? vfs.activate_pending_root(from_version, true)
-                                           : vfs.activate_root(release.root, true);
-        // A root activation checks its own shard payloads and then the data, so it needs
-        // no separate missing-chunk pre-pass: its refusal covers both halves.
-        if (!activated) {
-            const auto planned = vfs.plan_shards(release.root);
-            std::cerr << "Cannot activate root v" << release.root.version
-                      << ": a shard payload or one of its data chunks is missing.\n"
-                      << "  selected shards: " << planned.size() << " of "
-                      << release.root.shards.size()
-                      << "; re-run sync for this root to finish the download.\n";
-            return 1;
-        }
-        std::cout << "Activated root v" << release.root.version
-                  << " (unlocked files: " << vfs.list_files().size() << ")\n";
-        return 0;
     }
     // The preflight inside activate_manifest() already decides by subscription, so a
     // per-tag install can activate a release whose other optional chunks are not local.
@@ -2674,15 +2129,6 @@ int cmd_inspect(int argc, char** argv) {
                 return 0;
             }
         }
-    }
-    if (root_manifest_util::looks_like_root(mpath)) {
-        casvfs::RootManifest root{};
-        if (!casvfs::load_root_manifest_file(mpath, root)) {
-            std::cerr << "Failed to load root manifest: " << mpath << "\n";
-            return 1;
-        }
-        root_manifest_util::print(std::cout, root);
-        return 0;
     }
     casvfs::Manifest m{};
     if (!load_manifest_or_explain(mpath, m)) {
@@ -2842,124 +2288,29 @@ std::string human_size(uint64_t bytes) {
     return std::string(buf);
 }
 
-// Lists what a CDN directory still needs. Reads only manifests and file headers: nothing is
-// decrypted and nothing is written, so it is safe to run against a live release directory.
-bool read_shard_image(const std::string& cdn_dir, const casvfs::RootShard& shard,
-                      std::vector<uint8_t>& stored, std::vector<uint8_t>& plain,
-                      std::string& err) {
-    const std::string path = casvfs::fsutf8::utf8_from_path(
-            casvfs::fsutf8::path_from_utf8(cdn_dir) / pack_name_for(shard.remote_pack_id));
-    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
-    if (!ifs) {
-        err = "cannot open " + pack_name_for(shard.remote_pack_id);
-        return false;
-    }
-    ifs.seekg(static_cast<std::streamoff>(shard.remote_offset), std::ios::beg);
-    if (!ifs) {
-        err = "cannot seek to " + std::to_string(shard.remote_offset) + " in " +
-              pack_name_for(shard.remote_pack_id);
-        return false;
-    }
-    stored.resize(shard.comp_len);
-    ifs.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
-    if (ifs.gcount() != static_cast<std::streamsize>(stored.size())) {
-        err = pack_name_for(shard.remote_pack_id) + " is shorter than the root claims for shard '" +
-              shard.shard_id + "'";
-        return false;
-    }
-    plain.clear();
-    if (!casvfs::smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len,
-                                  plain)) {
-        // The bytes are there but do not describe a manifest: a truncated write or a
-        // corrupt transfer. Either way the shard is unusable and cannot be promised.
-        err = "shard '" + shard.shard_id + "' cannot be decompressed";
-        return false;
-    }
-    return true;
-}
-
-// Collects every pack a release still needs, following a root one layer down into each
-// sub-manifest so second-layer references (a delta shard pointing at historical packs) are
-// not lost. `check_hash` also verifies BLAKE3(stored image) == shard_chunk_id.
 bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
                           bool check_hash, ReleaseRefs& out, std::string& err) {
-    std::ifstream probe(casvfs::fsutf8::path_from_utf8(manifest_path), std::ios::binary | std::ios::ate);
-    if (!probe) {
-        err = "cannot read " + manifest_path;
+    // A v6 release is one manifest, so this reads one file and lists the packs its plan names.
+    // `cdn_dir` and `check_hash` stay in the signature because the retention tool wants to be
+    // told when a referenced pack is missing, not because resolving a release needs them.
+    (void)check_hash;
+    (void)cdn_dir;
+    casvfs::Manifest manifest{};
+    if (!load_manifest_or_explain(manifest_path, manifest)) {
+        err = "cannot load " + manifest_path + " as a manifest";
         return false;
     }
-    const std::streamsize sz = probe.tellg();
-    // tellg() returns -1 on a stream that never opened for reading (a directory, or a file
-    // this process cannot read). Sizing the buffer with it would ask for SIZE_MAX bytes.
-    if (sz < 0) {
-        err = "cannot read " + manifest_path;
-        return false;
+    out.version = manifest.version;
+    out.sharded = false;
+    for (const auto& dp : manifest.download_plan) {
+        auto& need = out.packs[dp.remote_pack_id];
+        ++need.chunks;
+        need.first = std::min<uint64_t>(need.first, dp.remote_offset);
+        need.end   = std::max<uint64_t>(need.end, dp.remote_offset + dp.comp_len);
     }
-    probe.seekg(0, std::ios::beg);
-    std::vector<uint8_t> head(static_cast<size_t>(std::min<std::streamsize>(sz, 8)), 0);
-    if (!head.empty()) probe.read(reinterpret_cast<char*>(head.data()),
-                                  static_cast<std::streamsize>(head.size()));
-    probe.close();
-
-    uint32_t root_fmt = 0;
-    const bool is_root = casvfs::peek_root_manifest_fmt_ver(head.data(), head.size(), root_fmt);
-
-    auto add = [&out](uint32_t pack_id, uint64_t begin, uint64_t len, bool is_shard) {
-        auto& need = out.packs[pack_id];
-        if (is_shard) ++need.shards; else ++need.chunks;
-        need.first = std::min<uint64_t>(need.first, begin);
-        need.end   = std::max<uint64_t>(need.end, begin + len);
-    };
-
-    if (!is_root) {
-        casvfs::Manifest manifest{};
-        if (!load_manifest_or_explain(manifest_path, manifest)) {
-            err = "cannot load " + manifest_path + " as a manifest";
-            return false;
-        }
-        out.version = manifest.version;
-        for (const auto& dp : manifest.download_plan) {
-            add(dp.remote_pack_id, dp.remote_offset, dp.comp_len, false);
-        }
-        return true;
-    }
-
-    casvfs::RootManifest root{};
-    if (!casvfs::load_root_manifest_file(manifest_path, root)) {
-        err = "cannot load " + manifest_path + " as a root manifest (fmt_ver " +
-              std::to_string(root_fmt) + ")";
-        return false;
-    }
-    out.sharded     = true;
-    out.version     = root.version;
-    out.shard_count = root.shards.size();
-    for (const auto& shard : root.shards) {
-        add(shard.remote_pack_id, shard.remote_offset, shard.comp_len, true);
-
-        std::vector<uint8_t> stored, plain;
-        std::string shard_err;
-        if (!read_shard_image(cdn_dir, shard, stored, plain, shard_err)) {
-            err = shard_err;
-            return false;
-        }
-        if (check_hash) {
-            const auto digest = casvfs::blake3_hash(stored.data(), stored.size());
-            if (digest != shard.shard_chunk_id) {
-                err = "shard '" + shard.shard_id + "' does not match its hash in the root";
-                return false;
-            }
-        }
-        casvfs::Manifest sub{};
-        if (!casvfs::deserialize_manifest(plain.data(), plain.size(), sub)) {
-            err = "shard '" + shard.shard_id + "' is not a valid manifest";
-            return false;
-        }
-        for (const auto& dp : sub.download_plan) {
-            add(dp.remote_pack_id, dp.remote_offset, dp.comp_len, false);
-        }
-    }
-    // A profile naming a shard the root does not carry can only come from a root that
-    // passed validation, so nothing to re-check here.
+    // The caller checks whether those packs exist: `verify` reports each one by name and
+    // `retain` treats a missing pack as its own failure, and doing it here as well would turn
+    // "which pack is missing" into one opaque error.
     return true;
 }
 
@@ -3039,8 +2390,7 @@ int cmd_retain(int argc, char** argv) {
     // manifest_v0200.bin is gone, the filter below would skip every manifest in the
     // directory and report all packs except the base one as deletable.
     if (has_base) {
-        // A sharded baseline anchors on its root; a monolithic one on its manifest.
-        const std::string anchor_name = base.root.empty() ? base.manifest : base.root;
+        const std::string anchor_name = base.manifest;
         const fs::path base_manifest = casvfs::fsutf8::path_from_utf8(cdn_dir) / anchor_name;
         if (anchor_name.empty() || !fs::exists(base_manifest, ec) || ec) {
             std::cerr << "base.json records v" << base.base_version << " (" << anchor_name
@@ -3398,7 +2748,6 @@ int main(int argc, char** argv) {
     if (cmd == "subscribe")     return cmd_subscribe(argc, argv);
     if (cmd == "profile")       return cmd_profile(argc, argv);
     if (cmd == "subscript")     return cmd_subscript(argc, argv);
-    if (cmd == "prefetch")      return cmd_prefetch(argc, argv);
     if (cmd == "unsubscribe")   return cmd_unsubscribe(argc, argv);
     if (cmd == "pin")           return cmd_pin(argc, argv);
     if (cmd == "unpin")         return cmd_unpin(argc, argv);

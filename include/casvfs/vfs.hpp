@@ -3,7 +3,6 @@
 #include "casvfs/lru_cache.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/patch.hpp"
-#include "casvfs/root_manifest.hpp"
 #include "casvfs/subscriptions.hpp"
 #include "casvfs/types.hpp"
 #include "casvfs/volume_store.hpp"
@@ -34,9 +33,17 @@ struct SyncPlanOptions {
 // matching either is included); with both empty the filter either means "everything"
 // or "nothing", decided by include_all_when_empty.
 //
+// Which files of a target manifest to sync. Tags and virtual_paths are a union (a file
+// matching either is included); with both empty the filter either means "everything"
+// or "nothing", decided by include_all_when_empty.
+//
+// Which files of a target manifest to sync. Tags and virtual_paths are a union (a file
+// matching either is included); with both empty the filter either means "everything"
+// or "nothing", decided by include_all_when_empty.
+//
 // Only files inside an envelope the keyring can open are addressable by tag or path:
 // a locked envelope hides its file table, so its chunks are reachable only through the
-// unfiltered form (which is how a pre-release shard is pre-downloaded).
+// unfiltered form, which is how content behind a not-yet-delivered key is pre-downloaded.
 struct SyncFilter {
     std::vector<std::string> tags;
     std::vector<std::string> virtual_paths;
@@ -47,44 +54,6 @@ struct SyncFilter {
 // Handles may be destroyed after the VFS, but reads require a live originating VFS.
 struct VirtualFileHandle {
     std::shared_ptr<const FileEntry> entry;
-};
-
-// One manifest of a release, together with the identity its envelopes are bound to.
-// A monolithic release (everything produced before Step 3) is a single shard with an
-// empty id, so every existing store keeps loading unchanged.
-struct MountedShard {
-    // Empty => monolithic. Its envelope AAD stays "v<version>:key<key_id>", which is
-    // what every manifest on disk today was sealed with.
-    std::string shard_id;
-    // BLAKE3 of the compressed sub-manifest image, which is how this shard's bytes are
-    // stored in VolumeStore and referenced from the root. Zero for a monolithic shard,
-    // whose manifest is kept in its own file instead.
-    Hash32 shard_chunk_id{};
-    // The sub-manifest itself. Its own version field carries no meaning for a real
-    // shard: the release version lives in MountedRelease::version.
-    Manifest manifest;
-};
-
-// One activated version: the set of manifests it is made of. Today that is always one
-// shard; Step 3 makes it several, and the operations around it stay the same either way.
-struct MountedRelease {
-    uint32_t version = 0;
-    std::vector<MountedShard> shards;
-    // The root this release came from, empty for a monolithic one. Kept so the release
-    // can be persisted and reported back exactly as the server published it.
-    RootManifest root;
-
-    bool empty() const { return shards.empty(); }
-    bool sharded() const { return !root.shards.empty(); }
-};
-
-// Which shards of a release to download. The default follows the subscription: a client
-// that subscribes to `main` must not be told to fetch `download` or `dynamic`.
-struct ShardPlanOptions {
-    // Take every shard regardless of subscription. For a first install that wants the
-    // whole release, or for a caller holding pinned paths it cannot map to shards without
-    // the envelopes they live in.
-    bool include_all = false;
 };
 
 class CasVfs {
@@ -125,57 +94,6 @@ public:
     // Decrypts all envelopes whose key_id is currently present in Keyring.
     bool activate_manifest(const Manifest& manifest, bool persist_atomic = true);
 
-    // Which shards of a sharded release this install needs. A shard is needed when one of
-    // its routing tags is subscribed (so the default `core` subscription keeps the core
-    // shard), or when `include_all` is set.
-    std::vector<RootShard> plan_shards(const RootManifest& root,
-                                       const ShardPlanOptions& opts = {}) const;
-
-    // Mounts a sharded release (atomically switches current_root.bin).
-    //
-    // Each needed shard's payload has to be in the store already: it is a chunk, so the
-    // caller fetches it with the same range machinery as the data, verifies it with
-    // commit_downloaded_chunks() and only then activates. Shards outside the subscription
-    // are not mounted at all, so their files stay invisible and their tags stay unowned.
-    // Returns false when a needed payload is missing, does not match its hash in the root,
-    // or does not decompress into a manifest - never a partially mounted version.
-    bool activate_root(const RootManifest& root, bool persist_atomic = true);
-
-    // Registers a sharded release as pending, naming exactly the shards this run downloaded
-    // (the caller passes what it fetched - subscribed, filtered with --tag/--file, or
-    // prefetched). Nothing is mounted, which is the point: a client downloads first and
-    // switches later, and until it switches GC has to leave those chunks alone. Returns
-    // false when an id is not in the root, or none of them is in the store yet.
-    bool register_pending_root(const RootManifest& root,
-                               const std::vector<std::string>& shard_ids);
-
-    // Root of a pending sharded release, so `activate` can mount it by version without the
-    // caller keeping a copy. False when there is no pending file, it is unreadable, or it
-    // holds the older monolithic manifest form.
-    bool pending_root(uint32_t version, RootManifest& out) const;
-
-    // Mounts the shards a pending record names, instead of re-selecting by subscription.
-    // That is what makes a filtered pre-download usable: `sync --tag hd --pending` then
-    // `activate --version N` must mount the shard the operator actually downloaded, even
-    // though they never subscribed to its tag.
-    bool activate_pending_root(uint32_t version, bool persist_atomic = true);
-
-    // Reads the sub-manifests of `shards` back out of the store, verified against the
-    // hashes in the root. A caller needs this between "shard payloads downloaded" and
-    // "activate": without the manifests it cannot tell which data chunks to fetch, and
-    // activation refuses a release whose subscribed files are still incomplete.
-    // The result carries the shard id with each manifest: a caller that passes a bare
-    // Manifest to compute_missing_chunks()/build_range_sync_plan() would read every
-    // envelope as unopenable (the AAD is bound to the shard) and plan nothing.
-    // `why`, when given, names the first shard that failed and the reason it failed.
-    bool load_shard_manifests(const std::vector<RootShard>& shards,
-                              std::vector<MountedShard>& out,
-                              std::string* why = nullptr) const;
-
-    // Root of the mounted release, when it is sharded. Returns false for a monolithic one,
-    // which is what a caller needs to tell "this install is sharded" from "it is not".
-    bool current_root(RootManifest& out) const;
-
     // ---- Manifest patch (docs/casvfs_patch_design.md) ----
     //
     // A patch is the file-table delta between two releases; the bytes it references are already
@@ -195,7 +113,7 @@ public:
     //
     // On success the merged table is live for this process. `why`, when given, says which check
     // failed. A patch whose envelopes this keyring cannot open still applies - the entries it
-    // hides are simply not visible yet, exactly as a locked shard behaves.
+    // hides are simply not visible yet, exactly as content behind a locked envelope behaves.
     bool apply_patch(const PatchManifest& patch, std::string* why = nullptr);
 
     // Drops the applied patch, returning the mounted release's own file table.
@@ -231,29 +149,16 @@ public:
     //
     // The unfiltered overload syncs the whole download plan (including chunks behind
     // envelopes this client cannot open yet, which is what makes a silent pre-download
-    // of a pre-release shard possible). The filtered overload resolves tags/paths
+    // of a pre-release payload possible). The filtered overload resolves tags/paths
     // against the target manifest's openable envelopes.
     std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest) const;
     std::vector<DownloadPlanEntry> compute_missing_chunks(const Manifest& target_manifest,
                                                           const SyncFilter& filter) const;
-    // Same, for one shard of a sharded release. A sub-manifest's envelopes are bound to
-    // "shard:<id>:key<kid>", so the plain overload would reject every one of them and
-    // report a release that still needs downloading as complete.
-    std::vector<DownloadPlanEntry> compute_missing_chunks(const MountedShard& shard) const;
-    std::vector<DownloadPlanEntry> compute_missing_chunks(const MountedShard& shard,
-                                                          const SyncFilter& filter) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const Manifest& target_manifest,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const Manifest& target_manifest,
-        const SyncFilter& filter,
-        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
-    std::vector<MergedRangeRequest> build_range_sync_plan(
-        const MountedShard& shard,
-        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
-    std::vector<MergedRangeRequest> build_range_sync_plan(
-        const MountedShard& shard,
         const SyncFilter& filter,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
 
@@ -275,18 +180,8 @@ public:
     // an install owns, not which individual files the player asked for. The caller can keep
     // fine-tuning with subscribe_tag()/unsubscribe_tag() afterwards, because
     // subscriptions.bin stays the single source of truth for activation, planning and GC.
-    // False when the profile does not exist in this root or the record cannot be published.
-    bool set_download_profile(const RootManifest& root, const std::string& profile_name);
-
-    // Private shards to download before their release key arrives (Step 3). The list is
-    // kept in subscriptions.bin, so it survives a restart and GC protects what it names.
-    bool subscribe_prefetch_shard(const std::string& shard_id);
-    bool unsubscribe_prefetch_shard(const std::string& shard_id);
-    std::vector<std::string> prefetch_shards() const;
-    // The prefetch list resolved against `root`: only shards that exist there and need a
-    // key are returned. A public shard needs no prefetching - it is part of the normal
-    // subscription flow, and pretending otherwise would download it twice.
-    std::vector<RootShard> plan_prefetch_shards(const RootManifest& root) const;
+    // False when the profile does not exist in this manifest or the record cannot be published.
+    bool set_download_profile(const Manifest& manifest, const std::string& profile_name);
 
     bool subscribe_tag(const std::string& tag);
     // Refuses kDefaultTag: an install that subscribes to nothing would let GC reclaim
@@ -343,28 +238,15 @@ public:
 private:
     // Requires update_mu_; acquires state_mu_ internally.
     bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
-    bool activate_release_locked(const MountedRelease& release, bool persist_atomic);
-    // Reads one shard back out of the store and appends it, or reports why it cannot.
-    bool stage_shard_locked(const RootShard& shard, MountedRelease& out) const;
-    // True when the shard is private and the operator asked to prefetch it.
-    bool shard_is_prefetched_locked(const RootShard& shard) const;
-    // Requires update_mu_: the public entries that call it (register_pending_manifest,
-    // register_pending_root) hold it already, and update_mu_ is not recursive.
-    bool register_pending_release_locked(const MountedRelease& release);
-    // True when the shard carries a tag this install subscribes to.
-    bool shard_wanted_locked(const RootShard& shard) const;
-    // Reads one shard back out of the store and rehydrates it. Used by activate_root() and
-    // by the restart path, which has the root but not the manifests.
-    bool load_mounted_shard(const RootShard& shard, MountedShard& out, std::string* why) const;
-    // Restores a release from current_root.bin/rollback_root.bin: root plus the ids that
-    // were mounted, so a client that only subscribed to one shard does not start reading
-    // the others after a restart.
-    bool load_release_file(const std::string& path, MountedRelease& out) const;
-    bool save_release_file(const std::string& path, const MountedRelease& release);
+    // Requires update_mu_: the public entries that call it hold it already, and update_mu_ is
+    // not recursive.
+    bool register_pending_release_locked(const Manifest& manifest);
+    // Reads a persisted manifest back. A v6 release is one file, so this is just a load - the
+    // CVLS container and the root-plus-shard-ids record it used to carry are gone.
+    bool load_release_file(const std::string& path, Manifest& out) const;
+    bool save_release_file(const std::string& path, const Manifest& manifest);
     // Caller holds update_mu_; takes state_mu_ internally.
-    // Returns whole releases, not bare manifests: a sharded one also owns its shard
-    // images, which are chunks in this store and must not be collected.
-    bool read_persisted_live_roots(std::vector<MountedRelease>& out) const;
+    bool read_persisted_live_roots(std::vector<Manifest>& out) const;
     void rebuild_file_table_locked();
     // `content_key` comes from the FileEntry: it is derived from the envelope key that
     // opened that entry, so the chunk itself carries no key.
@@ -374,13 +256,16 @@ private:
     // Activation preflight: every chunk of a subscribed or pinned file in an envelope
     // the keyring can open must already be here. Files of unsubscribed tags and chunks
     // behind still-locked envelopes are allowed to be missing. Every shard must pass.
-    bool release_ready_locked(const MountedRelease& release) const;
-    // Shared implementation of the two compute_missing_chunks() flavours: `shard_id` is
-    // empty for a monolithic manifest and selects the shard AAD otherwise.
+    bool release_ready_locked(const Manifest& manifest) const;
+    // Requires state_mu_. `pre_wanted` is true when the caller subscribed to the release's
+    // pre-tag: only then may plaintext plan entries flagged kPlanFlagPre be pulled in for
+    // content behind a locked envelope.
     std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
-                                                     uint32_t version,
-                                                     const std::string& shard_id,
-                                                     const SyncFilter& filter) const;
+                                                     const SyncFilter& filter,
+                                                     bool pre_wanted) const;
+    // Applies the release's pre-download subscription, then asks missing_chunks_for.
+    std::vector<DownloadPlanEntry> compute_missing_chunks_for(const Manifest& target_manifest,
+                                                             const SyncFilter& filter) const;
     std::vector<MergedRangeRequest> build_range_sync_plan_for(
         const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
         const SyncFilter& filter, const SyncPlanOptions& opts) const;
@@ -427,18 +312,21 @@ private:
     Keyring keyring_;
     // Key ids that must never be written to keyring.bin (add_key_session).
     std::unordered_set<uint32_t> session_keys_; // guarded by state_mu_
-    MountedRelease current_release_;
+    // One manifest describes the whole release now, so these are the manifests themselves.
+    Manifest current_manifest_;
     bool has_current_release_ = false;
-    MountedRelease rollback_release_;
+    Manifest rollback_manifest_;
     bool has_rollback_release_ = false;
-    std::vector<MountedRelease> pending_releases_;
+    std::vector<Manifest> pending_releases_;
     // What this install asked to keep on disk. Sorted, and never without kDefaultTag.
     SubscriptionState subscriptions_;           // guarded by state_mu_
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
-    // Per shard of current_release_: true while at least one envelope could not be opened
-    // (missing key, or a key that does not authenticate it). Filled by
-    // rebuild_file_table_locked() and read by GC, which must then protect the whole shard.
-    std::vector<bool> current_shard_locked_;
+    // True while at least one envelope of current_manifest_ could not be opened (missing key,
+    // or a key that does not authenticate it). Filled by rebuild_file_table_locked() and read by
+    // GC, which must then protect the whole plan: with a locked envelope there is no file table
+    // to narrow it by, and a chunk shared through an unwanted-but-visible file must not be
+    // reclaimed while the locked envelope still needs it.
+    bool current_manifest_locked_ = false;
     // The patch applied on top of current_release_, if any. Guarded by state_mu_. Runtime only:
     // the merged file table is rebuilt by rebuild_file_table_locked() from this plus the release,
     // and nothing about it is persisted.

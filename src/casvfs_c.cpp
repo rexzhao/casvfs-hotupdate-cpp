@@ -39,15 +39,7 @@ int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap,
     return CASVFS_OK;
 }
 
-// Root manifests cross the C boundary as raw bytes, so this is the single place that turns
-// them into a RootManifest. A payload that does not parse is a corrupt argument, not an I/O
-// failure, and that distinction is what hosts switch on.
-bool load_root_from_bytes(const uint8_t* bytes, size_t len, casvfs::RootManifest& out) {
-    if (!bytes || len == 0) return false;
-    return casvfs::deserialize_root_manifest(bytes, len, out);
-}
-
-// Shared by the monolithic and sharded range planners: copy a plan into the C structs and
+// Copy a plan into the C structs and
 // always report the true totals, so a host can size both arrays in one sizing pass.
 int32_t fill_range_plan(const std::vector<casvfs::MergedRangeRequest>& plan,
                         casvfs_range_request_t* out, size_t max_requests,
@@ -107,28 +99,6 @@ casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
     }
     filter.include_all_when_empty = include_all_when_empty != 0;
     return filter;
-}
-
-// One shard line, in the format the header documents.
-std::string shard_plan_line(const casvfs::RootShard& shard) {
-    static const char* kHex = "0123456789abcdef";
-    std::string hex;
-    hex.reserve(shard.shard_chunk_id.size() * 2);
-    for (uint8_t b : shard.shard_chunk_id) {
-        hex.push_back(kHex[b >> 4]);
-        hex.push_back(kHex[b & 0x0Fu]);
-    }
-    return shard.shard_id + "\t" + std::to_string(shard.key_id) + "\t" +
-           std::to_string(shard.remote_pack_id) + "\t" + std::to_string(shard.remote_offset) +
-           "\t" + std::to_string(shard.comp_len) + "\t" + hex;
-}
-
-int32_t write_shard_plan(const std::vector<casvfs::RootShard>& shards, char* buf, size_t cap,
-                         size_t* out_len) {
-    std::vector<std::string> lines;
-    lines.reserve(shards.size());
-    for (const auto& shard : shards) lines.push_back(shard_plan_line(shard));
-    return write_list(lines, buf, cap, out_len);
 }
 
 } // namespace
@@ -617,215 +587,28 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     }
 }
 
-
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_shards_bytes(
-    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, int32_t include_all,
-    char* buf, size_t cap, size_t* out_len) {
-    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
-    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
-    // looking for a network problem that does not exist.
-    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
-        casvfs::ShardPlanOptions opts{};
-        opts.include_all = include_all != 0;
-        return write_shard_plan(engine->impl->plan_shards(root, opts), buf, cap, out_len);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_prefetch_shards_bytes(
-    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, char* buf, size_t cap,
-    size_t* out_len) {
-    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
-    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
-    // looking for a network problem that does not exist.
-    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
-        return write_shard_plan(engine->impl->plan_prefetch_shards(root), buf, cap, out_len);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_shard_ranges_bytes(
-    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len, const char* shard_id,
-    const char* tags_nl, const char* files_nl, int32_t include_all_when_empty,
-    uint64_t max_gap_bytes, uint64_t max_range_bytes, casvfs_range_request_t* out_requests,
-    size_t max_requests, size_t* out_total_requests, size_t* out_total_chunks) {
-    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0' || !out_total_requests ||
-        (!root_bytes && root_len > 0) || root_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
-        const casvfs::RootShard* entry = root.find_shard(shard_id);
-        if (entry == nullptr) return CASVFS_ERR_NOT_FOUND;
-
-        // The sub-manifest has to be local already: it is a chunk, fetched and verified like
-        // data, and planning against the root alone cannot see a shard's files.
-        std::vector<casvfs::MountedShard> shards;
-        if (!engine->impl->load_shard_manifests({*entry}, shards)) return CASVFS_ERR_NOT_FOUND;
-
-        const casvfs::SyncFilter filter =
-            make_filter(tags_nl, files_nl, include_all_when_empty);
-        casvfs::SyncPlanOptions opts{};
-        apply_range_options(max_gap_bytes, max_range_bytes, opts);
-        // MountedShard overload: the envelope AAD is bound to the shard id, so planning with
-        // the bare manifest would read every envelope as locked and report nothing missing.
-        const auto plan = engine->impl->build_range_sync_plan(shards.front(), filter, opts);
-        return fill_range_plan(plan, out_requests, max_requests, out_total_requests,
-                               out_total_chunks);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_root_bytes(
-    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
-    const char* shard_ids_nl) {
-    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
-    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
-    // looking for a network problem that does not exist.
-    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
-        std::vector<std::string> ids;
-        if (shard_ids_nl != nullptr && shard_ids_nl[0] != '\0') {
-            std::stringstream ss(shard_ids_nl);
-            std::string line;
-            while (std::getline(ss, line)) {
-                if (!line.empty()) ids.push_back(line);
-            }
-        }
-        return engine->impl->register_pending_root(root, ids) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_current_root_bytes(
-    casvfs_engine_t* engine, uint8_t* buf, size_t cap, size_t* out_len) {
-    if (!engine || !engine->impl || !out_len) return CASVFS_ERR_INVALID_ARG;
-    try {
-        casvfs::RootManifest root{};
-        if (!engine->impl->current_root(root)) {
-            // Monolithic release: an empty answer, not an error.
-            *out_len = 0;
-            if (buf && cap > 0) buf[0] = 0;
-            return CASVFS_OK;
-        }
-        const auto bytes = casvfs::serialize_root_manifest(root);
-        *out_len = bytes.size();
-        if (!buf) return CASVFS_OK; // sizing call
-        if (cap < bytes.size()) return CASVFS_ERR_INVALID_ARG;
-        std::memcpy(buf, bytes.data(), bytes.size());
-        return CASVFS_OK;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_bytes(
-    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
-    int32_t persist_atomic) {
-    // A null buffer or a zero length is an argument mistake; only bytes that arrived and
-    // failed validation are CORRUPT. Reporting the first case as "corrupt" sends the host
-    // looking for a network problem that does not exist.
-    if (!engine || !engine->impl || (!root_bytes && root_len > 0) || root_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
-        // A refused mount says nothing about I/O: a shard payload or its data is missing,
-        // which the host fixes by finishing the download.
-        return engine->impl->activate_root(root, persist_atomic != 0) ? CASVFS_OK
-                                                                      : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_root_file(
-    casvfs_engine_t* engine, const char* root_path, int32_t persist_atomic) {
-    if (!engine || !engine->impl || !root_path || root_path[0] == '\0') {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::RootManifest root{};
-        // The path itself was checked above; from here on a failure means the file could
-        // not be read or does not hold a valid root, which is not an argument problem.
-        if (!casvfs::load_root_manifest_file(root_path, root)) return CASVFS_ERR_IO;
-        return engine->impl->activate_root(root, persist_atomic != 0) ? CASVFS_OK
-                                                                      : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
 CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
-    casvfs_engine_t* engine, const uint8_t* root_bytes, size_t root_len,
+    casvfs_engine_t* engine, const uint8_t* manifest_bytes, size_t manifest_len,
     const char* profile_name) {
     if (!engine || !engine->impl || !profile_name || profile_name[0] == '\0' ||
-        (!root_bytes && root_len > 0) || root_len == 0) {
+        (!manifest_bytes && manifest_len > 0) || manifest_len == 0) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {
-        casvfs::RootManifest root{};
-        if (!load_root_from_bytes(root_bytes, root_len, root)) return CASVFS_ERR_CORRUPT;
-        // Unknown profile and failed publish are different answers: the first is a bad
-        // argument, the second means the subscription did not change.
-        if (root.find_profile(profile_name) == nullptr) return CASVFS_ERR_INVALID_ARG;
-        return engine->impl->set_download_profile(root, profile_name) ? CASVFS_OK
-                                                                     : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_prefetch_shard(
-    casvfs_engine_t* engine, const char* shard_id) {
-    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0') {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        return engine->impl->subscribe_prefetch_shard(shard_id) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_prefetch_shard(
-    casvfs_engine_t* engine, const char* shard_id) {
-    if (!engine || !engine->impl || !shard_id || shard_id[0] == '\0') {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        return engine->impl->unsubscribe_prefetch_shard(shard_id) ? CASVFS_OK
-                                                                  : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_prefetch_shards(
-    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
-    try {
-        return write_list(engine->impl->prefetch_shards(), buf, cap, out_len);
+        casvfs::Manifest manifest{};
+        // Bytes that arrived but do not parse are a corrupt argument, not an I/O failure; hosts
+        // switch on that distinction.
+        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, manifest)) {
+            return CASVFS_ERR_CORRUPT;
+        }
+        // Unknown profile and failed publish are different answers: the first is a bad argument,
+        // the second means the subscription did not change.
+        const bool known = std::any_of(
+            manifest.profiles.begin(), manifest.profiles.end(),
+            [&](const casvfs::DownloadProfile& p) { return p.name == profile_name; });
+        if (!known) return CASVFS_ERR_INVALID_ARG;
+        return engine->impl->set_download_profile(manifest, profile_name) ? CASVFS_OK
+                                                                         : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

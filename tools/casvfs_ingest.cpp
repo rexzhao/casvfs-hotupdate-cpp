@@ -5,8 +5,6 @@
 #include "casvfs/manifest.hpp"
 #include "file_list.hpp"
 #include "progress.hpp"
-#include "root_manifest_util.hpp"
-#include "shard_spec.hpp"
 #include "utf8_argv.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -261,24 +259,25 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--exclude-tags") {
             const char* v = need_val(); if (!v) return 1;
             for (auto& p : file_list::detail::split_csv(v)) tag_filter.excludes.push_back(p);
-        } else if (a == "--shard") {
-            const char* v = need_val(); if (!v) return 1;
-            casvfs::ShardGroup g{};
-            std::string spec_err;
-            if (!shard_spec::parse_group(v, g, spec_err)) {
-                std::cerr << spec_err << "\n";
-                return 1;
-            }
-            opts.shard_groups.push_back(std::move(g));
         } else if (a == "--profile") {
+            // "name:tag1,tag2" - a profile is a named tag set now.
             const char* v = need_val(); if (!v) return 1;
-            casvfs::ShardProfile pr{};
-            std::string spec_err;
-            if (!shard_spec::parse_profile(v, pr, spec_err)) {
-                std::cerr << spec_err << "\n";
+            const std::string spec = v;
+            const size_t colon = spec.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
+                std::cerr << "Invalid --profile '" << spec
+                          << "' (expected <name>:<tag1,tag2,...>)\n";
                 return 1;
             }
-            opts.shard_profiles.push_back(std::move(pr));
+            casvfs::DownloadProfile profile{};
+            profile.name = spec.substr(0, colon);
+            for (auto& t : file_list::detail::split_csv(spec.substr(colon + 1))) {
+                if (!t.empty()) profile.tags.push_back(t);
+            }
+            std::sort(profile.tags.begin(), profile.tags.end());
+            profile.tags.erase(std::unique(profile.tags.begin(), profile.tags.end()),
+                               profile.tags.end());
+            opts.profiles.push_back(std::move(profile));
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -335,8 +334,7 @@ int cmd_pack(int argc, char** argv) {
 
     for (const auto& p : prev_manifest_paths) {
         std::string chain_err;
-        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, chain_err,
-                                                   &opts.previous_roots)) {
+        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, chain_err)) {
             std::cerr << chain_err << "\n";
             return 1;
         }
@@ -359,28 +357,15 @@ int cmd_pack(int argc, char** argv) {
     if (opts.pack_mode == casvfs::PackMode::Base) {
         std::cout << "  Base Index:      " << rep.base_index_path << "\n";
     }
-    // A sharded release publishes no whole-version manifest, and the pack holds the shard
-    // images too, so both lines have to say what actually happened instead of printing an
-    // empty path and a size that ignores the images.
-    std::cout << "  Manifest:        "
-              << (rep.root_path.empty() ? rep.manifest_path
-                                        : std::string("(sharded: see Root)"))
-              << "\n";
-    if (!rep.root_path.empty()) {
-        std::cout << "  Root:            " << rep.root_path << "\n"
-                  << "  Shards:          " << rep.shard_count << "\n";
-    }
-    std::cout << "  Pack:            " << rep.pack_path << "\n"
+    std::cout << "  Manifest:        " << rep.manifest_path << "\n"
+              << "  Pack:            " << rep.pack_path << "\n"
               << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
               << "  Total Chunks:    " << rep.total_chunks << "\n"
               << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
               << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
-              << "  Pack Bytes:      " << (rep.new_pack_bytes + rep.shard_image_bytes) << "\n";
-    if (rep.shard_image_bytes > 0) {
-        std::cout << "  Shard Bytes:     " << rep.shard_image_bytes << "\n";
-    }
-    std::cout << "  Reused Chunks:   " << rep.reused_chunks << "\n";
+              << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
     return 0;
 }
 
@@ -404,15 +389,6 @@ int cmd_inspect(int argc, char** argv) {
     if (mpath.empty()) {
         std::cerr << "Usage: casvfs_ingest inspect --manifest <path> [--key id:64hex]...\n";
         return 1;
-    }
-    if (root_manifest_util::looks_like_root(mpath)) {
-        casvfs::RootManifest root{};
-        if (!casvfs::load_root_manifest_file(mpath, root)) {
-            std::cerr << "Failed to load root manifest: " << mpath << "\n";
-            return 1;
-        }
-        root_manifest_util::print(std::cout, root);
-        return 0;
     }
     if (!load_manifest_or_explain(mpath, m)) {
         return 1;

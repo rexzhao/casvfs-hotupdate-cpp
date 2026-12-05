@@ -5,7 +5,6 @@
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/patch.hpp"
-#include "casvfs/root_manifest.hpp"
 #include "test_temp_dir.hpp"
 #include "../src/fs_utf8.hpp"
 #include "casvfs/vfs.hpp"
@@ -74,6 +73,22 @@ static Key32 test_content_key(const Key32& envelope_key) {
 
 
 // 1. Verify official BLAKE3 & RFC 8439 ChaCha20-Poly1305 test vectors
+bool read_pack_range(const fs::path& pack, uint64_t offset, uint32_t len,
+                     std::vector<uint8_t>& out) {
+    std::ifstream ifs(pack, std::ios::binary);
+    if (!ifs) return false;
+    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    out.resize(len);
+    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(len));
+    return ifs.gcount() == static_cast<std::streamsize>(len);
+}
+
+std::string cdn_pack_name(uint32_t pack_id) {
+    std::ostringstream oss;
+    oss << "cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
+    return oss.str();
+}
+
 void test_crypto_vectors() {
     // Official BLAKE3 empty input vector
     Hash32 empty_h = blake3_hash(nullptr, 0);
@@ -796,25 +811,6 @@ void test_non_ascii_storage_path() {
         check(casvfs::load_manifest_file(manifest_path, back) && back.version == 7,
               "manifest read under UTF-8 failed");
 
-        casvfs::RootManifest root{};
-        root.version = 8;
-        // A root without shards is rejected by design, so the fixture needs one real entry.
-        casvfs::RootShard shard{};
-        shard.shard_id  = "main";
-        shard.tags      = {"main"};
-        shard.key_id    = 0;
-        shard.file_count = 1;
-        shard.total_raw  = 8;
-        shard.comp_len  = 1;
-        shard.raw_len   = 1;
-        shard.remote_offset = 0;
-        root.shards.push_back(shard);
-        const std::string root_path = store_u8 + "/manifest_v0008.root.bin";
-        check(casvfs::save_root_manifest_file(root_path, root),
-              "root manifest write under UTF-8 failed");
-        casvfs::RootManifest root_back{};
-        check(casvfs::load_root_manifest_file(root_path, root_back) && root_back.version == 8,
-              "root manifest read under UTF-8 failed");
     }
 
     fs::remove_all(dir, ec);
@@ -2831,723 +2827,157 @@ void write_random_file(const fs::path& p, size_t n, uint32_t seed) {
     for (auto& b : buf) b = static_cast<uint8_t>(rng() & 0xFFu);
     write_file(p, buf);
 }
+// The one new capability of fmt 6: encryption and pre-download are orthogonal.
+//
+// A locked envelope hides its file table, so a keyless client cannot tell which chunks belong to
+// what. What it *can* act on is the plaintext kPlanFlagPre bit in the download plan. This test
+// pins down all four combinations, because getting one of them wrong is a real operational bug:
+// pre-downloading content the operator sealed, or failing to pre-download content they released.
+void test_pre_flag_is_orthogonal_to_encryption() {
+    const fs::path dir = test_temp_root() / "casvfs_pre_flag";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
 
-// A sharded IngestOptions: main gets two buckets, hd one, and everything else falls into
-// a catch-all group, which is the shape the 261119 release is built with.
-casvfs::IngestOptions make_sharded_opts(
-    const fs::path& in, const fs::path& out, uint32_t version, casvfs::PackMode mode,
-    const Key32& salt, const Key32& key,
-    const std::vector<std::pair<std::string, std::string>>& files) {
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PreSalt"), 7);
+    const Key32 pub  = blake3_hash(reinterpret_cast<const uint8_t*>("PrePub"), 6);
+    const Key32 pre_key   = blake3_hash(reinterpret_cast<const uint8_t*>("PreKeyPre"), 9);
+    const Key32 ondemand  = blake3_hash(reinterpret_cast<const uint8_t*>("PreKeyOnDemand"), 13);
+
+    // Four files, one per combination.
+    write_random_file(dir / "in" / "public.bin", 6000, 71);   // key 0, no pre tag
+    write_random_file(dir / "in" / "early.bin",  6500, 72);   // key 7, pre tag
+    write_random_file(dir / "in" / "sealed.bin", 7000, 73);   // key 9, no pre tag
+    write_random_file(dir / "in" / "public.txt", 512,  74);   // small, key 0
+
     casvfs::IngestOptions o{};
-    o.input_dir    = in.string();
-    o.output_dir   = out.string();
-    o.version      = version;
-    o.pack_id      = version;
-    o.pack_mode    = mode;
+    o.input_dir    = (dir / "in").string();
+    o.output_dir   = (dir / "rel").string();
+    o.version      = 100;
+    o.pack_id      = 100;
+    o.pack_mode    = casvfs::PackMode::Base;
     o.global_salt  = salt;
-    o.envelope_keys[0] = key;
+    o.salt_id      = 1;
+    o.envelope_keys[0] = pub;
+    o.envelope_keys[7] = pre_key;
+    o.envelope_keys[9] = ondemand;
     o.default_tag  = "core";
+    o.pre_tag      = "pre";
 
-    auto tags_by_path = std::make_shared<std::map<std::string, std::vector<std::string>>>();
-    for (const auto& f : files) {
-        o.include_files.push_back(f.first);
-        (*tags_by_path)[f.first] = {f.second};
-    }
-    o.tag_resolver = [tags_by_path](const std::string& path, std::vector<std::string>& out) {
-        const auto it = tags_by_path->find(path);
-        if (it == tags_by_path->end()) return false;
-        out = it->second;
+    // "early.bin" is sealed under key 7 AND carries the pre tag; "sealed.bin" is sealed under
+    // key 9 with no pre tag, so it must never be pre-downloaded.
+    casvfs::EnvelopeRule r1{};
+    r1.path_prefix = "early.bin";
+    r1.key_id      = 7;
+    casvfs::EnvelopeRule r2{};
+    r2.path_prefix = "sealed.bin";
+    r2.key_id      = 9;
+    o.rules = {r1, r2};
+
+    o.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
+        if (path == "early.bin") tags = {"pre"};
+        else if (path == "sealed.bin") tags = {"hd"};
+        else tags = {"core"};
         return true;
     };
 
-    casvfs::ShardGroup main_g{}; main_g.name = "main"; main_g.tags = {"main"}; main_g.buckets = 2;
-    casvfs::ShardGroup hd_g{};   hd_g.name = "hd";     hd_g.tags = {"hd"};   hd_g.buckets = 1;
-    casvfs::ShardGroup rest_g{}; rest_g.name = "rest";                       rest_g.buckets = 1;
-    o.shard_groups = {main_g, hd_g, rest_g};
+    casvfs::IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(o, rep, err), (std::string("pack failed: ") + err).c_str());
 
-    casvfs::ShardProfile p{};
-    p.name   = "standard";
-    p.shards = {"main", "hd"};
-    o.shard_profiles = {p};
-    return o;
+    // The flag lives in the public plan, so it is readable without any key at all.
+    casvfs::Manifest m{};
+    check(casvfs::load_manifest_file((dir / "rel" / "manifest_v0100.bin").string(), m),
+          "manifest cannot be read");
+
+    // Identity of each file's chunks needs the envelope; collect them per key.
+    auto chunks_of = [&](uint32_t key_id, const Key32& key, const std::string& want,
+                         std::vector<casvfs::Hash32>& out) {
+        for (const auto& env : m.envelopes) {
+            if (env.key_id != key_id) continue;
+            std::vector<casvfs::FileEntry> entries;
+            if (!casvfs::open_envelope(env, key, "v100:key" + std::to_string(key_id),
+                                       m.download_plan, entries)) {
+                return false;
+            }
+            for (const auto& fe : entries) {
+                if (fe.virtual_path != want) continue;
+                for (const auto& c : fe.chunks) out.push_back(c.chunk_id);
+                return true;
+            }
+        }
+        return false;
+    };
+    auto flag_of = [&](const casvfs::Hash32& id) -> int {
+        for (const auto& dp : m.download_plan) {
+            if (dp.chunk_id == id) return dp.flags;
+        }
+        return -1;
+    };
+
+    std::vector<casvfs::Hash32> early_ids, sealed_ids, public_ids;
+    check(chunks_of(7, pre_key, "early.bin", early_ids), "early.bin is not in key 7");
+    check(chunks_of(9, ondemand, "sealed.bin", sealed_ids), "sealed.bin is not in key 9");
+    check(chunks_of(0, pub, "public.bin", public_ids), "public.bin is not in key 0");
+    check(!early_ids.empty() && !sealed_ids.empty() && !public_ids.empty(),
+          "the fixture must produce chunks for every file");
+
+    // 1. Encrypted + pre => flagged.
+    for (const auto& id : early_ids) {
+        check((flag_of(id) & casvfs::kPlanFlagPre) != 0,
+              "a pre-tagged file's chunks must carry kPlanFlagPre");
+    }
+    // 2. Encrypted without pre => NOT flagged. This is the one that protects unreleased
+    //    content: the chunk is in the plan (the client may fetch it once the key arrives) but
+    //    nothing tells a keyless client to pull it early.
+    for (const auto& id : sealed_ids) {
+        check((flag_of(id) & casvfs::kPlanFlagPre) == 0,
+              "a sealed file without the pre tag must not be pre-downloadable");
+    }
+    // 3. Public without pre => not flagged either; the flag is about the pre tag, not the key.
+    for (const auto& id : public_ids) {
+        check((flag_of(id) & casvfs::kPlanFlagPre) == 0,
+              "a public file without the pre tag must not be pre-downloadable");
+    }
+
+    // 4. A keyless client that subscribes to "pre" pulls exactly the flagged chunks - nothing
+    //    from the sealed file, and nothing it would have to decrypt to identify.
+    {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir = (dir / "store").string();
+        casvfs::CasVfs vfs(cfg);
+        check(vfs.init(), "store init failed");
+        // Only the public key: key 7 and 9 are absent, which is the situation the feature is
+        // for. The plan is still fully readable.
+        check(vfs.add_key_and_save(0, pub), "adding the public key failed");
+
+        casvfs::SyncFilter filter{};
+        filter.tags = {"core", "pre"};
+        const auto missing = vfs.compute_missing_chunks(m, filter);
+
+        std::vector<casvfs::Hash32> got;
+        for (const auto& dp : missing) got.push_back(dp.chunk_id);
+        auto has = [&](const casvfs::Hash32& id) {
+            return std::find(got.begin(), got.end(), id) != got.end();
+        };
+
+        for (const auto& id : early_ids) {
+            check(has(id),
+                  "a pre-tagged file's chunks must be selected for a keyless pre-download");
+        }
+        for (const auto& id : sealed_ids) {
+            check(!has(id),
+                  "a sealed file's chunks must NOT be selected without its key");
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_pre_flag_is_orthogonal_to_encryption" << '\n';
 }
+
+
 
 } // namespace
-
-// The boundaries a sharded release has to respect: a base pack stays self-contained, the
-// chain walk sees every shard of every version, and a misconfigured profile fails loudly.
-void test_sharded_release_boundaries() {
-    const fs::path dir = test_temp_root() / "casvfs_shard_edges";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("EdgeSalt"), 8);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("EdgeKey"), 7);
-    // `empty.bin` is deliberately zero bytes: its shard's plan is empty, so its image hash
-    // never changes - which is exactly when a careless base build would reuse an old
-    // location and break self-containment.
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"a.bin", "main"}, {"b.bin", "hd"}, {"c.bin", "pet"}, {"empty.bin", "empty"},
-    };
-    // Give the empty file a group of its own: its shard then has an empty download_plan,
-    // so its image is byte-identical in every version. That is the only shape where a base
-    // build could be tempted to reuse an old location, which is what the guard prevents.
-    auto isolate_empty = [](casvfs::IngestOptions o) {
-        casvfs::ShardGroup main_g{};  main_g.name = "main";  main_g.tags = {"main"};  main_g.buckets = 2;
-        casvfs::ShardGroup hd_g{};    hd_g.name = "hd";      hd_g.tags = {"hd"};    hd_g.buckets = 1;
-        casvfs::ShardGroup empty_g{}; empty_g.name = "empty"; empty_g.tags = {"empty"}; empty_g.buckets = 1;
-        casvfs::ShardGroup rest_g{};  rest_g.name = "rest";                         rest_g.buckets = 1;
-        o.shard_groups = {main_g, hd_g, empty_g, rest_g};
-        o.shard_profiles.clear();
-        return o;
-    };
-    write_random_file(dir / "in" / "a.bin", 7000, 11);
-    write_random_file(dir / "in" / "b.bin", 7000, 12);
-    write_random_file(dir / "in" / "c.bin", 7000, 13);
-    write_file(dir / "in" / "empty.bin", {});
-
-    std::string err;
-    const fs::path out = dir / "rel";
-    casvfs::IngestReport rep{};
-    casvfs::IngestOptions opts =
-        isolate_empty(make_sharded_opts(dir / "in", out, 10, casvfs::PackMode::Base, salt, key,
-                                        files));
-    check(casvfs::run_ingest(opts, rep, err), (std::string("base pack failed: ") + err).c_str());
-
-    // A base build that is handed a previous release must still write its own images.
-    // Its pack is what a fresh install downloads, so pointing a shard at an older pack
-    // would publish a baseline that is not one.
-    casvfs::IngestOptions base2 =
-        isolate_empty(make_sharded_opts(dir / "in", out, 11, casvfs::PackMode::Base, salt, key,
-                                        files));
-    check(casvfs::load_previous_manifest_chain(out.string(), base2.previous_manifests, err,
-                                               &base2.previous_roots),
-          (std::string("previous chain failed: ") + err).c_str());
-    check(!base2.previous_roots.empty(), "the previous root was not picked up");
-    casvfs::IngestReport rep2{};
-    check(casvfs::run_ingest(base2, rep2, err), (std::string("base v11 failed: ") + err).c_str());
-    casvfs::RootManifest rewritten{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0011.root.bin").string(), rewritten),
-          "base v11 root cannot be read");
-    for (const auto& s : rewritten.shards) {
-        check(s.remote_pack_id == 11,
-              "a base release reused an older pack for a shard, breaking self-containment");
-    }
-    check(rep2.shard_image_bytes > 0, "the base release skipped its shard images");
-
-    // A delta still reuses an unchanged shard, which is the mirror image of the rule above.
-    casvfs::IngestOptions delta =
-        isolate_empty(make_sharded_opts(dir / "in", out, 12, casvfs::PackMode::Delta, salt, key,
-                                        files));
-    check(casvfs::load_previous_manifest_chain(out.string(), delta.previous_manifests, err,
-                                               &delta.previous_roots),
-          (std::string("previous chain failed: ") + err).c_str());
-    casvfs::IngestReport rep3{};
-    check(casvfs::run_ingest(delta, rep3, err), (std::string("delta failed: ") + err).c_str());
-    casvfs::RootManifest d12{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0012.root.bin").string(), d12),
-          "delta root cannot be read");
-    for (const auto& s : d12.shards) {
-        check(s.remote_pack_id == 11, "an unchanged shard should keep its previous pack");
-    }
-
-    // Next version edits the hd group, so only that shard moves; the rest stay.
-    write_random_file(dir / "in" / "b.bin", 7200, 99);
-    casvfs::IngestOptions delta2 =
-        isolate_empty(make_sharded_opts(dir / "in", out, 13, casvfs::PackMode::Delta, salt, key,
-                                        files));
-    check(casvfs::load_previous_manifest_chain(out.string(), delta2.previous_manifests, err,
-                                               &delta2.previous_roots),
-          (std::string("previous chain failed: ") + err).c_str());
-    casvfs::IngestReport rep4{};
-    check(casvfs::run_ingest(delta2, rep4, err), (std::string("second delta failed: ") + err).c_str());
-
-    // Passing one .root.bin file instead of the directory must bring the same ancestor
-    // chain: every shard of every version. Losing one of them quietly turns part of the
-    // release into a full re-pack, which is the bug this covers.
-    std::vector<casvfs::Manifest> via_dir, via_file;
-    std::vector<casvfs::RootManifest> roots_dir, roots_file;
-    std::string chain_err;
-    const fs::path tip = out / "manifest_v0013.root.bin";
-    check(casvfs::load_previous_manifest_chain(out.string(), via_dir, chain_err, &roots_dir),
-          (std::string("directory chain failed: ") + chain_err).c_str());
-    check(casvfs::load_previous_manifest_chain(tip.string(), via_file, chain_err, &roots_file),
-          (std::string("single-file chain failed: ") + chain_err).c_str());
-    check(via_file.size() == via_dir.size(),
-          "a single root file must expand to the same manifests as the directory scan");
-    check(roots_file.size() == roots_dir.size(),
-          "a single root file must yield the same roots as the directory scan");
-
-    // Misconfiguration is refused instead of producing a release nobody can read.
-    {
-        casvfs::IngestOptions bad =
-            isolate_empty(make_sharded_opts(dir / "in", dir / "never", 20, casvfs::PackMode::Base, salt, key, files));
-        // isolate_empty() drops the profiles, so build them here: reading front() off the
-        // vector it emptied is undefined behaviour, not a shortcut.
-        casvfs::ShardProfile duplicate{};
-        duplicate.name   = "standard";
-        duplicate.shards = {"main"};
-        bad.shard_profiles = {duplicate, duplicate}; // same name twice
-        casvfs::IngestReport bad_rep{};
-        std::string bad_err;
-        check(!casvfs::run_ingest(bad, bad_rep, bad_err),
-              "a duplicate profile name was accepted");
-        check(bad_err.find("Duplicate") != std::string::npos,
-              "the duplicate-profile refusal must name the problem");
-        check(!fs::exists(dir / "never" / "manifest_v0020.root.bin"),
-              "a rejected run must not publish a root");
-    }
-    {
-        // A profile without any shard group is a request the packer cannot honour: the
-        // release would come out monolithic while the operator believes it is sharded.
-        casvfs::IngestOptions bad{};
-        bad.input_dir  = (dir / "in").string();
-        bad.output_dir = (dir / "never2").string();
-        bad.version    = 21;
-        bad.pack_id    = 21;
-        bad.pack_mode  = casvfs::PackMode::Base;
-        bad.global_salt = salt;
-        bad.envelope_keys[0] = key;
-        for (const auto& f : files) bad.include_files.push_back(f.first);
-        auto tags = std::make_shared<std::map<std::string, std::vector<std::string>>>();
-        for (const auto& f : files) (*tags)[f.first] = {f.second};
-        bad.tag_resolver = [tags](const std::string& path, std::vector<std::string>& out) {
-            const auto it = tags->find(path);
-            if (it == tags->end()) return false;
-            out = it->second;
-            return true;
-        };
-        casvfs::ShardProfile p{};
-        p.name   = "standard";
-        p.shards = {"main"};
-        bad.shard_profiles.push_back(p);
-        casvfs::IngestReport bad_rep{};
-        std::string bad_err;
-        check(!casvfs::run_ingest(bad, bad_rep, bad_err),
-              "a profile without any shard group was accepted");
-    }
-
-    // The release index has to describe a real directory: an empty manifest_path used to
-    // make the "dir" field point at the current working directory instead.
-    {
-        std::ifstream ifs(out / "release_v0013.json", std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(ifs)),
-                               std::istreambuf_iterator<char>());
-        check(text.find("\"dir\": \".\"") != std::string::npos,
-              "the release index must record the manifest directory, not the cwd");
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_sharded_release_boundaries\n";
-}
-
-// Step 3 (M3): a sharded release publishes a root plus one sub-manifest per shard, and a
-// later delta keeps every untouched shard byte-for-byte where it was.
-void test_sharded_pack_and_root() {
-    const fs::path dir = test_temp_root() / "casvfs_shard_m3";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ShardSalt"), 9);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("ShardKey"), 8);
-
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"a1.bin", "main"}, {"a2.bin", "main"}, {"a3.bin", "main"}, {"a4.bin", "main"},
-        {"b1.bin", "hd"},   {"b2.bin", "hd"},
-        {"c1.bin", "pet"},
-    };
-    for (size_t i = 0; i < files.size(); ++i) {
-        write_random_file(dir / "in" / files[i].first, 6000 + i * 100,
-                          static_cast<uint32_t>(i + 1));
-    }
-
-    const fs::path out = dir / "rel";
-    casvfs::IngestReport rep{};
-    std::string err;
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", out, 100, casvfs::PackMode::Base, salt, key, files);
-    check(casvfs::run_ingest(opts, rep, err),
-          (std::string("sharded base pack failed: ") + err).c_str());
-    check(rep.shard_count == 4, "expected main_00, main_01, hd and rest");
-    check(rep.manifest_path.empty(),
-          "a sharded release must not publish a whole-version manifest");
-    check(fs::exists(out / "manifest_v0100.root.bin"), "root manifest was not written");
-    check(!fs::exists(out / "manifest_v0100.bin"), "a whole-version manifest must not be written");
-    check(rep.shard_image_bytes > 0, "shard images were not appended to the pack");
-    // The reported path is written into base.json and the release index, so it must name the
-    // published file. Reporting the staging name left those indexes pointing at a ".tmp" that
-    // no longer exists once the pack is committed.
-    check(rep.pack_path.size() > 4 && rep.pack_path.compare(rep.pack_path.size() - 4, 4, ".tmp") != 0,
-          "the report names the staging file instead of the published pack");
-    check(fs::exists(casvfs::fsutf8::path_from_utf8(rep.pack_path)),
-          "the reported pack path does not exist after a successful run");
-    check(static_cast<uint64_t>(fs::file_size(out / "cdn_pack_v0100.bin", ec)) ==
-              rep.new_pack_bytes + rep.shard_image_bytes,
-          "pack size does not match data plus shard images");
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0100.root.bin").string(), root),
-          "root manifest cannot be read back");
-    check(root.version == 100 && root.salt_id == 1, "root header is wrong");
-    check(root.shards.size() == 4 && root.profiles.size() == 1, "root totals are wrong");
-
-    uint32_t file_total = 0;
-    for (const auto& s : root.shards) {
-        check(!s.shard_id.empty() && !s.tags.empty(), "a shard is missing its id or tags");
-        check(s.comp_len > 0 && s.raw_len > 0, "a shard image has no size");
-        check(s.remote_pack_id == 100, "a shard image points at the wrong pack");
-        check(s.remote_offset + s.comp_len <= rep.new_pack_bytes + rep.shard_image_bytes,
-              "a shard image points outside the pack");
-        file_total += s.file_count;
-        if (s.shard_id == "hd") {
-            check(s.tags == std::vector<std::string>{"hd"}, "hd shard tags are wrong");
-            check(s.file_count == 2, "hd shard should hold two files");
-        }
-        if (s.shard_id == "rest") {
-            check(s.tags == std::vector<std::string>{"pet"}, "fallback shard tags are wrong");
-            check(s.file_count == 1, "the fallback shard should hold the long-tail file");
-        }
-        if (s.shard_id.rfind("main_", 0) == 0) {
-            check(s.tags == std::vector<std::string>{"main"}, "main shard tags are wrong");
-        }
-    }
-    check(file_total == files.size(), "shard file counts do not add up");
-    const casvfs::RootProfile* prof = root.find_profile("standard");
-    check(prof != nullptr, "the profile did not survive");
-    check(prof->shard_ids.size() == 3, "a profile must expand a group into all its buckets");
-
-    // Deterministic: the same input produces the same root and pack bytes.
-    const fs::path out2 = dir / "rel2";
-    casvfs::IngestReport rep2{};
-    casvfs::IngestOptions opts2 =
-        make_sharded_opts(dir / "in", out2, 100, casvfs::PackMode::Base, salt, key, files);
-    check(casvfs::run_ingest(opts2, rep2, err),
-          (std::string("second pack failed: ") + err).c_str());
-    check(read_file(out / "manifest_v0100.root.bin") == read_file(out2 / "manifest_v0100.root.bin"),
-          "the root is not deterministic");
-    check(read_file(out / "cdn_pack_v0100.bin") == read_file(out2 / "cdn_pack_v0100.bin"),
-          "the sharded pack is not deterministic");
-
-    // A delta that changes one file must leave every other shard exactly where it was:
-    // same image hash, same pack, same offset. That is what lets a client skip them.
-    const casvfs::RootManifest before = root;
-    write_random_file(dir / "in" / "c1.bin", 7000, 0x5A); // owned by the fallback group
-    casvfs::IngestOptions delta =
-        make_sharded_opts(dir / "in", out, 101, casvfs::PackMode::Delta, salt, key, files);
-    check(casvfs::load_previous_manifest_chain(out.string(), delta.previous_manifests, err,
-                                               &delta.previous_roots),
-          (std::string("previous chain failed: ") + err).c_str());
-    check(delta.previous_roots.size() == 1, "the previous root was not picked up");
-    casvfs::IngestReport drep{};
-    check(casvfs::run_ingest(delta, drep, err),
-          (std::string("delta pack failed: ") + err).c_str());
-
-    casvfs::RootManifest after{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0101.root.bin").string(), after),
-          "delta root cannot be read back");
-    check(after.shards.size() == before.shards.size(), "the shard set changed between versions");
-    for (const auto& old_shard : before.shards) {
-        const casvfs::RootShard* now = after.find_shard(old_shard.shard_id);
-        check(now != nullptr, "a shard disappeared between versions");
-        if (old_shard.shard_id == "rest") {
-            check(now->shard_chunk_id != old_shard.shard_chunk_id,
-                  "the changed shard kept its old image");
-            check(now->remote_pack_id == 101,
-                  "the changed shard should live in the new pack");
-            continue;
-        }
-        check(now->shard_chunk_id == old_shard.shard_chunk_id,
-              "an untouched shard changed its image hash");
-        check(now->remote_pack_id == old_shard.remote_pack_id &&
-                  now->remote_offset == old_shard.remote_offset &&
-                  now->comp_len == old_shard.comp_len,
-              "an untouched shard moved in the pack");
-    }
-
-    // The delta pack holds only the new chunk plus the one changed sub-manifest.
-    const uint64_t delta_pack =
-        static_cast<uint64_t>(fs::file_size(out / "cdn_pack_v0101.bin", ec));
-    check(delta_pack < rep.new_pack_bytes, "the delta pack is not smaller than the base pack");
-    check(drep.shard_image_bytes > 0, "the delta release wrote no shard image");
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_sharded_pack_and_root\n";
-}
-
-// A shard image that no longer matches its hash must be refused: reading the previous
-// chain is where a broken release is caught before it can be repacked on top of.
-void test_shard_image_tampering_is_refused() {
-    const fs::path dir = test_temp_root() / "casvfs_shard_tamper";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TamperSalt"), 10);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("TamperKey"), 9);
-    const std::vector<std::pair<std::string, std::string>> files = {{"x.bin", "main"}};
-    write_random_file(dir / "in" / "x.bin", 8000, 7);
-
-    const fs::path out = dir / "rel";
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", out, 5, casvfs::PackMode::Base, salt, key, files);
-    casvfs::IngestReport rep{};
-    std::string err;
-    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0005.root.bin").string(), root),
-          "root cannot be read");
-    check(root.shards.size() == 1, "expected a single shard");
-
-    // Corrupt one byte of the shard image inside the pack. The root itself still parses:
-    // only the image is damaged, which is exactly the case a hash check exists for.
-    {
-        std::fstream f(out / "cdn_pack_v0005.bin",
-                       std::ios::binary | std::ios::in | std::ios::out);
-        check(static_cast<bool>(f), "cannot reopen the pack");
-        f.seekp(static_cast<std::streamoff>(root.shards[0].remote_offset + 1), std::ios::beg);
-        const char flipped = static_cast<char>(0x7F);
-        f.write(&flipped, 1);
-        f.flush();
-    }
-    casvfs::RootManifest re_read{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0005.root.bin").string(), re_read),
-          "the root must still parse; only the image was damaged");
-
-    std::vector<casvfs::Manifest> chain;
-    std::string chain_err;
-    check(!casvfs::load_previous_manifest_chain(out.string(), chain, chain_err),
-          "a tampered shard image was accepted as a reuse source");
-
-    // The byte flip above is caught while decompressing. The hash is what catches the
-    // other case: an image that is perfectly well-formed but is not the one this root
-    // describes (an old shard replayed, or two releases confused). Pack the release again
-    // cleanly, then corrupt only the hash the root claims.
-    fs::remove_all(out, ec);
-    casvfs::IngestReport rep2{};
-    casvfs::IngestOptions opts2 =
-        make_sharded_opts(dir / "in", out, 5, casvfs::PackMode::Base, salt, key, files);
-    check(casvfs::run_ingest(opts2, rep2, err), (std::string("repack failed: ") + err).c_str());
-    casvfs::RootManifest honest{};
-    const fs::path root_path = out / "manifest_v0005.root.bin";
-    check(casvfs::load_root_manifest_file(root_path.string(), honest), "root cannot be re-read");
-    check(honest.shards.size() == 1, "expected a single shard");
-    honest.shards[0].shard_chunk_id[0] ^= 0xFFu; // valid image, wrong hash
-    check(casvfs::save_root_manifest_file(root_path.string(), honest),
-          "cannot write the tampered root");
-    std::vector<casvfs::Manifest> chain2;
-    std::string chain_err2;
-    check(!casvfs::load_previous_manifest_chain(out.string(), chain2, chain_err2),
-          "a shard image that does not match its hash was accepted");
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_shard_image_tampering_is_refused\n";
-}
-
-// Reads [offset, offset+len) out of a CDN pack the way an HTTP Range GET would, so the test
-// exercises the same byte layout the client depends on.
-bool read_pack_range(const fs::path& pack, uint64_t offset, uint32_t len,
-                     std::vector<uint8_t>& out) {
-    std::ifstream ifs(pack, std::ios::binary);
-    if (!ifs) return false;
-    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    out.resize(len);
-    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(len));
-    return ifs.gcount() == static_cast<std::streamsize>(len);
-}
-
-// Commits everything a sharded release needs (shard payloads, then the data their plans
-// point at) and returns the mounted shards, so the caller can activate it.
-std::string cdn_pack_name(uint32_t pack_id) {
-    std::ostringstream oss;
-    oss << "cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
-    return oss.str();
-}
-
-bool stage_sharded_release(casvfs::CasVfs& vfs, const casvfs::RootManifest& root,
-                           const fs::path& pack_dir, std::vector<casvfs::MountedShard>& out) {
-    const auto planned = vfs.plan_shards(root);
-    if (planned.empty()) return false;
-    std::vector<casvfs::VolumeStore::PendingChunk> payloads;
-    for (const auto& shard : planned) {
-        std::vector<uint8_t> bytes;
-        if (!read_pack_range(pack_dir / cdn_pack_name(shard.remote_pack_id),
-                             shard.remote_offset, shard.comp_len, bytes)) {
-            return false;
-        }
-        casvfs::VolumeStore::PendingChunk pc{};
-        pc.chunk_id   = shard.shard_chunk_id;
-        pc.ciphertext = std::move(bytes);
-        payloads.push_back(std::move(pc));
-    }
-    if (!vfs.commit_downloaded_chunks(payloads, nullptr, true)) return false;
-    if (!vfs.load_shard_manifests(planned, out)) return false;
-
-    std::vector<casvfs::VolumeStore::PendingChunk> data;
-    for (const auto& shard : out) {
-        for (const auto& dp : shard.manifest.download_plan) {
-            std::vector<uint8_t> bytes;
-            const fs::path pack = pack_dir / cdn_pack_name(dp.remote_pack_id);
-            if (!read_pack_range(pack, dp.remote_offset, dp.comp_len, bytes)) return false;
-            casvfs::VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = dp.chunk_id;
-            pc.ciphertext = std::move(bytes);
-            data.push_back(std::move(pc));
-        }
-    }
-    return vfs.commit_downloaded_chunks(data, nullptr, true);
-}
-
-// GC has to keep the shard images of the release the *disk* still names, not only the ones
-// in memory: a runtime-only mount moves memory ahead of disk on purpose, and collecting
-// those payloads would make the next init() unable to rebuild the previous version.
-// Batch 1 regression: a sharded pending record has to survive a restart, protect its chunks
-// through a GC pass, and be mountable by version afterwards.
-void test_sharded_pending_survives_restart_and_gc() {
-    const fs::path dir = test_temp_root() / "casvfs_shard_pending";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PendSalt"), 8);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("PendKey"), 7);
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"m.bin", "main"}, {"h.bin", "hd"},
-    };
-    write_random_file(dir / "in" / "m.bin", 6400, 61);
-    write_random_file(dir / "in" / "h.bin", 7300, 62);
-
-    const fs::path out = dir / "rel";
-    casvfs::IngestReport rep{};
-    std::string err;
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", out, 200, casvfs::PackMode::Base, salt, key, files);
-    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0200.root.bin").string(), root),
-          "root cannot be read");
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    {
-        casvfs::CasVfs vfs(cfg);
-        check(vfs.init(), "client store failed to init");
-        check(vfs.add_key_and_save(0, key), "persisting the key failed");
-        // Subscribe so both shards are part of the subscription the staging helper uses,
-        // then register the release as pending without mounting it: the two-phase flow a
-        // host uses to download now and switch later.
-        check(vfs.subscribe_tag("main"), "subscribe_tag(main) failed");
-        check(vfs.subscribe_tag("hd"), "subscribe_tag(hd) failed");
-        std::vector<casvfs::MountedShard> staged;
-        check(stage_sharded_release(vfs, root, out, staged), "staging failed");
-        std::vector<std::string> ids;
-        for (const auto& shard : root.shards) ids.push_back(shard.shard_id);
-        check(vfs.register_pending_root(root, ids), "register_pending_root failed");
-        check(vfs.current_version() == 0, "registering a pending release must not mount it");
-        check(!fs::exists(dir / "store" / "current_root.bin"),
-              "a pending release must not be written as the current one");
-    }
-
-    // Restart: init() has to read the "CVLS" container, or the pending shard list would be
-    // empty and the next GC would consider every staged chunk unreferenced.
-    {
-        casvfs::CasVfs vfs(cfg);
-        check(vfs.init(), "restart with a sharded pending record failed");
-
-        vfs.run_gc(0.0, 1);
-        for (const auto& shard : root.shards) {
-            check(vfs.store().has_chunk(shard.shard_chunk_id),
-                  "gc reclaimed a pending shard image after the restart");
-        }
-
-        casvfs::RootManifest pending{};
-        check(vfs.pending_root(200, pending), "the pending root was lost on the restart");
-        check(pending.shards.size() == root.shards.size(), "the pending root lost shards");
-        check(vfs.activate_pending_root(200), "activating the pending release failed");
-        check(vfs.current_version() == 200, "the pending release did not become current");
-        check(vfs.list_files().size() == 2, "the activated release does not show both files");
-    }
-
-    // The pending file is consumed by activation, so a second activation has nothing to do.
-    {
-        casvfs::CasVfs vfs(cfg);
-        check(vfs.init(), "second restart failed");
-        check(vfs.current_version() == 200, "the activated version was not persisted");
-        casvfs::RootManifest gone{};
-        check(!vfs.pending_root(200, gone), "the pending record outlived activation");
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_sharded_pending_survives_restart_and_gc\n";
-}
-
-// M5: a named profile becomes the subscription, and a prefetched private shard survives GC
-// until its release key arrives.
-// M5 through the C ABI: a root crosses the boundary as bytes, and a host can ask which
-// shards it needs, apply a profile and manage the prefetch set without touching C++ types.
-void test_sharded_release_abi() {
-    const fs::path dir = test_temp_root() / "casvfs_shard_abi";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("AbiSalt"), 7);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("AbiKey"), 6);
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"m.bin", "main"}, {"h.bin", "hd"},
-    };
-    write_random_file(dir / "in" / "m.bin", 6200, 51);
-    write_random_file(dir / "in" / "h.bin", 7100, 52);
-
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", dir / "rel", 90, casvfs::PackMode::Base, salt, key, files);
-    opts.shard_profiles.clear();
-    casvfs::ShardProfile minimal{};
-    minimal.name   = "minimal";
-    minimal.shards = {"main"};
-    casvfs::ShardProfile standard{};
-    standard.name   = "standard";
-    standard.shards = {"main", "hd"};
-    opts.shard_profiles = {minimal, standard};
-
-    casvfs::IngestReport rep{};
-    std::string err;
-    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    const fs::path root_path = dir / "rel" / "manifest_v0090.root.bin";
-    const auto root_bytes = read_file(root_path);
-    check(!root_bytes.empty(), "the root manifest is empty");
-
-    casvfs::RootManifest root{};
-    check(casvfs::deserialize_root_manifest(root_bytes.data(), root_bytes.size(), root),
-          "the root bytes do not parse");
-
-    casvfs_engine_t* engine = casvfs_create((dir / "store").string().c_str(), 4096, 0);
-    check(engine != nullptr, "engine creation failed");
-    check(casvfs_add_key(engine, 0, key.data()) == CASVFS_OK, "adding the public key failed");
-
-    // Sizing call first, then the real one: the same buffer contract as the list accessors.
-    size_t needed = 0;
-    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, nullptr, 0,
-                                   &needed) == CASVFS_OK,
-          "shard-plan sizing call failed");
-    std::vector<char> buf(needed + 1);
-    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, buf.data(),
-                                   buf.size(), &needed) == CASVFS_OK,
-          "shard-plan read failed");
-    // Nothing is subscribed yet except the default tag, so the plan is empty.
-    check(needed == 0, "the default subscription should select no shard here");
-
-    check(casvfs_set_download_profile(engine, root_bytes.data(), root_bytes.size(), "standard") ==
-              CASVFS_OK,
-          "applying a profile through the ABI failed");
-    check(casvfs_set_download_profile(engine, root_bytes.data(), root_bytes.size(), "nope") ==
-              CASVFS_ERR_INVALID_ARG,
-          "an unknown profile must be INVALID_ARG, not a write failure");
-
-    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, nullptr, 0,
-                                   &needed) == CASVFS_OK,
-          "second shard-plan sizing call failed");
-    buf.assign(needed + 1, '\0');
-    check(casvfs_plan_shards_bytes(engine, root_bytes.data(), root_bytes.size(), 0, buf.data(),
-                                   buf.size(), &needed) == CASVFS_OK,
-          "second shard-plan read failed");
-
-    const std::string plan(buf.data(), needed);
-    check(plan.find("main") != std::string::npos && plan.find("hd") != std::string::npos,
-          "the plan after applying standard does not name both shards");
-    check(plan.find('\t') != std::string::npos, "the plan format is not tab separated");
-
-    // A malformed root is an argument error and must not be mistaken for an I/O problem.
-    const std::vector<uint8_t> junk = {'N', 'O', 'P', 'E', 1, 0, 0, 0};
-    // A payload that does not parse is corrupt, not a bad argument: the host switches on the
-    // difference between "you passed the wrong thing" and "the bytes are damaged".
-    check(casvfs_activate_root_bytes(engine, junk.data(), junk.size(), 1) == CASVFS_ERR_CORRUPT,
-          "a non-root image must be CORRUPT for activation");
-    check(casvfs_set_download_profile(engine, junk.data(), junk.size(), "standard") ==
-              CASVFS_ERR_CORRUPT,
-          "a non-root image must be CORRUPT for a profile too");
-
-    // The payloads are not downloaded, so mounting has to fail rather than publish a
-    // version with an empty file table.
-    check(casvfs_activate_root_bytes(engine, root_bytes.data(), root_bytes.size(), 1) ==
-              CASVFS_ERR_IO,
-          "activating without the shard payloads must fail as I/O, not succeed");
-
-    // The shard plan now carries the image location and hash, so a host can fetch the
-    // sub-manifest without a second lookup.
-    {
-        std::vector<std::string> lines;
-        std::string current;
-        const std::string text(buf.data(), needed);
-        for (char c : text) {
-            if (c == '\n') {
-                lines.push_back(current);
-                current.clear();
-            } else {
-                current.push_back(c);
-            }
-        }
-        if (!current.empty()) lines.push_back(current);
-        check(!lines.empty() && lines.size() <= root.shards.size(),
-              "the shard plan line count is wrong");
-        for (const auto& line : lines) {
-            std::vector<std::string> fields;
-            std::string field;
-            for (char c : line) {
-                if (c == '\t') {
-                    fields.push_back(field);
-                    field.clear();
-                } else {
-                    field.push_back(c);
-                }
-            }
-            fields.push_back(field);
-            check(fields.size() == 6, "a shard plan line does not have six fields");
-            check(fields[5].size() == 64, "shard_chunk_id is not 32 bytes of hex");
-            const casvfs::RootShard* entry = root.find_shard(fields[0]);
-            check(entry != nullptr, "the plan names a shard the root does not carry");
-            check(std::stoul(fields[2]) == entry->remote_pack_id &&
-                      std::stoull(fields[3]) == entry->remote_offset &&
-                      std::stoul(fields[4]) == entry->comp_len,
-                  "the shard plan does not report the image location");
-            check(std::stoul(fields[1]) == entry->key_id,
-                  "the shard plan does not report the key id");
-        }
-    }
-
-    // A prefetch plan answers with the private shards only; this fixture has none.
-    needed = 0;
-    check(casvfs_plan_prefetch_shards_bytes(engine, root_bytes.data(), root_bytes.size(), nullptr,
-                                            0, &needed) == CASVFS_OK,
-          "prefetch shard plan sizing failed");
-    check(needed == 0, "the fixture has no private shard, so the plan must be empty");
-
-    // Prefetch bookkeeping round-trips through subscriptions.bin.
-    check(casvfs_subscribe_prefetch_shard(engine, "event_201") == CASVFS_OK,
-          "prefetch subscribe failed");
-    check(casvfs_subscribe_prefetch_shard(engine, "event_202") == CASVFS_OK,
-          "second prefetch subscribe failed");
-    needed = 0;
-    check(casvfs_prefetch_shards(engine, nullptr, 0, &needed) == CASVFS_OK && needed > 0,
-          "prefetch list sizing failed");
-    std::vector<char> pbuf(needed + 1);
-    check(casvfs_prefetch_shards(engine, pbuf.data(), pbuf.size(), &needed) == CASVFS_OK,
-          "prefetch list read failed");
-    const std::string prefetch(pbuf.data(), needed);
-    check(prefetch == "event_201\nevent_202", "the prefetch list is not the sorted set");
-    check(casvfs_unsubscribe_prefetch_shard(engine, "event_201") == CASVFS_OK,
-          "prefetch unsubscribe failed");
-    check(casvfs_prefetch_shards(engine, nullptr, 0, &needed) == CASVFS_OK, "resize failed");
-    check(needed == std::string("event_202").size(), "the prefetch entry was not removed");
-
-    casvfs_destroy(engine);
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_sharded_release_abi\n";
-}
 
 // The two patch containers are the part of the hotfix feature with no runtime state: they are
 // serializers, so everything that can go wrong has to be rejected here rather than discovered as
@@ -4052,7 +3482,6 @@ void test_patch_equals_release() {
     PatchBuildOptions po{};
     po.from_manifest = (dir / "cdn" / "manifest_v0100.bin").string();
     po.to_manifest   = (dir / "cdn" / "manifest_v0101.bin").string();
-    po.cdn_dir       = (dir / "cdn").string();
     po.output_dir    = (dir / "cdn").string();
     po.patch_id      = 1;
     po.keys[0]       = key0;
@@ -4217,7 +3646,6 @@ void test_patch_diff_edge_cases() {
         PatchBuildOptions po{};
         po.from_manifest = from_path;
         po.to_manifest   = from_path;  // same file: same version, same table
-        po.cdn_dir       = (dir / "same_cdn").string();
         po.output_dir    = (dir / "same_cdn").string();
         po.keys[0]       = key0;
 
@@ -4265,7 +3693,7 @@ void test_patch_diff_edge_cases() {
         ReleaseSnapshot snap{};
         std::string err;
         std::unordered_map<uint32_t, Key32> keys{{0, key0}, {1, key1}};
-        check(casvfs::load_release_snapshot((dir / "key_cdn" / "manifest_v0600.bin").string(), cdn,
+        check(casvfs::load_release_snapshot((dir / "key_cdn" / "manifest_v0600.bin").string(),
                                             keys, snap, err),
               ("snapshot load failed: " + err).c_str());
         // The fixture's premise: an empty file carries no chunks, so only key_id can distinguish
@@ -4492,908 +3920,6 @@ void test_content_transform_applies_above_the_prefetch_cap() {
     std::cout << "[PASS] test_content_transform_applies_above_the_prefetch_cap" << '\n';
 }
 
-void test_gc_keeps_locked_shard_plan_and_shared_chunks() {
-    const fs::path dir = test_temp_root() / "casvfs_gc_locked_shard";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt      = blake3_hash(reinterpret_cast<const uint8_t*>("LockSalt"), 8);
-    const Key32 key       = blake3_hash(reinterpret_cast<const uint8_t*>("LockKey"), 7);
-    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("LockEventKey"), 12);
-
-    // `shared.bin` and `secret.bin` hold the SAME bytes, so they share one chunk: the first
-    // is tagged with an unsubscribed public tag, the second lives behind the event key.
-    // Same seed twice: identical bytes, hence one shared chunk_id after packaging.
-    write_random_file(dir / "in" / "shared.bin", 9000, 77);
-    write_random_file(dir / "in" / "secret.bin", 9000, 77);
-    write_random_file(dir / "in" / "main.bin", 6000, 78);
-    write_random_file(dir / "in" / "other.bin", 5000, 79);
-    const std::vector<uint8_t> shared_bytes = read_file(dir / "in" / "shared.bin");
-
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"main.bin", "main"}, {"shared.bin", "other"}, {"secret.bin", "event"},
-        {"other.bin", "other"},
-    };
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", dir / "rel", 400, casvfs::PackMode::Base, salt, key, files);
-    opts.envelope_keys[7] = event_key;
-    opts.rules.push_back(casvfs::EnvelopeRule{"secret.bin", 7});
-    // One shard per tag: `event` must be the only shard whose envelope is locked.
-    opts.shard_groups.clear();
-    for (const char* name : {"main", "event", "other"}) {
-        casvfs::ShardGroup g{};
-        g.name   = name;
-        g.tags   = {name};
-        g.buckets = 1;
-        opts.shard_groups.push_back(g);
-    }
-    opts.shard_profiles.clear();
-
-    casvfs::IngestReport rep{};
-    std::string err;
-    check(casvfs::run_ingest(opts, rep, err),
-          (std::string("locked-shard pack failed: ") + err).c_str());
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file((dir / "rel" / "manifest_v0400.root.bin").string(), root),
-          "root manifest did not load");
-    const casvfs::RootShard* event_shard = root.find_shard("event");
-    check(event_shard != nullptr && event_shard->key_id == 7,
-          "the event shard should be published with its own key id");
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    casvfs::CasVfs vfs(cfg);
-    check(vfs.init(), "store init failed");
-    check(vfs.add_key_and_save(0, key), "adding the public key failed");
-    // `main` and `other` are subscribed so that activation mounts all three shards; `other`
-    // is unsubscribed again right after, which is what puts its chunks into "visible but
-    // unwanted" - the state where a naive "delete what nobody wants" sweep also deletes the
-    // copy the locked shard needs. The event key is deliberately absent throughout.
-    check(vfs.subscribe_tag("main"), "subscribing the main tag failed");
-    check(vfs.subscribe_tag("other"), "subscribing the other tag failed");
-
-    // Stage every shard, not just the subscribed ones: the point of the test is that a
-    // client holds the bytes of a shard it cannot open. plan_shards() defaults to the
-    // subscription, so ask for all of them explicitly.
-    std::vector<casvfs::MountedShard> staged;
-    {
-        const auto all_shards = vfs.plan_shards(root, casvfs::ShardPlanOptions{true});
-        check(all_shards.size() == 3, "expected the three published shards");
-        std::vector<casvfs::VolumeStore::PendingChunk> images;
-        for (const auto& shard : all_shards) {
-            std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "rel" / cdn_pack_name(shard.remote_pack_id),
-                                  shard.remote_offset, shard.comp_len, bytes),
-                  "cannot read a shard image");
-            casvfs::VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = shard.shard_chunk_id;
-            pc.ciphertext = std::move(bytes);
-            images.push_back(std::move(pc));
-        }
-        check(vfs.commit_downloaded_chunks(images, nullptr, true), "staging images failed");
-        check(vfs.load_shard_manifests(all_shards, staged), "loading the shard manifests failed");
-        std::vector<casvfs::VolumeStore::PendingChunk> data;
-        for (const auto& shard : staged) {
-            for (const auto& dp : shard.manifest.download_plan) {
-                std::vector<uint8_t> bytes;
-                check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id),
-                                      dp.remote_offset, dp.comp_len, bytes),
-                      "cannot read a staged chunk");
-                casvfs::VolumeStore::PendingChunk pc{};
-                pc.chunk_id   = dp.chunk_id;
-                pc.ciphertext = std::move(bytes);
-                data.push_back(std::move(pc));
-            }
-        }
-        check(vfs.commit_downloaded_chunks(data, nullptr, true), "staging data failed");
-    }
-    // Mount the locked shard as a prefetch candidate, then drop it from the prefetch list:
-    // the state to test is "mounted, locked, and NOT protected by prefetch bookkeeping",
-    // which is the only thing the whole-plan rule covers on its own.
-    check(vfs.subscribe_prefetch_shard("event"), "prefetching the event shard failed");
-    check(vfs.activate_root(root), "activate_root failed");
-    check(vfs.unsubscribe_prefetch_shard("event"), "dropping the prefetch entry failed");
-    check(vfs.plan_prefetch_shards(root).empty(),
-          "the prefetch plan should be empty again, so only the locked-shard rule applies");
-    check(vfs.file_exists("main.bin"), "the subscribed file should be visible");
-    check(!vfs.file_exists("secret.bin"), "a locked shard must not expose its files");
-    // Now make `other`'s files visible-but-unwanted without unmounting its shard.
-    check(vfs.unsubscribe_tag("other"), "unsubscribing the other tag failed");
-    // The shard stays mounted, so the file is still visible and readable - what changed is
-    // only what GC considers worth keeping, which is precisely the "visible but unwanted"
-    // state the whole-plan rule exists for.
-    check(vfs.file_exists("shared.bin"),
-          "a mounted file should stay visible after its tag is unsubscribed");
-
-    // The chunk shared by the unsubscribed public file and the locked one.
-    Hash32 shared_id{};
-    {
-        std::vector<casvfs::MountedShard> mounted;
-        check(vfs.load_shard_manifests(
-                  {*root.find_shard("event"), *root.find_shard("other")}, mounted),
-              "cannot load the shard manifests for inspection");
-        for (const auto& shard : mounted) {
-            for (const auto& dp : shard.manifest.download_plan) {
-                if (vfs.store().has_chunk(dp.chunk_id)) shared_id = dp.chunk_id;
-            }
-        }
-    }
-    check(!(shared_id == Hash32{}), "the staged shards share no chunk with the store");
-
-    const auto before = vfs.indexed_chunk_count();
-    const auto stats = vfs.run_gc(0.0, 3); // compact everything that is fully dead
-    check(stats.volumes_scanned >= 1, "GC did not run over the store");
-
-    // The locked shard's entire plan has to survive, including the chunk that is also
-    // referenced by an unsubscribed public file.
-    std::vector<casvfs::MountedShard> event_mounted;
-    check(vfs.load_shard_manifests({*root.find_shard("event")}, event_mounted),
-          "the locked shard manifest was collected");
-    size_t alive = 0;
-    for (const auto& dp : event_mounted[0].manifest.download_plan) {
-        if (vfs.store().has_chunk(dp.chunk_id)) ++alive;
-    }
-    check(alive == event_mounted[0].manifest.download_plan.size(),
-          "GC reclaimed chunks of a shard whose envelope is locked");
-    check(vfs.indexed_chunk_count() <= before, "GC grew the store");
-
-    // Delivering the release key must be enough to read the file back: the bytes were kept
-    // for exactly this moment.
-    vfs.add_key(7, event_key);
-    check(vfs.file_exists("secret.bin"),
-          "adding the release key did not unlock the kept shard");
-    {
-        auto handle = vfs.open("secret.bin");
-        check(handle != nullptr, "open() failed on the unlocked secret file");
-        std::vector<uint8_t> got(shared_bytes.size());
-        check(vfs.read_at(*handle, 0, got.data(), got.size()) ==
-                  static_cast<int64_t>(got.size()) && got == shared_bytes,
-              "the kept chunk does not read back after the key arrives");
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_gc_keeps_locked_shard_plan_and_shared_chunks\n";
-}
-
-void test_profile_and_prefetch() {
-    const fs::path dir = test_temp_root() / "casvfs_profile_m5";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("M5Salt"), 6);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("M5Key"), 5);
-    // `event.bin` sits on a private key (rule + separate envelope key), which is what makes
-    // its shard a prefetch candidate: it cannot be opened before the release key arrives.
-    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("M5EventKey"), 10);
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"m.bin", "main"}, {"e.bin", "event"},
-    };
-    write_random_file(dir / "in" / "m.bin", 6500, 41);
-    write_random_file(dir / "in" / "e.bin", 7300, 42);
-
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", dir / "rel", 300, casvfs::PackMode::Base, salt, key, files);
-    opts.shard_profiles.clear();
-    casvfs::ShardGroup event_g{};
-    event_g.name = "event";
-    event_g.tags = {"event"};
-    event_g.buckets = 1;
-    opts.shard_groups.push_back(event_g);
-    // The event group must come before the catch-all, and its files must be sealed with
-    // their own key: that is what makes it a private shard in the root.
-    casvfs::EnvelopeRule rule{};
-    rule.path_prefix = "e.bin";
-    rule.key_id      = 7;
-    opts.rules = {rule};
-    opts.envelope_keys[7] = event_key;
-    casvfs::ShardProfile standard{};
-    standard.name   = "standard";
-    standard.shards = {"main"};
-    casvfs::ShardProfile full{};
-    full.name   = "full";
-    full.shards = {"main", "event"};
-    opts.shard_profiles = {standard, full};
-
-    casvfs::IngestReport rep{};
-    std::string err;
-    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file(
-              (dir / "rel" / "manifest_v0300.root.bin").string(), root),
-          "root cannot be read");
-    const casvfs::RootShard* event_shard = root.find_shard("event");
-    check(event_shard != nullptr, "the private shard is missing from the root");
-    check(event_shard->key_id == 7, "the event shard is not private");
-    check(event_shard->file_count == 0 && event_shard->total_raw == 0,
-          "a private shard must not describe its contents");
-    check(root.find_profile("standard") != nullptr && root.find_profile("full") != nullptr,
-          "the profiles did not survive packing");
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    casvfs::CasVfs vfs(cfg);
-    check(vfs.init(), "client store failed to init");
-    check(vfs.add_key_and_save(0, key), "persisting the public key failed");
-    check(vfs.add_key_and_save(7, event_key), "persisting the event key failed");
-
-    // --- profile normalisation ---------------------------------------------------------
-    check(vfs.set_download_profile(root, "standard"), "set_download_profile(standard) failed");
-    auto tags = vfs.subscribed_tags();
-    check(std::find(tags.begin(), tags.end(), "main") != tags.end(),
-          "the profile did not subscribe its shard's tag");
-    check(std::find(tags.begin(), tags.end(), "event") == tags.end(),
-          "standard must not pull in the event shard");
-    check(std::find(tags.begin(), tags.end(), "core") != tags.end(),
-          "the default tag must always be part of a profile subscription");
-
-    // `full` names the private shard too, but a private shard contributes no tags: it is
-    // pre-downloaded whole through the prefetch list, and subscribing its tags would pull
-    // unreleased content into every profile that mentions it (design §3.1).
-    check(vfs.set_download_profile(root, "full"), "set_download_profile(full) failed");
-    tags = vfs.subscribed_tags();
-    check(std::find(tags.begin(), tags.end(), "event") == tags.end(),
-          "a private shard must not contribute a subscribed tag");
-    check(std::find(tags.begin(), tags.end(), "main") != tags.end(),
-          "full lost the public shard's tag");
-
-    // Pinned files survive a profile switch: a profile describes content classes, not the
-    // individual files a player asked for.
-    check(vfs.subscribe_tag("main"), "subscribe_tag failed");
-    check(vfs.set_download_profile(root, "standard"), "second switch failed");
-    check(!vfs.set_download_profile(root, "no-such-profile"),
-          "an unknown profile was accepted");
-
-    // --- prefetch selection ------------------------------------------------------------
-    check(vfs.subscribe_prefetch_shard("event"), "subscribe_prefetch_shard failed");
-    // A real, public shard id: the main group has two buckets, so its shards are main_00 and
-    // main_01. Writing "main" here would test nothing, because the root has no such shard.
-    const std::string public_shard = root.shards.front().shard_id;
-    check(root.find_shard(public_shard)->key_id == 0, "the first shard should be public");
-    check(vfs.subscribe_prefetch_shard(public_shard),
-          "subscribing a public shard should be allowed");
-    auto prefetch = vfs.plan_prefetch_shards(root);
-    check(prefetch.size() == 1 && prefetch[0].shard_id == "event",
-          "plan_prefetch_shards must return only the private shards it was asked for");
-    const auto listed = vfs.prefetch_shards();
-    check(listed.size() == 2, "the prefetch list should keep both ids as written");
-
-    // --- GC keeps a prefetched shard whole ---------------------------------------------
-    // Stage the release the way a client would before the event key exists, then collect.
-    std::vector<casvfs::MountedShard> staged;
-    check(stage_sharded_release(vfs, root, dir / "rel", staged), "staging failed");
-    check(!staged.empty(), "nothing was staged");
-    // Prefetch the private shard: its payload plus the whole plan it carries. This is the
-    // download a client does before the event key exists.
-    {
-        const auto want = vfs.plan_prefetch_shards(root);
-        check(want.size() == 1, "the prefetch plan should hold the private shard");
-        std::vector<casvfs::VolumeStore::PendingChunk> payloads;
-        std::vector<uint8_t> bytes;
-        check(read_pack_range(dir / "rel" / cdn_pack_name(want[0].remote_pack_id),
-                              want[0].remote_offset, want[0].comp_len, bytes),
-              "cannot read the prefetched payload");
-        casvfs::VolumeStore::PendingChunk pc{};
-        pc.chunk_id   = want[0].shard_chunk_id;
-        pc.ciphertext = std::move(bytes);
-        payloads.push_back(std::move(pc));
-        check(vfs.commit_downloaded_chunks(payloads, nullptr, true),
-              "committing the prefetched payload failed");
-        std::vector<casvfs::MountedShard> prefetched;
-        check(vfs.load_shard_manifests(want, prefetched), "cannot read the prefetched manifest");
-        std::vector<casvfs::VolumeStore::PendingChunk> data;
-        for (const auto& dp : prefetched[0].manifest.download_plan) {
-            std::vector<uint8_t> chunk;
-            check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id),
-                                  dp.remote_offset, dp.comp_len, chunk),
-                  "cannot read a prefetched data chunk");
-            casvfs::VolumeStore::PendingChunk dc{};
-            dc.chunk_id   = dp.chunk_id;
-            dc.ciphertext = std::move(chunk);
-            data.push_back(std::move(dc));
-        }
-        check(vfs.commit_downloaded_chunks(data, nullptr, true),
-              "committing the prefetched data failed");
-    }
-    // Drop the release key first: the state under test is "prefetched and mounted, key not
-    // delivered yet", which is exactly the window the prefetch exists for.
-    check(!vfs.key_ids().empty(), "the store should hold the public key");
-    vfs.remove_key(7);
-    check(vfs.activate_root(root), "activate_root failed");
-
-    // The prefetched shard is mounted but locked, so its file is not visible yet. That is
-    // the state a client is in between "downloaded" and "release key delivered".
-    check(!vfs.file_exists("e.bin"),
-          "a prefetched private shard must stay invisible without its key");
-
-    // Delivering the key has to be enough: the shard was already mounted, so rebuilding the
-    // file table is all that is missing. Without this the operator would have to re-activate
-    // the release, which no host does on a key delivery.
-    vfs.add_key(7, event_key);
-    check(vfs.file_exists("e.bin"), "adding the release key did not unlock the prefetched shard");
-    {
-        auto handle = vfs.open("e.bin");
-        check(handle != nullptr, "open() failed on the unlocked prefetched file");
-        std::ifstream ifs(dir / "in" / "e.bin", std::ios::binary);
-        const std::vector<uint8_t> want((std::istreambuf_iterator<char>(ifs)),
-                                        std::istreambuf_iterator<char>());
-        std::vector<uint8_t> got(want.size());
-        check(vfs.read_at(*handle, 0, got.data(), got.size()) ==
-                  static_cast<int64_t>(got.size()) && got == want,
-              "the unlocked prefetched file does not read back");
-    }
-
-    vfs.run_gc(0.0, 1);
-    check(vfs.store().has_chunk(event_shard->shard_chunk_id),
-          "gc reclaimed a prefetched shard image");
-    {
-        casvfs::MountedShard prefetched{};
-        std::string why;
-        // load_mounted_shard is private; the public route is the prefetch plan plus the
-        // store check above. Read the payload the same way the client would.
-        std::vector<uint8_t> payload;
-        check(vfs.store().read_chunk_ciphertext(event_shard->shard_chunk_id, payload),
-              "the prefetched payload is gone");
-        std::vector<uint8_t> plain;
-        check(casvfs::smart_decompress(payload.data(), payload.size(), event_shard->flags,
-                                       event_shard->raw_len, plain),
-              "the prefetched payload cannot be decompressed");
-        casvfs::Manifest sub{};
-        check(casvfs::deserialize_manifest(plain.data(), plain.size(), sub),
-              "the prefetched payload is not a manifest");
-        for (const auto& dp : sub.download_plan) {
-            check(vfs.store().has_chunk(dp.chunk_id),
-                  "gc reclaimed a data chunk of a prefetched private shard");
-        }
-    }
-
-    // The prefetch entries belong in subscriptions.bin, so a restart still knows about them.
-    {
-        casvfs::CasVfs again(cfg);
-        check(again.init(), "restart failed");
-        check(again.prefetch_shards().size() == 2, "the prefetch list did not persist");
-        check(again.plan_prefetch_shards(root).size() == 1,
-              "the restarted store lost track of which shard is private");
-    }
-
-    check(vfs.unsubscribe_prefetch_shard("event"), "unsubscribe_prefetch_shard failed");
-    check(vfs.plan_prefetch_shards(root).empty(), "the unsubscribed shard is still planned");
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_profile_and_prefetch\n";
-}
-
-void test_gc_keeps_the_disk_root_alive() {
-    const fs::path dir = test_temp_root() / "casvfs_gc_disk_root";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in_a", ec);
-    fs::create_directories(dir / "in_b", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("GcSalt"), 6);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("GcKey"), 5);
-    const std::vector<std::pair<std::string, std::string>> files = {{"m.bin", "main"}};
-    write_random_file(dir / "in_a" / "m.bin", 7000, 31);
-    write_random_file(dir / "in_b" / "m.bin", 8200, 32);
-
-    std::string err;
-    auto pack_release = [&](const char* in, uint32_t version, const char* out) {
-        casvfs::IngestReport rep{};
-        casvfs::IngestOptions opts = make_sharded_opts(dir / in, dir / out, version,
-                                                       casvfs::PackMode::Base, salt, key, files);
-        check(casvfs::run_ingest(opts, rep, err),
-              (std::string("pack failed: ") + err).c_str());
-        casvfs::RootManifest root{};
-        std::ostringstream root_name;
-        root_name << (dir / out).string() << "/manifest_v" << std::setw(4) << std::setfill('0')
-                  << version << ".root.bin";
-        check(casvfs::load_root_manifest_file(root_name.str(), root), "root cannot be read");
-        return root;
-    };
-    fs::create_directories(dir / "in_c", ec);
-    write_random_file(dir / "in_c" / "m.bin", 9100, 33);
-    const casvfs::RootManifest root_a = pack_release("in_a", 10, "rel_a");
-    const casvfs::RootManifest root_b = pack_release("in_b", 11, "rel_b");
-    const casvfs::RootManifest root_c = pack_release("in_c", 12, "rel_c");
-    check(!root_a.shards.empty() && !root_b.shards.empty() && !root_c.shards.empty(),
-          "a release published no shard");
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    casvfs::CasVfs vfs(cfg);
-    check(vfs.init(), "client store failed to init");
-    check(vfs.add_key_and_save(0, key), "persisting the key failed");
-    check(vfs.subscribe_tag("main"), "subscribe_tag failed");
-
-    std::vector<casvfs::MountedShard> staged{};
-    check(stage_sharded_release(vfs, root_a, dir / "rel_a", staged), "staging v10 failed");
-    check(vfs.activate_root(root_a), "activate_root(v10) failed");
-    check(vfs.current_version() == 10, "v10 is not the mounted version");
-
-    // A second release mounted without touching the disk: exactly the state where memory and
-    // current_root.bin disagree, and the only time GC marks disk roots at all.
-    staged.clear();
-    check(stage_sharded_release(vfs, root_b, dir / "rel_b", staged), "staging v11 failed");
-    check(vfs.activate_root(root_b, false), "runtime-only activate_root(v11) failed");
-    check(vfs.current_version() == 11, "v11 is not the mounted version");
-
-    // One more runtime-only switch, so v10 is no longer the rollback either: from here the
-    // only thing that still names it is current_root.bin on disk, which is exactly the path
-    // this test is about.
-    staged.clear();
-    check(stage_sharded_release(vfs, root_c, dir / "rel_c", staged), "staging v12 failed");
-    check(vfs.activate_root(root_c, false), "runtime-only activate_root(v12) failed");
-    check(vfs.current_version() == 12, "v12 is not the mounted version");
-
-    vfs.run_gc(0.0, 1); // threshold 0: collect everything that is not marked
-
-    for (const auto& shard : root_a.shards) {
-        check(vfs.store().has_chunk(shard.shard_chunk_id),
-              "gc reclaimed a shard image the on-disk root still references");
-    }
-    // The data chunks of the disk release are just as load-bearing: without them the
-    // restarted store would show the right version with nothing readable in it.
-    {
-        std::ifstream ifs(dir / "in_a" / "m.bin", std::ios::binary);
-        const std::vector<uint8_t> want((std::istreambuf_iterator<char>(ifs)),
-                                        std::istreambuf_iterator<char>());
-        casvfs::CasVfs probe(cfg);
-        check(probe.init(), "cannot reopen the store to check the disk release");
-        casvfs::RootManifest disk_root{};
-        check(probe.current_root(disk_root), "the disk release is no longer sharded");
-        const auto planned = probe.plan_shards(disk_root);
-        std::vector<casvfs::MountedShard> shards;
-        check(probe.load_shard_manifests(planned, shards),
-              "the disk release's shard images are gone after gc");
-        auto handle = probe.open("m.bin");
-        check(handle != nullptr, "the disk release lost its file after gc");
-        std::vector<uint8_t> got(want.size());
-        check(probe.read_at(*handle, 0, got.data(), got.size()) ==
-                  static_cast<int64_t>(got.size()) && got == want,
-              "a file of the disk release no longer reads back after gc");
-    }
-
-    // The proof that it mattered: a restart reads current_root.bin (v10) and has to rebuild
-    // its file table from those very payloads.
-    {
-        casvfs::CasVfs again(cfg);
-        check(again.init(), "restart failed after gc");
-        check(again.current_version() == 10, "the disk root no longer resolves to v10");
-        check(!again.list_files().empty(), "the restarted store has no files to show");
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_gc_keeps_the_disk_root_alive\n";
-}
-
-// M4: a client fetches the root, downloads only the shards its subscription selects, and
-// comes back after a restart with exactly the same mounted version.
-void test_root_activation_and_restart() {
-    const fs::path dir = test_temp_root() / "casvfs_root_activate";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ActSalt"), 7);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("ActKey"), 6);
-    const std::vector<std::pair<std::string, std::string>> files = {
-        {"m1.bin", "main"}, {"m2.bin", "main"}, {"h1.bin", "hd"}, {"p1.bin", "pet"},
-    };
-    for (size_t i = 0; i < files.size(); ++i) {
-        write_random_file(dir / "in" / files[i].first, 6000 + i * 500,
-                          static_cast<uint32_t>(i + 5));
-    }
-
-    const fs::path out = dir / "rel";
-    casvfs::IngestReport rep{};
-    std::string err;
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", out, 100, casvfs::PackMode::Base, salt, key, files);
-    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0100.root.bin").string(), root),
-          "root cannot be read");
-    const fs::path pack = out / "cdn_pack_v0100.bin";
-
-    // --- a client that only wants main -------------------------------------------------
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    casvfs::CasVfs vfs(cfg);
-    check(vfs.init(), "client store failed to init");
-    // Persisted, so the restart below starts with the key it needs: the public key of a
-    // released build is not a session secret, and a client that lost it would come back
-    // with an empty file table.
-    check(vfs.add_key_and_save(0, key), "persisting the key failed");
-    check(vfs.subscribe_tag("main"), "subscribe_tag failed");
-
-    const auto planned = vfs.plan_shards(root);
-    check(!planned.empty(), "the plan selected no shard for a subscribed tag");
-    check(planned.size() < root.shards.size(),
-          "subscribing to main must not select every shard");
-    for (const auto& shard : planned) {
-        check(std::find(shard.tags.begin(), shard.tags.end(), "main") != shard.tags.end(),
-              "the plan selected a shard the subscription does not cover");
-    }
-
-    // 1. The shard payload is a chunk: fetch its bytes and commit them the normal way.
-    std::vector<casvfs::VolumeStore::PendingChunk> shard_chunks;
-    for (const auto& shard : planned) {
-        std::vector<uint8_t> payload;
-        check(read_pack_range(pack, shard.remote_offset, shard.comp_len, payload),
-              "cannot read a shard payload out of the pack");
-        casvfs::VolumeStore::PendingChunk pc{};
-        pc.chunk_id   = shard.shard_chunk_id;
-        pc.ciphertext = std::move(payload);
-        shard_chunks.push_back(std::move(pc));
-    }
-    check(vfs.commit_downloaded_chunks(shard_chunks, nullptr, true),
-          "committing the shard payloads failed");
-
-    // 2. Read the shard manifests back: without them the client cannot tell which data
-    //    chunks the release needs.
-    std::vector<casvfs::MountedShard> shard_manifests;
-    check(vfs.load_shard_manifests(planned, shard_manifests),
-          "cannot read the shard manifests back");
-    check(shard_manifests.size() == planned.size(), "a shard manifest went missing");
-
-    // A filtered plan has to go through the shard overload: a sub-manifest's envelopes are
-    // bound to "shard:<id>:key<kid>", so the plain overload reads every one of them as
-    // locked and reports a release that still needs downloading as complete.
-    {
-        casvfs::SyncFilter by_tag{};
-        by_tag.tags = {"main"};
-        const auto filtered_plan = vfs.build_range_sync_plan(shard_manifests.front(), by_tag);
-        check(!filtered_plan.empty(),
-              "a filtered plan for a shard came back empty; the shard AAD was not applied");
-        const auto unfiltered_plan = vfs.build_range_sync_plan(shard_manifests.front());
-        check(!unfiltered_plan.empty(), "an unfiltered plan for a shard came back empty");
-        const auto filtered_chunks = vfs.compute_missing_chunks(shard_manifests.front(), by_tag);
-        check(!filtered_chunks.empty(), "a filtered chunk list for a shard came back empty");
-    }
-
-    // 3. Fetch the data chunks those manifests point at.
-    std::vector<casvfs::VolumeStore::PendingChunk> data_chunks;
-    for (const auto& sub : shard_manifests) {
-        for (const auto& dp : sub.manifest.download_plan) {
-            std::vector<uint8_t> payload;
-            check(read_pack_range(pack, dp.remote_offset, dp.comp_len, payload),
-                  "cannot read a data chunk");
-            casvfs::VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = dp.chunk_id;
-            pc.ciphertext = std::move(payload);
-            data_chunks.push_back(std::move(pc));
-        }
-    }
-    check(vfs.commit_downloaded_chunks(data_chunks, nullptr, true),
-          "committing the data chunks failed");
-
-    // 4. Only now can the release be mounted.
-    check(vfs.activate_root(root), "activate_root failed");
-
-    casvfs::RootManifest mounted{};
-    check(vfs.current_root(mounted), "current_root did not report the mounted root");
-    check(mounted.version == root.version, "the mounted root carries the wrong version");
-    check(vfs.current_version() == root.version, "current_version must come from the root");
-
-    // Only the subscribed shard's files are visible, which is the point of the split.
-    const auto listed = vfs.list_files();
-    check(listed.size() == 2, "only the two main files should be visible");
-    for (const auto& path : listed) {
-        check(path == "m1.bin" || path == "m2.bin", "a file of an unselected shard is visible");
-    }
-    check(!vfs.file_exists("h1.bin"), "an unselected shard's file must not be visible");
-
-    // And the bytes come back intact.
-    std::unordered_map<std::string, std::vector<uint8_t>> expected;
-    for (const auto& f : files) {
-        if (f.second != "main") continue;
-        std::ifstream ifs(dir / "in" / f.first, std::ios::binary);
-        expected[f.first] = std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
-                                                 std::istreambuf_iterator<char>());
-    }
-    for (const auto& f : expected) {
-        check(vfs.is_file_ready(f.first), "a visible file is not ready after its chunks landed");
-        auto handle = vfs.open(f.first);
-        check(handle != nullptr, "open() failed on a ready file");
-        std::vector<uint8_t> got(f.second.size());
-        const int64_t n = vfs.read_at(*handle, 0, got.data(), got.size());
-        check(n == static_cast<int64_t>(got.size()) && got == f.second,
-              "the file read back does not match what was packed");
-    }
-
-    // --- restart ----------------------------------------------------------------------
-    // current_root.bin plus the stored shard payloads have to rebuild the same mount, and
-    // must not silently mount the shards this client never downloaded.
-    {
-        casvfs::CasVfs again(cfg);
-        check(again.init(), "restart failed to init");
-        check(again.current_version() == root.version,
-              "the restarted store lost the mounted version");
-        casvfs::RootManifest after{};
-        check(again.current_root(after), "the restarted store lost the root");
-        check(after.shards.size() == root.shards.size(), "the root lost shards on the restart");
-        check(again.list_files().size() == 2,
-              "the restart mounted shards that were never downloaded");
-        for (const auto& f : expected) {
-            check(again.is_file_ready(f.first), "a file is not ready after the restart");
-        }
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_root_activation_and_restart\n";
-}
-
-// A shard payload that does not match the hash in the root must be refused instead of
-// mounted: the store is verified on commit, so this is the only way such bytes can exist -
-// a payload written by something that skipped verification, or a store edited on disk.
-void test_root_activation_rejects_a_wrong_payload() {
-    const fs::path dir = test_temp_root() / "casvfs_root_bad_payload";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BadSalt"), 7);
-    const Key32 key  = blake3_hash(reinterpret_cast<const uint8_t*>("BadKey"), 6);
-    const std::vector<std::pair<std::string, std::string>> files = {{"m.bin", "main"}};
-    write_random_file(dir / "in" / "m.bin", 6000, 21);
-
-    const fs::path out = dir / "rel";
-    casvfs::IngestReport rep{};
-    std::string err;
-    casvfs::IngestOptions opts =
-        make_sharded_opts(dir / "in", out, 40, casvfs::PackMode::Base, salt, key, files);
-    check(casvfs::run_ingest(opts, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    casvfs::RootManifest root{};
-    check(casvfs::load_root_manifest_file((out / "manifest_v0040.root.bin").string(), root),
-          "root cannot be read");
-    check(root.shards.size() == 1, "expected a single shard");
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    casvfs::CasVfs vfs(cfg);
-    check(vfs.init(), "client store failed to init");
-    vfs.add_key(0, key);
-    check(vfs.subscribe_tag("main"), "subscribe_tag failed");
-
-    // Store *some* bytes under the shard's id without verification. That is the only way to
-    // get a payload whose content disagrees with its id past the normal commit path.
-    //
-    // What this test can and cannot isolate: the refusal below comes from decompression,
-    // because a payload that is not a valid compressed image cannot be parsed. The
-    // BLAKE3 check in load_mounted_shard() is defence in depth on top of it - reaching it
-    // requires bytes that are a *valid* image yet not the one the root describes, i.e. two
-    // shards of exactly equal compressed and plain length, which a fixture cannot arrange
-    // without hard-coding a format accident. It is asserted here only as "the whole chain
-    // refuses", not as "the hash is what refused".
-    std::vector<uint8_t> junk(root.shards[0].comp_len, 0x5A);
-    casvfs::VolumeStore::PendingChunk pc{};
-    pc.chunk_id   = root.shards[0].shard_chunk_id;
-    pc.ciphertext = std::move(junk);
-    std::vector<casvfs::VolumeStore::PendingChunk> unverified{pc};
-    check(vfs.store().append_and_commit_chunks(unverified, false),
-          "cannot plant an unverified payload");
-    check(vfs.store().has_chunk(root.shards[0].shard_chunk_id),
-          "the planted payload is not in the store");
-
-    check(!vfs.activate_root(root), "a shard payload that fails its hash was mounted");
-    check(vfs.current_version() == 0, "a refused activation must not publish a version");
-    check(vfs.list_files().empty(), "a refused activation must not publish files");
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_root_activation_rejects_a_wrong_payload\n";
-}
-
-// Builds a root with two public shards and one profile, the shape M3 will produce.
-RootManifest make_test_root() {
-    RootManifest root{};
-    root.version = 261119;
-    root.salt_id = 1;
-    for (uint32_t i = 0; i < 2; ++i) {
-        RootShard s{};
-        s.shard_id   = "main_0" + std::to_string(i);
-        s.tags       = {"main"};
-        s.key_id     = 0;
-        s.file_count = 100 + i;
-        s.total_raw  = 5000 + i;
-        for (size_t b = 0; b < s.shard_chunk_id.size(); ++b) {
-            s.shard_chunk_id[b] = static_cast<uint8_t>((i * 31 + b) & 0xFFu);
-        }
-        s.remote_pack_id = 261119;
-        s.remote_offset  = 1024 * (i + 1);
-        s.comp_len       = 4096 + i;
-        s.raw_len        = 12000 + i;
-        s.flags          = 0;
-        root.shards.push_back(std::move(s));
-    }
-    RootProfile p{};
-    p.name      = "standard";
-    p.shard_ids = {"main_00", "main_01"};
-    root.profiles.push_back(std::move(p));
-    return root;
-}
-
-void test_root_manifest_wire_format() {
-    const RootManifest root = make_test_root();
-
-    const auto bytes = serialize_root_manifest(root);
-    check(bytes.size() >= 12, "serialized root is too short");
-    // The format must not drift silently: magic and version are fixed for fmt_ver 1.
-    check(bytes[0] == 'C' && bytes[1] == 'R' && bytes[2] == 'M' && bytes[3] == 'N',
-          "root magic is not CRMN");
-
-    uint32_t fmt = 0;
-    check(peek_root_manifest_fmt_ver(bytes.data(), bytes.size(), fmt) && fmt == 1,
-          "peek did not report root fmt_ver 1");
-
-    RootManifest parsed{};
-    check(deserialize_root_manifest(bytes.data(), bytes.size(), parsed),
-          "root round-trip failed");
-    check(parsed.version == root.version && parsed.salt_id == root.salt_id,
-          "root header changed in the round-trip");
-    check(parsed.shards.size() == 2 && parsed.profiles.size() == 1,
-          "root counts changed in the round-trip");
-    for (size_t i = 0; i < root.shards.size(); ++i) {
-        const auto& a = root.shards[i];
-        const auto& b = parsed.shards[i];
-        check(a.shard_id == b.shard_id && a.tags == b.tags && a.key_id == b.key_id,
-              "shard identity changed in the round-trip");
-        check(a.file_count == b.file_count && a.total_raw == b.total_raw,
-              "shard size summary changed in the round-trip");
-        check(a.shard_chunk_id == b.shard_chunk_id,
-              "shard image hash changed in the round-trip");
-        check(a.remote_pack_id == b.remote_pack_id && a.remote_offset == b.remote_offset,
-              "shard location changed in the round-trip");
-        check(a.comp_len == b.comp_len && a.raw_len == b.raw_len && a.flags == b.flags,
-              "shard compression fields changed in the round-trip");
-    }
-    check(parsed.profiles[0].name == "standard" &&
-              parsed.profiles[0].shard_ids == root.profiles[0].shard_ids,
-          "profile changed in the round-trip");
-    check(parsed.find_shard("main_01") != nullptr, "find_shard missed an existing id");
-    check(parsed.find_shard("nope") == nullptr, "find_shard invented an id");
-
-    // Deterministic: two serializations of the same root are identical bytes.
-    check(serialize_root_manifest(parsed) == bytes, "root serialization is not deterministic");
-
-    // File round-trip, and a missing file is a plain false rather than a crash.
-    const fs::path dir = test_temp_root() / "casvfs_root_test";
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    const std::string path = (dir / "manifest_v261119.root.bin").string();
-    check(save_root_manifest_file(path, root), "save_root_manifest_file failed");
-    RootManifest from_file{};
-    check(load_root_manifest_file(path, from_file) && from_file.shards.size() == 2,
-          "load_root_manifest_file failed");
-    RootManifest missing{};
-    check(!load_root_manifest_file((dir / "absent.bin").string(), missing),
-          "load_root_manifest_file accepted a missing file");
-    fs::remove_all(dir, ec);
-
-    std::cout << "[PASS] test_root_manifest_wire_format\n";
-}
-
-void test_root_manifest_rejects_bad_input() {
-    const RootManifest good = make_test_root();
-    const auto good_bytes = serialize_root_manifest(good);
-
-    auto expect_reject = [&](const std::vector<uint8_t>& bytes, const char* what) {
-        RootManifest parsed{};
-        check(!deserialize_root_manifest(bytes.data(), bytes.size(), parsed), what);
-    };
-
-    RootManifest parsed{};
-    check(!deserialize_root_manifest(nullptr, 0, parsed), "accepted an empty buffer");
-    check(!deserialize_root_manifest(good_bytes.data(), 11, parsed),
-          "accepted a truncated header");
-    expect_reject(std::vector<uint8_t>(good_bytes.begin(), good_bytes.end() - 1),
-                  "accepted a truncated body");
-
-    // Trailing bytes mean the writer grew a field this reader does not understand.
-    auto extended = good_bytes;
-    extended.push_back(0);
-    expect_reject(extended, "accepted trailing bytes");
-
-    // Wrong magic / other format version.
-    auto relabelled = good_bytes;
-    relabelled[0] = 'X';
-    expect_reject(relabelled, "accepted a foreign magic");
-    auto v2 = good_bytes;
-    v2[4] = 2;
-    v2[5] = 0;
-    v2[6] = 0;
-    v2[7] = 0;
-    expect_reject(v2, "accepted a root fmt_ver it does not know");
-    uint32_t fmt = 0;
-    check(peek_root_manifest_fmt_ver(v2.data(), v2.size(), fmt) && fmt == 2,
-          "peek did not report the unknown root fmt_ver");
-
-    // A private shard must not describe unreleased content.
-    {
-        RootManifest bad = make_test_root();
-        bad.shards[0].key_id     = 7;
-        bad.shards[0].file_count = 42; // should have been zeroed for a private shard
-        expect_reject(serialize_root_manifest(bad),
-                      "accepted a private shard that leaks its file count");
-    }
-    {
-        RootManifest bad = make_test_root();
-        bad.shards[0].key_id    = 7;
-        bad.shards[0].total_raw = 999; // same rule for the plaintext size
-        expect_reject(serialize_root_manifest(bad),
-                      "accepted a private shard that leaks its plaintext size");
-    }
-    {
-        // ...while a properly zeroed private shard is fine.
-        RootManifest ok = make_test_root();
-        ok.shards[0].key_id     = 7;
-        ok.shards[0].file_count = 0;
-        ok.shards[0].total_raw  = 0;
-        const auto ok_bytes = serialize_root_manifest(ok);
-        RootManifest rt{};
-        check(deserialize_root_manifest(ok_bytes.data(), ok_bytes.size(), rt),
-              "rejected a well-formed private shard");
-    }
-
-    // Duplicate ids would make two shards indistinguishable, including inside the AAD.
-    {
-        RootManifest bad = make_test_root();
-        bad.shards[1].shard_id = bad.shards[0].shard_id;
-        expect_reject(serialize_root_manifest(bad), "accepted a duplicate shard id");
-    }
-    // An id ends up in the AAD string, so separators and whitespace are refused.
-    {
-        RootManifest bad = make_test_root();
-        bad.shards[0].shard_id = "main:0";
-        expect_reject(serialize_root_manifest(bad), "accepted a shard id with ':'");
-    }
-    // A profile naming a shard that is not there would subscribe to nothing.
-    {
-        RootManifest bad = make_test_root();
-        bad.profiles[0].shard_ids.push_back("ghost");
-        expect_reject(serialize_root_manifest(bad),
-                      "accepted a profile that references a missing shard");
-    }
-    {
-        RootManifest bad = make_test_root();
-        bad.profiles[0].shard_ids.clear();
-        expect_reject(serialize_root_manifest(bad), "accepted an empty profile");
-    }
-    // Nothing can be fetched from a zero-length image.
-    {
-        RootManifest bad = make_test_root();
-        bad.shards[0].comp_len = 0;
-        expect_reject(serialize_root_manifest(bad), "accepted a zero-length shard image");
-    }
-
-    // A duplicated profile name would make set_download_profile() ambiguous.
-    {
-        RootManifest bad = make_test_root();
-        bad.profiles.push_back(bad.profiles[0]);
-        expect_reject(serialize_root_manifest(bad), "accepted a duplicate profile name");
-    }
-    // A manifest image never decompresses to nothing: raw_len 0 cannot be a fmt_ver 3
-    // manifest and must not be mistaken for an empty one.
-    {
-        RootManifest bad = make_test_root();
-        bad.shards[0].raw_len = 0;
-        expect_reject(serialize_root_manifest(bad), "accepted a zero-length plain manifest");
-    }
-    // A root without shards has nothing to route to.
-    {
-        RootManifest bad = make_test_root();
-        bad.shards.clear();
-        bad.profiles.clear();
-        expect_reject(serialize_root_manifest(bad), "accepted a root with no shards");
-    }
-
-    std::cout << "[PASS] test_root_manifest_rejects_bad_input\n";
-}
-
 void test_manifest_fmt_probe() {
     // A v3 image from the real serializer, then the same bytes relabelled as v1/v2.
     Manifest m{};
@@ -5499,75 +4025,6 @@ int run_cli(const std::string& exe, const std::vector<std::string>& args,
 }
 
 } // namespace
-
-// A sharded release must be syncable from the CLI, end to end.
-//
-// This exists because a change to when the pending record is written broke exactly that:
-// register_pending_root() reads each shard's image out of the store, so calling it before
-// the shard manifests are fetched made every sharded `sync` fail with "Failed to register
-// pending root" - while every library-level test kept passing, because they stage the shards
-// themselves. The CLI is the only place that ordering is exercised.
-void test_cli_sharded_sync_end_to_end() {
-    const std::string exe = cli_bin();
-    if (exe.empty()) {
-        std::cout << "[SKIP] test_cli_sharded_sync_end_to_end (CASVFS_CLI_BIN unset)" << '\n';
-        return;
-    }
-
-    const fs::path root = test_temp_root() / "casvfs_test_cli_sharded";
-    std::error_code ec;
-    fs::remove_all(root, ec);
-
-    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ShCliSalt"), 9));
-    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ShCliKey"), 8));
-
-    for (int i = 1; i <= 6; ++i) {
-        write_file(root / ("src/f" + std::to_string(i) + ".bin"),
-                   std::vector<uint8_t>(4096, static_cast<uint8_t>(0x10 + i)));
-    }
-    // Built with char(10) instead of a literal, so the listing keeps one file per line.
-    std::string listing;
-    for (int i = 1; i <= 6; ++i) {
-        listing += "f" + std::to_string(i) + ".bin = main" + std::string(1, char(10));
-    }
-    write_file(root / "files.txt", std::vector<uint8_t>(listing.begin(), listing.end()));
-
-    const std::string src   = (root / "src").string();
-    const std::string cdn   = (root / "cdn").string();
-    const std::string store = (root / "store").string();
-    const std::string rootm = cdn + "/manifest_v0030.root.bin";
-
-    std::string out;
-    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "30",
-                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex,
-                        "--file-list", (root / "files.txt").string(),
-                        "--shard", "main:main:2"}, &out) == 0,
-          ("cli sharded pack failed: " + out).c_str());
-    check(fs::exists(rootm), "the sharded pack published no root manifest");
-
-    // Subscribe first: activation refuses an empty subscription, and this test is about the
-    // sync path, not about the readiness message.
-    check(run_cli(exe, {"subscribe", "--store", store, "--tag", "main"}, &out) == 0,
-          ("cli subscribe failed: " + out).c_str());
-
-    check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", rootm,
-                        "--key", "0:" + key_hex, "--activate"}, &out) == 0,
-          ("cli sharded sync failed: " + out).c_str());
-    check(out.find("Failed to register pending root") == std::string::npos,
-          ("sync regressed to registering the pending root too early: " + out).c_str());
-    check(out.find("Unlocked Files:        6") != std::string::npos,
-          ("a sharded sync should unlock every file: " + out).c_str());
-
-    // The bytes have to be readable afterwards, not merely counted.
-    check(run_cli(exe, {"dump", "--store", store, "--file", "f3.bin",
-                        "--out", (root / "f3.out").string()}, &out) == 0,
-          ("cli dump failed after a sharded sync: " + out).c_str());
-    check(read_file(root / "f3.out") == read_file(root / "src/f3.bin"),
-          "the sharded sync did not store the file content");
-
-    fs::remove_all(root, ec);
-    std::cout << "[PASS] test_cli_sharded_sync_end_to_end" << '\n';
-}
 
 void test_cli_filtered_sync_end_to_end() {
     const std::string exe = cli_bin();
@@ -6837,27 +5294,15 @@ int main() {
     test_subscription_gc();
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
-    test_sharded_pack_and_root();
-    test_sharded_pending_survives_restart_and_gc();
-    test_profile_and_prefetch();
-    test_gc_keeps_locked_shard_plan_and_shared_chunks();
     test_commit_failure_reasons();
+    test_pre_flag_is_orthogonal_to_encryption();
     test_patch_wire_format();
     test_patch_ingest_end_to_end();
     test_patch_equals_release();
     test_patch_diff_edge_cases();
     test_patch_review_regressions();
     test_content_transform_applies_above_the_prefetch_cap();
-    test_sharded_release_abi();
-    test_gc_keeps_the_disk_root_alive();
-    test_root_activation_and_restart();
-    test_root_activation_rejects_a_wrong_payload();
-    test_sharded_release_boundaries();
-    test_shard_image_tampering_is_refused();
-    test_root_manifest_wire_format();
-    test_root_manifest_rejects_bad_input();
     test_manifest_fmt_probe();
-    test_cli_sharded_sync_end_to_end();
     test_cli_filtered_sync_end_to_end();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;

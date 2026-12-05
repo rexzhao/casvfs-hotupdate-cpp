@@ -95,16 +95,13 @@ struct ReleaseSnapshot {
     std::vector<DownloadPlanEntry> download_plan;
 };
 
-// Reads a release's file table out of its manifest, resolving whatever the manifest needs:
-// for a monolith its envelopes (each key_id must be present in `keys`), for a sharded root the
-// sub-manifest images out of the CDN packs in `cdn_dir` (not out of a client store - this runs
-// on a build machine). `keys` is only consulted for key_ids the release actually uses.
+// Reads a release's file table out of its manifest. A v6 release is one file, so this needs no
+// CDN access at all - just the keys its envelopes were sealed with.
 //
 // An envelope that cannot be opened is an error, never a silent gap: a patch built from a
 // partial table would ship a tombstone list that hides files the release still has, or miss
-// deletions entirely. `err` names the key_id or the shard.
+// deletions entirely. `err` names the key_id.
 bool load_release_snapshot(const std::string& manifest_path,
-                           const std::string& cdn_dir,
                            const std::unordered_map<uint32_t, Key32>& keys,
                            ReleaseSnapshot& out,
                            std::string& err);
@@ -114,9 +111,7 @@ struct PatchBuildOptions {
     std::string from_manifest;
     // The release the patch turns it into. Its file table is the "after" side.
     std::string to_manifest;
-    // Where the packs named by the two manifests live, so a sharded release's sub-manifests can
-    // be read and every referenced pack can be checked to exist.
-    std::string cdn_dir;
+    // Where the patch file is written. Defaults to the directory of to_manifest.
     std::string output_dir;
     // Identifies the patch. `to_snapshot.version` by default, which is unique as long as one
     // patch per release is published - the release script owns that rule (design §2).

@@ -163,7 +163,7 @@ internal static class NativeIntegration
                 "make-patch",
                 "--from", Path.Combine(cdn, "manifest_v0007.bin"),
                 "--to", Path.Combine(cdn, "manifest_v0008.bin"),
-                "--cdn", cdn, "--patch", "3", "--key", "0:" + KeyHex,
+                "--patch", "3", "--key", "0:" + KeyHex,
             }, "make-patch");
             f.Patch = File.ReadAllBytes(Path.Combine(cdn, "patch_v0007_p0003.bin"));
 

@@ -2,7 +2,6 @@
 
 #include "casvfs/fastcdc.hpp"
 #include "casvfs/patch.hpp"
-#include "casvfs/root_manifest.hpp"
 #include "casvfs/types.hpp"
 #include <functional>
 #include <string>
@@ -28,29 +27,6 @@ struct EnvelopeRule {
 enum class PackMode {
     Delta = 0, // incremental pack; the manifest may reference historical packs
     Base  = 1, // self-contained pack; becomes the baseline
-};
-
-// One shard group: the tags it owns and how many buckets it is split into.
-//
-// An empty `tags` list is the fallback group: it absorbs every tag no earlier group
-// named. Exactly one fallback is allowed, and a release that configures groups without
-// one is refused at pack time rather than silently publishing files that belong to no
-// shard.
-//
-// `buckets` must be fixed by the operator and never derived from file counts: a bucket
-// count that moved with the input would renumber every shard on the next release and
-// invalidate every client's cache.
-struct ShardGroup {
-    std::string name;              // "main", "download", ...
-    std::vector<std::string> tags; // empty => fallback group
-    uint32_t    buckets = 1;       // 1 => shard id is just the group name
-};
-
-// A named download profile: a set of shards a client can subscribe to as a whole.
-// Each entry is a group name (expanded to all of its buckets) or an explicit shard id.
-struct ShardProfile {
-    std::string name;
-    std::vector<std::string> shards;
 };
 
 // Progress snapshot handed to IngestOptions::on_progress. The library never prints
@@ -83,10 +59,6 @@ struct IngestOptions {
     int         compression_level = 3;
     // Optional previous manifests for deduplication against historical CDN packs
     std::vector<Manifest> previous_manifests;
-    // Roots of the previous release, when it was sharded. Used only to reuse a shard
-    // image whose bytes did not change: the new image keeps the old location instead of
-    // being appended again, so an untouched shard costs nothing in the new pack.
-    std::vector<RootManifest> previous_roots;
     // A previous manifest with a different salt_id can never share chunks, so the
     // pack would silently publish a full baseline. Require an explicit opt-in.
     bool        allow_salt_change = false;
@@ -134,13 +106,18 @@ struct IngestOptions {
     // tag would belong to no subscription and could be garbage collected while the
     // client still lists it.
     std::string default_tag = kDefaultTag;
-
-    // Sharding (Step 3). An empty shard_groups list keeps the pre-Step-3 behaviour: one
-    // manifest, one pack, no root. With groups configured the release is published as a
-    // root manifest plus one sub-manifest per non-empty shard, and manifest_vNNNN.bin is
-    // not written at all - that split is the whole point.
-    std::vector<ShardGroup>   shard_groups;
-    std::vector<ShardProfile> shard_profiles;
+    // Files carrying this tag get their chunks marked kPlanFlagPre in the (public) download
+    // plan, which is what lets a keyless client pre-download exactly the content the operator
+    // allowed to arrive early. Empty disables the flag entirely.
+    //
+    // This is orthogonal to encryption, and deliberately so: encrypted + pre means "sealed, but
+    // the bytes may arrive before the key does"; encrypted without pre means "sealed, and the
+    // chunks must not be fetched until the key arrives". A keyless client learns from the plan
+    // only that a chunk may be pre-downloaded - never which file it belongs to.
+    std::string pre_tag = "pre";
+    // Named tag sets published inside the manifest, so a client can offer the same selection the
+    // operator defined (and `plan/sync --mode <name>` can resolve it without a side file).
+    std::vector<DownloadProfile> profiles;
 
     // Optional progress hook. Called once after the input scan, then once per file, then
     // once when sealing starts. When it is set, run_ingest() also pre-stats the inputs so
@@ -158,12 +135,7 @@ struct IngestReport {
     uint64_t new_unique_chunks  = 0;
     uint64_t new_pack_bytes     = 0;
     uint64_t raw_fallback_chunks = 0;
-    // Empty when the release was published as shards: there is no whole-version
-    // manifest in that layout, only root_path plus the sub-manifests inside the pack.
     std::string manifest_path;      // the manifest this run published
-    std::string root_path;          // the root manifest, sharded releases only
-    uint64_t    shard_count      = 0; // shards published (0 = monolithic release)
-    uint64_t    shard_image_bytes = 0; // bytes the sub-manifest images took in the pack
     std::string pack_path;          // the pack this run published
     std::string release_index_path;
     std::string base_index_path;     // base.json, written only by PackMode::Base
@@ -174,11 +146,7 @@ struct IngestReport {
 struct BaseRecord {
     uint32_t    base_version = 0;
     uint32_t    pack_id      = 0;
-    // A monolithic base records `manifest`; a sharded one records `root` and leaves
-    // `manifest` empty. Retention and verify need to know which one describes the
-    // baseline, so exactly one of them is set.
     std::string manifest;   // file name inside the directory
-    std::string root;       // manifest_vNNNN.root.bin, sharded baselines only
     std::string pack;       // file name inside the directory
 };
 
@@ -247,22 +215,16 @@ struct PatchIngestReport {
 bool run_patch_ingest(const PatchIngestOptions& opts, PatchIngestReport& out_report,
                       std::string& out_error);
 
-// Loads one manifest file, or every older manifest in a directory. Pass a release
-// output directory to start from the earliest base version: the chain is closed
-// transitively over each release index's base_versions, so the resulting delta pack
-// can reference any historical pack that is still reachable.
-// Results are sorted ascending by version, so when two historical manifests carry
-// the same chunk the newest location wins (older packs become retireable sooner).
-// A sharded directory holds manifest_vNNNN.root.bin instead of manifest_vNNNN.bin. Its
-// sub-manifests are expanded into out_chain (one entry per shard, tagged with the release
-// version) so chunk reuse keeps working, and the roots themselves are returned through
-// out_roots so a shard whose image did not change can reuse its old location.
+// Loads one manifest file, or every manifest in a directory (ascending by version, so when two
+// historical manifests carry the same chunk the newest location wins and older packs become
+// retireable sooner). A directory that records a base starts after it: everything older lives
+// inside the base pack, so reusing it could resurrect a chunk the base dropped.
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
-                                  std::string& out_error,
-                                  std::vector<RootManifest>* out_roots = nullptr);
+                                  std::string& out_error);
 
-// Utility: measure FastCDC chunk reuse ratio between two uncompressed files/directories
+// Measured FastCDC chunk/byte reuse between two input trees, used to answer "would a delta
+// release be small" before packing anything.
 struct DedupComparison {
     uint64_t old_chunks = 0;
     uint64_t new_chunks = 0;

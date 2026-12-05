@@ -3,7 +3,6 @@
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
-#include "casvfs/root_manifest.hpp"
 #include "casvfs/volume_store.hpp"
 #include "fs_utf8.hpp"
 
@@ -256,56 +255,25 @@ bool load_patch_manifest_file(const std::string& path, PatchManifest& out) {
 }
 
 // Deriving a patch from two published releases
-// ============================================================================
 
-namespace {
-
-std::string pack_file_for(const std::string& cdn_dir, uint32_t pack_id) {
-    std::ostringstream oss;
-    oss << cdn_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
-    return oss.str();
-}
-
-// Reads [offset, offset+len) out of one CDN pack. Used to pull a shard's sub-manifest image,
-// which lives inside a pack and is not something a build machine has in a store.
-bool read_pack_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offset, uint32_t len,
-                     std::vector<uint8_t>& out, std::string& err) {
-    const std::string path = pack_file_for(cdn_dir, pack_id);
-    std::ifstream in(fsutf8::path_from_utf8(path), std::ios::binary);
-    if (!in) {
-        err = "cannot open " + path;
-        return false;
-    }
-    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    out.resize(len);
-    if (len > 0 && !in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(len))) {
-        err = "short read from " + path + " at " + std::to_string(offset);
-        return false;
-    }
-    return true;
-}
-
-// Opens every openable envelope of one manifest and merges the entries into `files`.
-// Unopenable is an error by design: see load_release_snapshot's comment.
-bool absorb_manifest(const Manifest& manifest, const std::string& aad_kind, const std::string& aad_id,
-                     uint32_t version, const std::unordered_map<uint32_t, Key32>& keys,
+// Opens every envelope of one manifest and merges its entries into `files`.
+bool absorb_manifest(const Manifest& manifest, const std::unordered_map<uint32_t, Key32>& keys,
                      ReleaseSnapshot& out, std::string& err) {
     for (const auto& env : manifest.envelopes) {
         const auto kit = keys.find(env.key_id);
         if (kit == keys.end()) {
-            err = aad_kind + " " + aad_id + " has an envelope for key_id=" +
-                  std::to_string(env.key_id) + " but no --key provided for it";
+            // Every envelope has to open: a patch built from a partial table would ship a
+            // tombstone list that hides files the release still has, or miss deletions entirely.
+            // The server owns all the keys, so asking for them is the right answer here.
+            err = "the release has an envelope for key_id=" + std::to_string(env.key_id) +
+                  " but no --key was provided for it";
             return false;
         }
         std::vector<FileEntry> entries;
-        std::string aad;
-        if (aad_kind == "shard") {
-            aad = "shard:" + aad_id + ":key" + std::to_string(env.key_id);
-        } else {
-            aad = "v" + std::to_string(version) + ":key" + std::to_string(env.key_id);
-        }
+        const std::string aad = "v" + std::to_string(manifest.version) + ":key" +
+                                std::to_string(env.key_id);
         if (!open_envelope(env, kit->second, aad, manifest.download_plan, entries)) {
-            err = aad_kind + " " + aad_id + ": key_id=" + std::to_string(env.key_id) +
+            err = "key_id=" + std::to_string(env.key_id) +
                   " does not open its envelope (wrong key, or the envelope was sealed for "
                   "another release)";
             return false;
@@ -321,87 +289,22 @@ bool absorb_manifest(const Manifest& manifest, const std::string& aad_kind, cons
     return true;
 }
 
-} // namespace
-
-bool load_release_snapshot(const std::string& manifest_path, const std::string& cdn_dir,
+bool load_release_snapshot(const std::string& manifest_path,
                            const std::unordered_map<uint32_t, Key32>& keys, ReleaseSnapshot& out,
                            std::string& err) {
     out = ReleaseSnapshot{};
 
-    // A root and a manifest are told apart by magic, so the caller passes whichever it has.
-    bool is_root = false;
-    {
-        std::ifstream probe(fsutf8::path_from_utf8(manifest_path), std::ios::binary);
-        if (!probe) {
-            err = "cannot open " + manifest_path;
-            return false;
-        }
-        uint8_t head[8] = {0};
-        if (probe.read(reinterpret_cast<char*>(head), sizeof(head))) {
-            uint32_t fmt = 0;
-            is_root = peek_root_manifest_fmt_ver(head, sizeof(head), fmt);
-        }
-    }
-
-    if (!is_root) {
-        Manifest m{};
-        if (!load_manifest_file(manifest_path, m)) {
-            err = "cannot read manifest " + manifest_path;
-            return false;
-        }
-        out.version = m.version;
-        out.salt_id = m.salt_id;
-        out.download_plan = m.download_plan;
-        return absorb_manifest(m, "manifest", manifest_path, m.version, keys, out, err);
-    }
-
-    RootManifest root{};
-    if (!load_root_manifest_file(manifest_path, root)) {
-        err = "cannot read root manifest " + manifest_path;
+    // A v6 release is one file, so this is the whole of it: no root to follow, no sub-manifest
+    // images to pull out of a pack. That is why patch generation no longer needs --cdn.
+    Manifest m{};
+    if (!load_manifest_file(manifest_path, m)) {
+        err = "cannot read manifest " + manifest_path;
         return false;
     }
-    out.version = root.version;
-    out.salt_id = root.salt_id;
-    if (cdn_dir.empty()) {
-        err = "a sharded release needs --cdn so its sub-manifest images can be read out of the "
-              "packs";
-        return false;
-    }
-    for (const auto& shard : root.shards) {
-        // The image is a chunk in a pack; its id is the hash of the compressed bytes, so a
-        // wrong offset or a foreign pack is caught here rather than after parsing garbage.
-        std::vector<uint8_t> stored;
-        if (!read_pack_slice(cdn_dir, shard.remote_pack_id, shard.remote_offset, shard.comp_len,
-                             stored, err)) {
-            err = "shard '" + shard.shard_id + "': " + err;
-            return false;
-        }
-        const Hash32 digest = blake3_hash(stored.data(), stored.size());
-        if (digest != shard.shard_chunk_id) {
-            err = "shard '" + shard.shard_id + "' payload does not match the hash in the root";
-            return false;
-        }
-        std::vector<uint8_t> plain;
-        if (!smart_decompress(stored.data(), stored.size(), shard.flags, shard.raw_len, plain)) {
-            const char* missing = missing_codec_name(shard.flags);
-            err = missing != nullptr
-                      ? "shard '" + shard.shard_id + "' needs the " + std::string(missing) +
-                            " codec, which this build does not have"
-                      : "shard '" + shard.shard_id + "' payload does not decompress";
-            return false;
-        }
-        Manifest sub{};
-        if (!deserialize_manifest(plain.data(), plain.size(), sub)) {
-            err = "shard '" + shard.shard_id + "' payload is not a valid manifest";
-            return false;
-        }
-        out.download_plan.insert(out.download_plan.end(), sub.download_plan.begin(),
-                                 sub.download_plan.end());
-        if (!absorb_manifest(sub, "shard", shard.shard_id, root.version, keys, out, err)) {
-            return false;
-        }
-    }
-    return true;
+    out.version       = m.version;
+    out.salt_id       = m.salt_id;
+    out.download_plan = m.download_plan;
+    return absorb_manifest(m, keys, out, err);
 }
 
 namespace {
@@ -436,11 +339,11 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
 
     ReleaseSnapshot from{};
     ReleaseSnapshot to{};
-    if (!load_release_snapshot(opts.from_manifest, opts.cdn_dir, opts.keys, from, err)) {
+    if (!load_release_snapshot(opts.from_manifest, opts.keys, from, err)) {
         err = "from release: " + err;
         return false;
     }
-    if (!load_release_snapshot(opts.to_manifest, opts.cdn_dir, opts.keys, to, err)) {
+    if (!load_release_snapshot(opts.to_manifest, opts.keys, to, err)) {
         err = "to release: " + err;
         return false;
     }
@@ -556,7 +459,14 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         patch.manifest.envelopes.push_back(std::move(env));
     }
 
-    const std::string out_dir = opts.output_dir.empty() ? opts.cdn_dir : opts.output_dir;
+    // Default to the directory the target manifest lives in: a release script that names
+    // --to but not --out means "put the patch next to it", not "write to the current
+    // directory" (and definitely not to an empty path).
+    std::string out_dir = opts.output_dir;
+    if (out_dir.empty()) {
+        out_dir = fsutf8::utf8_from_path(fsutf8::path_from_utf8(opts.to_manifest).parent_path());
+        if (out_dir.empty()) out_dir = ".";
+    }
     std::error_code dir_ec;
     fs::create_directories(fsutf8::path_from_utf8(out_dir), dir_ec);
     if (dir_ec) {

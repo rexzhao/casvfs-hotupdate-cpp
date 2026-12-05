@@ -3,6 +3,7 @@
 #include "bin_io.hpp"
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -34,7 +35,7 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
 constexpr uint32_t kKeyringMagic  = 0x47524B43u; // "CKRG"
 
 constexpr size_t kKeyringEntryBytes      = 4 + 32;
-constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4;
+constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4 + 1; // fmt 6 added the flags byte
 constexpr size_t kMinEnvelopeEntryBytes  = 4 + 4 + 1 + 4 + 4;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
 // + file_tag_count(2) + chunk_count(4).
@@ -392,12 +393,22 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
     w.write_u32(m.version);
     w.write_u32(m.salt_id);
 
+    // Profiles sit between salt_id and the plan so a client can read the selection without
+    // parsing the plan (which is the largest part of the file).
+    w.write_u16(static_cast<uint16_t>(m.profiles.size()));
+    for (const auto& profile : m.profiles) {
+        w.write_string(profile.name);
+        w.write_u16(static_cast<uint16_t>(profile.tags.size()));
+        for (const auto& tag : profile.tags) w.write_string(tag);
+    }
+
     w.write_u32(static_cast<uint32_t>(m.download_plan.size()));
     for (const auto& dp : m.download_plan) {
         w.write_bytes(dp.chunk_id.data(), 32);
         w.write_u32(dp.remote_pack_id);
         w.write_u64(dp.remote_offset);
         w.write_u32(dp.comp_len);
+        w.write_u8(dp.flags);
     }
 
     w.write_u32(static_cast<uint32_t>(m.envelopes.size()));
@@ -425,10 +436,53 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     }
 
     Manifest m{};
+    uint16_t profile_count = 0;
     uint32_t dp_count = 0, env_count = 0;
-    if (!r.read_u32(m.version) || !r.read_u32(m.salt_id) || !r.read_u32(dp_count)) {
+    if (!r.read_u32(m.version) || !r.read_u32(m.salt_id) || !r.read_u16(profile_count)) {
         return false;
     }
+    // Each profile costs at least 4 (name length) + 2 (tag count), and a name is never empty, so
+    // a count that cannot fit the remaining bytes is rejected before any allocation.
+    if (static_cast<size_t>(profile_count) > kMaxDownloadProfiles ||
+        static_cast<size_t>(profile_count) > r.remaining() / 6) {
+        return false;
+    }
+    m.profiles.reserve(profile_count);
+    for (uint16_t i = 0; i < profile_count; ++i) {
+        DownloadProfile profile{};
+        if (!r.read_string(profile.name)) return false;
+        if (profile.name.empty()) return false;
+        uint16_t tag_count = 0;
+        if (!r.read_u16(tag_count)) return false;
+        if (static_cast<size_t>(tag_count) > kMaxTagsPerProfile ||
+            static_cast<size_t>(tag_count) > r.remaining() / 4) {
+            return false;
+        }
+        profile.tags.reserve(tag_count);
+        for (uint16_t k = 0; k < tag_count; ++k) {
+            std::string tag;
+            if (!r.read_string(tag) || tag.empty()) return false;
+            profile.tags.push_back(std::move(tag));
+        }
+        // Sorted, unique and carrying the default tag: the writer emits that, and a profile that
+        // dropped kDefaultTag would leave a client subscribing to it with nothing protected.
+        for (size_t k = 1; k < profile.tags.size(); ++k) {
+            if (profile.tags[k - 1] >= profile.tags[k]) return false;
+        }
+        if (std::find(profile.tags.begin(), profile.tags.end(), kDefaultTag) ==
+            profile.tags.end()) {
+            return false;
+        }
+        m.profiles.push_back(std::move(profile));
+    }
+    // Names identify a profile, so a duplicate would make `--mode X` ambiguous.
+    for (size_t i = 0; i < m.profiles.size(); ++i) {
+        for (size_t k = i + 1; k < m.profiles.size(); ++k) {
+            if (m.profiles[i].name == m.profiles[k].name) return false;
+        }
+    }
+
+    if (!r.read_u32(dp_count)) return false;
     if (static_cast<size_t>(dp_count) > r.remaining() / kDownloadPlanEntryBytes) {
         return false;
     }
@@ -438,7 +492,8 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         if (!r.read_bytes(dp.chunk_id.data(), 32) ||
             !r.read_u32(dp.remote_pack_id) ||
             !r.read_u64(dp.remote_offset) ||
-            !r.read_u32(dp.comp_len)) {
+            !r.read_u32(dp.comp_len) ||
+            !r.read_u8(dp.flags)) {
             return false;
         }
     }

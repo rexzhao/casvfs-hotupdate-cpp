@@ -142,22 +142,6 @@ namespace CasVfs.Unity
             out UIntPtr outTotalRequests,
             out UIntPtr outTotalChunks);
 
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_plan_shard_ranges_bytes(
-            IntPtr engine,
-            byte[] rootBytes,
-            UIntPtr rootLen,
-            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardId,
-            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] tagsNl,
-            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] filesNl,
-            int includeAllWhenEmpty,
-            ulong maxGapBytes,
-            ulong maxRangeBytes,
-            IntPtr outRequests,
-            UIntPtr maxRequests,
-            out UIntPtr outTotalRequests,
-            out UIntPtr outTotalChunks);
-
         // ---- Manifest patch ----
         //
         // A patch is the file-table delta between two releases, so these are manifest operations.
@@ -191,26 +175,6 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_current_patch_info(
             IntPtr engine, out uint outBaseVersion, out uint outPatchId);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_plan_prefetch_shards_bytes(
-            IntPtr engine,
-            byte[] rootBytes,
-            UIntPtr rootLen,
-            byte[] outList,
-            UIntPtr outCap,
-            out UIntPtr outLen);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_register_pending_root_bytes(
-            IntPtr engine,
-            byte[] rootBytes,
-            UIntPtr rootLen,
-            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardIdsNl);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_current_root_bytes(
-            IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
 
         // Tag/path filtered planning. tagsNl / filesNl are '\n'-separated lists; null or
         // "" means "none". They are a union. With both empty, includeAllWhenEmpty decides
@@ -328,37 +292,12 @@ namespace CasVfs.Unity
         // Sharded releases (Step 3). A root manifest is passed as its published bytes; the
         // native side parses and validates it, so nothing here has to model the structure.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_plan_shards_bytes(
-            IntPtr engine,
-            byte[] rootBytes,
-            UIntPtr rootLen,
-            int includeAll,
-            byte[] outList,
-            UIntPtr outCap,
-            out UIntPtr outLen);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_activate_root_bytes(
-            IntPtr engine, byte[] rootBytes, UIntPtr rootLen, int persistAtomic);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_set_download_profile(
             IntPtr engine,
-            byte[] rootBytes,
-            UIntPtr rootLen,
+            byte[] manifestBytes,
+            UIntPtr manifestLen,
             [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] profileName);
 
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_subscribe_prefetch_shard(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardId);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_unsubscribe_prefetch_shard(
-            IntPtr engine, [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] shardId);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_prefetch_shards(
-            IntPtr engine, byte[] buf, UIntPtr cap, out UIntPtr outLen);
     }
 
     /// <summary>
@@ -512,23 +451,6 @@ namespace CasVfs.Unity
                                                  maxRangeBytes, reqs, cap, out totalRanges,
                                                  out totalChunks));
         }
-
-        // Data plan of one shard: the shard id is what lets the native side apply the
-        // shard-bound envelope AAD, so this is not interchangeable with PlanRanges().
-        public static CasVfsRange[] PlanShardRanges(IntPtr engine, byte[] rootBytes,
-                                                    string shardId, string tagsNl = null,
-                                                    string filesNl = null,
-                                                    bool includeAllWhenEmpty = true,
-                                                    ulong maxGapBytes = 64UL * 1024UL,
-                                                    ulong maxRangeBytes = 4UL * 1024UL * 1024UL)
-        {
-            return PlanRangesCore((IntPtr reqs, UIntPtr cap, out UIntPtr totalRanges, out UIntPtr totalChunks) =>
-                NativeMethods.casvfs_plan_shard_ranges_bytes(
-                    engine, rootBytes, (UIntPtr)rootBytes.Length, NativeMethods.Utf8(shardId), NativeMethods.Utf8(tagsNl), NativeMethods.Utf8(filesNl),
-                    includeAllWhenEmpty ? 1 : 0, maxGapBytes, maxRangeBytes, reqs, cap,
-                    out totalRanges, out totalChunks));
-        }
-
         // ---- Manifest patch ----
 
         // What a patch still needs. Same three-step shape as PlanRangesCore: probe for sizes,
@@ -671,76 +593,11 @@ namespace CasVfs.Unity
                 bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
             return bytes;
         }
-
-        public static ShardPlanEntry[] PlanShards(IntPtr engine, byte[] rootBytes, bool includeAll)
-        {
-            return ReadShardPlan((byte[] buf, UIntPtr cap, out UIntPtr len) =>
-                NativeMethods.casvfs_plan_shards_bytes(
-                    engine, rootBytes, (UIntPtr)rootBytes.Length, includeAll ? 1 : 0, buf, cap,
-                    out len));
-        }
-
-        public static ShardPlanEntry[] PlanPrefetchShards(IntPtr engine, byte[] rootBytes)
-        {
-            return ReadShardPlan((byte[] buf, UIntPtr cap, out UIntPtr len) =>
-                NativeMethods.casvfs_plan_prefetch_shards_bytes(
-                    engine, rootBytes, (UIntPtr)rootBytes.Length, buf, cap, out len));
-        }
-
-        public static void RegisterPendingRoot(IntPtr engine, byte[] rootBytes,
-                                               string[] shardIds)
-        {
-            Check(NativeMethods.casvfs_register_pending_root_bytes(
-                engine, rootBytes, (UIntPtr)rootBytes.Length,
-                NativeMethods.Utf8(shardIds == null ? string.Empty : string.Join("\n", shardIds))));
-        }
-
-        // Root of the mounted release, or null when it is monolithic.
-        public static byte[] GetCurrentRoot(IntPtr engine)
-        {
-            Check(NativeMethods.casvfs_current_root_bytes(engine, null, UIntPtr.Zero,
-                                                          out UIntPtr len));
-            int n = checked((int)len.ToUInt64());
-            if (n == 0) return null;
-            var buf = new byte[n];
-            Check(NativeMethods.casvfs_current_root_bytes(engine, buf, (UIntPtr)buf.Length,
-                                                          out len));
-            return buf;
-        }
-
-
-        // Mounts a sharded release. Every planned shard's payload must already be committed
-        // as a chunk; otherwise this throws instead of publishing a version with no files.
-        public static void ActivateRoot(IntPtr engine, byte[] rootBytes, bool persistAtomic = true)
-        {
-            Check(NativeMethods.casvfs_activate_root_bytes(
-                engine, rootBytes, (UIntPtr)rootBytes.Length, persistAtomic ? 1 : 0));
-        }
-
         public static void SetDownloadProfile(IntPtr engine, byte[] rootBytes, string profileName)
         {
             Check(NativeMethods.casvfs_set_download_profile(
                 engine, rootBytes, (UIntPtr)rootBytes.Length, NativeMethods.Utf8(profileName)));
         }
-
-        public static void SubscribePrefetchShard(IntPtr engine, string shardId)
-        {
-            Check(NativeMethods.casvfs_subscribe_prefetch_shard(engine, NativeMethods.Utf8(shardId)));
-        }
-
-        public static void UnsubscribePrefetchShard(IntPtr engine, string shardId)
-        {
-            Check(NativeMethods.casvfs_unsubscribe_prefetch_shard(engine, NativeMethods.Utf8(shardId)));
-        }
-
-        public static string[] GetPrefetchShards(IntPtr engine)
-        {
-            Check(NativeMethods.casvfs_prefetch_shards(engine, null, UIntPtr.Zero, out UIntPtr len));
-            var buf = new byte[(int)len.ToUInt64() + 1];
-            Check(NativeMethods.casvfs_prefetch_shards(engine, buf, (UIntPtr)buf.Length, out len));
-            return Decode(buf, len);
-        }
-
         private static void Check(int code)
         {
             if (code != 0) throw new IOException($"CasVfs list call failed with error code {code}");
