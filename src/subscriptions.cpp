@@ -16,7 +16,7 @@ using binio::BinReader;
 using binio::BinWriter;
 
 constexpr uint32_t kSubscriptionMagic  = 0x42555343u; // "CSUB" little-endian
-constexpr uint32_t kSubscriptionFmtVer = 1u;
+constexpr uint32_t kSubscriptionFmtVer = 2u;
 constexpr size_t   kMaxListEntries     = 1u << 20;    // sanity bound while parsing
 // Every list entry carries at least a 4-byte length prefix, so a count larger than a
 // quarter of the remaining bytes cannot be honest. Checking that before resize() keeps a
@@ -51,14 +51,6 @@ void normalize_subscriptions(SubscriptionState& state) {
     state.pinned_files.erase(
         std::remove(state.pinned_files.begin(), state.pinned_files.end(), std::string{}),
         state.pinned_files.end());
-
-    std::sort(state.prefetch_shards.begin(), state.prefetch_shards.end());
-    state.prefetch_shards.erase(
-        std::unique(state.prefetch_shards.begin(), state.prefetch_shards.end()),
-        state.prefetch_shards.end());
-    state.prefetch_shards.erase(
-        std::remove(state.prefetch_shards.begin(), state.prefetch_shards.end(), std::string{}),
-        state.prefetch_shards.end());
 }
 
 namespace {
@@ -107,7 +99,6 @@ std::vector<uint8_t> serialize_subscriptions(const SubscriptionState& state) {
     w.write_u32(kSubscriptionFmtVer);
     write_list(w, state.tags);
     write_list(w, state.pinned_files);
-    write_list(w, state.prefetch_shards);
     const std::vector<uint8_t> body = w.take();
     // CRC over everything written so far, then the checksum itself.
     BinWriter full;
@@ -137,7 +128,6 @@ bool deserialize_subscriptions(const uint8_t* data, size_t len, SubscriptionStat
     SubscriptionState state{};
     if (!read_list(r, state.tags)) return false;
     if (!read_list(r, state.pinned_files)) return false;
-    if (!read_list(r, state.prefetch_shards)) return false;
     // Trailing bytes mean the writer grew a field this reader does not understand.
     if (!r.at_end()) return false;
 

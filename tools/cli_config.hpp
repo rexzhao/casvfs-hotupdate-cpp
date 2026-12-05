@@ -47,7 +47,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
         {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
-        {"shard", true},           {"profile", true},         {"name", true},
+        {"profile", true},         {"name", true},
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
@@ -77,7 +77,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
         "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
-        "shard", "profile", "min", "avg", "max", "level", "read-threads", "ab-rewrite",
+        "profile", "min", "avg", "max", "level", "read-threads", "ab-rewrite",
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.
@@ -111,7 +111,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> unsubscribe = {"store", "tag"};
     static const std::vector<std::string> profile = {"store", "manifest", "name", "profile",
                                                     "list"};
-    static const std::vector<std::string> prefetch = {"store", "shard", "clear"};
     static const std::vector<std::string> pin = {"store", "file"};
     static const std::vector<std::string> unpin = {"store", "file"};
 
@@ -138,7 +137,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
                                                        "list"};
     if (command == "subscript")     return &subscript;
     if (command == "profile")       return &profile;
-    if (command == "prefetch")      return &prefetch;
     if (command == "pin")           return &pin;
     if (command == "unpin")         return &unpin;
     return nullptr;

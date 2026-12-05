@@ -321,20 +321,19 @@ private:
     // What this install asked to keep on disk. Sorted, and never without kDefaultTag.
     SubscriptionState subscriptions_;           // guarded by state_mu_
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
-    // True while at least one envelope of current_manifest_ could not be opened (missing key,
-    // or a key that does not authenticate it). Filled by rebuild_file_table_locked() and read by
-    // GC, which must then protect the whole plan: with a locked envelope there is no file table
-    // to narrow it by, and a chunk shared through an unwanted-but-visible file must not be
-    // reclaimed while the locked envelope still needs it.
-    bool current_manifest_locked_ = false;
+    // True when an envelope whose key IS present still failed to authenticate. The manifest is
+    // then damaged or spliced, so file_table_ is not a faithful view of its plan and GC protects
+    // the whole plan. A merely locked envelope does not set this: its files are simply absent
+    // from file_table_, so its chunks fall under the ordinary "not visible" rule.
+    bool current_manifest_unreadable_ = false;
     // The patch applied on top of current_release_, if any. Guarded by state_mu_. Runtime only:
     // the merged file table is rebuilt by rebuild_file_table_locked() from this plus the release,
     // and nothing about it is persisted.
     PatchManifest applied_patch_;
     bool          has_applied_patch_ = false;
-    // True while at least one envelope of the applied patch cannot be opened. GC then protects
-    // the patch's whole plan rather than a subscribed subset - the same rule a locked shard gets.
-    bool          applied_patch_locked_ = false;
+    // Same rule as current_manifest_unreadable_: set only when a key was present but the
+    // envelope still would not open, which is the only case where its contents are unknown.
+    bool          applied_patch_unreadable_ = false;
     // Weak references do not prolong handle lifetimes or require callbacks into
     // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
     std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;

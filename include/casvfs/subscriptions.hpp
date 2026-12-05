@@ -19,9 +19,6 @@ struct SubscriptionState {
     // Individual files protected regardless of their tag (a pinned file survives
     // unsubscribe_tag() until it is unpinned).
     std::vector<std::string> pinned_files;
-    // Private shards to pre-download before their release key arrives (Step 3). Kept
-    // in the same record so one file answers both questions.
-    std::vector<std::string> prefetch_shards;
 };
 
 // Adds kDefaultTag when tags is empty. Every mutator funnels through this so a state
@@ -35,7 +32,10 @@ bool subscription_has_pin(const SubscriptionState& state, const std::string& pat
 bool subscription_add(std::vector<std::string>& list, std::string value);
 bool subscription_remove(std::vector<std::string>& list, const std::string& value);
 
-// Wire format: magic "CSUB" + fmt_ver(1) + tags[] + pinned_files[] + prefetch_shards[]
+// Wire format: magic "CSUB" + fmt_ver(2) + tags[] + pinned_files[]
+// (fmt 2 dropped the prefetch-shard list with the shard layer; a fmt-1 record is
+// refused rather than misread, and the file is a disposable cache of the
+// subscription a host already knows).
 // + CRC32 over everything before it. A trailing checksum is what lets init() tell
 // "no subscriptions yet" (absent file) apart from "corrupted" (refuse to start).
 std::vector<uint8_t> serialize_subscriptions(const SubscriptionState& state);

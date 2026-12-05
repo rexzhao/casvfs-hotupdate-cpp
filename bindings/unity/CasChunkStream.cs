@@ -593,10 +593,10 @@ namespace CasVfs.Unity
                 bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
             return bytes;
         }
-        public static void SetDownloadProfile(IntPtr engine, byte[] rootBytes, string profileName)
+        public static void SetDownloadProfile(IntPtr engine, byte[] manifestBytes, string profileName)
         {
             Check(NativeMethods.casvfs_set_download_profile(
-                engine, rootBytes, (UIntPtr)rootBytes.Length, NativeMethods.Utf8(profileName)));
+                engine, manifestBytes, (UIntPtr)manifestBytes.Length, NativeMethods.Utf8(profileName)));
         }
         private static void Check(int code)
         {

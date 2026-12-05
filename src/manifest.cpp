@@ -387,11 +387,32 @@ bool open_envelope(const ManifestEnvelope& env,
 // Full Manifest Serialization
 // ============================================================================
 std::vector<uint8_t> serialize_manifest(const Manifest& m) {
+    // The reader enforces these bounds, so the writer has to as well: a manifest with more
+    // profiles than fit in u16 would silently truncate its own count and produce an image that
+    // no reader - including this one - can parse back.
+    if (m.profiles.size() > kMaxDownloadProfiles) return {};
+    for (const auto& profile : m.profiles) {
+        if (profile.name.empty() || profile.tags.size() > kMaxTagsPerProfile) return {};
+        for (size_t i = 1; i < profile.tags.size(); ++i) {
+            if (profile.tags[i - 1] >= profile.tags[i]) return {};
+        }
+        if (std::find(profile.tags.begin(), profile.tags.end(), kDefaultTag) ==
+            profile.tags.end()) {
+            return {};
+        }
+    }
+
     BinWriter w;
     w.write_u32(kManifestMagic);
     w.write_u32(kManifestFmtVer);
     w.write_u32(m.version);
     w.write_u32(m.salt_id);
+
+    for (size_t i = 0; i < m.profiles.size(); ++i) {
+        for (size_t k = i + 1; k < m.profiles.size(); ++k) {
+            if (m.profiles[i].name == m.profiles[k].name) return {};
+        }
+    }
 
     // Profiles sit between salt_id and the plan so a client can read the selection without
     // parsing the plan (which is the largest part of the file).

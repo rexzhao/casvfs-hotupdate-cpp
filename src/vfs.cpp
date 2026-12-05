@@ -403,15 +403,19 @@ void CasVfs::rebuild_file_table_locked() {
     file_snapshots_.erase(expired, file_snapshots_.end());
 
     file_table_.clear();
-    // Whether any envelope of the mounted manifest is still sealed (no key, or a key that does
-    // not authenticate it). GC needs it, and recomputing it there would mean decrypting again.
-    current_manifest_locked_ = false;
+    // Set only when an envelope could not be opened *although its key was present*. A merely
+    // locked envelope (key absent) needs no flag: its files are not in file_table_, so its chunks
+    // are not in `visible`, and GC marks everything not visible. A key that is present and still
+    // does not authenticate the envelope means the manifest is damaged or spliced, and then the
+    // file table is not a faithful view of the plan - that is the case worth protecting whole.
+    current_manifest_unreadable_ = false;
     if (!has_current_release_) return;
     for (const auto& env : current_manifest_.envelopes) {
         Key32 k{};
         if (!keyring_.get_key(env.key_id, k)) {
-            current_manifest_locked_ = true;
-            continue; // Envelope locked until its key is added
+            // Locked, not unreadable: these chunks are unreachable through `visible` and will be
+            // protected by GC's not-visible rule, exactly like a pre-sealed release file.
+            continue;
         }
         std::vector<FileEntry> entries;
         // open_envelope() verifies the version-bound AAD, so a spliced envelope is rejected
@@ -419,9 +423,7 @@ void CasVfs::rebuild_file_table_locked() {
         if (!open_envelope(env, k,
                            expected_envelope_aad(current_manifest_.version, env.key_id),
                            current_manifest_.download_plan, entries)) {
-            // A key that does not open its envelope leaves the files just as invisible as a
-            // missing one, and their chunks just as unsafe to reclaim.
-            current_manifest_locked_ = true;
+            current_manifest_unreadable_ = true;
             continue;
         }
         for (auto& fe : entries) {
@@ -435,7 +437,7 @@ void CasVfs::rebuild_file_table_locked() {
     // The applied patch, if any, goes on top: tombstones first, then its entries. Delete before
     // add so a patch that both hides a release file and provides its replacement ends up
     // providing it - the order a reader would assume.
-    applied_patch_locked_ = false;
+    applied_patch_unreadable_ = false;
     if (!has_applied_patch_) return;
     // A patch for another release must not be merged. apply_patch() refuses that, but a release
     // switch can happen afterwards; merging then would show files belonging to a version this
@@ -449,7 +451,7 @@ void CasVfs::rebuild_file_table_locked() {
     for (const auto& env : applied_patch_.manifest.envelopes) {
         Key32 k{};
         if (!keyring_.get_key(env.key_id, k)) {
-            applied_patch_locked_ = true;
+            applied_patch_unreadable_ = true;
             continue;
         }
         std::vector<FileEntry> entries;
@@ -459,7 +461,7 @@ void CasVfs::rebuild_file_table_locked() {
                            patch_envelope_aad(applied_patch_.base_version, applied_patch_.patch_id,
                                               env.key_id),
                            applied_patch_.manifest.download_plan, entries)) {
-            applied_patch_locked_ = true;
+            applied_patch_unreadable_ = true;
             continue;
         }
         for (auto& fe : entries) {
@@ -601,7 +603,7 @@ bool CasVfs::activate_manifest_locked(const Manifest& release, bool persist_atom
     // The patch was an edit to the release it named; that release is no longer the one being
     // served, so it ends here.
     has_applied_patch_    = false;
-    applied_patch_locked_ = false;
+    applied_patch_unreadable_ = false;
     applied_patch_        = PatchManifest{};
 
     // A switch that deliberately skipped the on-disk manifest leaves it pointing at a version
@@ -656,12 +658,6 @@ bool CasVfs::activate_manifest_locked(const Manifest& release, bool persist_atom
 // ---------------------------------------------------------------------------
 
 namespace {
-
-// Container for current_root.bin: the root the client fetched plus the ids it actually
-// mounted. The mounted subset matters because a client that subscribes to one tag never
-// downloaded the others, and a restart must not pretend it has them.
-constexpr uint32_t kRootStateMagic  = 0x534C5643u; // "CVLS"
-constexpr uint32_t kRootStateFmtVer = 1;
 
 } // namespace
 
@@ -1044,7 +1040,7 @@ bool CasVfs::revert_patch() {
     if (!has_applied_patch_) return true;
     applied_patch_         = PatchManifest{};
     has_applied_patch_     = false;
-    applied_patch_locked_  = false;
+    applied_patch_unreadable_  = false;
     rebuild_file_table_locked();
     return true;
 }
@@ -1255,8 +1251,7 @@ bool CasVfs::mutate_subscriptions(const std::function<bool(SubscriptionState&)>&
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         if (next.tags == subscriptions_.tags &&
-            next.pinned_files == subscriptions_.pinned_files &&
-            next.prefetch_shards == subscriptions_.prefetch_shards) {
+            next.pinned_files == subscriptions_.pinned_files) {
             return true; // the mutation cancelled out; do not rewrite the file
         }
     }
@@ -1525,8 +1520,21 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
             // So the rule is the conservative one, deliberately: as soon as one envelope cannot
             // be opened, keep the whole plan. Trimming is only safe when every envelope is
             // readable, and the difference is disk space versus data loss.
+            // Everything the file table cannot explain is kept. That covers a locked envelope's
+            // chunks (unreadable by construction, hence absent from `visible`) and any plan entry
+            // no file references, while a *visible but unwanted* file's chunks become collectable
+            // again - which is the whole point of a selective GC.
+            //
+            // No chunk can be shared between those two groups: chunk_id is BLAKE3 of a blob sealed
+            // with derive_content_key(envelope_key[key_id]), so the same plaintext under two
+            // key_ids produces two different chunk ids. A locked envelope therefore cannot hide a
+            // chunk that a visible file also references.
+            //
+            // The one case that is genuinely unknown - an envelope whose key is present but which
+            // still fails to authenticate - is handled by protecting the whole plan.
             for (const auto& dp : current_manifest_.download_plan) {
-                if (current_manifest_locked_ || visible.find(dp.chunk_id) == visible.end()) {
+                if (current_manifest_unreadable_ ||
+                    visible.find(dp.chunk_id) == visible.end()) {
                     live_set.insert(dp.chunk_id);
                 }
             }
@@ -1540,7 +1548,8 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
             // chunks forever.
             if (has_applied_patch_ && applied_patch_.base_version == current_manifest_.version) {
                 for (const auto& dp : applied_patch_.manifest.download_plan) {
-                    if (applied_patch_locked_ || visible.find(dp.chunk_id) == visible.end()) {
+                    if (applied_patch_unreadable_ ||
+                        visible.find(dp.chunk_id) == visible.end()) {
                         live_set.insert(dp.chunk_id);
                     }
                 }

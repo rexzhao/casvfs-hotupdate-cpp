@@ -187,11 +187,11 @@ void print_usage(const char* prog) {
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
         << "  " << prog << " verify  --manifest ./cdn/manifest_v0100.bin [--cdn ./cdn]\n"
-        << "  " << prog << " pack ... --shard main:main:16 --shard package:*:8\n"
-        << "  " << prog << " profile --manifest ./cdn/m.root.bin --list\n"
-        << "  " << prog << " subscript --store ./s --manifest ./cdn/m.root.bin --profile standard\n"
-        << "  " << prog << " profile --store ./s --manifest ./cdn/m.root.bin --name standard\n"
-        << "  " << prog << " prefetch --store ./s --shard event_201\n"
+        << "  " << prog << " pack ... --profile standard:core,main,package\n"
+        << "  " << prog << " make-patch --from ./cdn/m100.bin --to ./cdn/m101.bin --key 0:<hex>\n"
+        << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin\n"
+        << "  " << prog << " profile --manifest ./cdn/m100.bin --list\n"
+        << "  " << prog << " profile --store ./s --manifest ./cdn/m100.bin --name standard\n"
         << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
@@ -207,22 +207,18 @@ std::string human_size(uint64_t bytes);
 
 // One pack a release still needs, and what it claims from it.
 struct PackNeed {
-    uint64_t chunks    = 0;   // data chunks referenced (first layer for a root)
-    uint64_t shards    = 0;   // sub-manifest images stored in this pack
+    uint64_t chunks    = 0;   // data chunks referenced
     uint64_t first     = std::numeric_limits<uint64_t>::max();
     uint64_t end       = 0;   // exclusive
 };
 
 struct ReleaseRefs {
-    // Empty for a monolithic manifest; set when the release is described by a root.
-    bool        sharded = false;
     uint32_t    version = 0;
-    uint64_t    shard_count = 0;
     std::map<uint32_t, PackNeed> packs;
 };
 
 // Defined further down, next to the retention tooling it was written for; the pack
-// summary needs it to print the references of a sharded release.
+// summary needs it to print which packs a release still references.
 bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
                           bool check_hash, ReleaseRefs& out, std::string& err);
 
@@ -2301,7 +2297,6 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
         return false;
     }
     out.version = manifest.version;
-    out.sharded = false;
     for (const auto& dp : manifest.download_plan) {
         auto& need = out.packs[dp.remote_pack_id];
         ++need.chunks;
@@ -2645,9 +2640,8 @@ int cmd_verify(int argc, char** argv) {
     }
     const auto& uses = refs.packs;
 
-    std::cout << (refs.sharded ? "Root" : "Manifest") << " v" << refs.version << ": ";
-    if (refs.sharded) std::cout << refs.shard_count << " shard(s), ";
-    std::cout << uses.size() << " pack(s) in " << cdn_dir << "\n";
+    std::cout << "Manifest v" << refs.version << ": " << uses.size() << " pack(s) in "
+              << cdn_dir << "\n";
 
     size_t problems = 0;
     for (const auto& kv : uses) {
@@ -2677,9 +2671,7 @@ int cmd_verify(int argc, char** argv) {
             continue;
         }
         std::cout << "  ok       " << pack_name_for(kv.first) << "  (" << kv.second.chunks
-                  << " chunks";
-        if (kv.second.shards > 0) std::cout << ", " << kv.second.shards << " shard(s)";
-        std::cout << ", " << human_size(size) << ")\n";
+                  << " chunks, " << human_size(size) << ")\n";
     }
 
     if (problems != 0) {
