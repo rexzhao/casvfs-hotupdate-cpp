@@ -1,6 +1,7 @@
 #include "casvfs/manifest.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
+#include "virtual_path.hpp"
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
@@ -166,6 +167,10 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     if (tag_table.tags.size() > 0xFFFFu) return false;
     for (const auto& fe : entries) {
         if (fe.tags.size() > 0xFFFFu) return false;
+        // The reader rejects a path that is not a normalized relative name, so writing one would
+        // produce an image that cannot be read back. Fail at pack time, where the release script
+        // can still see which file it was.
+        if (!is_valid_virtual_path(fe.virtual_path)) return false;
     }
     out.clear();
 
@@ -242,6 +247,10 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             !r.read_u16(tcount)) {
             return false;
         }
+        // A host may join this onto its own directory to export files, so the wire is not allowed
+        // to name anything outside it - and an embedded NUL would truncate at the C ABI boundary,
+        // leaving the lookup and the listing disagreeing about the same file.
+        if (!is_valid_virtual_path(fe.virtual_path)) return false;
         if (static_cast<size_t>(tcount) > r.remaining() / 2) return false;
         fe.tags.reserve(tcount);
         for (uint16_t j = 0; j < tcount; ++j) {
@@ -273,7 +282,11 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             // A zero-length chunk would leave read_at() with nothing to serve while the file
             // still claims to cover that range - the read succeeds and returns -1 for the
             // whole file. No encoder emits one, so it can only be corruption.
-            if (c.raw_len == 0) return false;
+            //
+            // The upper bound is the decompression bomb: raw_len drives the decompressor's output
+            // buffer size directly, and this envelope may be the public key_id 0 one, so an
+            // absurd value here is a 4 GiB allocation for a 16-byte chunk.
+            if (c.raw_len == 0 || c.raw_len > kMaxChunkRawBytes) return false;
             const DownloadPlanEntry& dp = download_plan[plan_pos];
             c.chunk_id   = dp.chunk_id;
             c.comp_len   = dp.comp_len;

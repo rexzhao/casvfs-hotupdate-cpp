@@ -7,6 +7,8 @@
 #include "casvfs/patch.hpp"
 #include "test_temp_dir.hpp"
 #include "../src/fs_utf8.hpp"
+#include "../src/bin_io.hpp"
+#include "../src/virtual_path.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
 #include <atomic>
@@ -3556,6 +3558,285 @@ void test_patch_review_regressions() {
     std::cout << "[PASS] test_patch_review_regressions" << '\n';
 }
 
+// Builds the plaintext of one envelope by hand: BinReader is what the manifest reader uses, so a
+// hand-written buffer is the only way to feed it bytes a packer would refuse to produce.
+namespace {
+
+std::vector<uint8_t> hand_built_envelope_plaintext(const std::string& path, uint32_t raw_len) {
+    binio::BinWriter w;
+    w.write_u16(0);          // no tags in the table
+    w.write_u32(1);          // one file entry
+    w.write_string(path);
+    w.write_u64(static_cast<uint64_t>(raw_len));
+    w.write_u16(0);          // no tags: an index into the empty table above would be rejected
+    w.write_u32(1);          // one chunk
+    w.write_u32(0);          // plan_index
+    w.write_u32(raw_len);    // raw_len
+    w.write_u8(0);           // flags: raw
+    return w.take();
+}
+
+} // namespace
+
+// Two things a reader takes straight off the wire and hands to something that trusts them: the
+// plaintext size of a chunk (drives an allocation) and the virtual path (drives a file name).
+void test_manifest_bounds_on_paths_and_chunk_sizes() {
+    const fs::path dir = test_temp_root() / "casvfs_wire_bounds";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    // A plan the reader can index against. The chunk itself is never fetched here: the envelope
+    // is judged on its header before any byte of it is decrypted on demand.
+    std::vector<DownloadPlanEntry> plan(1);
+    plan[0].chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>("BoundsChunk"), 11);
+    plan[0].comp_len = 16;
+    plan[0].remote_pack_id = 1;
+    plan[0].remote_offset = 0;
+    plan[0].flags = 0;
+
+    // 1. The decompression bomb. raw_len sizes the output buffer before the payload is looked at,
+    //    and this envelope is the public key_id 0 one, so no key is needed to try it.
+    {
+        std::vector<uint8_t> plain;
+        // A payload that carries a bomb is uncompressed here (flags 0), so smart_decompress must
+        // reject on the bound alone rather than on the size mismatch.
+        casvfs::smart_decompress(reinterpret_cast<const uint8_t*>("x"), 1, 0, 0xFFFFFFFFu, plain);
+        check(plain.empty(), "smart_decompress must refuse an absurd expected_raw_len");
+        check(casvfs::smart_decompress(reinterpret_cast<const uint8_t*>("x"), 1, 0, 64, plain) ==
+                  false,
+              "an uncompressed chunk whose payload does not match its length is refused");
+    }
+
+    // 2. deserialize_file_entries enforces the same ceiling, so a bomb is rejected at parse time
+    //    and never reaches a reader.
+    {
+        auto plain = hand_built_envelope_plaintext("a.bin", 0xFFFFFFFFu);
+        std::vector<FileEntry> entries;
+        check(!casvfs::deserialize_file_entries(plain.data(), plain.size(), plan, entries),
+              "a chunk above kMaxChunkRawBytes must not deserialize");
+    }
+    // A legal one still does, so the bound is a ceiling and not a blanket refusal.
+    {
+        auto plain = hand_built_envelope_plaintext("a.bin", 4096);
+        std::vector<FileEntry> entries;
+        check(casvfs::deserialize_file_entries(plain.data(), plain.size(), plan, entries),
+              "a 4 KiB chunk must still deserialize");
+        check(entries.size() == 1 && entries[0].raw_size == 4096,
+              "the entry read back must match what was written");
+    }
+
+    // 3. Paths. Every one of these can be produced only by tampering, and each has a different
+    //    consequence downstream, so they are checked one by one.
+    const std::vector<std::string> bad_paths = {
+        "",                    // an entry nothing can address
+        "/abs/x",              // absolute: escapes any join
+        "../up/x",             // traversal
+        "a/../b",              // traversal that would normalize to a different file
+        "a/./b",               // durable aliasing
+        "a\\b",               // '\\' is never produced by the packer
+        "a//b",                // empty component
+        "dir/",                // trailing separator
+        std::string("a\0b", 3), // truncates at the C ABI boundary
+        std::string(5000, 'a'), // larger than any real path
+    };
+    for (const auto& bad : bad_paths) {
+        check(!casvfs::is_valid_virtual_path(bad),
+              std::string("this path must be rejected: '").append(bad.c_str()).append("'").c_str());
+        // A tombstone is matched against a FileEntry path, so the two rules must be the same one.
+        check(!casvfs::is_valid_patch_delete_path(bad),
+              "a tombstone must reject exactly what an entry path rejects");
+        auto plain = hand_built_envelope_plaintext(bad, 4096);
+        std::vector<FileEntry> entries;
+        check(!casvfs::deserialize_file_entries(plain.data(), plain.size(), plan, entries),
+              std::string("deserialize must reject the path '").append(bad.c_str()).append("'").c_str());
+    }
+    for (const char* good : {"a.bin", "lua/sys/x.lua.bytes", "StreamingAssets", "a/b/c-d_e.f"}) {
+        check(casvfs::is_valid_virtual_path(good),
+              std::string("this path must be accepted: ").append(good).c_str());
+        check(casvfs::is_valid_patch_delete_path(good),
+              "a tombstone must accept what an entry path accepts");
+    }
+
+    // 4. The writer refuses the same paths, so a release cannot publish an image that will not
+    //    read back. Failure is an empty envelope rather than a silently truncated one.
+    {
+        std::vector<FileEntry> entries(1);
+        entries[0].virtual_path = "../escape.bin";
+        entries[0].raw_size = 1;
+        std::vector<uint8_t> img;
+        check(!casvfs::serialize_file_entries(entries, plan, img),
+              "serialize_file_entries must refuse an escaping path");
+
+        // Sanity: the same call with a legal path succeeds, so (3) is not passing by accident.
+        entries[0].virtual_path = "fine.bin";
+        entries[0].chunks.resize(1);
+        entries[0].chunks[0].chunk_id = plan[0].chunk_id;
+        entries[0].chunks[0].raw_len = 1;
+        entries[0].chunks[0].flags = 0;
+        check(casvfs::serialize_file_entries(entries, plan, img) && !img.empty(),
+              "serialize_file_entries must accept a legal entry");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_manifest_bounds_on_paths_and_chunk_sizes" << '\n';
+}
+
+// A patch that adds pre-tagged content has to be pre-downloadable, exactly like a release.
+// compute_missing_chunks(PatchManifest) had no kPlanFlagPre pass at all, so a client subscribed to
+// "pre" kept the patch's early content waiting for the key that the whole flag exists to get ahead
+// of - the release path did it, the hotfix path did not, and nothing failed, it just downloaded
+// less than asked.
+void test_patch_pre_flag_is_honoured() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_pre";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PatchPreSalt"), 8);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchPrePub"), 7);
+    const Key32 key7 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchPreKey"), 5);
+
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    const fs::path base_in = dir / "base_in";
+    write_file(base_in / "keep.txt", "release keep");
+
+    IngestOptions a{};
+    a.input_dir    = base_in.string();
+    a.output_dir   = (dir / "cdn_a").string();
+    a.version      = 100;
+    a.pack_id      = 100;
+    a.pack_mode    = PackMode::Base;
+    a.global_salt  = salt;
+    a.salt_id      = 1;
+    a.envelope_keys[0] = key0;
+    IngestReport arep{};
+    std::string err;
+    check(run_ingest(a, arep, err), ("base pack failed: " + err).c_str());
+
+    // The next release adds one file that is both sealed under key 7 and tagged "pre".
+    const fs::path next_in = dir / "next_in";
+    write_file(next_in / "keep.txt", "release keep");
+    write_file(next_in / "early.bin", std::string(7000, 'e'));
+
+    IngestOptions b{};
+    b.input_dir    = next_in.string();
+    b.output_dir   = (dir / "cdn_b").string();
+    b.version      = 101;
+    b.pack_id      = 101;
+    b.pack_mode    = PackMode::Base;
+    b.global_salt  = salt;
+    b.salt_id      = 1;
+    b.envelope_keys[0] = key0;
+    b.envelope_keys[7] = key7;
+    b.pre_tag      = "pre";
+    EnvelopeRule early_rule{};
+    early_rule.path_prefix = "early.bin";
+    early_rule.key_id      = 7;
+    b.rules = {early_rule};
+    b.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
+        tags = (path == "early.bin") ? std::vector<std::string>{"pre"}
+                                     : std::vector<std::string>{"core"};
+        return true;
+    };
+    IngestReport brep{};
+    check(run_ingest(b, brep, err), ("next pack failed: " + err).c_str());
+
+    PatchBuildOptions po{};
+    po.from_manifest = (dir / "cdn_a" / "manifest_v0100.bin").string();
+    po.to_manifest   = (dir / "cdn_b" / "manifest_v0101.bin").string();
+    po.output_dir    = (dir / "cdn_b").string();
+    po.patch_id      = 3;
+    po.keys[0]       = key0;
+    po.keys[7]       = key7;
+    PatchBuildReport prep{};
+    check(build_patch_between(po, prep, err), ("make-patch failed: " + err).c_str());
+
+    PatchManifest patch{};
+    check(load_patch_manifest_file(prep.patch_path, patch), "the patch must load back");
+
+    // Which chunks belong to early.bin: readable only with key 7, which the client will not have.
+    Manifest target{};
+    check(load_manifest_file((dir / "cdn_b" / "manifest_v0101.bin").string(), target),
+          "target manifest cannot be read");
+    std::vector<Hash32> early_ids;
+    for (const auto& env : target.envelopes) {
+        if (env.key_id != 7) continue;
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, key7, "v101:key7", target.download_plan, entries)) continue;
+        for (const auto& fe : entries) {
+            if (fe.virtual_path != "early.bin") continue;
+            for (const auto& c : fe.chunks) early_ids.push_back(c.chunk_id);
+        }
+    }
+    check(!early_ids.empty(), "the fixture must produce chunks for the pre-tagged file");
+    // And they must actually carry the flag, or the pass below would be testing nothing.
+    for (const auto& id : early_ids) {
+        const DownloadPlanEntry* found = nullptr;
+        for (const auto& dp : patch.manifest.download_plan) {
+            if (dp.chunk_id == id) found = &dp;
+        }
+        check(found != nullptr, "every pre chunk must be in the patch plan");
+        check((found->flags & kPlanFlagPre) != 0,
+              "the patch must carry kPlanFlagPre for the pre-tagged file");
+    }
+
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u,
+                         512u * 1024u * 1024u});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, key0); // deliberately NOT key 7: early.bin's envelope stays locked
+
+    auto missing_has = [](const std::vector<DownloadPlanEntry>& missing, const Hash32& id) {
+        for (const auto& dp : missing) {
+            if (dp.chunk_id == id) return true;
+        }
+        return false;
+    };
+
+    // 1. Without asking for pre, nothing behind the locked envelope is pulled - the flag must not
+    //    turn into an unconditional pre-download.
+    {
+        SyncFilter plain_filter{};
+        plain_filter.tags = {"core"};
+        const auto missing = vfs.compute_missing_chunks(patch, plain_filter);
+        for (const auto& id : early_ids) {
+            check(!missing_has(missing, id),
+                  "a client that did not ask for pre must not fetch sealed pre content");
+        }
+    }
+
+    // 2. Asking for it in this call's filter is one of the two doors.
+    {
+        SyncFilter pre_filter{};
+        pre_filter.tags = {"core", "pre"};
+        const auto missing = vfs.compute_missing_chunks(patch, pre_filter);
+        for (const auto& id : early_ids) {
+            check(missing_has(missing, id),
+                  "the patch plan must pre-download flagged chunks when the filter asks for pre");
+        }
+    }
+
+    // 3. Holding it in the subscription is the other, and it is the one a real client uses.
+    check(vfs.subscribe_tag("pre"), "subscribe(pre) failed");
+    {
+        SyncFilter plain_filter{};
+        plain_filter.tags = {"core"};
+        const auto missing = vfs.compute_missing_chunks(patch, plain_filter);
+        for (const auto& id : early_ids) {
+            check(missing_has(missing, id),
+                  "a standing pre subscription must pre-download a patch's flagged chunks");
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_pre_flag_is_honoured" << '\n';
+}
+
+
+
 // The equivalence the whole model rests on: applying a patch to its base release must produce
 // exactly what installing the target release produces. Both clients run in one process because a
 // patch is not persisted - a restart goes back to the release current_root.bin names - so the
@@ -5553,6 +5834,8 @@ int main() {
     test_patch_equals_release();
     test_patch_diff_edge_cases();
     test_patch_review_regressions();
+    test_manifest_bounds_on_paths_and_chunk_sizes();
+    test_patch_pre_flag_is_honoured();
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();

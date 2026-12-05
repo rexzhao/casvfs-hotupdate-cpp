@@ -922,6 +922,26 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifes
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifest& patch,
                                                               const SyncFilter& filter) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return patch_missing_chunks_locked(patch, filter, pre_download_wanted_locked(filter));
+}
+
+// Requires state_mu_. Facts only: the keyring and the subscription are read under the caller's
+// lock, which is what makes apply_patch's readiness check atomic with the swap that follows it.
+bool CasVfs::pre_download_wanted_locked(const SyncFilter& filter) const {
+    if (std::find(filter.tags.begin(), filter.tags.end(), kPreDownloadTag) != filter.tags.end()) {
+        return true;
+    }
+    return subscription_has_tag(subscriptions_, kPreDownloadTag);
+}
+
+// Requires state_mu_. Pre-download is opt-in through exactly the same two doors as a release:
+// naming the tag in this call's filter, or holding it in the subscription. A hotfix that adds pre
+// content has to be able to pre-download it too - without that, a client subscribed to "pre"
+// would keep the patch's early content waiting for a key that arrives later.
+std::vector<DownloadPlanEntry> CasVfs::patch_missing_chunks_locked(const PatchManifest& patch,
+                                                                 const SyncFilter& filter,
+                                                                 bool pre_wanted) const {
     std::vector<DownloadPlanEntry> missing;
     const bool has_selector = !filter.tags.empty() || !filter.virtual_paths.empty();
     // Where every chunk lives, from the patch's own plan. A patch carries the delta only, so
@@ -952,26 +972,33 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifes
     };
 
     std::unordered_set<Hash32, Hash32Hash> seen;
-    {
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
-        for (const auto& env : patch.manifest.envelopes) {
-            Key32 key{};
-            if (!keyring_.get_key(env.key_id, key)) continue;
-            std::vector<FileEntry> entries;
-            if (!open_envelope(env, key,
-                               patch_envelope_aad(patch.base_version, patch.patch_id, env.key_id),
-                               patch.manifest.download_plan, entries)) {
-                continue;
+    for (const auto& env : patch.manifest.envelopes) {
+        Key32 key{};
+        if (!keyring_.get_key(env.key_id, key)) continue;
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, key,
+                           patch_envelope_aad(patch.base_version, patch.patch_id, env.key_id),
+                           patch.manifest.download_plan, entries)) {
+            continue;
+        }
+        for (const auto& fe : entries) {
+            if (!wanted(fe)) continue;
+            for (const auto& c : fe.chunks) {
+                if (!seen.insert(c.chunk_id).second) continue;
+                const auto it = by_chunk.find(c.chunk_id);
+                if (it == by_chunk.end()) continue;
+                if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
             }
-            for (const auto& fe : entries) {
-                if (!wanted(fe)) continue;
-                for (const auto& c : fe.chunks) {
-                    if (!seen.insert(c.chunk_id).second) continue;
-                    const auto it = by_chunk.find(c.chunk_id);
-                    if (it == by_chunk.end()) continue;
-                    if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
-                }
-            }
+        }
+    }
+
+    // Pre-download, selected by the plaintext plan flag alone: the envelopes that are still locked
+    // contribute nothing above, and this is what lets their bytes arrive before their key does.
+    if (pre_wanted) {
+        for (const auto& dp : patch.manifest.download_plan) {
+            if ((dp.flags & kPlanFlagPre) == 0) continue;
+            if (!seen.insert(dp.chunk_id).second) continue;
+            if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
         }
     }
     return missing;
@@ -1015,12 +1042,14 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
         SyncFilter filter{};
         filter.tags          = subscriptions_.tags;
         filter.virtual_paths = subscriptions_.pinned_files;
-        // Released before asking: compute_missing_chunks() takes state_mu_ itself, and a
-        // shared lock cannot be taken recursively here. Nothing is mutated meanwhile - update_mu_
-        // still excludes every other writer.
-        lock.unlock();
-        const auto missing = compute_missing_chunks(patch, filter);
-        lock.lock();
+        // Asked under the lock we already hold. This used to unlock, call the public
+        // compute_missing_chunks(), and relock, because that function takes state_mu_ itself and
+        // a shared lock is not re-entrant here. The window it opened was real: add_key() only
+        // takes state_mu_, so between the unlock and the relock it could open an envelope of this
+        // very patch, and the readiness answer computed without that key would then let the swap
+        // below publish files whose chunks were never downloaded (every read_at() returning -1).
+        const bool pre_wanted = pre_download_wanted_locked(filter);
+        const auto missing   = patch_missing_chunks_locked(patch, filter, pre_wanted);
         if (!missing.empty()) {
             return fail("the patch is missing " + std::to_string(missing.size()) +
                         " chunk(s) for subscribed files; download it first");

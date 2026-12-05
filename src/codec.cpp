@@ -230,6 +230,13 @@ CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level) {
 bool smart_decompress(const uint8_t* payload, size_t payload_len,
                       uint8_t flags, size_t expected_raw_len,
                       std::vector<uint8_t>& out_raw) {
+    // Every decompression path funnels through here, and both backends size their output buffer
+    // from `expected_raw_len` before inspecting a single byte of the payload. That number comes
+    // from the manifest, i.e. from something a mirror or a corrupted disk can choose, so it is
+    // bounded here rather than trusted - otherwise a 16-byte chunk claiming 4 GiB is an OOM the
+    // attacker does not need any key to attempt. The manifest reader rejects the same range
+    // earlier; this is the check that holds for callers that build a DownloadPlanEntry themselves.
+    if (expected_raw_len == 0 || expected_raw_len > kMaxChunkRawBytes) return false;
     if ((flags & kChunkFlagCompressed) == 0) {
         if (payload_len != expected_raw_len) return false;
         out_raw.assign(payload, payload + payload_len);

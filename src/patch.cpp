@@ -5,6 +5,7 @@
 #include "casvfs/manifest.hpp"
 #include "casvfs/volume_store.hpp"
 #include "fs_utf8.hpp"
+#include "virtual_path.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -25,10 +26,6 @@ namespace {
 constexpr size_t kPatchHeaderBytes = 4 + 4 + 4 + 4 + 4;
 // CPTS header: magic + fmt + base_version + patch_count = 16 bytes.
 constexpr size_t kStackHeaderBytes = 4 + 4 + 4 + 4;
-
-// A tombstone longer than this is not a virtual path, it is a mistake (or an attempt to make
-// the reader allocate). The longest real paths in the shipped tree are around 200 bytes.
-constexpr uint32_t kMaxDeletePathBytes = 4096u;
 
 class Writer {
 public:
@@ -93,7 +90,7 @@ bool read_deletes(Reader& r, uint32_t count, std::vector<std::string>& out) {
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t plen = 0;
         if (!r.u32(plen)) return false;
-        if (plen == 0 || plen > kMaxDeletePathBytes || r.remaining() < plen) return false;
+        if (plen == 0 || plen > kMaxVirtualPathBytes || r.remaining() < plen) return false;
         std::string p(plen, '\0');
         if (!r.bytes(&p[0], plen)) return false;
         if (!is_valid_patch_delete_path(p)) return false;
@@ -131,25 +128,11 @@ std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_
 }
 
 bool is_valid_patch_delete_path(const std::string& path) {
-    if (path.empty() || path.size() > kMaxDeletePathBytes) return false;
-    // A tombstone is matched against FileEntry::virtual_path, which is always a normalized,
-    // relative, '/'-separated path. Anything else can never match an entry, so accepting it
-    // would at best be useless and at worst hide a caller's mistake ("/a/b" silently failing to
-    // delete "a/b" is the bug that shows up as "the hotfix did not take effect").
-    if (path.front() == '/' || path.back() == '/') return false;
-    if (path.find('\\') != std::string::npos) return false;
-    if (path.find("//") != std::string::npos) return false;
-    // Same rule the packer applies to whitelisted inputs: ".." is rejected on the raw parts,
-    // not after normalization, so "a/../b" cannot become the acceptable "b".
-    const fs::path as_path = fsutf8::path_from_utf8(path);
-    if (as_path.is_absolute() || as_path.has_root_name() || as_path.has_root_directory()) {
-        return false;
-    }
-    for (const auto& part : as_path) {
-        if (part == "..") return false;
-        if (part == ".") return false;
-    }
-    return true;
+    // A tombstone is matched against FileEntry::virtual_path, so it has to obey exactly the rules
+    // an entry's path does - hence one implementation for both. Accepting anything else would at
+    // best be useless and at worst hide a caller's mistake ("/a/b" silently failing to delete
+    // "a/b" shows up as "the hotfix did not take effect").
+    return is_valid_virtual_path(path);
 }
 
 // ============================================================================

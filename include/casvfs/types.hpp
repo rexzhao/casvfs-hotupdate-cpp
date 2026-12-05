@@ -95,6 +95,17 @@ inline constexpr const char* kPreDownloadTag = "pre";
 // nonce rides at the front of the chunk blob instead of in the manifest.
 constexpr size_t kChunkRefWireBytes = 4 + 4 + 1;
 
+// Upper bound on one chunk's *plaintext* size. FastCDC's max chunk (512 KB by default) is what a
+// packer produces, so this is 128x that: generous for any custom chunking, and small enough that
+// a lie fails fast instead of succeeding slowly.
+//
+// It exists because both decompressors size their output buffer straight from the manifest:
+// smart_decompress() reserves/resizes to `expected_raw_len` before looking at the payload, so a
+// 16-byte chunk that declares raw_len = 0xFFFFFFFF makes a reader allocate 4 GiB. That needs no
+// key at all - key_id 0 is the public envelope key - so it is a decompression bomb reachable by
+// anyone who can serve a manifest, corrupt one on disk, or hold a mirror.
+constexpr uint32_t kMaxChunkRawBytes = 64u * 1024u * 1024u;
+
 // Encrypted envelope holding a group of FileEntries
 struct ManifestEnvelope {
     uint32_t             key_id = 0; // 0 = public base key; others = pre-release/event key

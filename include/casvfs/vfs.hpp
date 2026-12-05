@@ -255,6 +255,15 @@ private:
     std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
                                                      const SyncFilter& filter,
                                                      bool pre_wanted) const;
+    // Same, for a patch. Separate from the public overload so a caller that already holds
+    // state_mu_ (apply_patch, doing a readiness check before it swaps in the new table) can ask
+    // without releasing the lock.
+    std::vector<DownloadPlanEntry> patch_missing_chunks_locked(const PatchManifest& patch,
+                                                             const SyncFilter& filter,
+                                                             bool pre_wanted) const;
+    // Requires state_mu_. True when 'pre' is wanted, either by this call's filter or by the
+    // standing subscription.
+    bool pre_download_wanted_locked(const SyncFilter& filter) const;
     // Applies the release's pre-download subscription, then asks missing_chunks_for.
     std::vector<DownloadPlanEntry> compute_missing_chunks_for(const Manifest& target_manifest,
                                                              const SyncFilter& filter) const;
