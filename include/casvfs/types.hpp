@@ -146,7 +146,12 @@ struct DownloadProfile {
 };
 
 constexpr size_t kMaxDownloadProfiles    = 256;
-constexpr size_t kMaxTagsPerProfile      = 256;
+// A profile is a tag *set*, and one tag costs ~20 bytes on the wire, so this bound is about
+// keeping a hostile or lazy config from inflating the manifest, not about how many tags a tier
+// may cover. It has to sit above what a real content line needs: with the shard groups gone there
+// is no catch-all group any more, so a tier that means "everything except the downloadable and
+// dynamic content" has to name each of those tags, which is ~710 on the current line.
+constexpr size_t kMaxTagsPerProfile      = 4096;
 
 // Complete version manifest
 struct Manifest {
