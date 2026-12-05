@@ -4336,6 +4336,126 @@ void test_cli_filtered_sync_end_to_end() {
     std::cout << "[PASS] test_cli_filtered_sync_end_to_end\n";
 }
 
+// `plan --mode <profile>` used to pick a shard profile. When the shard layer went away the call
+// site was deleted and the flag was not, so it parsed fine, read nothing and priced the entire
+// release - a caller asking for less data silently got all of it. These assertions pin the
+// restored meaning: the named profile narrows the run to its tags, an unknown name fails loudly,
+// and mixing a profile with --tag is refused instead of being widened behind the caller's back.
+void test_cli_profile_mode_narrows_the_plan() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_profile_mode_narrows_the_plan (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_test_cli_profile_mode";
+    fs::remove_all(root);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("PmSalt"), 6));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("PmKey"), 5));
+
+    // Three files with three different tags, so an unfiltered plan (3), `lean` (1) and `wide`
+    // (2) are all distinct - otherwise "wide" and "no filter" would be indistinguishable.
+    write_file(root / "src/ab/core.ab", std::vector<uint8_t>(48 * 1024, 0x11));
+    write_file(root / "src/ab/hd.ab", std::vector<uint8_t>(48 * 1024, 0x33));
+    write_file(root / "src/ab/extra.ab", std::vector<uint8_t>(48 * 1024, 0x55));
+    write_file(root / "files.txt",
+               std::vector<uint8_t>{'a','b','/','c','o','r','e','.','a','b','\n',
+                                    'a','b','/','h','d','.','a','b',' ','=',' ',
+                                    'h','d','\n',
+                                    'a','b','/','e','x','t','r','a','.','a','b',' ','=',' ',
+                                    'e','x','t','r','a','\n'});
+
+    const std::string src = (root / "src").string();
+    const std::string cdn = (root / "cdn").string();
+    const std::string store = (root / "store").string();
+    const std::string manifest = cdn + "/manifest_v0020.bin";
+
+    std::string out;
+    check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "20",
+                        "--pack-mode", "delta", "--salt", salt_hex, "--key", "0:" + key_hex,
+                        "--file-list", (root / "files.txt").string(),
+                        "--profile", "lean:core", "--profile", "wide:core,hd"}, &out) == 0,
+          ("cli pack with --profile failed: " + out).c_str());
+
+    const auto plan = [&](const std::vector<std::string>& extra, std::string& text) {
+        std::vector<std::string> args = {"plan", "--store", store, "--cdn", cdn,
+                                         "--manifest", manifest, "--key", "0:" + key_hex};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return run_cli(exe, args, &text);
+    };
+
+    // The unfiltered plan is the whole release. Counts only: a fixture of repeated bytes
+    // compresses to almost nothing, so the byte total says more about zstd than about filtering.
+    check(plan({}, out) == 0, ("unfiltered plan failed: " + out).c_str());
+    check(out.find("Missing Chunks:       3") != std::string::npos,
+          ("an unfiltered plan must price every file: " + out).c_str());
+
+    // lean covers only the default-tag file.
+    check(plan({"--mode", "lean"}, out) == 0, ("plan --mode lean failed: " + out).c_str());
+    check(out.find("Missing Chunks:       1") != std::string::npos,
+          ("--mode lean should price only the core file: " + out).c_str());
+
+    // wide covers two of the three, so it must not behave like "no filter".
+    check(plan({"--mode", "wide"}, out) == 0, ("plan --mode wide failed: " + out).c_str());
+    check(out.find("Missing Chunks:       2") != std::string::npos,
+          ("--mode wide should price the core and hd files: " + out).c_str());
+
+    // An unknown name is a usage error that names what is available, not a silent full plan.
+    check(plan({"--mode", "lean_typo"}, out) != 0,
+          "--mode with an unknown profile must fail");
+    check(out.find("lean") != std::string::npos && out.find("wide") != std::string::npos,
+          ("an unknown --mode should list the profiles it knows: " + out).c_str());
+
+    // Mixing a profile with an explicit selector would have to guess, so it is refused.
+    check(plan({"--mode", "lean", "--tag", "hd"}, out) != 0,
+          "--mode combined with --tag must be refused");
+
+    // A pure hotfix run has no release to read a profile from, and a patch's embedded manifest
+    // is a fragment that declares none: say so instead of claiming the manifest has no profiles.
+    write_file(root / "src2/ab/core.ab", std::vector<uint8_t>(48 * 1024, 0x11));
+    write_file(root / "src2/ab/extra.ab", std::vector<uint8_t>(4 * 1024, 0x44));
+    write_file(root / "files2.txt",
+               std::vector<uint8_t>{'a','b','/','c','o','r','e','.','a','b','\n',
+                                    'a','b','/','e','x','t','r','a','.','a','b',' ','=',' ',
+                                    'h','d','\n'});
+    const std::string manifest2 = cdn + "/manifest_v0021.bin";
+    check(run_cli(exe, {"pack", "--in", (root / "src2").string(), "--delta-out", cdn,
+                        "--version", "21", "--pack-mode", "delta", "--salt", salt_hex,
+                        "--key", "0:" + key_hex,
+                        "--file-list", (root / "files2.txt").string(),
+                        "--profile", "lean:core", "--profile", "wide:core,hd"}, &out) == 0,
+          ("second pack failed: " + out).c_str());
+    check(run_cli(exe, {"make-patch", "--from", manifest, "--to", manifest2, "--patch", "4",
+                        "--out", cdn, "--key", "0:" + key_hex}, &out) == 0,
+          ("make-patch failed: " + out).c_str());
+    const std::string patch = cdn + "/patch_v0020_p0004.bin";
+    check(fs::exists(patch), "make-patch should have written patch_v0020_p0004.bin");
+
+    // Mount the base release first: otherwise the earlier "a patch needs a mounted release" guard
+    // answers, and the profile question would never be reached.
+    check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--activate"}, &out) == 0,
+          ("installing the base release failed: " + out).c_str());
+
+    check(run_cli(exe, {"plan", "--store", store, "--cdn", cdn, "--patch", patch,
+                        "--mode", "lean"}, &out) != 0,
+          "plan --patch --mode without a release must be refused");
+    check(out.find("needs the release") != std::string::npos,
+          ("the refusal should say the release is what carries profiles: " + out).c_str());
+
+    // Priced against the release, the same patch run works and stays narrowed.
+    check(run_cli(exe, {"plan", "--store", store, "--cdn", cdn, "--manifest", manifest,
+                        "--patch", patch, "--mode", "lean", "--key", "0:" + key_hex},
+                  &out) == 0,
+          ("plan --manifest --patch --mode failed: " + out).c_str());
+    check(out.find("missing chunks:") != std::string::npos,
+          ("a patch priced under a profile should report its chunks: " + out).c_str());
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_cli_profile_mode_narrows_the_plan\n";
+}
+
 // The pack progress hook is opt-in and only ever reports numbers: nothing is printed by
 // the library, and skipping the hook must not change the result. This pins the contract a
 // front-end relies on (a zero snapshot, one per file, one sealing marker, monotone
@@ -5436,6 +5556,7 @@ int main() {
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();
+    test_cli_profile_mode_narrows_the_plan();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

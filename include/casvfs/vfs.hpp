@@ -33,14 +33,6 @@ struct SyncPlanOptions {
 // matching either is included); with both empty the filter either means "everything"
 // or "nothing", decided by include_all_when_empty.
 //
-// Which files of a target manifest to sync. Tags and virtual_paths are a union (a file
-// matching either is included); with both empty the filter either means "everything"
-// or "nothing", decided by include_all_when_empty.
-//
-// Which files of a target manifest to sync. Tags and virtual_paths are a union (a file
-// matching either is included); with both empty the filter either means "everything"
-// or "nothing", decided by include_all_when_empty.
-//
 // Only files inside an envelope the keyring can open are addressable by tag or path:
 // a locked envelope hides its file table, so its chunks are reachable only through the
 // unfiltered form, which is how content behind a not-yet-delivered key is pre-downloaded.

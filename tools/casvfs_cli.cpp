@@ -686,12 +686,12 @@ int cmd_make_patch(int argc, char** argv) {
     if (opts.from_manifest.empty() || opts.to_manifest.empty()) {
         std::cerr
             << "Usage: casvfs_cli make-patch --from <manifest|root> --to <manifest|root> "
-               "[--cdn <dir>] [--out <dir>] [--patch <id>] "
+               "[--out <dir>] [--patch <id>] "
                "--key id:64hex... [--max-files <n>] [--level <n>]\n"
-               "  Diffs the two releases' file tables and writes patch_v<from>_p<id>.bin.\n"
+               "  Diffs the two releases' file tables and writes patch_v<from>_p<id>.bin into\n"
+               "  --out (default: the directory holding --to).\n"
                "  No pack is written: every chunk the patch references already lives in the\n"
-               "  packs the two manifests describe. --cdn is required when either side is a\n"
-               "  sharded release (its sub-manifest images live in the packs).\n";
+               "  packs the two manifests describe.\n";
         return 2;
     }
     if (!have_keys) {
@@ -765,12 +765,47 @@ bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offse
     return true;
 }
 
+// --mode <name> narrows a plan or a sync to one of the manifest's own download profiles.
+//
+// This used to pick a shard profile. When the shard layer went away the call site was deleted and
+// the flag was not, so `plan --mode minimal` parsed fine, read nothing, and priced the whole
+// release: a caller asking for less data silently got all of it. A profile is a tag set in fmt 6,
+// which is exactly what SyncFilter wants, so the fix is a tag assignment - but it has to happen in
+// each branch that does the pricing, because a patch is priced from its own embedded manifest.
+bool apply_profile_mode(const std::vector<casvfs::DownloadProfile>& profiles,
+                        const std::string& name, casvfs::SyncFilter& filter) {
+    if (name.empty()) return true;
+    const casvfs::DownloadProfile* found = nullptr;
+    for (const auto& p : profiles) {
+        if (p.name == name) { found = &p; break; }
+    }
+    if (found == nullptr) {
+        std::cerr << "No download profile named '" << name << "'";
+        if (profiles.empty()) {
+            std::cerr << " (this manifest declares none)\n";
+        } else {
+            std::cerr << "; available:";
+            for (const auto& p : profiles) std::cerr << ' ' << p.name;
+            std::cerr << '\n';
+        }
+        return false;
+    }
+    // A profile already fixes a tag set, and --tag/--file are a union with it, so accepting both
+    // would quietly widen the run past what either of them asked for.
+    if (!filter.tags.empty() || !filter.virtual_paths.empty()) {
+        std::cerr << "--mode " << name
+                  << " cannot be combined with --tag/--file: a profile already fixes the tag set\n";
+        return false;
+    }
+    filter.tags = found->tags;
+    return true;
+}
+
 int cmd_plan(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
-    // --mode <profile> answers "what would a <name> client pull" using the root's own
-    // profile list instead of the local subscription. --cdn lets a missing shard manifest
-    // be read straight from the packs, so the data half is known before anything syncs.
+    // --mode <profile> answers "what would a <name> client pull" using the manifest's own
+    // profile list instead of the local subscription.
     std::string mode;
     std::string cdn_dir;
     casvfs::SyncPlanOptions opts{};
@@ -835,8 +870,10 @@ int cmd_plan(int argc, char** argv) {
     // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
     if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
         std::cerr << "Usage: casvfs_cli plan --store <dir> [--manifest <path>] [--patch <path>]... "
-                     "[--tag T...] [--file P...]\n"
+                     "[--mode NAME] [--tag T...] [--file P...]\n"
                      "        [--key id:64hex...] [--max-gap N] [--max-range N] [--verbose] [--json]\n"
+                     "  --mode prices what a client on the named download profile would pull; it\n"
+                     "  cannot be mixed with --tag/--file, which would widen the run past it.\n"
                      "  --tag/--file need --key (or a populated keyring): a locked envelope has no\n"
                      "  readable file table, so its files cannot be matched by tag or path.\n";
         return 1;
@@ -857,8 +894,7 @@ int cmd_plan(int argc, char** argv) {
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     // A patch is priced on its own: its plan names where every chunk it needs lives, so this
-    // needs no release details beyond the store's own contents. Runs BEFORE the sharded branch,
-    // which returns early - a patch has no root and no shards.
+    // needs no release details beyond the store's own contents.
     if (!patch_paths.empty()) {
         if (patch_paths.size() > 1) {
             std::cerr << "--patch takes one patch: a patch already carries everything since its "
@@ -874,6 +910,17 @@ int cmd_plan(int argc, char** argv) {
         if (!casvfs::load_patch_manifest_file(patch_paths.front(), patch)) {
             std::cerr << "Cannot read patch " << patch_paths.front() << "\n";
             return 1;
+        }
+        // A patch's embedded manifest is a fragment - it names only the files that changed - so it
+        // carries no download profiles. Resolving --mode against the release is also what the
+        // caller means: "what would a client on this profile still have to fetch".
+        if (!mode.empty()) {
+            if (release.manifest.profiles.empty()) {
+                std::cerr << "--mode needs the release, not the patch: a patch carries no download "
+                             "profiles. Pass --manifest <base release> as well.\n";
+                return 1;
+            }
+            if (!apply_profile_mode(release.manifest.profiles, mode, filter)) return 1;
         }
         const auto patch_missing = vfs.compute_missing_chunks(patch, filter);
         const auto patch_ranges  = vfs.build_range_sync_plan(patch, filter, opts);
@@ -896,6 +943,7 @@ int cmd_plan(int argc, char** argv) {
 
 
     casvfs::Manifest target = release.manifest;
+    if (!apply_profile_mode(target.profiles, mode, filter)) return 1;
     const auto missing = vfs.compute_missing_chunks(target, filter);
     const auto ranges  = vfs.build_range_sync_plan(target, filter, opts);
 
@@ -1158,8 +1206,9 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>]... "
                      "[--key id:64hex...] [--activate] [--pending] "
-                     "[--tag T...] [--file PATH...] "
+                     "[--mode NAME] [--tag T...] [--file PATH...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
+                     "  --mode narrows the run to the named download profile's tags.\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
                      "  the whole download plan is synced. --file pins each path after the chunks\n"
                      "  are durable so a later gc cannot reclaim it; --no-pin opts out.\n"
@@ -1190,12 +1239,20 @@ int cmd_sync(int argc, char** argv) {
             std::cerr << "Failed to save keyring\n";
             return 1;
         }
+        // A pure hotfix has no release to read a profile list from, and a patch's embedded
+        // manifest is a fragment that declares none.
+        if (!profile_mode.empty()) {
+            std::cerr << "--mode needs the release, not the patch: a patch carries no download "
+                         "profiles. Pass --manifest <base release> as well.\n";
+            return 1;
+        }
         return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
     }
 
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest target = release.manifest;
+    if (!apply_profile_mode(target.profiles, profile_mode, filter)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
@@ -1334,16 +1391,15 @@ int cmd_sync(int argc, char** argv) {
     }
 
     // Step 4: the patch, on top of the release that just landed (or the one already mounted when
-    // no --manifest was given). It edits a release, so one has to be there.
+    // no --manifest was given). It edits a release, so one has to be there. --mode was resolved
+    // against the release above, so `filter` already carries the profile's tags down here.
     if (!patch_paths.empty()) {
         if (patch_paths.size() > 1) {
             std::cerr << "--patch takes one patch: a patch already carries everything since its "
                          "base release\n";
             return 1;
         }
-        const int patch_rc =
-            sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
-        if (patch_rc != 0) return patch_rc;
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1373,14 +1429,29 @@ int cmd_sync(int argc, char** argv) {
         std::cout << "  Pinned:                " << pinned.size()
                   << " file(s) (protected from gc until unpinned)\n";
     }
-    // A tag the caller asked for but never subscribed is downloaded and then dropped by
-    // the next gc, which looks like the sync itself did nothing.
-    for (const auto& tag : filter.tags) {
+    // A tag the caller asked for but never subscribed is downloaded and then dropped by the next
+    // gc, which looks like the sync itself did nothing. Summarised rather than repeated per tag:
+    // a download profile carries hundreds of tags, and one line each buried the rest of the report.
+    {
         const auto subs = vfs.subscribed_tags();
-        if (std::find(subs.begin(), subs.end(), tag) == subs.end()) {
-            std::cout << "  Note:                  tag '" << tag
-                      << "' is not subscribed; run `casvfs_cli subscribe --store " << store_dir
-                      << " --tag " << tag << "` or the next gc will reclaim it.\n";
+        std::vector<std::string> unsubscribed;
+        for (const auto& tag : filter.tags) {
+            if (std::find(subs.begin(), subs.end(), tag) == subs.end()) {
+                unsubscribed.push_back(tag);
+            }
+        }
+        if (!unsubscribed.empty()) {
+            std::cout << "  Note:                  " << unsubscribed.size() << " tag(s) from this "
+                      << "run are not subscribed; the next gc will reclaim their chunks. "
+                      << "Subscribe first, e.g.";
+            for (size_t i = 0; i < unsubscribed.size() && i < 3; ++i) {
+                std::cout << " casvfs_cli subscribe --store " << store_dir << " --tag "
+                          << unsubscribed[i] << ";";
+            }
+            if (unsubscribed.size() > 3) {
+                std::cout << " ... (" << (unsubscribed.size() - 3) << " more)";
+            }
+            std::cout << char(10);
         }
     }
     if (delay_ms > 0) {
