@@ -451,7 +451,8 @@ void CasVfs::rebuild_file_table_locked() {
     for (const auto& env : applied_patch_.manifest.envelopes) {
         Key32 k{};
         if (!keyring_.get_key(env.key_id, k)) {
-            applied_patch_unreadable_ = true;
+            // Same distinction as the release above: a locked envelope is not an unreadable one.
+            // Its chunks are absent from `visible`, which is what GC protects.
             continue;
         }
         std::vector<FileEntry> entries;
@@ -1508,18 +1509,6 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                     if (wanted) live_set.insert(c.chunk_id);
                 }
             }
-            // Chunks behind a still-locked envelope have to survive: its key may arrive later,
-            // and the download that paid for those bytes already happened.
-            //
-            // "Not visible" is not a sound test on its own. With CAS dedup a chunk can be shared
-            // by a *visible but unwanted* file (its tag was unsubscribed) and a file inside a
-            // locked envelope - same plaintext, same salt, same chunk id. The visible file puts it
-            // in `visible` without putting it in `live_set`, and a "not visible" filter would then
-            // skip it as already explained, deleting bytes the locked envelope still needs.
-            //
-            // So the rule is the conservative one, deliberately: as soon as one envelope cannot
-            // be opened, keep the whole plan. Trimming is only safe when every envelope is
-            // readable, and the difference is disk space versus data loss.
             // Everything the file table cannot explain is kept. That covers a locked envelope's
             // chunks (unreadable by construction, hence absent from `visible`) and any plan entry
             // no file references, while a *visible but unwanted* file's chunks become collectable
@@ -1539,9 +1528,9 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes) {
                 }
             }
 
-            // The applied patch, treated the same way: what is visible and wanted may be
-            // trimmed, but a patch with any sealed envelope keeps its whole plan (same CAS-dedup
-            // reasoning as above).
+            // The applied patch follows the same rule: what the merged table cannot explain is
+            // kept, so a sealed patch envelope's chunks survive and a merely unwanted one's do
+            // not.
             //
             // Only while it still belongs to the mounted release: a release switch clears the
             // patch, but the guard costs one comparison and keeps a mismatched state from pinning

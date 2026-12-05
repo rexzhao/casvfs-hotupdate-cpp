@@ -2827,6 +2827,137 @@ void write_random_file(const fs::path& p, size_t n, uint32_t seed) {
     for (auto& b : buf) b = static_cast<uint8_t>(rng() & 0xFFu);
     write_file(p, buf);
 }
+// A locked envelope must not disable selective GC.
+//
+// The shard-era rule protected the whole plan as soon as one envelope was sealed, because a chunk
+// could then be shared between a locked envelope and a visible-but-unwanted file. fmt 5/6 derives
+// one content key per key_id, so the same plaintext under two key_ids yields two different chunk
+// ids: a locked envelope cannot hide a chunk a visible file also references. Everything the file
+// table cannot explain is therefore already absent from `visible`, and GC can keep exactly that.
+//
+// This is the regression a real client hits: one pre-release bundle in the release, 20 GB of
+// optional content unsubscribed, and nothing reclaimed.
+void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
+    const fs::path dir = test_temp_root() / "casvfs_gc_locked";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "in", ec);
+
+    const Key32 salt    = blake3_hash(reinterpret_cast<const uint8_t*>("GcLockSalt"), 10);
+    const Key32 pub     = blake3_hash(reinterpret_cast<const uint8_t*>("GcLockPub"), 9);
+    const Key32 private_key = blake3_hash(reinterpret_cast<const uint8_t*>("GcLockPrivate"), 14);
+
+    write_random_file(dir / "in" / "kept.bin", 6000, 81);       // tag "core", subscribed
+    write_random_file(dir / "in" / "optional.bin", 6500, 82);   // tag "hd", NOT subscribed
+    write_random_file(dir / "in" / "sealed.bin", 7000, 83);     // key 7, client has no key
+
+    casvfs::IngestOptions o{};
+    o.input_dir    = (dir / "in").string();
+    o.output_dir   = (dir / "rel").string();
+    o.version      = 100;
+    o.pack_id      = 100;
+    o.pack_mode    = casvfs::PackMode::Base;
+    o.global_salt  = salt;
+    o.salt_id      = 1;
+    o.envelope_keys[0] = pub;
+    o.envelope_keys[7] = private_key;
+    o.default_tag  = "core";
+    casvfs::EnvelopeRule rule{};
+    rule.path_prefix = "sealed.bin";
+    rule.key_id      = 7;
+    o.rules = {rule};
+    o.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
+        if (path == "optional.bin") tags = {"hd"};
+        else if (path == "sealed.bin") tags = {"event"};
+        else tags = {"core"};
+        return true;
+    };
+
+    casvfs::IngestReport rep{};
+    std::string err;
+    check(casvfs::run_ingest(o, rep, err), (std::string("pack failed: ") + err).c_str());
+
+    casvfs::Manifest m{};
+    check(casvfs::load_manifest_file((dir / "rel" / "manifest_v0100.bin").string(), m),
+          "manifest cannot be read");
+
+    // Collect the chunk ids per file, using whichever key that file was sealed under.
+    auto chunks_of = [&](uint32_t key_id, const Key32& key, const std::string& want,
+                         std::vector<casvfs::Hash32>& out) {
+        for (const auto& env : m.envelopes) {
+            if (env.key_id != key_id) continue;
+            std::vector<casvfs::FileEntry> entries;
+            if (!casvfs::open_envelope(env, key, "v100:key" + std::to_string(key_id),
+                                       m.download_plan, entries)) {
+                return false;
+            }
+            for (const auto& fe : entries) {
+                if (fe.virtual_path != want) continue;
+                for (const auto& c : fe.chunks) out.push_back(c.chunk_id);
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<casvfs::Hash32> kept_ids, optional_ids, sealed_ids;
+    check(chunks_of(0, pub, "kept.bin", kept_ids), "kept.bin not found");
+    check(chunks_of(0, pub, "optional.bin", optional_ids), "optional.bin not found");
+    // Read for the assertion below only: the client under test will NOT have this key.
+    check(chunks_of(7, private_key, "sealed.bin", sealed_ids), "sealed.bin not found");
+    check(!kept_ids.empty() && !optional_ids.empty() && !sealed_ids.empty(),
+          "the fixture must produce chunks for all three files");
+
+    // The client: public key only, subscribed to "core" (not "hd"), so the optional file is
+    // visible but unwanted and the sealed file is invisible.
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = (dir / "store").string();
+    casvfs::CasVfs vfs(cfg);
+    check(vfs.init(), "store init failed");
+    check(vfs.add_key_and_save(0, pub), "adding the public key failed");
+
+    std::vector<casvfs::VolumeStore::PendingChunk> staged;
+    for (const auto& dp : m.download_plan) {
+        std::vector<uint8_t> bytes;
+        check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                              dp.comp_len, bytes),
+              "cannot read a planned chunk");
+        casvfs::VolumeStore::PendingChunk pc{};
+        pc.chunk_id   = dp.chunk_id;
+        pc.ciphertext = std::move(bytes);
+        staged.push_back(std::move(pc));
+    }
+    check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
+    check(vfs.activate_manifest(m, true), "activate failed");
+
+    // Every chunk is here, and only `kept.bin` is readable (the sealed envelope's files are not
+    // in the table because its key is absent - that is the locked case, not the unreadable one).
+    check(vfs.is_file_ready("kept.bin"), "the subscribed file must be readable");
+    check(!vfs.file_exists("sealed.bin"), "a locked envelope must not expose its files");
+
+    vfs.run_gc(0.0, 8);
+
+    for (const auto& id : kept_ids) {
+        check(vfs.store().has_chunk(id), "GC collected a subscribed file's chunk");
+    }
+    // The point of this test: the optional file's chunks are visible (its envelope is open) but
+    // unwanted (its tag is not subscribed), so they must be reclaimable even though another
+    // envelope of the same manifest is locked.
+    for (const auto& id : optional_ids) {
+        check(!vfs.store().has_chunk(id),
+              "GC kept an unsubscribed file's chunk just because another envelope is locked");
+    }
+    // And the locked envelope's chunks must survive: they are absent from `visible`, which is
+    // exactly what GC protects.
+    for (const auto& id : sealed_ids) {
+        check(vfs.store().has_chunk(id),
+              "GC collected a chunk that only a locked envelope references");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_gc_trims_unsubscribed_content_next_to_a_locked_envelope" << '\n';
+}
+
+
 // The one new capability of fmt 6: encryption and pre-download are orthogonal.
 //
 // A locked envelope hides its file table, so a keyless client cannot tell which chunks belong to
@@ -5295,6 +5426,7 @@ int main() {
     test_subscription_concurrency_and_abi();
     test_filtered_sync_pin_protection();
     test_commit_failure_reasons();
+    test_gc_trims_unsubscribed_content_next_to_a_locked_envelope();
     test_pre_flag_is_orthogonal_to_encryption();
     test_patch_wire_format();
     test_patch_ingest_end_to_end();
