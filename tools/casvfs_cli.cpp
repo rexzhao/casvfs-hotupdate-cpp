@@ -801,6 +801,28 @@ bool apply_profile_mode(const std::vector<casvfs::DownloadProfile>& profiles,
     return true;
 }
 
+// A run with no explicit selector follows the store's subscription: "sync me" means "the files I
+// subscribed to", which is what a host that configured a profile expects. --tag/--file/--mode
+// still win, and a run that names one of them is never widened or narrowed here.
+//
+// A store whose subscription holds only the default tag counts as unconfigured: init() seeds it
+// with `core`, and `core` is the fallback tag for files that carry none, so reading that as a real
+// selection would make a bare first `sync` install nothing at all. The cost of the other reading
+// is bounded - a store that genuinely wants "untagged files only" gets the whole plan instead, and
+// the Filter line below says so before anything is downloaded.
+//
+// Returns the description to report, empty when the subscription did not decide. This is the one
+// default that changes what a sync costs by a factor of two, and "In Scope: see Missing Chunks"
+// does not say which rule chose it.
+std::string apply_default_selector(casvfs::CasVfs& vfs, casvfs::SyncFilter& filter) {
+    if (!filter.tags.empty() || !filter.virtual_paths.empty()) return {};
+    auto subs = vfs.subscribed_tags();
+    if (subs.empty() || (subs.size() == 1 && subs.front() == casvfs::kDefaultTag)) return {};
+    const size_t n = subs.size();
+    filter.tags = std::move(subs);
+    return std::to_string(n) + " tag(s) from the store's subscription";
+}
+
 int cmd_plan(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
@@ -893,6 +915,11 @@ int cmd_plan(int argc, char** argv) {
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
+    // Decided once, before either branch prices anything: a patch and a release are both narrowed
+    // by the same rule, and --mode names its own tag set so it must not be pre-filled here.
+    std::string default_filter;
+    if (mode.empty()) default_filter = apply_default_selector(vfs, filter);
+
     // A patch is priced on its own: its plan names where every chunk it needs lives, so this
     // needs no release details beyond the store's own contents.
     if (!patch_paths.empty()) {
@@ -930,8 +957,11 @@ int cmd_plan(int argc, char** argv) {
         uint64_t read_bytes = 0;
         for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
 
-        std::cout << "Patch p" << patch.patch_id << " on base v" << patch.base_version << "\n"
-                  << "  deleted paths:   ";
+        std::cout << "Patch p" << patch.patch_id << " on base v" << patch.base_version << "\n";
+        if (!default_filter.empty()) {
+            std::cout << "  Filter:          " << default_filter << "\n";
+        }
+        std::cout << "  deleted paths:   ";
         for (const auto& d : patch.deleted_paths) std::cout << d << ' ';
         std::cout << "\n"
                   << "  missing chunks:  " << patch_missing.size() << "\n"
@@ -1004,16 +1034,32 @@ int cmd_plan(int argc, char** argv) {
               << "  Local Store:          " << store_dir << " (" << vfs.indexed_chunk_count() << " chunks indexed)\n";
     if (filtered) {
         std::cout << "  Filter:               ";
-        bool first = true;
-        for (const auto& t : filter.tags) {
-            std::cout << (first ? "tag=" : ", tag=") << t;
-            first = false;
+        // A profile carries hundreds of tags; listing them all buried the numbers this command
+        // exists to print, so long lists are summarised and --verbose still shows the rest.
+        const size_t shown = verbose ? filter.tags.size() : std::min<size_t>(filter.tags.size(), 8);
+        for (size_t i = 0; i < shown; ++i) {
+            std::cout << (i == 0 ? "tag=" : ", tag=") << filter.tags[i];
         }
-        for (const auto& f : filter.virtual_paths) {
-            std::cout << (first ? "file=" : ", file=") << f;
-            first = false;
+        if (shown < filter.tags.size()) {
+            std::cout << " ... (" << filter.tags.size() << " tags total)";
+        }
+        if (!filter.virtual_paths.empty()) {
+            const size_t fshown =
+                verbose ? filter.virtual_paths.size()
+                        : std::min<size_t>(filter.virtual_paths.size(), 8);
+            for (size_t i = 0; i < fshown; ++i) {
+                std::cout << (shown == 0 && i == 0 ? "file=" : ", file=")
+                          << filter.virtual_paths[i];
+            }
+            if (fshown < filter.virtual_paths.size()) {
+                std::cout << " ... (" << filter.virtual_paths.size() << " files total)";
+            }
         }
         std::cout << "\n";
+    }
+    if (!default_filter.empty()) {
+        std::cout << "  Filter Source:        " << default_filter
+                  << " (none given, so the subscription decided)\n";
     }
     std::cout << "  Manifest Chunks:      " << target.download_plan.size() << "\n"
               << "  In Scope:             " << (filtered
@@ -1045,8 +1091,8 @@ int cmd_plan(int argc, char** argv) {
 // manifest operation, so "sync a patch" is exactly "fetch the chunks it names, then apply it".
 // Returns 0 on success, a command exit code otherwise.
 int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::string& path,
-                   const casvfs::SyncFilter& filter, const casvfs::SyncPlanOptions& plan_opts,
-                   bool activate_now) {
+                   const std::string& filter_desc, const casvfs::SyncFilter& filter,
+                   const casvfs::SyncPlanOptions& plan_opts, bool activate_now) {
     casvfs::PatchManifest patch{};
     if (!casvfs::load_patch_manifest_file(path, patch)) {
         std::cerr << "Cannot read patch " << path << char(10);
@@ -1087,6 +1133,9 @@ int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::s
         if (!vfs.apply_patch(patch, &why)) {
             std::cerr << "Cannot apply the patch: " << why << char(10);
             return 1;
+        }
+        if (!filter_desc.empty()) {
+            std::cout << "Filter: " << filter_desc << char(10);
         }
         std::cout << "Patch p" << patch.patch_id << " applied on base v" << patch.base_version
                   << " (" << fetched << " B fetched)" << char(10);
@@ -1246,7 +1295,9 @@ int cmd_sync(int argc, char** argv) {
                          "profiles. Pass --manifest <base release> as well.\n";
             return 1;
         }
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
+        const std::string default_filter = apply_default_selector(vfs, filter);
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), default_filter, filter, plan_opts,
+                              activate_now);
     }
 
     ReleaseTarget release{};
@@ -1262,6 +1313,10 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
+    // After --mode had its chance: a profile names its own tag set, and the subscription must not
+    // pre-fill the filter it would then conflict with.
+    const std::string default_filter =
+        profile_mode.empty() ? apply_default_selector(vfs, filter) : std::string{};
 
     for (const auto& kv : keys) {
         vfs.add_key(kv.first, kv.second);
@@ -1399,7 +1454,8 @@ int cmd_sync(int argc, char** argv) {
                          "base release\n";
             return 1;
         }
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), default_filter, filter, plan_opts,
+                              activate_now);
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1416,6 +1472,10 @@ int cmd_sync(int argc, char** argv) {
 
     std::cout << "Sync succeeded (manifest v"
               << release.version() << ")\n"
+              << (default_filter.empty()
+                      ? std::string{}
+                      : "  Filter Source:         " + default_filter +
+                            " (none given, so the subscription decided)\n")
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
               << batcher.committed_bytes() << " B ciphertext)\n"

@@ -4687,6 +4687,90 @@ void test_cli_filtered_sync_end_to_end() {
 // release - a caller asking for less data silently got all of it. These assertions pin the
 // restored meaning: the named profile narrows the run to its tags, an unknown name fails loudly,
 // and mixing a profile with --tag is refused instead of being widened behind the caller's back.
+// A run with no selector follows the store's subscription. That default decides whether a client
+// pulls 11 GB or 42 GB, and it used to be silently "the whole plan": nothing failed, the number
+// was just 2.3x too large, and GC reclaimed the surplus afterwards - so only bandwidth was wasted
+// and the store looked correct. A store whose subscription holds just the default tag counts as
+// unconfigured, so a bare first install still prices everything.
+void test_cli_plan_follows_the_subscription() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_plan_follows_the_subscription (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_cli_subscription";
+    fs::remove_all(root);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("SubSalt"), 7));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("SubKey"), 6));
+
+    // One untagged file (falls back to the default tag) plus two explicit tags, so "only the
+    // default tag" and "a real subscription" differ by chunk count alone.
+    write_file(root / "src/ab/plain.ab", std::vector<uint8_t>(48 * 1024, 0x11));
+    write_file(root / "src/ab/main.ab", std::vector<uint8_t>(48 * 1024, 0x22));
+    write_file(root / "src/ab/extra.ab", std::vector<uint8_t>(48 * 1024, 0x33));
+    write_file(root / "files.txt",
+               std::vector<uint8_t>{'a','b','/','p','l','a','i','n','.','a','b','\n',
+                                    'a','b','/','m','a','i','n','.','a','b',' ','=',' ',
+                                    'm','a','i','n','\n',
+                                    'a','b','/','e','x','t','r','a','.','a','b',' ','=',' ',
+                                    'x','t','r','a','\n'});
+
+    const std::string src = (root / "src").string();
+    const std::string cdn = (root / "cdn").string();
+    const std::string store = (root / "store").string();
+    const std::string manifest = cdn + "/manifest_v0030.bin";
+
+    std::string out;
+    check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "30",
+                        "--pack-mode", "delta", "--salt", salt_hex, "--key", "0:" + key_hex,
+                        "--file-list", (root / "files.txt").string()}, &out) == 0,
+          ("cli pack failed: " + out).c_str());
+
+    const auto plan = [&](const std::vector<std::string>& extra, std::string& text) {
+        std::vector<std::string> args = {"plan", "--store", store, "--cdn", cdn,
+                                         "--manifest", manifest, "--key", "0:" + key_hex};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return run_cli(exe, args, &text);
+    };
+
+    // 1. Never configured: the subscription is only the default tag, and reading that as "the
+    //    default tag only" would make a bare first install price nothing useful.
+    check(plan({}, out) == 0, ("unconfigured plan failed: " + out).c_str());
+    check(out.find("Missing Chunks:       3") != std::string::npos,
+          ("an unconfigured store must price the whole release: " + out).c_str());
+    check(out.find("Filter Source:") == std::string::npos,
+          "an unconfigured store must not claim the subscription decided");
+
+    // 2. Once a tag is subscribed, an unfiltered plan follows it, and says so.
+    check(run_cli(exe, {"subscribe", "--store", store, "--tag", "main"}, &out) == 0,
+          ("subscribe failed: " + out).c_str());
+    check(plan({}, out) == 0, ("subscribed plan failed: " + out).c_str());
+    check(out.find("Missing Chunks:       2") != std::string::npos,
+          ("a subscribed plan must cover the default tag and 'main', not 'xtra': " + out).c_str());
+    check(out.find("Filter Source:") != std::string::npos &&
+              out.find("subscription") != std::string::npos,
+          ("the report must name what decided the filter: " + out).c_str());
+
+    // 3. An explicit selector still wins over the subscription.
+    check(plan({"--tag", "xtra"}, out) == 0, ("explicit --tag failed: " + out).c_str());
+    check(out.find("Missing Chunks:       1") != std::string::npos,
+          ("--tag must override the subscription: " + out).c_str());
+    check(out.find("Filter Source:") == std::string::npos,
+          "an explicit selector must not be reported as a subscription default");
+
+    // 4. sync follows the same rule, so planning and downloading cannot disagree.
+    check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex}, &out) == 0,
+          ("subscribed sync failed: " + out).c_str());
+    check(out.find("subscription decided") != std::string::npos,
+          ("sync must report the subscription default too: " + out).c_str());
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_cli_plan_follows_the_subscription\n";
+}
+
 void test_cli_profile_mode_narrows_the_plan() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -5902,6 +5986,7 @@ int main() {
     test_manifest_bounds_on_paths_and_chunk_sizes();
     test_patch_pre_flag_is_honoured();
     test_envelope_larger_than_the_chunk_cap_round_trips();
+    test_cli_plan_follows_the_subscription();
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();
