@@ -380,9 +380,11 @@ bool open_envelope(const ManifestEnvelope& env,
 
     std::vector<uint8_t> plain;
     // smart_decompress() enforces the recorded plain size, which is what makes the
-    // declared bound above an actual bound and not just a header check.
+    // declared bound above an actual bound and not just a header check. The ceiling is the
+    // envelope's own kMaxEnvelopePlainBytes, not the per-chunk one: a file table is a different
+    // order of magnitude from a chunk (the shipped line is already ~31 MB compressed).
     if (!smart_decompress(payload.data(), payload.size(), env.plain_flags,
-                          env.plain_raw_len, plain)) {
+                          env.plain_raw_len, plain, kMaxEnvelopePlainBytes)) {
         return false;
     }
     if (plain.size() != env.plain_raw_len) return false;

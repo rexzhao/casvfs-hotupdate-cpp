@@ -185,7 +185,8 @@ void test_fastcdc_and_codec() {
     check((cr1.flags & kChunkFlagCompressed) != 0 && cr1.payload.size() < rep.size(),
           "Compressible chunk was not compressed");
     std::vector<uint8_t> raw1;
-    check(smart_decompress(cr1.payload.data(), cr1.payload.size(), cr1.flags, rep.size(), raw1),
+    check(smart_decompress(cr1.payload.data(), cr1.payload.size(), cr1.flags, rep.size(), raw1,
+                           kMaxChunkRawBytes),
           "Decompress failed");
     check(raw1 == rep, "Decompressed payload mismatch");
 
@@ -216,7 +217,7 @@ void test_fastcdc_and_codec() {
         if (!casvfs::kHasZstdCodec) {
             std::vector<uint8_t> out;
             check(!smart_decompress(cr1.payload.data(), cr1.payload.size(), zstd_flags, rep.size(),
-                                    out) &&
+                                    out, kMaxEnvelopePlainBytes) &&
                       out.empty(),
                   "a zstd-labelled chunk must fail cleanly without zstd");
         }
@@ -3600,11 +3601,25 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
         std::vector<uint8_t> plain;
         // A payload that carries a bomb is uncompressed here (flags 0), so smart_decompress must
         // reject on the bound alone rather than on the size mismatch.
-        casvfs::smart_decompress(reinterpret_cast<const uint8_t*>("x"), 1, 0, 0xFFFFFFFFu, plain);
-        check(plain.empty(), "smart_decompress must refuse an absurd expected_raw_len");
-        check(casvfs::smart_decompress(reinterpret_cast<const uint8_t*>("x"), 1, 0, 64, plain) ==
-                  false,
+        check(!casvfs::smart_decompress(reinterpret_cast<const uint8_t*>("x"), 1, 0, 0xFFFFFFFFu,
+                                        plain, kMaxChunkRawBytes),
+              "smart_decompress must refuse an absurd expected_raw_len");
+        check(plain.empty(), "a refused length must not leave a buffer behind");
+        check(casvfs::smart_decompress(reinterpret_cast<const uint8_t*>("x"), 1, 0, 64, plain,
+                                       kMaxChunkRawBytes) == false,
               "an uncompressed chunk whose payload does not match its length is refused");
+
+        // The ceiling is the caller's, and it is what keeps a large envelope readable: the same
+        // size is refused under the chunk cap and accepted under the envelope one. Hardcoding the
+        // chunk cap here once made every release above it unopenable on every client.
+        constexpr size_t kAbove = (size_t)70 * 1024 * 1024; // above the chunk cap, inside the envelope one
+        std::vector<uint8_t> big(kAbove, 0x5a);
+        check(casvfs::smart_decompress(big.data(), big.size(), 0, big.size(), plain,
+                                       kMaxChunkRawBytes) == false,
+              "a payload above the chunk cap must be refused when the caller says chunks only");
+        check(casvfs::smart_decompress(big.data(), big.size(), 0, big.size(), plain,
+                                       kMaxEnvelopePlainBytes) && plain == big,
+              "the same payload must pass under the envelope ceiling");
     }
 
     // 2. deserialize_file_entries enforces the same ceiling, so a bomb is rejected at parse time
@@ -3680,6 +3695,56 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_manifest_bounds_on_paths_and_chunk_sizes" << '\n';
 }
+
+// A chunk and an envelope's file table are decompressed by the same function but are not the same
+// size: a chunk is capped at kMaxChunkRawBytes, a file table at kMaxEnvelopePlainBytes, four times
+// larger. Holding the chunk cap inside the decompressor made every release whose file table grew
+// past it publish cleanly and then refuse to open on every client - silent at pack time, fatal at
+// read time, and reachable by simply shipping more files. So this fixture is deliberately on the
+// wrong side of the chunk cap.
+void test_envelope_larger_than_the_chunk_cap_round_trips() {
+    const Key32 pub = blake3_hash(reinterpret_cast<const uint8_t*>("BigEnvPub"), 6);
+
+    // Long single-component paths: the size has to come from the plaintext, not from counting
+    // entries, so a few thousand of them are enough to cross 64 MiB without a slow fixture.
+    constexpr size_t kEntries   = 20000;
+    constexpr size_t kPathChars = 4000;
+    std::vector<FileEntry> entries(kEntries);
+    for (size_t i = 0; i < kEntries; ++i) {
+        FileEntry fe{};
+        fe.virtual_path = std::string(kPathChars - 8, 'a') +
+                          std::to_string(10000000u + static_cast<unsigned>(i));
+        fe.raw_size = 0; // no chunks: this is about the envelope, not about chunk plumbing
+        entries[i] = std::move(fe);
+    }
+
+    std::vector<DownloadPlanEntry> plan; // nothing referenced, so nothing to resolve
+    const ManifestEnvelope env =
+        casvfs::seal_envelope(0, "v100:key0", pub, entries, plan, 3);
+    check(!env.cipher_blob.empty(), "sealing a large envelope must succeed");
+    check(env.plain_raw_len > kMaxChunkRawBytes,
+          ("the fixture must exceed the per-chunk cap, got " +
+           std::to_string(env.plain_raw_len) + " bytes").c_str());
+    check(env.plain_raw_len <= casvfs::kMaxEnvelopePlainBytes,
+          "the fixture must stay inside the envelope cap");
+
+    std::vector<FileEntry> opened;
+    check(casvfs::open_envelope(env, pub, "v100:key0", plan, opened),
+          "an envelope above the per-chunk cap must still open");
+    check(opened.size() == kEntries,
+          ("every entry must come back, got " + std::to_string(opened.size())).c_str());
+    check(!opened.empty() && opened[0].virtual_path == entries[0].virtual_path,
+          "the first entry must survive the round trip");
+
+    // An envelope sealed under a different version must still be refused at the AAD, so the larger
+    // ceiling did not loosen the binding that makes a spliced envelope fail.
+    std::vector<FileEntry> spliced;
+    check(!casvfs::open_envelope(env, pub, "v101:key0", plan, spliced),
+          "a larger ceiling must not weaken the version binding");
+
+    std::cout << "[PASS] test_envelope_larger_than_the_chunk_cap_round_trips" << '\n';
+}
+
 
 // A patch that adds pre-tagged content has to be pre-downloadable, exactly like a release.
 // compute_missing_chunks(PatchManifest) had no kPlanFlagPre pass at all, so a client subscribed to
@@ -5836,6 +5901,7 @@ int main() {
     test_patch_review_regressions();
     test_manifest_bounds_on_paths_and_chunk_sizes();
     test_patch_pre_flag_is_honoured();
+    test_envelope_larger_than_the_chunk_cap_round_trips();
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();

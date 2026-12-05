@@ -17,9 +17,16 @@ struct CompressResult {
 CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level = 3);
 
 // Decompresses payload according to flags into out_raw (expected raw_len).
+//
+// `max_raw_len` is the caller's own ceiling on the decompressed size, and it is required rather
+// than defaulted because this decodes two very different things: one chunk, bounded by
+// kMaxChunkRawBytes, and a whole envelope's file table, bounded by kMaxEnvelopePlainBytes (four
+// times larger). A single constant here cannot serve both - applying the chunk bound to an
+// envelope made every sufficiently large release unopenable, and failing to apply any bound makes
+// a 16-byte chunk able to request 4 GiB.
 bool smart_decompress(const uint8_t* payload, size_t payload_len,
                       uint8_t flags, size_t expected_raw_len,
-                      std::vector<uint8_t>& out_raw);
+                      std::vector<uint8_t>& out_raw, size_t max_raw_len);
 
 // Returns active compression backend name ("zstd" or "builtin-lz77").
 const char* active_codec_name() noexcept;

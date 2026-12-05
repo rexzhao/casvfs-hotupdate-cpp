@@ -1379,7 +1379,8 @@ std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(
     }
 
     auto raw = std::make_shared<std::vector<uint8_t>>();
-    if (!smart_decompress(payload.data(), payload.size(), ref.flags, ref.raw_len, *raw)) {
+    if (!smart_decompress(payload.data(), payload.size(), ref.flags, ref.raw_len, *raw,
+                          kMaxChunkRawBytes)) {
         return nullptr;
     }
 
