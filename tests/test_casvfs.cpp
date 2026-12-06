@@ -344,10 +344,15 @@ void test_end_to_end_lifecycle() {
             inputs.push_back(ci);
         }
 
-        check(casvfs_commit_chunks(eng, inputs.data(), inputs.size(),
-                                   activate ? mbytes.data() : nullptr,
-                                   activate ? mbytes.size() : 0) == CASVFS_OK,
+        check(casvfs_commit_chunks(eng, inputs.data(), inputs.size()) == CASVFS_OK,
               "casvfs_commit_chunks failed");
+        if (activate) {
+            // Committing and mounting are separate calls: the mount needs the filter that says
+            // which files must already be present, and commit has no way to guess it.
+            check(casvfs_activate_manifest(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1,
+                                           1) == CASVFS_OK,
+                  "casvfs_activate_manifest failed");
+        }
     };
 
     // Create client VFS via C ABI with small 128KB max volume size to exercise multi-volume & GC
@@ -501,7 +506,8 @@ void test_end_to_end_lifecycle() {
         casvfs_file_t* sf = casvfs_open(eng, "ab/scene_01.ab");
         check(sf != nullptr, "scene_01 missing after GC");
         std::vector<uint8_t> got(scene_v2.size());
-        check(casvfs_read_at(eng, sf, 0, got.data(), got.size()) == static_cast<int64_t>(scene_v2.size()),
+        check(casvfs_read_at(eng, sf, 0, got.data(), got.size()) ==
+                  static_cast<int64_t>(scene_v2.size()),
               "scene_01 read failed after GC");
         check(got == scene_v2, "scene_01 content corrupted after GC");
         casvfs_close(sf);
@@ -1921,6 +1927,18 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     // `keep_filter` is the only statement of what this install still wants, and the empty one
     // means "everything visible". So the optional file is reclaimed only when the caller actually
     // says it does not want it - which is the two passes below, same store, same manifest.
+    //
+    // The first pass is the one that pins the default's meaning: an empty filter must keep every
+    // visible file. Reading it as "matches nothing" silently collected a mounted release's chunks,
+    // which is invisible until a read fails.
+    vfs.run_gc(0.0, 8);
+    for (const auto& id : kept_ids) {
+        check(vfs.store().has_chunk(id), "an empty keep_filter must keep every visible file");
+    }
+    for (const auto& id : optional_ids) {
+        check(vfs.store().has_chunk(id), "an empty keep_filter must keep every visible file");
+    }
+
     casvfs::SyncFilter core_only{};
     core_only.tags = {"core"};
     vfs.run_gc(0.0, 8, core_only);
@@ -3315,11 +3333,9 @@ void test_cli_filtered_sync_end_to_end() {
 }
 
 
-// A run with no selector follows the store's subscription. That default decides whether a client
-// pulls 11 GB or 42 GB, and it used to be silently "the whole plan": nothing failed, the number
-// was just 2.3x too large, and GC reclaimed the surplus afterwards - so only bandwidth was wasted
-// and the store looked correct. A store whose subscription holds just the default tag counts as
-// unconfigured, so a bare first install still prices everything.
+// The command line is the only statement of what a run is about. plan/sync/activate/gc all take
+// the same --tag/--file, and the store remembers none of them: what a store holds after a filtered
+// install is exactly what that install named, and re-running the same command downloads nothing.
 void test_cli_plan_follows_the_filter() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -3327,7 +3343,7 @@ void test_cli_plan_follows_the_filter() {
         return;
     }
 
-    const fs::path root = test_temp_root() / "casvfs_cli_subscription";
+    const fs::path root = test_temp_root() / "casvfs_cli_filter";
     fs::remove_all(root);
 
     const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("SubSalt"), 7));
@@ -3422,7 +3438,7 @@ void test_cli_plan_follows_the_filter() {
     }
 
     fs::remove_all(root);
-    std::cout << "[PASS] test_cli_filtered_sync_end_to_end\n";
+    std::cout << "[PASS] test_cli_plan_follows_the_filter\n";
 }
 
 

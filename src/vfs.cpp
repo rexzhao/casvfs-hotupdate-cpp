@@ -210,30 +210,28 @@ void CasVfs::rebuild_file_table_locked() {
     }
 }
 
-bool CasVfs::entry_matches(const FileEntry& entry, const SyncFilter& filter) {
+CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
     // No selector means "everything the caller did not exclude": the default filter
     // (include_all_when_empty = true) is what plan/sync/activate/gc use when the caller says
     // nothing, and it has to agree with missing_chunks_for(), where the same filter means the
     // whole plan. Reading it as "matches nothing" made an unfiltered GC collect every visible
     // file, which is the one outcome a mark pass must never produce.
     if (filter.tags.empty() && filter.virtual_paths.empty()) {
-        return filter.include_all_when_empty;
+        all = filter.include_all_when_empty;
+        return;
     }
-    for (const auto& path : filter.virtual_paths) {
-        if (path == entry.virtual_path) return true;
-    }
+    tags.insert(filter.tags.begin(), filter.tags.end());
+    paths.insert(filter.virtual_paths.begin(), filter.virtual_paths.end());
+}
+
+bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
+    if (all) return true;
+    if (paths.find(entry.virtual_path) != paths.end()) return true;
     // An untagged entry answers for the default tag: that is the tag the packer assigns to
     // unclassified files, so a caller asking for it means them too.
-    if (entry.tags.empty()) {
-        for (const auto& tag : filter.tags) {
-            if (tag == kDefaultTag) return true;
-        }
-        return false;
-    }
+    if (entry.tags.empty()) return tags.find(kDefaultTag) != tags.end();
     for (const auto& tag : entry.tags) {
-        for (const auto& want : filter.tags) {
-            if (tag == want) return true;
-        }
+        if (tags.find(tag) != tags.end()) return true;
     }
     return false;
 }
@@ -243,6 +241,7 @@ bool CasVfs::release_ready_locked(const Manifest& manifest, const SyncFilter& fi
     // preflight rather than refusing to mount hand-built manifests.
     if (manifest.download_plan.empty()) return true;
 
+    const CompiledFilter compiled(filter);
     std::unordered_set<Hash32, Hash32Hash> required;
     bool saw_openable_envelope = false;
     for (const auto& env : manifest.envelopes) {
@@ -257,7 +256,7 @@ bool CasVfs::release_ready_locked(const Manifest& manifest, const SyncFilter& fi
         for (const auto& fe : entries) {
             // Files outside the filter are allowed to be absent: that is the whole point of a
             // per-tag sync, and sync + activate can land in either order.
-            if (!entry_matches(fe, filter)) continue;
+            if (!compiled.matches(fe)) continue;
             for (const auto& c : fe.chunks) required.insert(c.chunk_id);
         }
     }
@@ -340,16 +339,7 @@ std::vector<DownloadPlanEntry> CasVfs::missing_chunks_for(const Manifest& target
     by_chunk.reserve(target_manifest.download_plan.size());
     for (const auto& dp : target_manifest.download_plan) by_chunk.emplace(dp.chunk_id, dp);
 
-    const std::set<std::string> tags(filter.tags.begin(), filter.tags.end());
-    const std::set<std::string> paths(filter.virtual_paths.begin(), filter.virtual_paths.end());
-    auto wanted = [&](const FileEntry& fe) {
-        if (paths.count(fe.virtual_path) != 0) return true;
-        if (fe.tags.empty()) return tags.count(kDefaultTag) != 0;
-        for (const auto& tag : fe.tags) {
-            if (tags.count(tag) != 0) return true;
-        }
-        return false;
-    };
+    const CompiledFilter compiled(filter);
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     for (const auto& env : target_manifest.envelopes) {
@@ -361,7 +351,7 @@ std::vector<DownloadPlanEntry> CasVfs::missing_chunks_for(const Manifest& target
             continue;
         }
         for (const auto& fe : entries) {
-            if (!wanted(fe)) continue;
+            if (!compiled.matches(fe)) continue;
             for (const auto& c : fe.chunks) {
                 if (!seen.insert(c.chunk_id).second) continue;
                 const auto it = by_chunk.find(c.chunk_id);
@@ -422,17 +412,7 @@ std::vector<DownloadPlanEntry> CasVfs::patch_missing_chunks_locked(const PatchMa
         return missing;
     }
 
-    const std::set<std::string> tags(filter.tags.begin(), filter.tags.end());
-    const std::set<std::string> paths(filter.virtual_paths.begin(), filter.virtual_paths.end());
-    auto wanted = [&](const FileEntry& fe) {
-        if (paths.count(fe.virtual_path) != 0) return true;
-        if (fe.tags.empty()) return tags.count(kDefaultTag) != 0;
-        for (const auto& tag : fe.tags) {
-            if (tags.count(tag) != 0) return true;
-        }
-        return false;
-    };
-
+    const CompiledFilter compiled(filter);
     std::unordered_set<Hash32, Hash32Hash> seen;
     for (const auto& env : patch.manifest.envelopes) {
         Key32 key{};
@@ -444,7 +424,7 @@ std::vector<DownloadPlanEntry> CasVfs::patch_missing_chunks_locked(const PatchMa
             continue;
         }
         for (const auto& fe : entries) {
-            if (!wanted(fe)) continue;
+            if (!compiled.matches(fe)) continue;
             for (const auto& c : fe.chunks) {
                 if (!seen.insert(c.chunk_id).second) continue;
                 const auto it = by_chunk.find(c.chunk_id);
@@ -842,6 +822,9 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
     // Joint Mark phase. The mounted release is marked selectively, so a tag the caller no longer
     // wants can actually be reclaimed; everything the caller names in extra_live_manifests is
     // marked wholesale, because the VFS is not the one deciding it is still needed.
+    // Compiled before taking the lock: the index is built from the caller's filter, not from any
+    // state, so a GC holding the lock never pays for it.
+    const CompiledFilter compiled(keep_filter);
     std::unordered_set<Hash32, Hash32Hash> live_set;
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
@@ -855,7 +838,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             for (const auto& kv : file_table_) {
                 const FileEntry& fe = *kv.second;
                 current_entries.insert(&fe);
-                const bool wanted = entry_matches(fe, keep_filter);
+                const bool wanted = compiled.matches(fe);
                 for (const auto& c : fe.chunks) {
                     visible.insert(c.chunk_id);
                     if (wanted) live_set.insert(c.chunk_id);

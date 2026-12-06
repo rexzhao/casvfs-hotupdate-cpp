@@ -231,9 +231,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
 CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
     casvfs_engine_t* engine,
     const casvfs_chunk_input_t* chunks,
-    size_t chunk_count,
-    const uint8_t* optional_manifest_bytes,
-    size_t optional_manifest_len) {
+    size_t chunk_count) {
     if (!engine || !engine->impl || (!chunks && chunk_count > 0)) {
         return CASVFS_ERR_INVALID_ARG;
     }
@@ -254,23 +252,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
             batch.push_back(std::move(pc));
         }
 
-        casvfs::Manifest m{};
-        const casvfs::Manifest* m_ptr = nullptr;
-        if (optional_manifest_bytes && optional_manifest_len > 0) {
-            if (!casvfs::deserialize_manifest(optional_manifest_bytes, optional_manifest_len, m)) {
-                return CASVFS_ERR_CORRUPT;
-            }
-            m_ptr = &m;
-        }
-
         // The hashes were already checked above, chunk by chunk and before anything is
         // written, so a bad payload has returned CASVFS_ERR_CRYPTO by now and the store is
         // only ever handed verified bytes. That is why commit is called with
         // verify_hash = false, and why HashMismatch cannot come back here (it would be dead
         // code to map it). What is left is the store side: writing the volumes or the index
-        // failed, or the update was refused after the chunks landed.
+        // failed.
         casvfs::VolumeStore::CommitError why{};
-        if (engine->impl->commit_downloaded_chunks(batch, m_ptr, false, &why)) return CASVFS_OK;
+        if (engine->impl->commit_downloaded_chunks(batch, nullptr, false, &why)) return CASVFS_OK;
         switch (why.reason) {
             case casvfs::VolumeStore::CommitFailure::VolumeWrite:
             case casvfs::VolumeStore::CommitFailure::IndexPersist:
@@ -279,7 +268,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
             case casvfs::VolumeStore::CommitFailure::None:
                 break;
         }
-        return CASVFS_ERR_IO; // activation was refused after a successful commit
+        return CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -345,7 +334,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
 //
 // A patch is the file-table delta between two releases, so these are manifest operations: plan
 // what it still needs, apply it, drop it. There is no stack and nothing is persisted - a restart
-// returns to the release current_root.bin names.
+// returns to the release current_manifest.bin names.
 
 namespace {
 

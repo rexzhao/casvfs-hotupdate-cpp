@@ -100,6 +100,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
  * response body) itself, so one entry point covers both and there is no second path that could
  * validate differently. persist_atomic != 0 makes the switch survive a crash.
  *
+ * persist_atomic = 0 mounts for this process only, and the engine keeps no record of the manifest
+ * still named on disk: a later casvfs_run_gc marks from this mount alone. Pass the on-disk release
+ * in casvfs_run_gc's extra_manifests if its bytes must survive that pass.
+ *
  * tags_nl / files_nl / include_all_when_empty decide which files must already be present before
  * the switch is allowed - the same filter that drives planning and GC, so the three cannot
  * disagree about which files this operation is responsible for. NULL files_nl means "none"; with
@@ -143,12 +147,18 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     size_t* out_total_requests,
     size_t* out_total_chunks);
 
+/* Commits verified chunks. This does one thing: land the bytes and publish the index.
+ *
+ * Activating is a separate call (casvfs_activate_manifest) because it is a separate decision with
+ * its own filter: a commit that also mounted would have to guess which files the caller wants
+ * present, and the only filter it could guess with is "everything visible" - which a per-tag
+ * download never satisfies. Nothing is protected by the commit alone either: pass the manifest to
+ * casvfs_run_gc's extra_manifests (or activate it) before collecting, or those chunks look
+ * unreferenced. */
 CASVFS_API int32_t CASVFS_CALL casvfs_commit_chunks(
     casvfs_engine_t* engine,
     const casvfs_chunk_input_t* chunks,
-    size_t chunk_count,
-    const uint8_t* optional_manifest_bytes,
-    size_t optional_manifest_len);
+    size_t chunk_count);
 
 /* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */
 CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(

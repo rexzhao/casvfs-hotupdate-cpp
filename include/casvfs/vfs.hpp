@@ -80,6 +80,11 @@ public:
     // atomically replacing current_manifest.bin, so it survives a restart; without it the mount
     // exists only for this process.
     //
+    // CONTRACT for persist_atomic = false: the store no longer remembers what the disk still names,
+    // so a later run_gc marks from this process's mount alone. If the release named on disk must
+    // survive that pass, hand it to run_gc as an extra_live_manifest - otherwise its chunks look
+    // unreferenced and are collected, and the next start mounts a version whose bytes are gone.
+    //
     // `filter` decides which files must already be present before the switch is allowed: mounting
     // a version whose wanted chunks are missing publishes files that read back as truncation, so
     // the switch is refused instead. With the default filter every visible file counts, and a
@@ -242,9 +247,20 @@ private:
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
         std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts);
 
-    // True when the entry is selected by a caller-supplied filter. Untagged entries answer for
-    // kDefaultTag: a filter asking for that tag means the unclassified content too.
-    static bool entry_matches(const FileEntry& entry, const SyncFilter& filter);
+    // A SyncFilter indexed once, so matching a file is a couple of hash lookups instead of a
+    // scan. Every place that filters a manifest builds one before its loop: the expensive shape
+    // was O(files x filter), which on a real line (200k files, 700 tags) is ~1.4e8 string
+    // comparisons per activate or GC - and a GC holds the state lock the whole time.
+    struct CompiledFilter {
+        explicit CompiledFilter(const SyncFilter& filter);
+        // True when the entry is selected. Untagged entries answer for kDefaultTag: a filter
+        // asking for that tag means the unclassified content too.
+        bool matches(const FileEntry& entry) const;
+
+        bool all = false; // empty selectors: the filter means "everything" or "nothing"
+        std::unordered_set<std::string> tags;
+        std::unordered_set<std::string> paths;
+    };
 
     VfsConfig cfg_;
     VolumeStore store_;
