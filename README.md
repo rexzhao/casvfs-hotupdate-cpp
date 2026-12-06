@@ -7,7 +7,7 @@
 | 模块 | 实现文件 | 设计要点 |
 | :--- | :--- | :--- |
 | **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、Cut-point Skipping、双掩码归一化（MaskS / MaskL），默认 `Min=32KB / Avg=128KB / Max=512KB` |
-| **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；若压缩后体积 `>=` 原始体积自动回退 `Raw`（`flags` bit0=0）。默认内置零依赖 LZ77，可通过 `-DCASVFS_USE_ZSTD=ON` 链接 `libzstd` |
+| **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；若压缩后体积 `>=` 原始体积自动回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖（没有它读不了当前任何 pack） |
 | **加盐收敛加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖官方规范 BLAKE3（标准 + `Keyed`）与 RFC 8439 ChaCha20-Poly1305；`K = BLAKE3_Keyed(GlobalSalt, P)`，全 0 Nonce 确定性 AEAD 加密，`ChunkID = BLAKE3(C)`，支持 DomainSalt 混合隔离 |
 | **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | v3 线格式（`fmt_ver=3`，旧版清单一律拒收）：公开 `download_plan` + 分级 `envelopes`（版本绑定 AAD 如 `v201:key20101` 防跨版本重放，打开前先比对 `expected_aad`）；`ChunkRef` 只存 `plan_index/enc_key/raw_len/flags`（41B/块，`chunk_id`、`comp_len`、`raw_offset` 由 `download_plan` 与块序还原），信封明文先压缩再加密，清单体积实测下降约 1/3；`FileEntry` 带分类 Tag（与 `tag_table` 一起锁在 AEAD 信封内）；支持预下载静默落盘、下发 32B 密钥毫秒级秒开与后续版本无损回迁 |
 | **文件 Tag 与可选包** | `include/casvfs/subscriptions.hpp`, `src/subscriptions.cpp`, `src/vfs.cpp` | 打包侧 `TagResolver` 回调 / `--file-list` 严格白名单；运行期 `SyncFilter`（tag ∪ 单文件）按需同步、`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询；`subscriptions.bin`（原子写 + CRC32）为订阅唯一真值，模式 B GC 只标活订阅或 pin 的已解锁文件块，未解锁信封整片兜底保护 |
@@ -82,12 +82,13 @@ make all && make test
 ./scripts/build_ios.sh
 ```
 
-### 启用系统 `libzstd`（可选）
+### 依赖 `libzstd`
 
-默认零依赖编译（内置 LZ77 帧压缩）；若生产环境已安装 `libzstd`，附加 `--use-zstd`（或 `-DCASVFS_USE_ZSTD=ON`）即可无缝切换至 Zstd：
+zstd 是硬依赖：它是线上唯一的压缩格式，缺了它构建直接报错。先装开发包：
 
 ```bash
-python3 scripts/build_all.py --target linux --use-zstd
+apt install libzstd-dev      # 或：pacman -S mingw-w64-ucrt-x86_64-zstd
+python3 scripts/build_all.py --target linux
 ```
 
 ## Unity AB 预处理工具（`abconv`）

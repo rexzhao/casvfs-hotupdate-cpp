@@ -1,9 +1,8 @@
 #pragma once
 // UnityFS (ArchiveStorageHeader) parsing and decoding over an in-memory buffer.
 //
-// Shared by tools/ab_rewrite.cpp (the reusable memory API) and tools/abconv.cpp (the CLI),
-// so there is exactly one parser and one decode path in the tree. Nothing here touches the
-// filesystem: the caller owns the bytes in both directions.
+// Used through tools/ab_rewrite.cpp, so there is exactly one parser and one decode path in the
+// tree. Nothing here touches the filesystem: the caller owns the bytes in both directions.
 //
 // Wire format reference: Unity 2019.4.25f1
 //   Runtime/VirtualFileSystem/ArchiveFileSystem/ArchiveStorageHeader.{h,cpp}

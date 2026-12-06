@@ -32,12 +32,10 @@ bool subscription_has_pin(const SubscriptionState& state, const std::string& pat
 bool subscription_add(std::vector<std::string>& list, std::string value);
 bool subscription_remove(std::vector<std::string>& list, const std::string& value);
 
-// Wire format: magic "CSUB" + fmt_ver(2) + tags[] + pinned_files[]
-// (fmt 2 dropped the prefetch-shard list with the shard layer; a fmt-1 record is
-// refused rather than misread, and the file is a disposable cache of the
-// subscription a host already knows).
-// + CRC32 over everything before it. A trailing checksum is what lets init() tell
-// "no subscriptions yet" (absent file) apart from "corrupted" (refuse to start).
+// Wire format: magic "CSUB" + fmt_ver(2) + tags[] + pinned_files[] + CRC32 over everything
+// before it. A trailing checksum is what lets init() tell "no subscriptions yet" (absent file)
+// apart from "corrupted" (refuse to start). The file is a disposable cache of the subscription a
+// host already knows, so an older fmt_ver is refused rather than misread.
 std::vector<uint8_t> serialize_subscriptions(const SubscriptionState& state);
 bool deserialize_subscriptions(const uint8_t* data, size_t len, SubscriptionState& out);
 

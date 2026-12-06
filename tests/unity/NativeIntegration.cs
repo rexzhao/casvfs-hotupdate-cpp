@@ -181,13 +181,13 @@ internal static class NativeIntegration
         try
         {
             var key = Convert.FromHexString(KeyHex);
-            int rc = NativeMethods.casvfs_add_key(engine, 0, key);
+            int rc = NativeMethods.casvfs_add_key(engine, 0, key, 1);
             if (rc != 0) throw new Exception("casvfs_add_key failed: " + rc);
 
             // 1. The release. Same three-step flow as DriveStore, without the streaming detail.
-            CasVfsRange[] baseRanges = CasVfsLists.PlanRanges(engine, fx.Manifest, 0, 4 * 1024 * 1024);
+            CasVfsRange[] baseRanges = CasVfsLists.PlanRanges(engine, fx.Manifest, null, null, true, 0, 4 * 1024 * 1024);
             CommitRanges(engine, fx.CdnDir, baseRanges);
-            rc = NativeMethods.casvfs_activate_manifest_bytes(
+            rc = NativeMethods.casvfs_activate_manifest(
                 engine, fx.Manifest, (UIntPtr)(ulong)fx.Manifest.Length, 1);
             if (rc != 0) throw new Exception("activate release failed: " + rc);
 
@@ -297,12 +297,12 @@ internal static class NativeIntegration
         try
         {
             var key = Convert.FromHexString(KeyHex);
-            int rc = NativeMethods.casvfs_add_key(engine, 0, key);
+            int rc = NativeMethods.casvfs_add_key(engine, 0, key, 1);
             if (rc != 0) throw new Exception("casvfs_add_key failed: " + rc);
 
             // Deliberately force several ranges (gap 0, small range cap) so the per-range
             // chunk slicing is actually exercised.
-            CasVfsRange[] ranges = CasVfsLists.PlanRanges(engine, fx.Manifest, 0, 64 * 1024);
+            CasVfsRange[] ranges = CasVfsLists.PlanRanges(engine, fx.Manifest, null, null, true, 0, 64 * 1024);
             if (ranges.Length == 0) throw new Exception("plan produced no ranges");
             if (ranges.Length < 2) throw new Exception("fixture should produce several ranges");
             foreach (var r in ranges)
@@ -358,9 +358,9 @@ internal static class NativeIntegration
                 foreach (IntPtr mem in handles) Marshal.FreeHGlobal(mem);
             }
 
-            rc = NativeMethods.casvfs_activate_manifest_bytes(
+            rc = NativeMethods.casvfs_activate_manifest(
                 engine, fx.Manifest, (UIntPtr)fx.Manifest.Length, 1);
-            if (rc != 0) throw new Exception("casvfs_activate_manifest_bytes failed: " + rc);
+            if (rc != 0) throw new Exception("casvfs_activate_manifest failed: " + rc);
 
             // Stream the files back through the adapter and compare byte for byte, including
             // a seek, which is what Unity's AssetBundle loader does.

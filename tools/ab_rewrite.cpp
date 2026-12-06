@@ -1,6 +1,6 @@
 // Reusable in-memory UnityFS rewrite. See ab_rewrite.hpp for the contract.
 //
-// Kept deliberately thin: all format knowledge lives in ab_bundle.cpp, so the CLI (abconv) and
+// Kept deliberately thin: all format knowledge lives in ab_bundle.cpp, so `pack --ab-rewrite` and
 // the packer's pre-read threads share one parser and one decode path.
 #include "ab_rewrite.hpp"
 

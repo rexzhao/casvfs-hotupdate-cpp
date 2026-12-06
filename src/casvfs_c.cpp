@@ -144,22 +144,6 @@ CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine) {
 CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     casvfs_engine_t* engine,
     uint32_t key_id,
-    const uint8_t key32[32]) {
-    if (!engine || !engine->impl || !key32) return CASVFS_ERR_INVALID_ARG;
-    try {
-        casvfs::Key32 k{};
-        std::memcpy(k.data(), key32, 32);
-        // Write-then-publish: on CASVFS_ERR_IO the key is live neither in
-        // keyring.bin nor in memory, so callers can retry without diverging.
-        return engine->impl->add_key_and_save(key_id, k) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_add_key_ex(
-    casvfs_engine_t* engine,
-    uint32_t key_id,
     const uint8_t key32[32],
     int32_t persist_keyring) {
     if (!engine || !engine->impl || !key32) return CASVFS_ERR_INVALID_ARG;
@@ -167,11 +151,13 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key_ex(
         casvfs::Key32 k{};
         std::memcpy(k.data(), key32, 32);
         if (persist_keyring == 0) {
-            // Session-scoped key: nothing is written (not even by a later
-            // save/persist call), so the key dies with the engine.
+            // Session-scoped key: nothing is written (not even by a later save/persist call),
+            // so the key dies with the engine.
             engine->impl->add_key_session(key_id, k);
             return CASVFS_OK;
         }
+        // Write-then-publish: on CASVFS_ERR_IO the key is live neither in keyring.bin nor in
+        // memory, so callers can retry without diverging.
         return engine->impl->add_key_and_save(key_id, k) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
@@ -192,7 +178,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     }
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_bytes(
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
     size_t manifest_len,
@@ -204,23 +190,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_bytes(
         casvfs::Manifest m{};
         if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
             return CASVFS_ERR_CORRUPT;
-        }
-        return engine->impl->activate_manifest(m, persist_atomic != 0)
-            ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_file(
-    casvfs_engine_t* engine,
-    const char* manifest_path,
-    int32_t persist_atomic) {
-    if (!engine || !engine->impl || !manifest_path) return CASVFS_ERR_INVALID_ARG;
-    try {
-        casvfs::Manifest m{};
-        if (!casvfs::load_manifest_file(manifest_path, m)) {
-            return CASVFS_ERR_IO;
         }
         return engine->impl->activate_manifest(m, persist_atomic != 0)
             ? CASVFS_OK : CASVFS_ERR_IO;
@@ -264,35 +233,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
     size_t manifest_len,
-    uint64_t max_gap_bytes,
-    uint64_t max_range_bytes,
-    casvfs_range_request_t* out_requests,
-    size_t max_requests,
-    size_t* out_total_requests,
-    size_t* out_total_chunks) {
-    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0 ||
-        !out_total_requests) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::Manifest m{};
-        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
-            return CASVFS_ERR_CORRUPT;
-        }
-        casvfs::SyncPlanOptions opts{};
-        apply_range_options(max_gap_bytes, max_range_bytes, opts);
-        const auto plan = engine->impl->build_range_sync_plan(m, opts);
-        return fill_range_plan(plan, out_requests, max_requests, out_total_requests,
-                               out_total_chunks);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len,
     const char* tags_nl,
     const char* files_nl,
     int32_t include_all_when_empty,
@@ -307,11 +247,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
     }
     try {
         casvfs::Manifest m{};
+        // Bytes that arrived but do not parse are a corrupt argument, not an I/O failure; hosts
+        // switch on that distinction.
         if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
             return CASVFS_ERR_CORRUPT;
         }
-        const casvfs::SyncFilter filter =
-            make_filter(tags_nl, files_nl, include_all_when_empty);
+        const casvfs::SyncFilter filter = make_filter(tags_nl, files_nl, include_all_when_empty);
         casvfs::SyncPlanOptions opts{};
         apply_range_options(max_gap_bytes, max_range_bytes, opts);
         const auto plan = engine->impl->build_range_sync_plan(m, filter, opts);
@@ -582,33 +523,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     try {
         const auto tags = engine->impl->file_tags(virtual_path);
         return write_list(tags, buf, cap, out_len);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
-    casvfs_engine_t* engine, const uint8_t* manifest_bytes, size_t manifest_len,
-    const char* profile_name) {
-    if (!engine || !engine->impl || !profile_name || profile_name[0] == '\0' ||
-        (!manifest_bytes && manifest_len > 0) || manifest_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::Manifest manifest{};
-        // Bytes that arrived but do not parse are a corrupt argument, not an I/O failure; hosts
-        // switch on that distinction.
-        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, manifest)) {
-            return CASVFS_ERR_CORRUPT;
-        }
-        // Unknown profile and failed publish are different answers: the first is a bad argument,
-        // the second means the subscription did not change.
-        const bool known = std::any_of(
-            manifest.profiles.begin(), manifest.profiles.end(),
-            [&](const casvfs::DownloadProfile& p) { return p.name == profile_name; });
-        if (!known) return CASVFS_ERR_INVALID_ARG;
-        return engine->impl->set_download_profile(manifest, profile_name) ? CASVFS_OK
-                                                                         : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

@@ -1,5 +1,5 @@
 #pragma once
-// Progress rendering for `pack`, shared by casvfs_cli and casvfs_ingest.
+// Progress rendering for `pack`.
 //
 // The library only reports snapshots (IngestOptions::on_progress); terminal policy lives
 // here so the core stays free of it and both tools render identically.

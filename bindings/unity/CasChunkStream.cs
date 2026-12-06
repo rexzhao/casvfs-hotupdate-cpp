@@ -97,14 +97,11 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_destroy(IntPtr engine);
 
+        // persistKeyring == 0 keeps the key in memory only: it never reaches keyring.bin and dies
+        // with the engine, so the host must supply it again after a restart. That is the choice for
+        // an event key that must not be recoverable from a device dump.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_add_key(IntPtr engine, uint keyId, byte[] key32);
-
-        // persistKeyring == 0 keeps the key in memory only: it never reaches
-        // keyring.bin and dies with the engine, so the host must supply it again
-        // after a restart. Useful for a release key delivered by a server response.
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_add_key_ex(
+        public static extern int casvfs_add_key(
             IntPtr engine, uint keyId, byte[] key32, int persistKeyring);
 
         // Drops the key from memory and from keyring.bin (the file is deleted once
@@ -113,15 +110,11 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_remove_key(IntPtr engine, uint keyId);
 
+        // The manifest always arrives as bytes: the host reads the file (or the response body)
+        // itself, so one entry point covers both.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_activate_manifest_bytes(
+        public static extern int casvfs_activate_manifest(
             IntPtr engine, byte[] manifestBytes, UIntPtr manifestLen, int persistAtomic);
-
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_activate_manifest_file(
-            IntPtr engine,
-            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] manifestPath,
-            int persistAtomic);
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_register_pending_manifest_bytes(
@@ -130,17 +123,6 @@ namespace CasVfs.Unity
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_clear_pending_manifests(IntPtr engine);
 
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_plan_ranges(
-            IntPtr engine,
-            byte[] manifestBytes,
-            UIntPtr manifestLen,
-            ulong maxGapBytes,
-            ulong maxRangeBytes,
-            IntPtr outRequests,
-            UIntPtr maxRequests,
-            out UIntPtr outTotalRequests,
-            out UIntPtr outTotalChunks);
 
         // ---- Manifest patch ----
         //
@@ -176,13 +158,13 @@ namespace CasVfs.Unity
         public static extern int casvfs_current_patch_info(
             IntPtr engine, out uint outBaseVersion, out uint outPatchId);
 
-        // Tag/path filtered planning. tagsNl / filesNl are '\n'-separated lists; null or
-        // "" means "none". They are a union. With both empty, includeAllWhenEmpty decides
-        // whether the whole plan is synced (also reaching chunks behind locked
-        // envelopes) or nothing is. Only files inside an openable envelope are
-        // addressable by tag or path.
+        // Sync planning. tagsNl / filesNl are '\n'-separated lists; null or "" means "none".
+        // They are a union. With both empty, includeAllWhenEmpty decides whether the whole plan is
+        // planned (also reaching chunks behind locked envelopes) or nothing is - so "everything"
+        // and "nothing" are one argument apart rather than one function apart. Only files inside an
+        // openable envelope are addressable by tag or path.
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_plan_ranges_filtered(
+        public static extern int casvfs_plan_ranges(
             IntPtr engine,
             byte[] manifestBytes,
             UIntPtr manifestLen,
@@ -288,15 +270,6 @@ namespace CasVfs.Unity
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_rebuild_index(IntPtr engine);
-
-        // Sharded releases (Step 3). A root manifest is passed as its published bytes; the
-        // native side parses and validates it, so nothing here has to model the structure.
-        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_set_download_profile(
-            IntPtr engine,
-            byte[] manifestBytes,
-            UIntPtr manifestLen,
-            [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.U1)] byte[] profileName);
 
     }
 
@@ -441,15 +414,21 @@ namespace CasVfs.Unity
             }
         }
 
+        // What this store still needs from a release. Pass the subscription's tags/pins to mirror
+        // what the store is committed to; with both null and includeAllWhenEmpty = true this plans
+        // the entire release, which is what a pre-download wants.
         public static CasVfsRange[] PlanRanges(IntPtr engine, byte[] manifestBytes,
+                                               string tagsNl = null, string filesNl = null,
+                                               bool includeAllWhenEmpty = true,
                                                ulong maxGapBytes = 64UL * 1024UL,
                                                ulong maxRangeBytes = 4UL * 1024UL * 1024UL)
         {
             return PlanRangesCore((IntPtr reqs, UIntPtr cap, out UIntPtr totalRanges, out UIntPtr totalChunks) =>
-                NativeMethods.casvfs_plan_ranges(engine, manifestBytes,
-                                                 (UIntPtr)manifestBytes.Length, maxGapBytes,
-                                                 maxRangeBytes, reqs, cap, out totalRanges,
-                                                 out totalChunks));
+                NativeMethods.casvfs_plan_ranges(
+                    engine, manifestBytes, (UIntPtr)manifestBytes.Length,
+                    NativeMethods.Utf8(tagsNl), NativeMethods.Utf8(filesNl),
+                    includeAllWhenEmpty ? 1 : 0, maxGapBytes, maxRangeBytes, reqs, cap,
+                    out totalRanges, out totalChunks));
         }
         // ---- Manifest patch ----
 
@@ -531,73 +510,6 @@ namespace CasVfs.Unity
             return Decode(buf, len);
         }
 
-        // One shard this install needs. The native side answers with tab-separated lines so
-        // the parse stays here instead of leaking a struct layout across the ABI.
-        public sealed class ShardPlanEntry
-        {
-            public string ShardId = string.Empty;
-            public uint KeyId;
-            public uint RemotePackId;
-            public ulong RemoteOffset;
-            public uint CompressedLen;
-            public byte[] ChunkId = Array.Empty<byte>();
-            public override string ToString() =>
-                $"{ShardId} (key {KeyId}, pack {RemotePackId}@{RemoteOffset}, {CompressedLen} B)";
-        }
-
-        private delegate int ShardPlanCall(byte[] buf, UIntPtr cap, out UIntPtr len);
-
-        // Two-pass read of any shard list. Sized first, then filled, and retried once if the
-        // fill racing a concurrent change reports a bigger size than the buffer.
-        private static ShardPlanEntry[] ReadShardPlan(ShardPlanCall call)
-        {
-            for (int attempt = 0; attempt < 2; attempt++)
-            {
-                Check(call(null, UIntPtr.Zero, out UIntPtr len));
-                var buf = new byte[(int)len.ToUInt64() + 1];
-                int code = call(buf, (UIntPtr)buf.Length, out len);
-                // -1 is CASVFS_ERR_INVALID_ARG: the buffer shrank under us, so retry once.
-                if (code == -1 && attempt == 0) continue;
-                Check(code);
-                var lines = Decode(buf, len);
-                if (lines.Length == 1 && lines[0].Length == 0) return Array.Empty<ShardPlanEntry>();
-                var entries = new ShardPlanEntry[lines.Length];
-                for (int i = 0; i < lines.Length; i++)
-                {
-                    var parts = lines[i].Split('\t');
-                    // id, key_id, pack_id, offset, comp_len, blake3 hex
-                    if (parts.Length != 6)
-                        throw new InvalidOperationException($"Malformed shard plan line: {lines[i]}");
-                    var ci = System.Globalization.CultureInfo.InvariantCulture;
-                    entries[i] = new ShardPlanEntry
-                    {
-                        ShardId = parts[0],
-                        KeyId = uint.Parse(parts[1], ci),
-                        RemotePackId = uint.Parse(parts[2], ci),
-                        RemoteOffset = ulong.Parse(parts[3], ci),
-                        CompressedLen = uint.Parse(parts[4], ci),
-                        ChunkId = HexToBytes(parts[5]),
-                    };
-                }
-                return entries;
-            }
-            throw new InvalidOperationException("shard plan changed while being read");
-        }
-
-        private static byte[] HexToBytes(string hex)
-        {
-            if (hex.Length % 2 != 0)
-                throw new InvalidOperationException($"Malformed hex: {hex}");
-            var bytes = new byte[hex.Length / 2];
-            for (int i = 0; i < bytes.Length; i++)
-                bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
-            return bytes;
-        }
-        public static void SetDownloadProfile(IntPtr engine, byte[] manifestBytes, string profileName)
-        {
-            Check(NativeMethods.casvfs_set_download_profile(
-                engine, manifestBytes, (UIntPtr)manifestBytes.Length, NativeMethods.Utf8(profileName)));
-        }
         private static void Check(int code)
         {
             if (code != 0) throw new IOException($"CasVfs list call failed with error code {code}");

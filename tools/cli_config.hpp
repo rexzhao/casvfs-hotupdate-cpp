@@ -47,12 +47,11 @@ inline const std::vector<OptionSpec>& all_options() {
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
         {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
-        {"profile", true},         {"name", true},
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
         {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
-        {"read-threads", true},   {"ab-rewrite", false},   {"mode", true},
+        {"read-threads", true},   {"ab-rewrite", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
         {"patch", true},           {"base-version", true},  {"from", true},
@@ -77,7 +76,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
         "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
-        "profile", "min", "avg", "max", "level", "read-threads", "ab-rewrite",
+        "min", "avg", "max", "level", "read-threads", "ab-rewrite",
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.
@@ -86,13 +85,12 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
-        // --cdn reads the missing sub-manifests out of a pack so the plan can be priced before
-        // downloading anything; --mode selects the shard set without writing a subscription.
-        "mode", "cdn", "patch",
+        // --cdn lets verify/plan read from the packs instead of only from what is installed.
+        "cdn", "patch",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "manifest", "key", "activate", "pending", "no-pin",
-        "max-gap", "max-range", "max-vol", "delay", "tag", "file", "mode", "patch",
+        "max-gap", "max-range", "max-vol", "delay", "tag", "file", "patch",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "status"};
@@ -109,8 +107,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
     static const std::vector<std::string> subscribe = {"store", "tag"};
     static const std::vector<std::string> unsubscribe = {"store", "tag"};
-    static const std::vector<std::string> profile = {"store", "manifest", "name", "profile",
-                                                    "list"};
     static const std::vector<std::string> pin = {"store", "file"};
     static const std::vector<std::string> unpin = {"store", "file"};
 
@@ -131,12 +127,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "diff-dedup")    return &diff;
     if (command == "subscribe")     return &subscribe;
     if (command == "unsubscribe")   return &unsubscribe;
-    // `subscript` writes the same subscription as `profile --name`, so it accepts the same
-    // options (plus --list).
-    static const std::vector<std::string> subscript = {"store", "manifest", "profile", "name",
-                                                       "list"};
-    if (command == "subscript")     return &subscript;
-    if (command == "profile")       return &profile;
     if (command == "pin")           return &pin;
     if (command == "unpin")         return &unpin;
     return nullptr;

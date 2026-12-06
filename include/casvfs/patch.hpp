@@ -1,18 +1,11 @@
 // Patch hotfix: lightweight emergency releases between two official ones.
 //
-// Design: docs/casvfs_patch_design.md. A patch changes a handful of files without touching the
-// RootManifest or any shard, so a small hotfix does not have to ship a new sub-manifest image -
-// which, for a small change, is most of the download.
+// Design: docs/casvfs_patch_design.md. A patch changes a handful of files without shipping a new
+// manifest - for a small change, the manifest is most of the download.
 //
-// Two containers live here:
-//   "CPAT"  one patch, as published to the CDN
-//   "CPTS"  an ordered stack of patches, as persisted locally
-// A single patch is the count == 1 case of a stack everywhere else, so nothing downstream has
-// to special-case it.
-//
-// Patches do not change kManifestFmtVer: each wraps a standard fmt_ver 5 Manifest in its own
-// outer header, so download_plan, sealed envelopes, derive_content_key and tag filtering are all
-// reused verbatim.
+// A patch wraps a standard Manifest in its own outer header, so download_plan, sealed envelopes,
+// derive_content_key and tag filtering are all reused verbatim. Patches follow kManifestFmtVer
+// (their embedded manifest is parsed by the same reader), so a fmt bump applies to both.
 #pragma once
 
 #include "casvfs/types.hpp"
@@ -50,8 +43,8 @@ struct PatchManifest {
     Manifest manifest;
 };
 
-// "patch:v<base>:p<id>:key<key_id>". Distinct from every other AAD form so an envelope cannot be
-// moved between a patch, a shard and a plain manifest.
+// "patch:v<base>:p<id>:key<key_id>". Distinct from the release form so an envelope cannot be
+// moved between a patch and a plain manifest.
 std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_t key_id);
 
 // ---- single patch ("CPAT") ----
@@ -63,7 +56,7 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
 
 bool save_patch_manifest_file(const std::string& path, const PatchManifest& patch);
 bool load_patch_manifest_file(const std::string& path, PatchManifest& out);
-// Cheap magic probes so a caller can tell CPAT / CPTS / CRMN / CMNF apart before parsing.
+// Cheap magic probes so a caller can tell CPAT / CMNF apart before parsing.
 bool peek_patch_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
 
 // Tombstone path rules, shared by the parser and the packer so both reject the same inputs.
@@ -88,10 +81,8 @@ struct ReleaseSnapshot {
     uint32_t version = 0;
     uint32_t salt_id = 0;
     std::map<std::string, ReleaseFile> files;
-    // The release's chunk -> location map, merged over its shards. Read in the same pass as the
-    // file table: a sharded release has to have every sub-manifest image pulled out of a pack and
-    // decompressed to get either one, and doing that twice costs a second full pass over 37
-    // shards on a real release.
+    // The release's chunk -> location map, read in the same pass as the file table so a caller
+    // pays for one manifest parse rather than two.
     std::vector<DownloadPlanEntry> download_plan;
 };
 

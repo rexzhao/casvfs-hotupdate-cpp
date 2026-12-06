@@ -93,6 +93,11 @@ public:
     }
     bool at_end() const noexcept { return pos_ == n_; }
 
+    // The unread tail. One format (CPAT) embeds a whole manifest image after its own header and
+    // hands that range to another parser rather than copying it out, so a reader needs to expose
+    // where it currently stands.
+    const uint8_t* current() const noexcept { return p_ + pos_; }
+
 private:
     const uint8_t* p_;
     size_t n_;

@@ -4,6 +4,7 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/volume_store.hpp"
+#include "bin_io.hpp"
 #include "fs_utf8.hpp"
 #include "virtual_path.hpp"
 
@@ -24,64 +25,16 @@ namespace {
 
 // CPAT header: magic + fmt + base_version + patch_id + deleted_count = 20 bytes.
 constexpr size_t kPatchHeaderBytes = 4 + 4 + 4 + 4 + 4;
-// CPTS header: magic + fmt + base_version + patch_count = 16 bytes.
-constexpr size_t kStackHeaderBytes = 4 + 4 + 4 + 4;
 
-class Writer {
-public:
-    void u32(uint32_t v) {
-        buf_.push_back(static_cast<uint8_t>(v));
-        buf_.push_back(static_cast<uint8_t>(v >> 8));
-        buf_.push_back(static_cast<uint8_t>(v >> 16));
-        buf_.push_back(static_cast<uint8_t>(v >> 24));
-    }
-    void bytes(const void* p, size_t n) {
-        const auto* b = static_cast<const uint8_t*>(p);
-        buf_.insert(buf_.end(), b, b + n);
-    }
-    std::vector<uint8_t> take() { return std::move(buf_); }
-
-private:
-    std::vector<uint8_t> buf_;
-};
-
-class Reader {
-public:
-    Reader(const uint8_t* data, size_t len) : p_(data), len_(len) {}
-    size_t remaining() const { return len_ - pos_; }
-    const uint8_t* current() const { return p_ + pos_; }
-    // Advances past `n` bytes the caller has already inspected. Used where a payload is handed
-    // to another parser (the nested Manifest) instead of being copied out.
-    bool skip(size_t n) {
-        if (remaining() < n) return false;
-        pos_ += n;
-        return true;
-    }
-
-    bool u32(uint32_t& out) {
-        if (remaining() < 4) return false;
-        out = static_cast<uint32_t>(p_[pos_]) | (static_cast<uint32_t>(p_[pos_ + 1]) << 8) |
-              (static_cast<uint32_t>(p_[pos_ + 2]) << 16) |
-              (static_cast<uint32_t>(p_[pos_ + 3]) << 24);
-        pos_ += 4;
-        return true;
-    }
-    bool bytes(void* out, size_t n) {
-        if (remaining() < n) return false;
-        std::memcpy(out, p_ + pos_, n);
-        pos_ += n;
-        return true;
-    }
-
-private:
-    const uint8_t* p_;
-    size_t len_;
-    size_t pos_ = 0;
-};
+// The manifest format's own reader/writer, not a second copy of it: two byte-order
+// implementations in one library is how a patch and a manifest end up disagreeing about an
+// integer.
+using binio::BinReader;
+using binio::BinWriter;
 
 // Shared by both containers: the delete list has to be identical in a single patch and inside
 // a stack, or a patch would change meaning depending on how it was transported.
-bool read_deletes(Reader& r, uint32_t count, std::vector<std::string>& out) {
+bool read_deletes(BinReader& r, uint32_t count, std::vector<std::string>& out) {
     if (count > kMaxPatchDeletes) return false;
     // Each tombstone costs at least its 4-byte length, so a count that cannot fit the remaining
     // bytes is rejected before any allocation.
@@ -89,10 +42,10 @@ bool read_deletes(Reader& r, uint32_t count, std::vector<std::string>& out) {
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t plen = 0;
-        if (!r.u32(plen)) return false;
+        if (!r.read_u32(plen)) return false;
         if (plen == 0 || plen > kMaxVirtualPathBytes || r.remaining() < plen) return false;
         std::string p(plen, '\0');
-        if (!r.bytes(&p[0], plen)) return false;
+        if (!r.read_bytes(reinterpret_cast<uint8_t*>(&p[0]), plen)) return false;
         if (!is_valid_patch_delete_path(p)) return false;
         out.push_back(std::move(p));
     }
@@ -121,8 +74,8 @@ bool deletes_are_acceptable(const std::vector<std::string>& deletes) {
 } // namespace
 
 std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_t key_id) {
-    // Same shape as "v<n>:key<id>" and "shard:<id>:key<id>", and distinct from both: nothing
-    // produced by a shard or a plain manifest can collide with this prefix.
+    // Same shape as "v<n>:key<id>" and distinct from it: nothing produced by a plain manifest can
+    // collide with this prefix.
     return "patch:v" + std::to_string(base_version) + ":p" + std::to_string(patch_id) + ":key" +
            std::to_string(key_id);
 }
@@ -152,29 +105,31 @@ std::vector<uint8_t> serialize_patch_manifest(const PatchManifest& patch) {
     const std::vector<uint8_t> manifest_bytes = serialize_manifest(patch.manifest);
     if (manifest_bytes.empty()) return {};
 
-    Writer w;
-    w.u32(kPatchMagic);
-    w.u32(kPatchFmtVer);
-    w.u32(patch.base_version);
-    w.u32(patch.patch_id);
-    w.u32(static_cast<uint32_t>(deletes.size()));
+    BinWriter w;
+    w.write_u32(kPatchMagic);
+    w.write_u32(kPatchFmtVer);
+    w.write_u32(patch.base_version);
+    w.write_u32(patch.patch_id);
+    w.write_u32(static_cast<uint32_t>(deletes.size()));
     for (const auto& p : deletes) {
-        w.u32(static_cast<uint32_t>(p.size()));
-        w.bytes(p.data(), p.size());
+        w.write_u32(static_cast<uint32_t>(p.size()));
+        w.write_bytes(reinterpret_cast<const uint8_t*>(p.data()), p.size());
     }
-    w.u32(static_cast<uint32_t>(manifest_bytes.size()));
-    w.bytes(manifest_bytes.data(), manifest_bytes.size());
+    w.write_u32(static_cast<uint32_t>(manifest_bytes.size()));
+    w.write_bytes(manifest_bytes.data(), manifest_bytes.size());
     return w.take();
 }
 
 bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& out) {
     if (!data || len < kPatchHeaderBytes) return false;
-    Reader r(data, len);
+    BinReader r(data, len);
 
     uint32_t magic = 0, fmt = 0, base_version = 0, patch_id = 0, delete_count = 0;
-    if (!r.u32(magic) || magic != kPatchMagic) return false;
-    if (!r.u32(fmt) || fmt != kPatchFmtVer) return false;
-    if (!r.u32(base_version) || !r.u32(patch_id) || !r.u32(delete_count)) return false;
+    if (!r.read_u32(magic) || magic != kPatchMagic) return false;
+    if (!r.read_u32(fmt) || fmt != kPatchFmtVer) return false;
+    if (!r.read_u32(base_version) || !r.read_u32(patch_id) || !r.read_u32(delete_count)) {
+        return false;
+    }
     if (base_version == 0 || patch_id == 0) return false;
 
     PatchManifest patch{};
@@ -183,7 +138,7 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
     if (!read_deletes(r, delete_count, patch.deleted_paths)) return false;
 
     uint32_t manifest_len = 0;
-    if (!r.u32(manifest_len)) return false;
+    if (!r.read_u32(manifest_len)) return false;
     if (r.remaining() < manifest_len) return false;
     // Trailing bytes mean the writer and reader disagree about the layout, which is what a
     // format-version bump exists to signal.
@@ -206,10 +161,10 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
 
 bool peek_patch_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
     if (!data || len < 8) return false;
-    Reader r(data, len);
+    BinReader r(data, len);
     uint32_t magic = 0, fmt = 0;
-    if (!r.u32(magic) || magic != kPatchMagic) return false;
-    if (!r.u32(fmt)) return false;
+    if (!r.read_u32(magic) || magic != kPatchMagic) return false;
+    if (!r.read_u32(fmt)) return false;
     out_fmt_ver = fmt;
     return true;
 }

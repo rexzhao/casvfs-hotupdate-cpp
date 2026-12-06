@@ -72,18 +72,13 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
 
 /* Keyring management (32-byte envelope key).
- * Adds the key and persists keyring.bin atomically: CASVFS_OK means the key is
- * durable and live, CASVFS_ERR_IO means neither changed (safe to retry). */
+ *
+ * persist_keyring != 0 adds the key and writes keyring.bin atomically: CASVFS_OK means the key is
+ * durable and live, CASVFS_ERR_IO means neither changed (safe to retry). persist_keyring == 0
+ * keeps it in memory only - nothing reaches disk, the key dies with the engine, and the host must
+ * supply it again after a restart. That is the option for event keys that must not be recoverable
+ * from a device dump. */
 CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
-    casvfs_engine_t* engine,
-    uint32_t key_id,
-    const uint8_t key32[32]);
-
-/* Same as casvfs_add_key, with an explicit persistence choice.
- * persist_keyring == 0 keeps the key in memory only (session-scoped: nothing is
- * written to keyring.bin, the key dies with the engine and the host must supply
- * it again after a restart). Any non-zero value behaves like casvfs_add_key. */
-CASVFS_API int32_t CASVFS_CALL casvfs_add_key_ex(
     casvfs_engine_t* engine,
     uint32_t key_id,
     const uint8_t key32[32],
@@ -97,16 +92,13 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     casvfs_engine_t* engine,
     uint32_t key_id);
 
-/* Manifest management */
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_bytes(
+/* Manifest management. The manifest always arrives as bytes: a host reads the file (or the
+ * response body) itself, so one entry point covers both and there is no second path that could
+ * validate differently. persist_atomic != 0 makes the switch survive a crash. */
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
     size_t manifest_len,
-    int32_t persist_atomic);
-
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest_file(
-    casvfs_engine_t* engine,
-    const char* manifest_path,
     int32_t persist_atomic);
 
 CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
@@ -116,34 +108,23 @@ CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
 
 CASVFS_API void CASVFS_CALL casvfs_clear_pending_manifests(casvfs_engine_t* engine);
 
-/* Sync planning & 3-phase crash-safe chunk commit */
-/* max_gap_bytes is taken literally: 0 merges only byte-adjacent chunks (no hole at all),
- * and UINT64_MAX disables the limit entirely. An earlier version treated 0 as "use the
- * default", which made "never merge across a hole" impossible to express.
+/* Sync planning & 3-phase crash-safe chunk commit.
  *
- * Pass max_requests == 0 for the sizing pass: out_total_requests and out_total_chunks are
- * always written, so the host can allocate both arrays in one go. */
+ * tags_nl / files_nl are '\n'-separated UTF-8 lists; NULL or "" means "none". They are a union:
+ * a file matching either is included. With both empty, include_all_when_empty decides whether the
+ * whole download plan is planned (1, which also reaches chunks behind still-locked envelopes) or
+ * nothing is (0). So "everything" and "nothing" are one argument apart rather than one function
+ * apart.
+ *
+ * Only files inside an envelope the keyring can open are addressable by tag or path; a locked
+ * envelope has no readable file table.
+ *
+ * max_gap_bytes is taken literally: 0 merges only byte-adjacent chunks (no hole at all), and
+ * UINT64_MAX disables the limit entirely.
+ *
+ * Pass max_requests == 0 for the sizing pass: out_total_requests and out_total_chunks are always
+ * written, so the host can allocate both arrays in one go. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len,
-    uint64_t max_gap_bytes,
-    uint64_t max_range_bytes,
-    casvfs_range_request_t* out_requests,
-    size_t max_requests,
-    size_t* out_total_requests,
-    size_t* out_total_chunks);
-
-/* Tag/path filtered planning (fmt_ver 3 subscriptions).
- *
- * tags_nl / files_nl are '\n'-separated UTF-8 lists; NULL or "" means "none". They are
- * a union: a file matching either is included. With both empty, include_all_when_empty
- * decides whether the whole download plan is synced (1, also reaches chunks behind
- * still-locked envelopes) or nothing is (0).
- *
- * Only files inside an envelope the keyring can open are addressable by tag or path; a
- * locked envelope has no readable file table. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges_filtered(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
     size_t manifest_len,
@@ -228,14 +209,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_subscribed_tags(
 CASVFS_API int32_t CASVFS_CALL casvfs_pinned_files(
     casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
 
-/* Applies a named profile from a manifest to the subscription. Pinned files are kept; the
- * per-tag subscription stays the single source of truth afterwards. An unknown profile is
- * CASVFS_ERR_INVALID_ARG, a failed write is CASVFS_ERR_IO. */
-CASVFS_API int32_t CASVFS_CALL casvfs_set_download_profile(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len,
-    const char* profile_name);
 /* Files of one tag as a '\n'-separated list, same buffer contract. A tag with no local
  * files yields a zero-length list, which is not an error. */
 CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(

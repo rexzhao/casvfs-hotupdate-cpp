@@ -115,9 +115,6 @@ struct IngestOptions {
     // chunks must not be fetched until the key arrives". A keyless client learns from the plan
     // only that a chunk may be pre-downloaded - never which file it belongs to.
     std::string pre_tag = "pre";
-    // Named tag sets published inside the manifest, so a client can offer the same selection the
-    // operator defined (and `plan/sync --mode <name>` can resolve it without a side file).
-    std::vector<DownloadProfile> profiles;
 
     // Optional progress hook. Called once after the input scan, then once per file, then
     // once when sealing starts. When it is set, run_ingest() also pre-stats the inputs so

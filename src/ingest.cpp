@@ -57,8 +57,8 @@ const EnvelopeRule* match_rule(const std::string& vpath, const std::vector<Envel
 
 // An artifact that only appears under its final name once it is complete.
 //
-// The pack streams out while the release is still being validated - a missing envelope key,
-// a shard spanning two keys, an empty root - so writing straight to cdn_pack_v<id>.bin leaves
+// The pack streams out while the release is still being validated - a missing envelope key for a
+// file that names one, for instance - so writing straight to cdn_pack_v<id>.bin leaves
 // a truncated file behind on every one of those failures, overwriting whatever that name held
 // before. The write goes to "<final>.tmp" instead and is renamed into place at the very end.
 struct StagedArtifact {
@@ -542,10 +542,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // The same collision check for a previous release's shard images. A delta shard whose
-    // files all reuse old chunks writes no data at all - only its sub-manifest image, which
-    // lives in the delta pack. Checking download_plan alone would miss that case and let the
-
     // Collect the input files. A whitelist replaces the recursive scan: it is the only
     // way to pack a subset of a tree that also holds build junk, and "strictly these
     // files" is easier to audit than any include/exclude pattern.
@@ -706,10 +702,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // version, hence absent from its clients, so it belongs in the tail as well.
     std::unordered_set<Hash32, Hash32Hash> prev_tip_chunks;
     if (want_base && !opts.previous_manifests.empty()) {
-        // A sharded previous release arrives as one Manifest per shard, all carrying the
-        // same version. Taking "the first manifest with the highest version" would cluster
-        // only that shard's chunks and scatter everything else into the tail, so collect
-        // every manifest of the tip version.
+        // Several manifests may name the same tip version (a re-packed one, or a caller that
+        // passed more than one). Taking only the first would cluster just that file's chunks and
+        // scatter the rest into the tail, so collect every manifest of the tip version.
         uint32_t tip_version = 0;
         bool have_tip = false;
         for (const auto& pm : opts.previous_manifests) {
@@ -777,50 +772,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     delta_manifest.salt_id = opts.salt_id;
     full_manifest.version  = opts.version;
     full_manifest.salt_id  = opts.salt_id;
-
-    // Profiles are validated once, here, and then published identically in both manifests: a
-    // profile is metadata about how to subscribe, so it must not depend on which pack form a
-    // client happens to fetch.
-    {
-        std::set<std::string> names;
-        for (const auto& profile : opts.profiles) {
-            if (profile.name.empty()) {
-                out_error = "A download profile has an empty name";
-                return false;
-            }
-            if (!names.insert(profile.name).second) {
-                out_error = "Duplicate download profile name: " + profile.name;
-                return false;
-            }
-            if (profile.tags.size() > kMaxTagsPerProfile) {
-                out_error = "Download profile '" + profile.name + "' has more than " +
-                            std::to_string(kMaxTagsPerProfile) + " tags";
-                return false;
-            }
-            // Sorted, unique, and never without the default tag: a profile missing it would
-            // leave a client that selected the profile protecting nothing.
-            auto sorted = profile.tags;
-            std::sort(sorted.begin(), sorted.end());
-            sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-            if (sorted != profile.tags) {
-                out_error = "Download profile '" + profile.name +
-                            "' must list its tags sorted and de-duplicated";
-                return false;
-            }
-            if (std::find(sorted.begin(), sorted.end(), kDefaultTag) == sorted.end()) {
-                out_error = "Download profile '" + profile.name + "' must include the default tag '" +
-                            std::string(kDefaultTag) + "'";
-                return false;
-            }
-        }
-        if (opts.profiles.size() > kMaxDownloadProfiles) {
-            out_error = "Too many download profiles (limit " +
-                        std::to_string(kMaxDownloadProfiles) + ")";
-            return false;
-        }
-        delta_manifest.profiles = opts.profiles;
-        full_manifest.profiles  = opts.profiles;
-    }
 
     // Group FileEntries by envelope key_id (ordered map for deterministic envelope ordering)
     std::map<uint32_t, std::vector<FileEntry>> env_groups;

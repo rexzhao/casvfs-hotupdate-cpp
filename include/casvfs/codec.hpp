@@ -28,13 +28,13 @@ bool smart_decompress(const uint8_t* payload, size_t payload_len,
                       uint8_t flags, size_t expected_raw_len,
                       std::vector<uint8_t>& out_raw, size_t max_raw_len);
 
-// Returns active compression backend name ("zstd" or "builtin-lz77").
+// Compression backend name. zstd is a hard dependency, so this is a constant rather than a build
+// question; it stays a function because the CLI prints it in a header line.
 const char* active_codec_name() noexcept;
 
-// Returns the name of the codec a payload with these flags needs but this build cannot decode,
-// or nullptr when it can be decoded. Reported by name on purpose: a client without zstd used to
-// surface only "a shard manifest is missing or does not match the root" for a zstd pack, which
-// points at the network instead of at the build.
+// Returns the name of the codec a payload with these flags names but this implementation does not
+// know, or nullptr when it can be decoded. Naming it beats the alternative, which was "the manifest
+// is missing or does not match" pointing at the network instead of at the codec.
 const char* missing_codec_name(uint8_t flags) noexcept;
 
 } // namespace casvfs

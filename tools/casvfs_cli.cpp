@@ -161,7 +161,6 @@ void print_usage(const char* prog) {
         << "  activate      Activate a manifest on the local CAS store\n"
         << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
         << "  subscribe     Subscribe to a tag (persisted in subscriptions.bin)\n"
-        << "  subscript     Set or show the whole subscription from a root profile\n"
         << "  unsubscribe   Drop a tag subscription (refused for the default tag)\n"
         << "  pin           Protect one file from GC regardless of its tag\n"
         << "  unpin         Stop protecting a pinned file\n"
@@ -187,11 +186,9 @@ void print_usage(const char* prog) {
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
         << "  " << prog << " verify  --manifest ./cdn/manifest_v0100.bin [--cdn ./cdn]\n"
-        << "  " << prog << " pack ... --profile standard:core,main,package\n"
+        << "  " << prog << " pack ... --in ./tree --delta-out ./cdn --version 261110 --key 0:<hex>\n"
         << "  " << prog << " make-patch --from ./cdn/m100.bin --to ./cdn/m101.bin --key 0:<hex>\n"
         << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin\n"
-        << "  " << prog << " profile --manifest ./cdn/m100.bin --list\n"
-        << "  " << prog << " profile --store ./s --manifest ./cdn/m100.bin --name standard\n"
         << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
@@ -424,27 +421,6 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--exclude-tags") {
             const char* v = need_val(); if (!v) return 1;
             for (auto& p : file_list::detail::split_csv(v)) tag_filter.excludes.push_back(p);
-        } else if (a == "--profile") {
-            // "name:tag1,tag2" - a profile is now just a named tag set. It is validated at
-            // pack time (sorted, unique, must contain the default tag), so a typo fails here
-            // rather than shipping a profile a client cannot use.
-            const char* v = need_val(); if (!v) return 1;
-            const std::string spec = v;
-            const size_t colon = spec.find(':');
-            if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
-                std::cerr << "Invalid --profile '" << spec
-                          << "' (expected <name>:<tag1,tag2,...>)\n";
-                return 1;
-            }
-            casvfs::DownloadProfile profile{};
-            profile.name = spec.substr(0, colon);
-            for (auto& tag : file_list::detail::split_csv(spec.substr(colon + 1))) {
-                if (!tag.empty()) profile.tags.push_back(tag);
-            }
-            std::sort(profile.tags.begin(), profile.tags.end());
-            profile.tags.erase(std::unique(profile.tags.begin(), profile.tags.end()),
-                               profile.tags.end());
-            opts.profiles.push_back(std::move(profile));
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -765,51 +741,20 @@ bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offse
     return true;
 }
 
-// --mode <name> narrows a plan or a sync to one of the manifest's own download profiles.
-//
-// This used to pick a shard profile. When the shard layer went away the call site was deleted and
-// the flag was not, so `plan --mode minimal` parsed fine, read nothing, and priced the whole
-// release: a caller asking for less data silently got all of it. A profile is a tag set in fmt 6,
-// which is exactly what SyncFilter wants, so the fix is a tag assignment - but it has to happen in
-// each branch that does the pricing, because a patch is priced from its own embedded manifest.
-bool apply_profile_mode(const std::vector<casvfs::DownloadProfile>& profiles,
-                        const std::string& name, casvfs::SyncFilter& filter) {
-    if (name.empty()) return true;
-    const casvfs::DownloadProfile* found = nullptr;
-    for (const auto& p : profiles) {
-        if (p.name == name) { found = &p; break; }
-    }
-    if (found == nullptr) {
-        std::cerr << "No download profile named '" << name << "'";
-        if (profiles.empty()) {
-            std::cerr << " (this manifest declares none)\n";
-        } else {
-            std::cerr << "; available:";
-            for (const auto& p : profiles) std::cerr << ' ' << p.name;
-            std::cerr << '\n';
-        }
-        return false;
-    }
-    // A profile already fixes a tag set, and --tag/--file are a union with it, so accepting both
-    // would quietly widen the run past what either of them asked for.
-    if (!filter.tags.empty() || !filter.virtual_paths.empty()) {
-        std::cerr << "--mode " << name
-                  << " cannot be combined with --tag/--file: a profile already fixes the tag set\n";
-        return false;
-    }
-    filter.tags = found->tags;
-    return true;
-}
-
 // A run with no explicit selector follows the store's subscription: "sync me" means "the files I
-// subscribed to", which is what a host that configured a profile expects. --tag/--file/--mode
-// still win, and a run that names one of them is never widened or narrowed here.
+// subscribed to". --tag/--file still win, and a run that names one of them is never widened or
+// narrowed here.
 //
-// A store whose subscription holds only the default tag counts as unconfigured: init() seeds it
-// with `core`, and `core` is the fallback tag for files that carry none, so reading that as a real
-// selection would make a bare first `sync` install nothing at all. The cost of the other reading
-// is bounded - a store that genuinely wants "untagged files only" gets the whole plan instead, and
-// the Filter line below says so before anything is downloaded.
+// Pinned paths come along, because they are part of the same answer: a pin exists precisely so a
+// file survives GC even when its tag is not subscribed, and activation readiness counts it. Leaving
+// it out here would let an unfiltered `sync` skip the chunks of a file the store is committed to
+// keeping - the plan and the readiness check would disagree about what this install owns.
+//
+// A store whose subscription holds only the default tag and has no pins counts as unconfigured:
+// init() seeds the subscription with `core`, and `core` is the fallback tag for files that carry
+// none, so reading that as a real selection would make a bare first `sync` install nothing at all.
+// The cost of the other reading is bounded - a store that genuinely wants "untagged files only"
+// gets the whole plan instead, and the Filter line says so before anything is downloaded.
 //
 // Returns the description to report, empty when the subscription did not decide. This is the one
 // default that changes what a sync costs by a factor of two, and "In Scope: see Missing Chunks"
@@ -817,18 +762,27 @@ bool apply_profile_mode(const std::vector<casvfs::DownloadProfile>& profiles,
 std::string apply_default_selector(casvfs::CasVfs& vfs, casvfs::SyncFilter& filter) {
     if (!filter.tags.empty() || !filter.virtual_paths.empty()) return {};
     auto subs = vfs.subscribed_tags();
-    if (subs.empty() || (subs.size() == 1 && subs.front() == casvfs::kDefaultTag)) return {};
-    const size_t n = subs.size();
-    filter.tags = std::move(subs);
-    return std::to_string(n) + " tag(s) from the store's subscription";
+    auto pins = vfs.pinned_files();
+    const bool only_default_tag =
+        subs.empty() || (subs.size() == 1 && subs.front() == casvfs::kDefaultTag);
+    if (only_default_tag && pins.empty()) return {};
+
+    std::string what;
+    if (!only_default_tag && !subs.empty()) {
+        what = std::to_string(subs.size()) + " tag(s)";
+        if (!pins.empty()) what += " + " + std::to_string(pins.size()) + " pinned file(s)";
+        what += " from the store's subscription";
+    } else {
+        what = std::to_string(pins.size()) + " pinned file(s) from the store";
+    }
+    filter.tags          = std::move(subs);
+    filter.virtual_paths = std::move(pins);
+    return what;
 }
 
 int cmd_plan(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
-    // --mode <profile> answers "what would a <name> client pull" using the manifest's own
-    // profile list instead of the local subscription.
-    std::string mode;
     std::string cdn_dir;
     casvfs::SyncPlanOptions opts{};
     casvfs::SyncFilter filter{};
@@ -854,9 +808,6 @@ int cmd_plan(int argc, char** argv) {
         } else if (a == "--manifest") {
             const char* v = need_val(); if (!v) return 1;
             manifest_path = v;
-        } else if (a == "--mode") {
-            const char* v = need_val(); if (!v) return 1;
-            mode = v;
         } else if (a == "--cdn") {
             const char* v = need_val(); if (!v) return 1;
             cdn_dir = v;
@@ -894,8 +845,6 @@ int cmd_plan(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli plan --store <dir> [--manifest <path>] [--patch <path>]... "
                      "[--mode NAME] [--tag T...] [--file P...]\n"
                      "        [--key id:64hex...] [--max-gap N] [--max-range N] [--verbose] [--json]\n"
-                     "  --mode prices what a client on the named download profile would pull; it\n"
-                     "  cannot be mixed with --tag/--file, which would widen the run past it.\n"
                      "  --tag/--file need --key (or a populated keyring): a locked envelope has no\n"
                      "  readable file table, so its files cannot be matched by tag or path.\n";
         return 1;
@@ -917,8 +866,7 @@ int cmd_plan(int argc, char** argv) {
 
     // Decided once, before either branch prices anything: a patch and a release are both narrowed
     // by the same rule, and --mode names its own tag set so it must not be pre-filled here.
-    std::string default_filter;
-    if (mode.empty()) default_filter = apply_default_selector(vfs, filter);
+    const std::string default_filter = apply_default_selector(vfs, filter);
 
     // A patch is priced on its own: its plan names where every chunk it needs lives, so this
     // needs no release details beyond the store's own contents.
@@ -937,17 +885,6 @@ int cmd_plan(int argc, char** argv) {
         if (!casvfs::load_patch_manifest_file(patch_paths.front(), patch)) {
             std::cerr << "Cannot read patch " << patch_paths.front() << "\n";
             return 1;
-        }
-        // A patch's embedded manifest is a fragment - it names only the files that changed - so it
-        // carries no download profiles. Resolving --mode against the release is also what the
-        // caller means: "what would a client on this profile still have to fetch".
-        if (!mode.empty()) {
-            if (release.manifest.profiles.empty()) {
-                std::cerr << "--mode needs the release, not the patch: a patch carries no download "
-                             "profiles. Pass --manifest <base release> as well.\n";
-                return 1;
-            }
-            if (!apply_profile_mode(release.manifest.profiles, mode, filter)) return 1;
         }
         const auto patch_missing = vfs.compute_missing_chunks(patch, filter);
         const auto patch_ranges  = vfs.build_range_sync_plan(patch, filter, opts);
@@ -973,7 +910,6 @@ int cmd_plan(int argc, char** argv) {
 
 
     casvfs::Manifest target = release.manifest;
-    if (!apply_profile_mode(target.profiles, mode, filter)) return 1;
     const auto missing = vfs.compute_missing_chunks(target, filter);
     const auto ranges  = vfs.build_range_sync_plan(target, filter, opts);
 
@@ -1149,8 +1085,6 @@ int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::s
 int cmd_sync(int argc, char** argv) {
     std::string store_dir;
     std::string cdn_dir;
-    // Same selection knob as plan: pull exactly what the named profile covers.
-    std::string profile_mode;
     std::string manifest_path;
     casvfs::SyncPlanOptions plan_opts{};
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
@@ -1195,9 +1129,6 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--manifest") {
             const char* v = need_val(); if (!v) return 1;
             manifest_path = v;
-        } else if (a == "--mode") {
-            const char* v = need_val(); if (!v) return 1;
-            profile_mode = v;
         } else if (a == "--tag") {
             const char* v = need_val(); if (!v) return 1;
             filter.tags.emplace_back(v);
@@ -1255,9 +1186,8 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>]... "
                      "[--key id:64hex...] [--activate] [--pending] "
-                     "[--mode NAME] [--tag T...] [--file PATH...] "
+                     "[--tag T...] [--file PATH...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
-                     "  --mode narrows the run to the named download profile's tags.\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
                      "  the whole download plan is synced. --file pins each path after the chunks\n"
                      "  are durable so a later gc cannot reclaim it; --no-pin opts out.\n"
@@ -1288,13 +1218,6 @@ int cmd_sync(int argc, char** argv) {
             std::cerr << "Failed to save keyring\n";
             return 1;
         }
-        // A pure hotfix has no release to read a profile list from, and a patch's embedded
-        // manifest is a fragment that declares none.
-        if (!profile_mode.empty()) {
-            std::cerr << "--mode needs the release, not the patch: a patch carries no download "
-                         "profiles. Pass --manifest <base release> as well.\n";
-            return 1;
-        }
         const std::string default_filter = apply_default_selector(vfs, filter);
         return sync_one_patch(vfs, cdn_dir, patch_paths.front(), default_filter, filter, plan_opts,
                               activate_now);
@@ -1303,7 +1226,6 @@ int cmd_sync(int argc, char** argv) {
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest target = release.manifest;
-    if (!apply_profile_mode(target.profiles, profile_mode, filter)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
@@ -1313,10 +1235,7 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
-    // After --mode had its chance: a profile names its own tag set, and the subscription must not
-    // pre-fill the filter it would then conflict with.
-    const std::string default_filter =
-        profile_mode.empty() ? apply_default_selector(vfs, filter) : std::string{};
+    const std::string default_filter = apply_default_selector(vfs, filter);
 
     for (const auto& kv : keys) {
         vfs.add_key(kv.first, kv.second);
@@ -1677,153 +1596,6 @@ int cmd_ls(int argc, char** argv) {
         }
         std::cout << ")\n";
     }
-    return 0;
-}
-
-// Applies a named download profile from a root manifest to the local subscription.
-//
-// A profile is the operator's way of saying "this install owns these content classes"; the
-// per-tag subscription stays the single source of truth afterwards, so the result is exactly
-// what subscribe --tag would have produced for the same set.
-int cmd_profile(int argc, char** argv) {
-    std::string store_dir;
-    std::string manifest_path;
-    std::string name;
-    bool list = false;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
-        else if ((a == "--name" || a == "--profile") && i + 1 < argc) name = argv[++i];
-        else if (a == "--list") list = true;
-        else {
-            std::cerr << "Unknown option: " << a << "\n";
-            return 1;
-        }
-    }
-    if (manifest_path.empty() || (!list && (store_dir.empty() || name.empty()))) {
-        std::cerr << "Usage: casvfs_cli profile --manifest <manifest.bin> --list\n"
-                     "       casvfs_cli profile --store <dir> --manifest <manifest.bin> --name <p>\n"
-                     "  --list prints the profiles the manifest defines; --name applies one to the\n"
-                     "  store's subscription (pinned files are kept).\n";
-        return 1;
-    }
-
-    casvfs::Manifest manifest{};
-    if (!casvfs::load_manifest_file(manifest_path, manifest)) {
-        std::cerr << "Cannot read manifest: " << manifest_path << "\n";
-        return 1;
-    }
-
-    if (list) {
-        if (manifest.profiles.empty()) {
-            std::cout << "Manifest v" << manifest.version << " defines no profiles\n";
-            return 0;
-        }
-        for (const auto& p : manifest.profiles) {
-            std::cout << p.name << ':';
-            for (const auto& t : p.tags) std::cout << ' ' << t;
-            std::cout << "\n";
-        }
-        return 0;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    if (!vfs.set_download_profile(manifest, name)) {
-        std::cerr << "Profile '" << name << "' is not defined by " << manifest_path << "\n";
-        return 1;
-    }
-    const auto now = vfs.subscribed_tags();
-    std::cout << "Profile '" << name << "' applied; subscription is now:";
-    for (const auto& t : now) std::cout << ' ' << t;
-    std::cout << "\n";
-    const auto pinned = vfs.pinned_files();
-    if (!pinned.empty()) {
-        std::cout << "Kept " << pinned.size() << " pinned file(s)\n";
-    }
-    return 0;
-}
-
-// `subscript`: the one command that decides what this client subscribes to.
-//
-// plan and sync both read subscriptions.bin, so setting it here is what makes "run plan, then
-// run sync" apply to exactly the same shard set - no per-command flags to keep in step.
-//
-//   subscript --store <dir> [--list]
-//   subscript --store <dir> --manifest <root.bin> --profile <name>
-int cmd_subscript(int argc, char** argv) {
-    std::string store_dir;
-    std::string manifest_path;
-    std::string profile_name;
-    bool list = false;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
-        else if ((a == "--profile" || a == "--name") && i + 1 < argc) profile_name = argv[++i];
-        else if (a == "--list") list = true;
-        else {
-            std::cerr << "Unknown option for subscript: " << a << "\n";
-            return 1;
-        }
-    }
-    if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli subscript --store <dir> [--list]\n"
-                     "       casvfs_cli subscript --store <dir> --manifest <root.bin>"
-                     " --profile <name>\n"
-                     "  --list prints what this store subscribes to; --profile writes the\n"
-                     "  profile's tag union into subscriptions.bin, which plan and sync then\n"
-                     "  follow as usual.\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-
-    if (profile_name.empty()) {
-        const auto tags = vfs.subscribed_tags();
-        std::cout << "Subscribed:";
-        for (const auto& t : tags) std::cout << ' ' << t;
-        std::cout << "\n";
-        const auto pinned = vfs.pinned_files();
-        if (!pinned.empty()) std::cout << "Pinned: " << pinned.size() << " file(s)\n";
-        if (!list) {
-            std::cerr << "Nothing to change: pass --profile <name> with --manifest\n";
-            return 1;
-        }
-        return 0;
-    }
-
-    if (manifest_path.empty()) {
-        std::cerr << "--profile needs --manifest to expand the name\n";
-        return 1;
-    }
-    casvfs::Manifest manifest{};
-    if (!casvfs::load_manifest_file(manifest_path, manifest)) {
-        std::cerr << "Cannot read manifest: " << manifest_path << "\n";
-        return 1;
-    }
-    if (!vfs.set_download_profile(manifest, profile_name)) {
-        std::cerr << "Profile '" << profile_name << "' is not defined by " << manifest_path << "\n";
-        return 1;
-    }
-    const auto now = vfs.subscribed_tags();
-    std::cout << "Profile '" << profile_name << "' applied; subscription is now:";
-    for (const auto& t : now) std::cout << ' ' << t;
-    std::cout << "\n";
-    const auto pinned = vfs.pinned_files();
-    if (!pinned.empty()) std::cout << "Kept " << pinned.size() << " pinned file(s)\n";
     return 0;
 }
 
@@ -2869,8 +2641,6 @@ int main(int argc, char** argv) {
     if (cmd == "activate")      return cmd_activate(argc, argv);
     if (cmd == "gc")            return cmd_gc(argc, argv);
     if (cmd == "subscribe")     return cmd_subscribe(argc, argv);
-    if (cmd == "profile")       return cmd_profile(argc, argv);
-    if (cmd == "subscript")     return cmd_subscript(argc, argv);
     if (cmd == "unsubscribe")   return cmd_unsubscribe(argc, argv);
     if (cmd == "pin")           return cmd_pin(argc, argv);
     if (cmd == "unpin")         return cmd_unpin(argc, argv);

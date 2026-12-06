@@ -8,14 +8,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Build options
 option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
 option(CASVFS_BUILD_STATIC "Build static library (.a / .lib)" ON)
-option(CASVFS_BUILD_TOOLS  "Build offline casvfs_ingest and casvfs_cli tools" ON)
+option(CASVFS_BUILD_TOOLS  "Build the offline casvfs_cli tool" ON)
 option(CASVFS_BUILD_TESTS  "Build unit and end-to-end tests" ON)
 # zstd is the wire default: the packer writes zstd chunks and zstd sub-manifest images, and a
 # reader without it cannot even open an envelope. So it is ON unless asked off - the old OFF
 # default produced clients that failed on every current pack with a message about shard
 # manifests. Turning it off still builds: those clients write and read LZ77 only, which is what
 # a platform with no zstd available (and no packs from this pipeline) would want.
-option(CASVFS_USE_ZSTD     "Use zstd as the chunk and manifest codec (LZ77 decode stays available)" ON)
 
 # Hide internal symbols by default on POSIX/Android/iOS/macOS so only CASVFS_API C ABI is exported
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -40,11 +39,15 @@ find_package(Threads REQUIRED)
 set(CASVFS_EXTRA_LIBS Threads::Threads)
 set(CASVFS_EXTRA_DEFS "")
 
-if(CASVFS_USE_ZSTD)
-    # A zstd built for MSVC ships in third_party/msvc-zstd (v1.5.7, static, x64). Prefer it when
-    # building with MSVC: MSYS2/distro zstd is built against another C runtime and MSVC cannot
-    # include its headers (the corecrt.h check below exists precisely for that). Without this,
-    # every MSVC user had to pass -Dzstd_DIR by hand or configure with zstd off.
+# zstd is a hard dependency: it is the only compressed form the wire has (a chunk that does not
+# shrink is stored raw), so a build without it cannot read a current pack at all. No option, no
+# fallback - the previous "-DCASVFS_USE_ZSTD=OFF" produced a binary that looked fine and failed on
+# every release.
+#
+# A zstd built for MSVC ships in third_party/msvc-zstd (v1.5.7, static, x64). Prefer it when
+# building with MSVC: MSYS2/distro zstd is built against another C runtime and MSVC cannot include
+# its headers (the corecrt.h check below exists precisely for that), which would otherwise need
+# -Dzstd_DIR by hand on every Windows machine.
     if(MSVC AND NOT zstd_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/msvc-zstd/lib/cmake/zstd/zstdConfig.cmake")
         set(zstd_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/msvc-zstd/lib/cmake/zstd"
             CACHE PATH "zstd package for MSVC (bundled)" FORCE)
@@ -64,11 +67,10 @@ if(CASVFS_USE_ZSTD)
         find_path(ZSTD_INC NAMES zstd.h)
         if(NOT ZSTD_LIB OR NOT ZSTD_INC)
             message(FATAL_ERROR
-                "CASVFS_USE_ZSTD=ON (the default) but libzstd was not found. zstd is the "
-                "codec current packs are written with, so a client built without it cannot "
-                "read them at all. Install zstd (vcpkg install zstd / apt install libzstd-dev / "
-                "pacman -S mingw-w64-ucrt-x86_64-zstd) or configure with "
-                "-DCASVFS_USE_ZSTD=OFF to build the LZ77-only client.")
+                "libzstd was not found, and it is required: it is the only compressed codec the "
+                "format has, so a build without it cannot read a current pack at all. Install it "
+                "(vcpkg install zstd / apt install libzstd-dev / "
+                "pacman -S mingw-w64-ucrt-x86_64-zstd) or point -Dzstd_DIR at a prefix.")
         endif()
         list(APPEND CASVFS_EXTRA_LIBS ${ZSTD_LIB})
         include_directories(${ZSTD_INC})
@@ -85,13 +87,10 @@ if(CASVFS_USE_ZSTD)
                     "zstd resolved to ${dir}, a prefix belonging to another C runtime "
                     "(it ships corecrt.h). MSVC cannot mix it with its own headers. "
                     "Use a zstd built for MSVC (e.g. vcpkg install zstd) or point "
-                    "-Dzstd_DIR=<prefix>/lib/cmake/zstd at it; without zstd the "
-                    "built-in LZ77 codec is used and no option is needed.")
+                    "-Dzstd_DIR=<prefix>/lib/cmake/zstd at it.")
             endif()
         endforeach()
     endif()
-    list(APPEND CASVFS_EXTRA_DEFS CASVFS_USE_ZSTD=1)
-endif()
 
 # Shared library (.so on Linux/Android, .dll on Windows, .dylib on macOS)
 if(CASVFS_BUILD_SHARED AND NOT IOS)
@@ -143,10 +142,8 @@ if(CASVFS_BUILD_STATIC)
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
     )
-    # CASVFS_EXTRA_DEFS must be PUBLIC, not PRIVATE: it carries CASVFS_USE_ZSTD, which decides
-    # kHasZstdCodec in types.hpp and which decoder codec.cpp compiles. A consumer that includes
-    # that header without the define disagrees with the library it links - the test build here
-    # reported "this build has no zstd" while linking a zstd-enabled library.
+    # CASVFS_EXTRA_DEFS is PUBLIC, not PRIVATE: a consumer that compiles a header without the
+    # flags it was built with disagrees with the library it links.
     target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC ${CASVFS_EXTRA_DEFS})
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
     if(MSVC)
@@ -158,63 +155,46 @@ endif()
 
 # CLI Tools (PC / CI)
 if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
-    add_executable(casvfs_ingest tools/casvfs_ingest.cpp)
-    target_link_libraries(casvfs_ingest PRIVATE casvfs_static)
-
     add_executable(casvfs_cli tools/casvfs_cli.cpp)
     target_link_libraries(casvfs_cli PRIVATE casvfs_static)
     if(WIN32)
         # CommandLineToArgvW (tools/utf8_argv.hpp): the tools read the command line as
         # UTF-16 so paths the ANSI code page cannot represent still arrive intact.
-        target_link_libraries(casvfs_ingest PRIVATE shell32)
         target_link_libraries(casvfs_cli PRIVATE shell32)
     endif()
 
     # UnityFS AssetBundle probe / decompressor / uncompressed-rewriter.
     #
-    # Split in two so `casvfs_cli pack --ab-rewrite` and the abconv CLI share ONE parser and
-    # ONE decode path: abconv_rewrite holds the implementation, abconv is just the front end.
+    # A static library of its own so `casvfs_cli pack --ab-rewrite` links the parser and the
+    # decode path without pulling the whole tool.
     #
     # enable_language(C) lives here rather than in project(): the vendored codecs are C, but
     # nothing else in the tree is, and a library-only build should not require a C compiler.
     enable_language(C)
-    add_library(abconv_rewrite STATIC
+    add_library(unityfs_rewrite STATIC
         tools/ab_bundle.cpp
         tools/ab_rewrite.cpp
-        third_party/abconv/lz4.c
-        third_party/abconv/lz4hc.c
-        third_party/abconv/LzmaDec.c
+        third_party/unityfs-codecs/lz4.c
+        third_party/unityfs-codecs/lz4hc.c
+        third_party/unityfs-codecs/LzmaDec.c
     )
-    target_include_directories(abconv_rewrite PUBLIC third_party/abconv tools)
-    target_compile_definitions(abconv_rewrite PRIVATE LZ4_STATIC_LINKING_ONLY _CRT_SECURE_NO_WARNINGS)
+    target_include_directories(unityfs_rewrite PUBLIC third_party/unityfs-codecs tools)
+    target_compile_definitions(unityfs_rewrite PRIVATE LZ4_STATIC_LINKING_ONLY _CRT_SECURE_NO_WARNINGS)
     if(MSVC)
-        target_compile_options(abconv_rewrite PRIVATE /W4 /utf-8)
+        target_compile_options(unityfs_rewrite PRIVATE /W4 /utf-8)
         # lz4.c / LzmaDec.c are third-party C and do not survive /W4 cleanly.
         set_source_files_properties(
-            third_party/abconv/lz4.c third_party/abconv/lz4hc.c third_party/abconv/LzmaDec.c
+            third_party/unityfs-codecs/lz4.c third_party/unityfs-codecs/lz4hc.c third_party/unityfs-codecs/LzmaDec.c
             PROPERTIES COMPILE_OPTIONS "/w")
     else()
-        target_compile_options(abconv_rewrite PRIVATE -Wall -Wextra)
+        target_compile_options(unityfs_rewrite PRIVATE -Wall -Wextra)
         set_source_files_properties(
-            third_party/abconv/lz4.c third_party/abconv/lz4hc.c third_party/abconv/LzmaDec.c
+            third_party/unityfs-codecs/lz4.c third_party/unityfs-codecs/lz4hc.c third_party/unityfs-codecs/LzmaDec.c
             PROPERTIES COMPILE_OPTIONS "-w")
     endif()
 
-    add_executable(abconv tools/abconv.cpp)
-    target_link_libraries(abconv PRIVATE abconv_rewrite)
     # casvfs_cli already links casvfs_static; add the rewriter next to it.
-    target_link_libraries(casvfs_cli PRIVATE abconv_rewrite)
-    if(MSVC)
-        target_compile_options(abconv PRIVATE /W4 /utf-8)
-        # Same reason as abconv_rewrite above: the front end uses the _wfopen/_wremove pair to
-        # reach non-ANSI paths, which MSVC flags as deprecated.
-        target_compile_definitions(abconv PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(abconv PRIVATE -Wall -Wextra)
-    endif()
-    if(WIN32)
-        target_link_libraries(abconv PRIVATE shell32)
-    endif()
+    target_link_libraries(casvfs_cli PRIVATE unityfs_rewrite)
 endif()
 
 # Tests
@@ -260,12 +240,6 @@ endif()
 if(TARGET casvfs_static)
     install(TARGETS casvfs_static ARCHIVE DESTINATION lib)
 endif()
-if(TARGET casvfs_ingest)
-    install(TARGETS casvfs_ingest RUNTIME DESTINATION bin)
-endif()
 if(TARGET casvfs_cli)
     install(TARGETS casvfs_cli RUNTIME DESTINATION bin)
-endif()
-if(TARGET abconv)
-    install(TARGETS abconv RUNTIME DESTINATION bin)
 endif()

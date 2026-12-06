@@ -2,34 +2,27 @@ CXX      ?= g++
 CC       ?= gcc
 AR       ?= ar
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -fPIC -fvisibility=hidden -Iinclude
-# The vendored codecs under third_party/abconv are C and are not warning-clean at -Wextra.
+# The vendored UnityFS codecs under third_party/unityfs-codecs are C and are not warning-clean
+# at -Wextra.
 CFLAGS   ?= -O2 -w -fPIC
 LDFLAGS  ?= -pthread
 
-# zstd is the wire default (CMakeLists.txt says why): the packer writes zstd chunks and zstd
-# sub-manifest images, and a reader without it cannot open a single envelope. Detect it here
-# instead of making every caller pass CXXFLAGS/LDFLAGS by hand - the previous setup produced
-# two kinds of binary that looked identical and disagreed on every pack.
+# zstd is a hard dependency: it is the only compressed form the wire has (a chunk that does not
+# shrink is stored raw, flags = 0), so a build without it cannot read a single current pack. It is
+# detected here rather than in each caller's CXXFLAGS, and a missing one is an error instead of a
+# silent fallback to a codec the current pipeline no longer writes.
 #
-# ZSTD_DIR points at an install prefix; without it the compiler's own include/lib path is
-# used, which is where MSYS2 and distro packages put it. ZSTD=0 forces the LZ77-only build.
-ZSTD ?= auto
-ifeq ($(ZSTD),auto)
+# ZSTD_DIR points at an install prefix; without it the compiler's own include/lib path is used,
+# which is where MSYS2 and distro packages put it.
+ZSTD_DIR ?=
 ZSTD_HEADER := $(firstword $(wildcard $(if $(ZSTD_DIR),$(ZSTD_DIR)/include/)zstd.h \
                                         /c/msys64/ucrt64/include/zstd.h \
                                         /usr/include/zstd.h))
-ZSTD := $(if $(ZSTD_HEADER),1,0)
-ifeq ($(ZSTD),0)
-# Say it once, loudly, but only on the automatic path: ZSTD=0 asked for on purpose is not a
-# mistake. A silent LZ77-only build looks identical at the command line and then fails on
-# every current pack with "needs the zstd codec", which reads like a corrupt release.
-$(warning zstd.h not found: building the LZ77-only client. That client can read older packs but not the zstd packs this pipeline produces. Install zstd (apt install libzstd-dev / pacman -S mingw-w64-ucrt-x86_64-zstd) or set ZSTD_DIR=<prefix>.)
+ifeq ($(ZSTD_HEADER),)
+$(error zstd.h not found. It is required: install it (apt install libzstd-dev / pacman -S mingw-w64-ucrt-x86_64-zstd) or set ZSTD_DIR=<prefix>)
 endif
-endif
-ifeq ($(ZSTD),1)
-ZSTD_CPPFLAGS := -DCASVFS_USE_ZSTD=1 $(if $(ZSTD_DIR),-I$(ZSTD_DIR)/include)
+ZSTD_CPPFLAGS := $(if $(ZSTD_DIR),-I$(ZSTD_DIR)/include)
 ZSTD_LDFLAGS  := $(if $(ZSTD_DIR),-L$(ZSTD_DIR)/lib) -lzstd
-endif
 
 # The tools read the process command line with GetCommandLineW + CommandLineToArgvW
 # (tools/utf8_argv.hpp) so non-ANSI paths survive. MinGW links shell32 by default, but naming
@@ -48,19 +41,17 @@ LIB_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 
 SHARED_LIB := $(BUILD_DIR)/libcasvfs.so
 STATIC_LIB := $(BUILD_DIR)/libcasvfs.a
-INGEST_BIN := $(BUILD_DIR)/casvfs_ingest
 CLI_BIN    := $(BUILD_DIR)/casvfs_cli
-ABCONV_BIN := $(BUILD_DIR)/abconv
 TEST_BIN   := $(BUILD_DIR)/casvfs_tests
 
-# abconv is standalone: it links the vendored LZ4/LZMA codecs, not libcasvfs.
+# The UnityFS rewriter links the vendored LZ4/LZMA codecs, not libcasvfs.
 # The parser (ab_bundle.cpp) and the in-memory rewriter (ab_rewrite.cpp) are their own objects
 # so `casvfs_cli pack --ab-rewrite` can link the same code without going through the CLI.
-ABCONV_TP    := third_party/abconv
-ABCONV_CSRC  := $(ABCONV_TP)/lz4.c $(ABCONV_TP)/lz4hc.c $(ABCONV_TP)/LzmaDec.c
-ABCONV_COBJS := $(patsubst $(ABCONV_TP)/%.c,$(BUILD_DIR)/abconv_obj/%.o,$(ABCONV_CSRC))
-ABCONV_LIB_OBJS := $(BUILD_DIR)/abconv_obj/ab_bundle.o $(BUILD_DIR)/abconv_obj/ab_rewrite.o
-ABCONV_HDRS  := tools/ab_bundle.hpp tools/ab_rewrite.hpp
+UNITYFS_TP    := third_party/unityfs-codecs
+UNITYFS_CSRC  := $(UNITYFS_TP)/lz4.c $(UNITYFS_TP)/lz4hc.c $(UNITYFS_TP)/LzmaDec.c
+UNITYFS_COBJS := $(patsubst $(UNITYFS_TP)/%.c,$(BUILD_DIR)/unityfs_obj/%.o,$(UNITYFS_CSRC))
+UNITYFS_LIB_OBJS := $(BUILD_DIR)/unityfs_obj/ab_bundle.o $(BUILD_DIR)/unityfs_obj/ab_rewrite.o
+UNITYFS_HDRS  := tools/ab_bundle.hpp tools/ab_rewrite.hpp
 
 # CLI option-table / config-file tests: includes tools/cli_config.hpp, needs no library.
 CLI_TEST_BIN := $(BUILD_DIR)/casvfs_cli_config_tests
@@ -102,7 +93,7 @@ RUN_ENV = $(if $(CXX_BINDIR),PATH="$(CXX_BINDIR):$$PATH" ,)
 
 .PHONY: all test clean
 
-all: $(SHARED_LIB) $(STATIC_LIB) $(INGEST_BIN) $(CLI_BIN) $(ABCONV_BIN) $(TEST_BINS)
+all: $(SHARED_LIB) $(STATIC_LIB) $(CLI_BIN) $(TEST_BINS)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR) $(NEEDS_BUILD_TMP)
@@ -112,13 +103,11 @@ $(BUILD_DIR):
 # keeps running - a class that grew a member then has two different sizes, and the result is
 # a heap corruption that looks like a logic bug in whatever ran last. It cost three wrong
 # diagnoses before it was tracked.
-DEPS := $(LIB_OBJS:.o=.d) $(ABCONV_LIB_OBJS:.o=.d)
+DEPS := $(LIB_OBJS:.o=.d) $(UNITYFS_LIB_OBJS:.o=.d)
 
-# -MMD tracks headers, not command lines: switching codec (ZSTD=1 <-> ZSTD=0) or ZSTD_DIR leaves
-# every object "up to date" while the binary silently stays on the previous codec. `make all`
-# after `make all ZSTD=0` then builds an LZ77 client from a zstd source tree, which is the exact
-# confusion this file's zstd section exists to prevent. A stamp file with the current flags
-# invalidates the objects whenever that prefix changes.
+# -MMD tracks headers, not command lines: pointing ZSTD_DIR somewhere else leaves every object "up
+# to date" while the binary keeps the previous headers and library. A stamp file with the current
+# flags invalidates the objects whenever that prefix changes.
 # Kept next to build/ rather than inside it: $(file ...) is evaluated while the makefile is
 # parsed, which is before $(BUILD_DIR) is created (and after `make clean` removed it).
 CODEFLAGS_STAMP := $(BUILD_DIR)/.codecflags
@@ -148,27 +137,20 @@ $(STATIC_LIB): $(LIB_OBJS)
 # The tools include their headers from this directory (quoted includes resolve next to
 # the source), so track them as prerequisites or a header edit leaves a stale binary.
 TOOL_HEADERS := $(wildcard tools/*.hpp)
-$(INGEST_BIN): tools/casvfs_ingest.cpp $(TOOL_HEADERS) $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
-
 # casvfs_cli also carries the UnityFS rewriter, so `pack --ab-rewrite` needs no extra binary.
-$(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB) $(ABCONV_LIB_OBJS) $(ABCONV_COBJS)
-	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools -I$(ABCONV_TP) $< $(STATIC_LIB) \
-		$(ABCONV_LIB_OBJS) $(ABCONV_COBJS) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
+$(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB) $(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools -I$(UNITYFS_TP) $< $(STATIC_LIB) \
+		$(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
-# Not $(BUILD_DIR)/abconv/: that path is the binary itself, and make would then treat
-# the executable's name as a directory.
-$(BUILD_DIR)/abconv_obj/%.o: $(ABCONV_TP)/%.c | $(BUILD_DIR)
+# One object directory for the vendored C codecs and the two rewriter objects, kept apart from
+# $(BUILD_DIR) so a name there can never collide with a target.
+$(BUILD_DIR)/unityfs_obj/%.o: $(UNITYFS_TP)/%.c | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/abconv_obj/%.o: tools/%.cpp $(ABCONV_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/unityfs_obj/%.o: tools/%.cpp $(UNITYFS_HDRS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -I$(ABCONV_TP) -c $< -o $@
-
-$(ABCONV_BIN): tools/abconv.cpp $(ABCONV_HDRS) $(ABCONV_LIB_OBJS) $(ABCONV_COBJS)
-	$(CXX) $(CXXFLAGS) -Itools -I$(ABCONV_TP) -o $@ tools/abconv.cpp \
-		$(ABCONV_LIB_OBJS) $(ABCONV_COBJS) $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -I$(UNITYFS_TP) -c $< -o $@
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
@@ -180,8 +162,7 @@ $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.
 
 ifneq ($(DURABILITY_TEST_BIN),)
 $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
-	# $(ZSTD_CPPFLAGS)/$(ZSTD_LDFLAGS) are not optional here: this links the zstd-enabled
-	# libcasvfs.a, so without -lzstd the link fails with "undefined reference to ZSTD_compress".
+	# Links the zstd-enabled libcasvfs.a, so the zstd flags are part of this rule too.
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) \
 		$(ZSTD_LDFLAGS) -Wl,--wrap=fsync -Wl,--wrap=rename
 endif

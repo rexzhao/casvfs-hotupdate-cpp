@@ -167,14 +167,6 @@ public:
     // truth for activation preflight, download planning and GC; every mutator writes
     // subscriptions.bin first and only then updates memory, so a failed write leaves
     // both in agreement. All of them are idempotent.
-    // Replaces the subscription with the tags of a named profile in `root`, always
-    // including the default tag. Pinned files are kept: a profile says which content class
-    // an install owns, not which individual files the player asked for. The caller can keep
-    // fine-tuning with subscribe_tag()/unsubscribe_tag() afterwards, because
-    // subscriptions.bin stays the single source of truth for activation, planning and GC.
-    // False when the profile does not exist in this manifest or the record cannot be published.
-    bool set_download_profile(const Manifest& manifest, const std::string& profile_name);
-
     bool subscribe_tag(const std::string& tag);
     // Refuses kDefaultTag: an install that subscribes to nothing would let GC reclaim
     // the very content it is still listing.
@@ -233,8 +225,7 @@ private:
     // Requires update_mu_: the public entries that call it hold it already, and update_mu_ is
     // not recursive.
     bool register_pending_release_locked(const Manifest& manifest);
-    // Reads a persisted manifest back. A v6 release is one file, so this is just a load - the
-    // CVLS container and the root-plus-shard-ids record it used to carry are gone.
+    // Reads a persisted manifest back. A release is one file, so this is just a load.
     bool load_release_file(const std::string& path, Manifest& out) const;
     bool save_release_file(const std::string& path, const Manifest& manifest);
     // Caller holds update_mu_; takes state_mu_ internally.
@@ -247,7 +238,7 @@ private:
 
     // Activation preflight: every chunk of a subscribed or pinned file in an envelope
     // the keyring can open must already be here. Files of unsubscribed tags and chunks
-    // behind still-locked envelopes are allowed to be missing. Every shard must pass.
+    // behind still-locked envelopes are allowed to be missing.
     bool release_ready_locked(const Manifest& manifest) const;
     // Requires state_mu_. `pre_wanted` is true when the caller subscribed to the release's
     // pre-tag: only then may plaintext plan entries flagged kPlanFlagPre be pulled in for
@@ -267,12 +258,9 @@ private:
     // Applies the release's pre-download subscription, then asks missing_chunks_for.
     std::vector<DownloadPlanEntry> compute_missing_chunks_for(const Manifest& target_manifest,
                                                              const SyncFilter& filter) const;
-    std::vector<MergedRangeRequest> build_range_sync_plan_for(
-        const Manifest& target_manifest, uint32_t version, const std::string& shard_id,
-        const SyncFilter& filter, const SyncPlanOptions& opts) const;
 
-    // Sorted entries in, merged requests out. Shared by every plan flavour so a patch stack's
-    // ranges are shaped exactly like a release's.
+    // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
+    // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
         std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts);
 

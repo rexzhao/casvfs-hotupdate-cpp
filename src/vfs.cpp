@@ -1296,29 +1296,6 @@ bool CasVfs::mutate_subscriptions(const std::function<bool(SubscriptionState&)>&
     return true;
 }
 
-bool CasVfs::set_download_profile(const Manifest& manifest, const std::string& profile_name) {
-    if (profile_name.empty()) return false;
-    const auto it = std::find_if(
-        manifest.profiles.begin(), manifest.profiles.end(),
-        [&](const DownloadProfile& p) { return p.name == profile_name; });
-    if (it == manifest.profiles.end()) return false;
-
-    // The profile's tags are the subscription, verbatim. There is no shard to expand and no
-    // key_id to skip: a profile names content classes, and a client that wants one of them
-    // subscribes to it whether or not it can read it yet.
-    std::vector<std::string> tags = it->tags;
-    std::sort(tags.begin(), tags.end());
-    tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
-    if (std::find(tags.begin(), tags.end(), kDefaultTag) == tags.end()) {
-        tags.insert(tags.begin(), kDefaultTag);
-    }
-    return mutate_subscriptions([&](SubscriptionState& state) {
-        if (state.tags == tags) return false; // already on this profile
-        state.tags = tags;
-        return true;
-    });
-}
-
 bool CasVfs::subscribe_tag(const std::string& tag) {
     if (tag.empty()) return false;
     return mutate_subscriptions([&](SubscriptionState& state) {

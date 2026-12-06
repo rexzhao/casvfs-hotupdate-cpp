@@ -24,18 +24,7 @@ struct Hash32Hash {
 // so a reader that lacks a codec loses more than a chunk: it cannot decrypt a single envelope.
 constexpr uint8_t kChunkFlagCompressed = 0x01; // bit0: 1=Compressed, 0=Raw
 constexpr uint8_t kChunkFlagCodecMask  = 0x06; // bits 1..2: codec ID
-constexpr uint8_t kChunkCodecZstd      = 0x00; // 00 = Zstd
-constexpr uint8_t kChunkCodecLz77      = 0x02; // 01 = Built-in zero-dep LZ77 frame codec
-
-// zstd is the default codec on both sides of the wire, so its *decoder* is mandatory; the
-// built-in LZ77 encoder is compiled out when zstd is available and only its decoder remains,
-// which is what keeps packs written before the switch readable.
-constexpr bool kHasZstdCodec =
-#if defined(CASVFS_USE_ZSTD)
-    true;
-#else
-    false;
-#endif
+constexpr uint8_t kChunkCodecZstd      = 0x00; // 00 = Zstd, the only compressed form
 
 // Volume container constants
 constexpr uint32_t kVolumeMagic = 0x56534143u; // "CASV" little-endian
@@ -71,9 +60,9 @@ struct DownloadPlanEntry {
 // 5: FileEntry no longer carries a whole-file BLAKE3 (chunk ids + Poly1305 already
 //    authenticate the content, and a per-file hash cost a second pass over every byte).
 // 6: the sharded layout is gone (one manifest describes the whole release), download_plan
-//    entries carry a flags byte, and the manifest carries named tag-set download profiles.
+//    entries carry a flags byte.
 //    A v5 tree cannot be read any more: the root/shard layer it depends on no longer exists.
-constexpr uint32_t kManifestFmtVer = 6u;
+constexpr uint32_t kManifestFmtVer = 7u;
 
 // Tag given to a file that the packager did not classify. Clients subscribe to it by
 // default, so "no tag" can never mean "never downloaded" (see kDefaultTag below).
@@ -144,31 +133,10 @@ struct FileEntry {
     std::vector<ChunkRef> chunks;
 };
 
-// A named tag set a client can subscribe to in one step ("standard", "full", ...).
-//
-// This replaces the shard-root profiles: a profile is now only a list of tags, because there are
-// no shards left to place. It travels in the manifest so a client can offer the same selection
-// the operator defined, without downloading anything else first.
-struct DownloadProfile {
-    std::string              name;
-    // Sorted and unique, and always contains kDefaultTag: a profile that dropped it would leave
-    // the install protecting nothing.
-    std::vector<std::string> tags;
-};
-
-constexpr size_t kMaxDownloadProfiles    = 256;
-// A profile is a tag *set*, and one tag costs ~20 bytes on the wire, so this bound is about
-// keeping a hostile or lazy config from inflating the manifest, not about how many tags a tier
-// may cover. It has to sit above what a real content line needs: with the shard groups gone there
-// is no catch-all group any more, so a tier that means "everything except the downloadable and
-// dynamic content" has to name each of those tags, which is ~710 on the current line.
-constexpr size_t kMaxTagsPerProfile      = 4096;
-
 // Complete version manifest
 struct Manifest {
     uint32_t                       version = 0;
     uint32_t                       salt_id = 0;
-    std::vector<DownloadProfile>   profiles;
     std::vector<DownloadPlanEntry> download_plan;
     std::vector<ManifestEnvelope>  envelopes;
 };
