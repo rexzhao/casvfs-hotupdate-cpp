@@ -27,7 +27,6 @@ set(CASVFS_SOURCES
     src/codec.cpp
     src/manifest.cpp
     src/patch.cpp
-    src/subscriptions.cpp
     src/volume_store.cpp
     src/vfs.cpp
     src/ingest.cpp

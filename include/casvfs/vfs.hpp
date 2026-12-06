@@ -3,7 +3,6 @@
 #include "casvfs/lru_cache.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/patch.hpp"
-#include "casvfs/subscriptions.hpp"
 #include "casvfs/types.hpp"
 #include "casvfs/volume_store.hpp"
 #include <cstdint>
@@ -29,13 +28,17 @@ struct SyncPlanOptions {
     uint64_t max_range_bytes = 4ULL * 1024ULL * 1024ULL; // Cap single HTTP Range request at 4MB
 };
 
-// Which files of a target manifest to sync. Tags and virtual_paths are a union (a file
-// matching either is included); with both empty the filter either means "everything"
-// or "nothing", decided by include_all_when_empty.
+// Which files of a manifest a call is about. Tags and virtual_paths are a union (a file matching
+// either is included); with both empty the filter means "everything" or "nothing", decided by
+// include_all_when_empty.
 //
-// Only files inside an envelope the keyring can open are addressable by tag or path:
-// a locked envelope hides its file table, so its chunks are reachable only through the
-// unfiltered form, which is how content behind a not-yet-delivered key is pre-downloaded.
+// Stateless and passed per call: what an install owns is the host's business, not the VFS's. The
+// same filter drives planning, activation readiness and GC, so the three cannot disagree about
+// which files this operation is responsible for.
+//
+// Only files inside an envelope the keyring can open are addressable by tag or path: a locked
+// envelope hides its file table, so its chunks are reachable only through the unfiltered form -
+// which is how content behind a not-yet-delivered key gets pre-downloaded.
 struct SyncFilter {
     std::vector<std::string> tags;
     std::vector<std::string> virtual_paths;
@@ -56,35 +59,35 @@ public:
     CasVfs(const CasVfs&) = delete;
     CasVfs& operator=(const CasVfs&) = delete;
 
-    // Initializes VolumeStore and loads current_manifest.bin / keyring.bin if present.
-    // Returns false on a corrupt/unreadable keyring rather than silently starting
-    // with no keys, which would present every envelope as locked.
+    // Initializes VolumeStore and loads current_manifest.bin if present. Returns false when the
+    // on-disk state exists but cannot be read: starting empty would let GC reclaim everything the
+    // file still references. Keys are not on disk and never were, so init() knows nothing about
+    // them - the host calls add_key() before activating.
     bool init();
 
-    // Keyring management (key_id=0 is public base key; others are pre-release/event keys)
-    // add_key()/remove_key() only update memory; call save_keyring() to publish.
+    // Keyring, memory only. There is no keyring file: a host that wants keys back after a restart
+    // writes them where it already keeps secrets, and one that must not (an event key) simply
+    // keeps the engine alive.
+    // key_id 0 is the public base key; others are pre-release/event keys.
     void add_key(uint32_t key_id, const Key32& key);
-    // Adds a key and publishes keyring.bin in one step: the file is written
-    // first and memory is only updated once the durable write succeeded, so a
-    // failed save never leaves the in-memory keyring ahead of the disk.
-    bool add_key_and_save(uint32_t key_id, const Key32& key);
-    // Adds a key that must never reach keyring.bin (session-scoped: supplied by
-    // the host per run, e.g. from a server response). Later save/persist calls
-    // keep it out of the file; removing it from memory drops it for good.
-    void add_key_session(uint32_t key_id, const Key32& key);
-    // Drops a key from memory only. Files locked by that envelope disappear from
-    // the file table immediately, as if the key had never been added.
+    // Drops a key. Files locked by that envelope disappear from the file table immediately, as if
+    // the key had never been added.
     void remove_key(uint32_t key_id);
-    // Drops a key and updates keyring.bin in one step. keyring.bin is deleted when
-    // no keys remain, so "no keys on disk" has a single representation.
-    bool remove_key_and_save(uint32_t key_id);
-    bool save_keyring() const;
-    // Diagnostics: key ids currently held in memory (ascending).
+    // Diagnostics: key ids currently held (ascending).
     std::vector<uint32_t> key_ids() const;
 
-    // Mounts a manifest as the active version (atomically switches current_manifest.bin)
-    // Decrypts all envelopes whose key_id is currently present in Keyring.
-    bool activate_manifest(const Manifest& manifest, bool persist_atomic = true);
+    // Mounts a manifest as the active version. With persist_atomic the mount is recorded by
+    // atomically replacing current_manifest.bin, so it survives a restart; without it the mount
+    // exists only for this process.
+    //
+    // `filter` decides which files must already be present before the switch is allowed: mounting
+    // a version whose wanted chunks are missing publishes files that read back as truncation, so
+    // the switch is refused instead. With the default filter every visible file counts, and a
+    // filter with both selectors empty and include_all_when_empty = false requires nothing beyond
+    // what the store already holds.
+    bool activate_manifest(const Manifest& manifest,
+                           const SyncFilter& filter = SyncFilter{},
+                           bool persist_atomic = true);
 
     // ---- Manifest patch (docs/casvfs_patch_design.md) ----
     //
@@ -98,15 +101,16 @@ public:
     // keep consistent between client and server. A client is either on a release or on
     // "that release plus the one patch it just applied".
 
-    // Applies `patch` on top of the mounted release. Every layer of the patch must name that
-    // release (`base_version == current_version()`), and every chunk a subscribed file needs
-    // must already be in the store: publishing a file whose bytes are missing reads back as
-    // truncation, which is indistinguishable from corruption.
+    // Applies `patch` on top of the mounted release. The patch must name that release
+    // (`base_version == current_version()`), and every chunk a file the `filter` wants must
+    // already be in the store: publishing a file whose bytes are missing reads back as truncation,
+    // which is indistinguishable from corruption.
     //
     // On success the merged table is live for this process. `why`, when given, says which check
     // failed. A patch whose envelopes this keyring cannot open still applies - the entries it
     // hides are simply not visible yet, exactly as content behind a locked envelope behaves.
-    bool apply_patch(const PatchManifest& patch, std::string* why = nullptr);
+    bool apply_patch(const PatchManifest& patch, const SyncFilter& filter = SyncFilter{},
+                     std::string* why = nullptr);
 
     // Drops the applied patch, returning the mounted release's own file table.
     bool revert_patch();
@@ -126,16 +130,6 @@ public:
         const PatchManifest& patch,
         const SyncFilter& filter,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
-
-    // Registers a pending (pre-downloaded, not yet unlocked) manifest so GC protects its chunks.
-    bool register_pending_manifest(const Manifest& manifest);
-    // Filesystem location of a pending manifest, so hosts can activate by version
-    // instead of guessing "<store>/pending_manifests/pending_vNNNN.bin".
-    static std::string pending_manifest_file(const std::string& storage_dir, uint32_t version);
-    // Drops every pending manifest and durably unlinks its pending_vNNNN.bin file.
-    // A failed directory sync marks manifest persistence uncertain (GC pauses)
-    // because an unconfirmed unlink could resurrect a manifest after a crash.
-    void clear_pending_manifests();
 
     // Computes missing chunks and merges them into HTTP Range requests.
     //
@@ -163,32 +157,24 @@ public:
     std::vector<std::string> file_tags(const std::string& virtual_path) const;
     std::vector<std::string> list_files_by_tag(const std::string& tag) const;
 
-    // Subscription management (mode B). The on-disk record is the single source of
-    // truth for activation preflight, download planning and GC; every mutator writes
-    // subscriptions.bin first and only then updates memory, so a failed write leaves
-    // both in agreement. All of them are idempotent.
-    bool subscribe_tag(const std::string& tag);
-    // Refuses kDefaultTag: an install that subscribes to nothing would let GC reclaim
-    // the very content it is still listing.
-    bool unsubscribe_tag(const std::string& tag);
-    bool pin_file(const std::string& virtual_path);
-    bool unpin_file(const std::string& virtual_path);
-    std::vector<std::string> subscribed_tags() const;
-    std::vector<std::string> pinned_files() const;
-
     // 3-phase crash-safe commit:
     // 1. Append verified ciphertext chunks to volume + fsync
     // 2. Commit local index
     // 3. Optionally atomically switch current_manifest.
-    // For chunks-only pre-download, register the pending manifest BEFORE committing;
-    // otherwise unreferenced chunks may be collected after this call returns.
-    // out_error (optional) says why a false return happened, except when the chunks
-    // committed and the subsequent activation was refused - that is reported only by the
-    // return value, because the data really is on disk.
+    //
+    // A chunks-only commit (a pre-download) leaves them unreferenced, so a later GC would reclaim
+    // them unless the caller protects them: pass the manifest to `run_gc`'s
+    // extra_live_manifests, or activate it to make it the mounted release.
+    //
+    // `activation_filter` is the readiness filter for phase 3.
+    // out_error (optional) says why a false return happened, except when the chunks committed and
+    // the subsequent activation was refused - that is reported only by the return value, because
+    // the data really is on disk.
     bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                   const Manifest* manifest_to_activate = nullptr,
                                   bool verify_hash = true,
-                                  VolumeStore::CommitError* out_error = nullptr);
+                                  VolumeStore::CommitError* out_error = nullptr,
+                                  const SyncFilter& activation_filter = SyncFilter{});
 
     // Runtime VFS read API (thread-safe, suitable for Unity background loading threads)
     std::shared_ptr<VirtualFileHandle> open(const std::string& virtual_path) const;
@@ -200,13 +186,21 @@ public:
     // Exception helper for VideoPlayer / SQLite native plugins requiring a physical file path
     bool extract_to_file(const std::string& virtual_path, const std::string& dest_path) const;
 
-    // Mark-Sweep-Compact GC protecting current/rollback/pending manifests and
-    // all still-referenced file snapshots, including handles from older versions.
-    // With subscriptions, only the subscribed/pinned files of the mounted manifest are
-    // marked live, plus every plan chunk no openable envelope accounts for: chunks that
-    // belong to a still-locked envelope must survive so the release key can still be
-    // delivered later.
-    GcStats run_gc(double compaction_threshold = 0.35, uint32_t max_volumes = 3);
+    // Mark-Sweep-Compact GC.
+    //
+    // What is always live: the mounted manifest's files the `keep_filter` selects, every plan
+    // chunk no openable envelope accounts for (a locked envelope's content must survive until its
+    // key arrives), and every entry still held by an open handle - a track that is playing keeps
+    // its chunks even if its tag is no longer wanted.
+    //
+    // `extra_live_manifests` are marked wholesale. That is how a caller protects something the VFS
+    // cannot see: a manifest it pre-downloaded but has not mounted, or a version it keeps for
+    // rollback. The VFS stores no such list, so what survives a GC is exactly what the caller says
+    // survives - which is the point of moving that state out of the store.
+    GcStats run_gc(double compaction_threshold = 0.35,
+                   uint32_t max_volumes = 3,
+                   const SyncFilter& keep_filter = SyncFilter{},
+                   const std::vector<Manifest>& extra_live_manifests = {});
 
     // Maintenance & diagnostics
     bool rebuild_index();
@@ -221,42 +215,26 @@ public:
 
 private:
     // Requires update_mu_; acquires state_mu_ internally.
-    bool activate_manifest_locked(const Manifest& manifest, bool persist_atomic);
-    // Requires update_mu_: the public entries that call it hold it already, and update_mu_ is
-    // not recursive.
-    bool register_pending_release_locked(const Manifest& manifest);
+    bool activate_manifest_locked(const Manifest& manifest, const SyncFilter& filter,
+                                  bool persist_atomic);
     // Reads a persisted manifest back. A release is one file, so this is just a load.
-    bool load_release_file(const std::string& path, Manifest& out) const;
     bool save_release_file(const std::string& path, const Manifest& manifest);
-    // Caller holds update_mu_; takes state_mu_ internally.
-    bool read_persisted_live_roots(std::vector<Manifest>& out) const;
     void rebuild_file_table_locked();
     // `content_key` comes from the FileEntry: it is derived from the envelope key that
     // opened that entry, so the chunk itself carries no key.
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
                                                                      const Key32& content_key) const;
 
-    // Activation preflight: every chunk of a subscribed or pinned file in an envelope
-    // the keyring can open must already be here. Files of unsubscribed tags and chunks
-    // behind still-locked envelopes are allowed to be missing.
-    bool release_ready_locked(const Manifest& manifest) const;
-    // Requires state_mu_. `pre_wanted` is true when the caller subscribed to the release's
-    // pre-tag: only then may plaintext plan entries flagged kPlanFlagPre be pulled in for
-    // content behind a locked envelope.
+    // Activation preflight: every chunk of a file the filter wants in an envelope the keyring can
+    // open must already be here. Files outside the filter and chunks behind still-locked envelopes
+    // are allowed to be missing.
+    bool release_ready_locked(const Manifest& manifest, const SyncFilter& filter) const;
     std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
-                                                     const SyncFilter& filter,
-                                                     bool pre_wanted) const;
+                                                     const SyncFilter& filter) const;
     // Same, for a patch. Separate from the public overload so a caller that already holds
     // state_mu_ (apply_patch, doing a readiness check before it swaps in the new table) can ask
     // without releasing the lock.
     std::vector<DownloadPlanEntry> patch_missing_chunks_locked(const PatchManifest& patch,
-                                                             const SyncFilter& filter,
-                                                             bool pre_wanted) const;
-    // Requires state_mu_. True when 'pre' is wanted, either by this call's filter or by the
-    // standing subscription.
-    bool pre_download_wanted_locked(const SyncFilter& filter) const;
-    // Applies the release's pre-download subscription, then asks missing_chunks_for.
-    std::vector<DownloadPlanEntry> compute_missing_chunks_for(const Manifest& target_manifest,
                                                              const SyncFilter& filter) const;
 
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
@@ -264,58 +242,36 @@ private:
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
         std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts);
 
-    // Requires state_mu_. True when the file is subscribed by tag or pinned by path.
-    bool file_wanted_locked(const FileEntry& entry) const;
-    // Read-modify-write of the subscription record under update_mu_: the mutation, the
-    // comparison against the current state and the durable publish are one critical
-    // section, so concurrent mutators cannot drop each other's change. `mutate` returns
-    // false when it changed nothing (an idempotent request), which is not a failure.
-    // False is only returned when the record could not be published.
-    bool mutate_subscriptions(const std::function<bool(SubscriptionState&)>& mutate);
+    // True when the entry is selected by a caller-supplied filter. Untagged entries answer for
+    // kDefaultTag: a filter asking for that tag means the unclassified content too.
+    static bool entry_matches(const FileEntry& entry, const SyncFilter& filter);
 
     VfsConfig cfg_;
     VolumeStore store_;
     mutable ChunkLruCache cache_;
 
-    // Lock order: update_mu_ -> keyring_io_mu_ -> state_mu_ -> VolumeStore's
-    // mutex. update_mu_ spans all commit phases and the complete GC
-    // mark/sweep transaction; keyring_io_mu_ only serializes keyring.bin
-    // publications and is never held together with update_mu_, so a long GC
-    // pass cannot block key delivery (and vice versa).
+    // Lock order: update_mu_ -> state_mu_ -> VolumeStore's mutex. update_mu_ spans all commit
+    // phases and the complete GC mark/sweep transaction.
     mutable std::mutex update_mu_;
-    mutable std::mutex keyring_io_mu_;
-    // A manifest rename may succeed before its directory fsync fails. The disk state
-    // itself is then unknown, so only a fresh init() re-reading it may clear this.
+    // A manifest rename may succeed before its directory fsync fails. The disk state is then
+    // unknown, so only a fresh init() re-reading it may clear this.
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
-    // The in-memory current/rollback pair no longer matches the (intact) manifests on
-    // disk, because a runtime-only activate bypassed them. GC must not mark from
-    // memory, but the disk is still a trustworthy source: reloading it - which a
-    // later persisted activate does on its own - restores agreement and clears this.
-    bool runtime_mount_diverged_ = false; // guarded by update_mu_
-    // init() could not load an on-disk manifest. The in-memory live set is then
-    // incomplete, so GC must never run: it would reclaim chunks the disk still
-    // references. Callers are expected to stop on a failed init(); this flag keeps
-    // a caller that ignores the return value from destroying data anyway.
+    // init() could not load the on-disk manifest. The in-memory live set is then incomplete, so GC
+    // must never run: it would reclaim chunks the disk still references. Callers are expected to
+    // stop on a failed init(); this flag keeps a caller that ignores the return value from
+    // destroying data anyway.
     bool init_failed_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
-    // Key ids that must never be written to keyring.bin (add_key_session).
-    std::unordered_set<uint32_t> session_keys_; // guarded by state_mu_
-    // One manifest describes the whole release now, so these are the manifests themselves.
     Manifest current_manifest_;
     bool has_current_release_ = false;
-    Manifest rollback_manifest_;
-    bool has_rollback_release_ = false;
-    std::vector<Manifest> pending_releases_;
-    // What this install asked to keep on disk. Sorted, and never without kDefaultTag.
-    SubscriptionState subscriptions_;           // guarded by state_mu_
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
     // True when an envelope whose key IS present still failed to authenticate. The manifest is
     // then damaged or spliced, so file_table_ is not a faithful view of its plan and GC protects
     // the whole plan. A merely locked envelope does not set this: its files are simply absent
     // from file_table_, so its chunks fall under the ordinary "not visible" rule.
     bool current_manifest_unreadable_ = false;
-    // The patch applied on top of current_release_, if any. Guarded by state_mu_. Runtime only:
+    // The patch applied on top of current_manifest_, if any. Guarded by state_mu_. Runtime only:
     // the merged file table is rebuilt by rebuild_file_table_locked() from this plus the release,
     // and nothing about it is persisted.
     PatchManifest applied_patch_;

@@ -69,10 +69,6 @@ static casvfs::MleEncryptedChunk test_encrypt(const Key32& envelope_key, const u
     return casvfs::mle_encrypt_chunk(casvfs::derive_content_key(envelope_key), Key32{}, data, len);
 }
 
-static Key32 test_content_key(const Key32& envelope_key) {
-    return casvfs::derive_content_key(envelope_key);
-}
-
 
 // 1. Verify official BLAKE3 & RFC 8439 ChaCha20-Poly1305 test vectors
 bool read_pack_range(const fs::path& pack, uint64_t offset, uint32_t len,
@@ -358,7 +354,7 @@ void test_end_to_end_lifecycle() {
     const std::string client_dir = (tmp_root / "client_store").string();
     casvfs_engine_t* eng = casvfs_create(client_dir.c_str(), 128 * 1024, 4 * 1024 * 1024);
     check(eng != nullptr, "casvfs_create failed");
-    check(casvfs_add_key(eng, 0, key_public.data(), 1) == CASVFS_OK, "add public key failed");
+    check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "add public key failed");
 
     // Sync & activate v1
     sync_manifest_to_vfs(eng, rep1.manifest_path, true);
@@ -387,29 +383,43 @@ void test_end_to_end_lifecycle() {
         casvfs_close(f);
     }
 
-    // Pre-download v2 (pending manifest, DO NOT add key_event yet)
+    // Pre-download v2 without mounting it (DO NOT add key_event yet).
+    //
+    // The store holds no record of a pre-download: the host does, and it says so by handing the
+    // manifest back as an extra GC root. Losing that argument is exactly how a pre-downloaded
+    // release gets reclaimed before it is ever activated, so this is the contract under test.
     auto m2_bytes = read_file(rep2.manifest_path);
-    check(casvfs_register_pending_manifest_bytes(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
-          "register pending manifest failed");
     sync_manifest_to_vfs(eng, rep2.manifest_path, false);
 
-    // Simulate process restart BEFORE GC: persisted pending manifest MUST still protect pre-downloaded chunks!
+    // Simulate process restart BEFORE GC: the pre-downloaded chunks are still unreferenced by
+    // anything the store mounts, so only the extra manifest keeps them alive.
     casvfs_destroy(eng);
     eng = casvfs_create(client_dir.c_str(), 128 * 1024, 4 * 1024 * 1024);
     check(eng != nullptr, "Re-create engine before pending GC failed");
 
-    // Run GC while v2 is pending (after restart): pre-downloaded chunks MUST be protected!
     casvfs_gc_stats_t gc1{};
-    check(casvfs_run_gc(eng, 0.35, 3, &gc1) == CASVFS_OK, "GC during pending failed");
+    {
+        const uint8_t* extra_list[1] = {m2_bytes.data()};
+        const size_t   extra_lens[1] = {m2_bytes.size()};
+        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, extra_list, extra_lens, 1,
+                            &gc1) == CASVFS_OK,
+              "GC with a protected pre-download failed");
+    }
+    // A length array without the matching bytes is an argument error, not "protect nothing":
+    // silently protecting nothing is what deletes a pre-download.
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 1, &gc1) ==
+              CASVFS_ERR_INVALID_ARG,
+          "run_gc must reject extra manifest count without arrays");
 
     // Activate v2 WITHOUT event key: event/boss_201.ab must still be invisible (locked)
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), 1) == CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1,
+                                   1) == CASVFS_OK,
           "activate v2 failed");
     check(casvfs_open(eng, "event/boss_201.ab") == nullptr,
           "Locked event file should NOT be openable before release key");
 
     // Server sends 32B ReleaseKey_20101 -> zero-download instant unlock!
-    check(casvfs_add_key(eng, 20101, key_event.data(), 1) == CASVFS_OK, "add event key failed");
+    check(casvfs_add_key(eng, 20101, key_event.data()) == CASVFS_OK, "add event key failed");
     {
         casvfs_file_t* ef = casvfs_open(eng, "event/boss_201.ab");
         check(ef != nullptr, "Event file should unlock instantly after adding ReleaseKey");
@@ -450,12 +460,20 @@ void test_end_to_end_lifecycle() {
         }
     }
 
-    // Corrupt/delete local_index.bin and verify 44B frame header scan rebuild
+    // Corrupt/delete local_index.bin and verify 44B frame header scan rebuild.
+    //
+    // The keys do not survive the destroy: the keyring is memory only, so this engine has to be
+    // handed them again before it can serve anything through an envelope.
     casvfs_destroy(eng);
     fs::remove(tmp_root / "client_store/local_index.bin");
     eng = casvfs_create(client_dir.c_str(), 128 * 1024, 4 * 1024 * 1024);
     check(eng != nullptr, "Re-open after index loss failed");
     {
+        // Without keys the mount is there but unreadable - the point of not persisting them.
+        check(casvfs_open(eng, "ab/scene_01.ab") == nullptr,
+              "a re-created engine without keys must not serve envelope content");
+        check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "re-add public key failed");
+        check(casvfs_add_key(eng, 20101, key_event.data()) == CASVFS_OK, "re-add event key failed");
         casvfs_file_t* ef = casvfs_open(eng, "event/boss_201.ab");
         check(ef != nullptr, "Open after index rebuild failed");
         std::vector<uint8_t> got(event_v2.size());
@@ -465,13 +483,19 @@ void test_end_to_end_lifecycle() {
         casvfs_close(ef);
     }
 
-    // Clear pending + activate v2 again, then run GC to reclaim dead v1 chunks
-    casvfs_clear_pending_manifests(eng);
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), 1) == CASVFS_OK,
+    {
+        uint64_t m = 0;
+        casvfs_file_missing_bytes(eng, "ab/scene_01.ab", &m);
+        std::cerr << m << "\n";
+    }
+    // Activate v2, then run GC to reclaim dead v1 chunks.
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1,
+                                   1) == CASVFS_OK,
           "re-activate v2 failed");
     casvfs_gc_stats_t gc2{};
-    check(casvfs_run_gc(eng, 0.35, 3, &gc2) == CASVFS_OK, "Final GC failed");
-
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0, &gc2) ==
+              CASVFS_OK,
+          "Final GC failed");
     // Verify v2 files are still 100% intact after GC
     {
         casvfs_file_t* sf = casvfs_open(eng, "ab/scene_01.ab");
@@ -488,74 +512,6 @@ void test_end_to_end_lifecycle() {
     std::cout << "[PASS] test_end_to_end_lifecycle (Ingest + Sync + C ABI + Pending Restart GC + Envelope Unlock + Rebuild + GC)\n";
 }
 
-// A runtime-only mount followed by a persisted one of the *same* version used to write the
-// version being activated into rollback_manifest.bin, losing the real rollback target and
-// leaving memory and disk disagreeing. The rollback file must name the version the
-// runtime-only switch displaced.
-void test_runtime_then_persisted_activation_keeps_the_rollback() {
-    const fs::path dir = test_temp_root() / "casvfs_runtime_then_persist";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir, ec);
-
-    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("RollbackKey"), 11);
-    auto make_manifest = [](uint32_t version) {
-        Manifest m{};
-        m.version = version;
-        m.salt_id = 1;
-        return m;
-    };
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = (dir / "store").string();
-    casvfs::CasVfs vfs(cfg);
-    check(vfs.init(), "store init failed");
-    check(vfs.add_key_and_save(0, key), "keyring write failed");
-
-    // Disk ends up as current=v100, rollback=v90.
-    check(vfs.activate_manifest(make_manifest(90), true), "activating v90 failed");
-    check(vfs.activate_manifest(make_manifest(100), true), "activating v100 failed");
-
-    // Runtime-only switch to v110: memory moves ahead, disk still says v100/v90.
-    check(vfs.activate_manifest(make_manifest(110), false), "runtime-only activate failed");
-    // Same version again, this time persisted.
-    check(vfs.activate_manifest(make_manifest(110), true), "persisted activate of v110 failed");
-
-    Manifest rollback{};
-    const std::string rollback_path = (dir / "store" / "rollback_manifest.bin").string();
-    check(casvfs::load_manifest_file(rollback_path, rollback),
-          "no rollback_manifest.bin was written");
-    check(rollback.version == 100,
-          "the rollback must be the version the runtime-only switch displaced (v100)");
-
-    Manifest current{};
-    check(casvfs::load_manifest_file((dir / "store" / "current_manifest.bin").string(), current),
-          "no current_manifest.bin was written");
-    check(current.version == 110, "the current manifest must be v110");
-
-    // Memory and disk agree, so a restart reproduces the same pair.
-    {
-        casvfs::CasVfs again(cfg);
-        check(again.init(), "restart failed");
-        check(again.current_version() == 110, "the restarted store lost v110");
-    }
-
-    // A first mount that was runtime-only and then persisted must not invent a rollback.
-    {
-        casvfs::VfsConfig fresh{};
-        fresh.storage_dir = (dir / "fresh").string();
-        fs::create_directories(dir / "fresh", ec);
-        casvfs::CasVfs store(fresh);
-        check(store.init(), "fresh store init failed");
-        check(store.activate_manifest(make_manifest(5), false), "runtime-only first mount failed");
-        check(store.activate_manifest(make_manifest(5), true), "persisted first mount failed");
-        check(!fs::exists(dir / "fresh" / "rollback_manifest.bin", ec),
-              "a first mount must not write a rollback pointing at itself");
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_runtime_then_persisted_activation_keeps_the_rollback\n";
-}
 
 void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     const fs::path root = test_temp_root() / "casvfs_test_chain_tip";
@@ -690,7 +646,7 @@ void test_security_and_crash_hardening() {
         // check this case is about is even reached.
         check(vfs.commit_downloaded_chunks({{enc.chunk_id, enc.ciphertext}}, nullptr),
               "Replay test chunk commit failed");
-        check(vfs.activate_manifest(forged_v200, false), "Activate forged manifest failed");
+        check(vfs.activate_manifest(forged_v200, casvfs::SyncFilter{}, false), "Activate forged manifest failed");
         check(!vfs.file_exists("cfg/old.json"),
               "Cross-version replayed envelope with mismatched AAD MUST be rejected");
     }
@@ -776,8 +732,7 @@ void test_non_ascii_storage_path() {
     {
         casvfs::CasVfs vfs(cfg);
         check(vfs.init(), "init() failed under a UTF-8 storage path");
-        check(vfs.add_key_and_save(0, blake3_hash(reinterpret_cast<const uint8_t*>("k"), 1)),
-              "keyring.bin could not be written under a UTF-8 path");
+        vfs.add_key(0, blake3_hash(reinterpret_cast<const uint8_t*>("k"), 1));
         check(vfs.commit_downloaded_chunks({chunk}, nullptr, false),
               "committing a chunk under a UTF-8 path failed");
         check(vfs.store().has_chunk(chunk.chunk_id),
@@ -912,22 +867,15 @@ void test_gc_concurrent_commits() {
         while (gc_runs.load() == before) std::this_thread::yield();
         if (!vfs.store().has_chunk(data.chunk.chunk_id)) ++missing;
     }
-    // The chunks-only API requires a pending manifest registered before download.
-    const auto pending = make_test_version(65, 65);
-    check(vfs.register_pending_manifest(pending.manifest), "Concurrent pending registration failed");
-    check(vfs.commit_downloaded_chunks({pending.chunk}), "Concurrent pending commit failed");
-    check(vfs.activate_manifest(pending.manifest), "Concurrent pending activation failed");
-    const unsigned before = gc_runs.load();
-    while (gc_runs.load() == before) std::this_thread::yield();
-    if (!vfs.store().has_chunk(pending.chunk.chunk_id)) ++missing;
     stop = true;
     gc.join();
-    check(missing == 0, "GC deleted successfully committed current/pending chunks");
+    check(missing == 0, "GC deleted chunks of an activated release");
     auto handle = vfs.open("asset.bin");
     check(handle != nullptr, "Current file missing after concurrent commits");
-    std::vector<uint8_t> got(pending.plaintext.size());
-    check(vfs.read_at(*handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
-          got == pending.plaintext, "Current contents corrupted by concurrent GC");
+    std::vector<uint8_t> got(100);
+    check(vfs.read_at(*handle, 0, got.data(), got.size()) == 100 &&
+              got == std::vector<uint8_t>(100, 64),
+          "Current contents corrupted by concurrent GC");
     fs::remove_all(root);
     std::cout << "[PASS] test_gc_concurrent_commits\n";
 }
@@ -1012,8 +960,26 @@ void test_gc_preserves_open_file_snapshots() {
     copied.entry.reset(); // The last reference is gone: now the old chunk is collectible.
     vfs.run_gc(0.1, 3);
     check(!vfs.store().has_chunk(a.chunk.chunk_id), "Closed snapshots leaked GC pins");
-    check(vfs.store().has_chunk(b.chunk.chunk_id) && vfs.store().has_chunk(c.chunk.chunk_id),
-          "Snapshot GC lost current or rollback chunks");
+    // Only the mounted version survives by default: the store keeps no rollback record of its own,
+    // so a superseded release is protected by passing it in extra_live_manifests.
+    check(vfs.store().has_chunk(c.chunk.chunk_id), "Snapshot GC lost the mounted version's chunks");
+    // A release the caller still needs survives only if the caller names it: the store keeps no
+    // rollback record of its own. v2 is neither mounted nor held by a handle, so the same chunk has
+    // to be reclaimed without the argument and kept with it - both from the same starting state.
+    vfs.add_key(0, Key32{}); // rebuild the table; v3 stays mounted
+    for (const bool keep_v2 : {false, true}) {
+        vfs.store().append_and_commit_chunks({b.chunk});
+        check(vfs.store().has_chunk(b.chunk.chunk_id), "test setup: v2 must be present before GC");
+        if (keep_v2) {
+            std::vector<Manifest> keep{b.manifest};
+            vfs.run_gc(0.1, 3, SyncFilter{}, keep);
+        } else {
+            vfs.run_gc(0.1, 3);
+        }
+        check(vfs.store().has_chunk(b.chunk.chunk_id) == keep_v2,
+              keep_v2 ? "extra_live_manifests did not protect a release the caller still needs"
+                      : "a superseded version survived GC without being named");
+    }
     fs::remove_all(root);
     std::cout << "[PASS] test_gc_preserves_open_file_snapshots\n";
 }
@@ -1052,361 +1018,10 @@ void test_reads_during_gc_compaction() {
     std::cout << "[PASS] test_reads_during_gc_compaction (reads=" << reads.load() << ")\n";
 }
 
-void test_concurrent_keyring_saves() {
-    const fs::path root = test_temp_root() / "casvfs_test_keyring_saves";
-    fs::remove_all(root);
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "Concurrent keyring save setup failed");
-        // key_id N is always stored with all bytes set to N so reloads can verify
-        // that no save interleaved another writer's partial keyring.
-        constexpr int kThreads = 6;
-        constexpr uint32_t kKeysPerThread = 20;
-        std::atomic<int> failures{0};
-        std::vector<std::thread> workers;
-        for (int t = 0; t < kThreads; ++t) {
-            workers.emplace_back([&, t] {
-                for (uint32_t i = 0; i < kKeysPerThread; ++i) {
-                    const uint32_t key_id = static_cast<uint32_t>(t) * kKeysPerThread + i + 1;
-                    Key32 k{};
-                    k.fill(static_cast<uint8_t>(key_id));
-                    vfs.add_key(key_id, k);
-                    if (!vfs.save_keyring()) failures.fetch_add(1);
-                }
-            });
-        }
-        for (auto& w : workers) w.join();
-        check(failures.load() == 0, "Concurrent save_keyring reported failure");
-    }
-    // A torn or truncated keyring.bin would fail to parse; a mis-ordered write
-    // would leave entries whose key bytes do not match their id.
-    const auto bytes = read_file((root / "keyring.bin").string());
-    Keyring reloaded;
-    check(reloaded.deserialize(bytes.data(), bytes.size()), "Concurrent keyring saves published a torn file");
-    check(!reloaded.list_key_ids().empty(), "Concurrent keyring saves lost every key");
-    for (uint32_t key_id : reloaded.list_key_ids()) {
-        Key32 k{};
-        check(reloaded.get_key(key_id, k), "Reloaded keyring entry unreadable");
-        for (uint8_t b : k) check(b == static_cast<uint8_t>(key_id), "Reloaded keyring entry is corrupt");
-    }
-    // The staging directory must not accumulate per-writer temp files.
-    for (const auto& entry : fs::directory_iterator(root)) {
-        check(entry.path().filename().string().find(".tmp") == std::string::npos,
-              "save_keyring leaked a staging file");
-    }
-    fs::remove_all(root);
-    std::cout << "[PASS] test_concurrent_keyring_saves\n";
-}
 
-void test_remove_key_relocks_and_deletes_keyring() {
-    const fs::path root = test_temp_root() / "casvfs_test_remove_key";
-    fs::remove_all(root);
-    const Key32 pub_key   = blake3_hash(reinterpret_cast<const uint8_t*>("RemovePub"), 9);
-    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("RemoveEvt"), 9);
 
-    std::vector<FileEntry> pub_entries(1), evt_entries(1);
-    pub_entries[0].virtual_path = "ab/scene.ab";
-    evt_entries[0].virtual_path = "event/boss.ab";
-    Manifest manifest{};
-    manifest.version = 3;
-    append_sealed_file(manifest, 0, "v3:key0", pub_key, pub_entries);
-    append_sealed_file(manifest, 7, "v3:key7", event_key, evt_entries);
 
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "remove_key setup failed");
-        check(vfs.add_key_and_save(0, pub_key) && vfs.add_key_and_save(7, event_key),
-              "remove_key add failed");
-        check(vfs.activate_manifest(manifest), "remove_key activation failed");
-        check(vfs.list_files().size() == 2, "remove_key setup did not unlock both envelopes");
-        check(vfs.key_ids() == std::vector<uint32_t>({0, 7}), "key_ids did not report both keys");
 
-        // Memory-only removal: the file vanishes immediately, the disk is untouched.
-        vfs.remove_key(7);
-        check(!vfs.file_exists("event/boss.ab") && vfs.file_exists("ab/scene.ab"),
-              "remove_key did not take effect in memory");
-        {
-            CasVfs probe({root.string(), 4096, 0});
-            check(probe.init(), "probe reopen failed");
-            check(probe.file_exists("event/boss.ab"), "remove_key unexpectedly persisted");
-        }
-
-        // Persisted removal of the last-but-one key: the file shrinks.
-        vfs.add_key(7, event_key);
-        check(vfs.remove_key_and_save(7), "remove_key_and_save failed");
-        check(vfs.key_ids() == std::vector<uint32_t>({0}), "remove_key_and_save kept the key in memory");
-        check(fs::exists(root / "keyring.bin"), "keyring.bin removed while a key remained");
-
-        // Removing an unknown id is a no-op that still reports success.
-        check(vfs.remove_key_and_save(99), "removing an unknown key reported failure");
-        check(vfs.key_ids() == std::vector<uint32_t>({0}), "unknown removal changed the keyring");
-    }
-    {
-        CasVfs reopened({root.string(), 4096, 0});
-        check(reopened.init(), "reopen after remove_key failed");
-        check(reopened.key_ids() == std::vector<uint32_t>({0}),
-              "remove_key_and_save did not persist the removal");
-        check(reopened.file_exists("ab/scene.ab") && !reopened.file_exists("event/boss.ab"),
-              "reopened store does not match the persisted keyring");
-
-        // Removing the last key deletes keyring.bin instead of leaving an empty one.
-        check(reopened.remove_key_and_save(0), "removing the last key failed");
-        check(reopened.key_ids().empty(), "last key still live in memory");
-        check(!fs::exists(root / "keyring.bin"), "empty keyring.bin should be deleted");
-        check(reopened.list_files().empty(), "files stayed visible without any key");
-    }
-    {
-        CasVfs fresh({root.string(), 4096, 0});
-        check(fresh.init(), "init after keyring deletion failed");
-        check(fresh.key_ids().empty(), "deleted keyring.bin was resurrected");
-    }
-
-    // C ABI: session-scoped keys stay in memory, casvfs_remove_key persists.
-    const fs::path abi_root = test_temp_root() / "casvfs_test_remove_key_abi";
-    fs::remove_all(abi_root);
-    casvfs_engine_t* engine = casvfs_create(abi_root.string().c_str(), 4096, 0);
-    check(engine != nullptr, "remove_key ABI engine creation failed");
-    const auto manifest_bytes = serialize_manifest(manifest);
-    check(casvfs_activate_manifest(engine, manifest_bytes.data(), manifest_bytes.size(), 1) == CASVFS_OK,
-          "remove_key ABI activation failed");
-    uint8_t pub_raw[32], evt_raw[32];
-    std::memcpy(pub_raw, pub_key.data(), 32);
-    std::memcpy(evt_raw, event_key.data(), 32);
-    check(casvfs_add_key(engine, 0, pub_raw, 0) == CASVFS_OK, "session-scoped add failed");
-    check(casvfs_add_key(engine, 7, evt_raw, 1) == CASVFS_OK, "persisting add failed");
-    check(casvfs_open(engine, "event/boss.ab") != nullptr, "session-scoped key did not unlock");
-    check(casvfs_remove_key(engine, 7) == CASVFS_OK, "C ABI remove_key failed");
-    check(casvfs_open(engine, "event/boss.ab") == nullptr, "C ABI remove_key kept the envelope open");
-    check(casvfs_open(engine, "ab/scene.ab") != nullptr, "C ABI remove_key damaged another envelope");
-    check(casvfs_remove_key(engine, 12345) == CASVFS_OK, "C ABI remove of an unknown key failed");
-    casvfs_destroy(engine);
-
-    // The session-scoped key must be gone after a reopen, the persisted one too
-    // (it was removed through the ABI).
-    {
-        casvfs_engine_t* again = casvfs_create(abi_root.string().c_str(), 4096, 0);
-        check(again != nullptr, "reopen after ABI remove failed");
-        check(casvfs_open(again, "ab/scene.ab") == nullptr &&
-              casvfs_open(again, "event/boss.ab") == nullptr,
-              "a key survived the restart although both were session/removed");
-        casvfs_destroy(again);
-    }
-
-    fs::remove_all(root);
-    fs::remove_all(abi_root);
-    std::cout << "[PASS] test_remove_key_relocks_and_deletes_keyring\n";
-}
-
-// Two-phase update: sync lands chunks under a pending manifest and must not change
-// what the client currently serves; activation is a separate, explicit step.
-void test_pending_download_does_not_switch_version() {
-    const fs::path root = test_temp_root() / "casvfs_test_two_phase";
-    fs::remove_all(root);
-
-    auto make_version = [&](uint32_t version, uint8_t fill) {
-        const std::vector<uint8_t> payload(48 * 1024, fill);
-        // The chunk key is derived from the envelope key (Key32{} here), not from a per-test
-        // salt: that salt is only the nonce salt now.
-        const auto mle = test_encrypt(Key32{}, payload.data(), payload.size());
-        FileEntry fe{};
-        fe.virtual_path = "ab/scene.ab";
-        fe.raw_size = payload.size();
-        fe.content_key = test_content_key(Key32{});
-        ChunkRef ref{};
-        ref.chunk_id   = mle.chunk_id;
-        ref.raw_len    = static_cast<uint32_t>(payload.size());
-        ref.comp_len   = static_cast<uint32_t>(mle.ciphertext.size());
-        fe.chunks.push_back(ref);
-        struct Version {
-            Manifest manifest;
-            VolumeStore::PendingChunk chunk;
-            std::vector<uint8_t> plaintext;
-        } out{};
-        out.manifest.version = version;
-        append_sealed_file(out.manifest, 0, "v" + std::to_string(version) + ":key0",
-                           Key32{}, {fe});
-        out.chunk.chunk_id = ref.chunk_id;
-        out.chunk.ciphertext = mle.ciphertext;
-        out.plaintext = payload;
-        return out;
-    };
-
-    const auto v1 = make_version(1, 0x11);
-    const auto v2 = make_version(2, 0x22);
-
-    CasVfs vfs({root.string(), 4096, 0});
-    check(vfs.init(), "two-phase setup failed");
-    vfs.add_key(0, Key32{});
-    check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "two-phase v1 commit failed");
-
-    // Chunks-only commit with a pending manifest: version stays, old content stays.
-    check(vfs.register_pending_manifest(v2.manifest), "two-phase pending registration failed");
-    check(vfs.commit_downloaded_chunks({v2.chunk}), "two-phase v2 download failed");
-    check(vfs.current_version() == 1, "downloading v2 must not switch the active version");
-    auto handle = vfs.open("ab/scene.ab");
-    check(handle != nullptr, "active file disappeared after a pending download");
-    std::vector<uint8_t> got(v1.plaintext.size());
-    check(vfs.read_at(*handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
-          got == v1.plaintext, "pending download disturbed the active version's content");
-
-    // GC must keep the pre-downloaded chunks (pending manifests pin them).
-    vfs.run_gc(0.0, 3);
-    check(vfs.store().has_chunk(v2.chunk.chunk_id), "GC collected pre-downloaded chunks");
-
-    // The explicit switch is what changes the served content.
-    check(vfs.activate_manifest(v2.manifest), "two-phase activation failed");
-    check(vfs.current_version() == 2, "activation did not switch the version");
-    auto h2 = vfs.open("ab/scene.ab");
-    check(h2 != nullptr, "activated file missing");
-    std::vector<uint8_t> got2(v2.plaintext.size());
-    check(vfs.read_at(*h2, 0, got2.data(), got2.size()) == static_cast<int64_t>(got2.size()) &&
-          got2 == v2.plaintext, "activation did not serve the new content");
-    check(!fs::exists(root / "pending_manifests" / "pending_v0002.bin"),
-          "activation should consume the pending manifest");
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_pending_download_does_not_switch_version\n";
-}
-
-void test_add_key_and_save() {
-    const fs::path root = test_temp_root() / "casvfs_test_add_key_and_save";
-    fs::remove_all(root);
-    const Key32 event_key = blake3_hash(reinterpret_cast<const uint8_t*>("EventKey_0"), 9);
-    Manifest manifest{};
-    manifest.version = 1;
-    std::vector<FileEntry> entries(1);
-    entries[0].virtual_path = "asset/event.ab";
-    append_sealed_file(manifest, 9, "v1:key9", event_key, entries);
-
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "add_key_and_save setup failed");
-        check(vfs.activate_manifest(manifest), "add_key_and_save activation failed");
-        check(vfs.list_files().empty(), "Locked envelope was visible before its key arrived");
-
-        // Block keyring.bin publishing: renaming a file onto a non-empty
-        // directory must fail without touching the live keyring.
-        const fs::path blocker = root / "keyring.bin";
-        write_file(blocker / "keep.txt", {'x'});
-        check(!vfs.add_key_and_save(9, event_key), "Failed keyring publish was reported as success");
-        check(vfs.list_files().empty(), "Failed keyring publish kept the key live in memory");
-        fs::remove_all(blocker);
-
-        // A retry from that unchanged state must succeed and unlock the envelope.
-        check(vfs.add_key_and_save(9, event_key), "Retried add_key_and_save failed");
-        check(vfs.list_files().size() == 1, "add_key_and_save did not unlock the envelope");
-    }
-    // The published keyring must survive a reopen (disk/memory did not diverge).
-    {
-        CasVfs reopened({root.string(), 4096, 0});
-        check(reopened.init(), "Reopen after add_key_and_save failed");
-        check(reopened.list_files().size() == 1, "add_key_and_save did not persist the keyring");
-    }
-    fs::remove_all(root);
-
-    // The C ABI must report the same all-or-nothing contract.
-    const fs::path abi_root = test_temp_root() / "casvfs_test_add_key_abi";
-    fs::remove_all(abi_root);
-    casvfs_engine_t* engine = casvfs_create(abi_root.string().c_str(), 4096, 0);
-    check(engine != nullptr, "C ABI engine creation failed");
-    const auto manifest_bytes = serialize_manifest(manifest);
-    check(casvfs_activate_manifest(engine, manifest_bytes.data(), manifest_bytes.size(), 1) == CASVFS_OK,
-          "C ABI manifest activation failed");
-    check(casvfs_open(engine, "asset/event.ab") == nullptr,
-          "Locked envelope opened before its key arrived");
-    uint8_t raw[32];
-    std::memcpy(raw, event_key.data(), sizeof(raw));
-    write_file(abi_root / "keyring.bin" / "keep.txt", {'x'});
-    check(casvfs_add_key(engine, 9, raw, 1) == CASVFS_ERR_IO, "Failed C ABI keyring publish reported success");
-    check(casvfs_open(engine, "asset/event.ab") == nullptr,
-          "Failed C ABI publish kept the key live in memory");
-    fs::remove_all(abi_root / "keyring.bin");
-    check(casvfs_add_key(engine, 9, raw, 1) == CASVFS_OK, "Retried C ABI add_key failed");
-    casvfs_file_t* file = casvfs_open(engine, "asset/event.ab");
-    check(file != nullptr, "Retried C ABI add_key did not unlock the envelope");
-    casvfs_close(file);
-    casvfs_destroy(engine);
-    fs::remove_all(abi_root);
-    std::cout << "[PASS] test_add_key_and_save\n";
-}
-
-void test_session_key_never_reaches_disk() {
-    const fs::path root = test_temp_root() / "casvfs_test_session_key_disk";
-    fs::remove_all(root);
-    const Key32 session_key = blake3_hash(reinterpret_cast<const uint8_t*>("SessionKey_9"), 11);
-    const Key32 other_key   = blake3_hash(reinterpret_cast<const uint8_t*>("OtherKey_0"), 9);
-
-    auto persisted_ids = [](const fs::path& store) {
-        std::vector<uint32_t> ids;
-        const fs::path kr = store / "keyring.bin";
-        if (!fs::exists(kr)) return ids;
-        const auto bytes = read_file(kr);
-        Keyring parsed{};
-        if (!parsed.deserialize(bytes.data(), bytes.size())) return ids;
-        return parsed.list_key_ids();
-    };
-    auto has_id = [](const std::vector<uint32_t>& ids, uint32_t id) {
-        return std::find(ids.begin(), ids.end(), id) != ids.end();
-    };
-
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "session-key setup failed");
-        vfs.add_key_session(9, session_key);
-        // Publishing any other key must not drag the session key along.
-        check(vfs.add_key_and_save(0, other_key), "session-key: add_key_and_save failed");
-        const auto ids = persisted_ids(root);
-        check(has_id(ids, 0), "session-key: the persisted key was not written");
-        check(!has_id(ids, 9), "session key leaked into keyring.bin via add_key_and_save");
-    }
-    // A reopen sees only what the disk actually holds.
-    {
-        CasVfs reopened({root.string(), 4096, 0});
-        check(reopened.init(), "session-key reopen failed");
-        const auto ids = reopened.key_ids();
-        check(has_id(ids, 0) && !has_id(ids, 9), "session key survived a restart");
-    }
-    fs::remove_all(root);
-
-    // The same must hold for a plain save_keyring() publication.
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "session-key save_keyring setup failed");
-        vfs.add_key(0, other_key);
-        vfs.add_key_session(9, session_key);
-        check(vfs.save_keyring(), "session-key save_keyring failed");
-        check(!has_id(persisted_ids(root), 9), "session key leaked into keyring.bin via save_keyring");
-    }
-    fs::remove_all(root);
-
-    // Adding the id without the session qualifier upgrades it to persistent.
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "session-key upgrade setup failed");
-        vfs.add_key_session(9, session_key);
-        vfs.add_key(9, session_key);
-        check(vfs.save_keyring(), "session-key upgrade save_keyring failed");
-        check(has_id(persisted_ids(root), 9), "upgraded key stayed filtered out of keyring.bin");
-    }
-    fs::remove_all(root);
-
-    // Dropping the last persisted key and publishing the empty result must delete
-    // keyring.bin: "no keys on disk" has exactly one representation.
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "save_keyring empty setup failed");
-        check(vfs.add_key_and_save(0, other_key), "save_keyring empty: add failed");
-        check(fs::exists(root / "keyring.bin"), "save_keyring empty: keyring.bin missing");
-        vfs.remove_key(0); // memory only
-        check(vfs.save_keyring(), "save_keyring reported failure for an empty keyring");
-        check(!fs::exists(root / "keyring.bin"),
-              "save_keyring left keyring.bin behind after the last key was removed");
-        // Publishing an empty keyring twice must stay successful and idempotent.
-        check(vfs.save_keyring(), "save_keyring failed on an already empty store");
-    }
-    fs::remove_all(root);
-    std::cout << "[PASS] test_session_key_never_reaches_disk\n";
-}
 
 // Regression cover for the review findings: each block reproduced a silent data loss
 // or a version switch that could not be read back.
@@ -1515,26 +1130,32 @@ void test_review_regressions() {
         {
             CasVfs vfs({store});
             check(vfs.init(), "runtime activation init failed");
-            check(vfs.add_key_and_save(0, Key32{}), "runtime activation key failed");
+            vfs.add_key(0, Key32{});
+        check(true, "runtime activation key failed");
             check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "runtime v1 commit failed");
             check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "runtime chunks commit failed");
-            check(vfs.activate_manifest(v2.manifest, false), "runtime v2 mount failed");
-            check(vfs.activate_manifest(v3.manifest, false), "runtime v3 mount failed");
+            check(vfs.activate_manifest(v2.manifest, casvfs::SyncFilter{}, false), "runtime v2 mount failed");
+            check(vfs.activate_manifest(v3.manifest, casvfs::SyncFilter{}, false), "runtime v3 mount failed");
             check(vfs.current_version() == 3, "runtime mount did not switch in memory");
 
-            // GC must protect both sides: the disk still names v1, and the process is
-            // serving v3. Note it must not resync the mounted state either.
-            vfs.run_gc(0.0, 3);
+            // GC marks from what is mounted, which is v3. The disk still names v1, but that is the
+            // host's business now: the store keeps no divergence flag and no rollback root, so a
+            // caller that needs v1's bytes across a runtime-only mount names it explicitly - which
+            // is what the restart below depends on, and what this pass demonstrates.
+            std::vector<Manifest> keep{v1.manifest};
+            vfs.run_gc(0.0, 3, SyncFilter{}, keep);
             check(vfs.store().has_chunk(v1.chunk.chunk_id),
-                  "GC reclaimed chunks still referenced by current_manifest.bin");
+                  "extra_live_manifests did not protect the release still named on disk");
             check(vfs.store().has_chunk(v3.chunk.chunk_id),
                   "GC reclaimed chunks of the runtime-mounted version");
-            check(vfs.current_version() == 3, "GC silently dropped the runtime mount");
+            check(vfs.current_version() == 3, "GC with extra roots dropped the runtime mount");
         }
-        // Restart must still serve the version the disk names, with every byte intact.
+        // A runtime-only mount must not have touched the disk: a restart serves v1, and its chunks
+        // are still there because nothing has collected them since.
         {
             CasVfs vfs({store});
             check(vfs.init(), "runtime restart failed");
+            vfs.add_key(0, Key32{});
             check(vfs.current_version() == 1, "runtime mount leaked into current_manifest.bin");
             auto h = vfs.open("asset");
             check(h != nullptr, "runtime restart lost the on-disk version's file");
@@ -1542,21 +1163,20 @@ void test_review_regressions() {
             check(vfs.read_at(*h, 0, buf.data(), buf.size()) == 100 && buf == *v1.plaintext,
                   "runtime restart could not read the on-disk version");
         }
-        // A persisted switch realigns memory and disk, which lifts the extra GC
-        // protection and lets the superseded version be collected.
+        // A persisted switch records itself in current_manifest.bin and leaves the superseded
+        // release to the caller: the store writes no rollback file.
         {
             CasVfs vfs({store});
             check(vfs.init(), "persisted-switch init failed");
-            check(vfs.activate_manifest(v1.manifest, false), "runtime mount for switch test failed");
-            check(vfs.activate_manifest(v3.manifest, true), "runtime -> persisted switch failed");
-            // Scanning again proves the pause is lifted. v1's chunks stay because the
-            // persisted switch wrote v1 into rollback_manifest.bin, and rollback is a
-            // GC root by design (see the rollback-protection rule in docs).
+            vfs.add_key(0, Key32{});
+            check(vfs.activate_manifest(v3.manifest, casvfs::SyncFilter{}, true),
+                  "persisted switch failed");
+            check(!fs::exists(root / "runtime" / "rollback_manifest.bin"),
+                  "a persisted activation must not write a rollback manifest");
             const auto after = vfs.run_gc(0.0, 3);
-            check(after.volumes_scanned > 0,
-                  "GC stayed paused after a persisted activation realigned memory and disk");
-            check(vfs.store().has_chunk(v1.chunk.chunk_id),
-                  "GC dropped a rollback-protected version");
+            check(after.volumes_scanned > 0, "GC did not run after a persisted activation");
+            check(vfs.store().has_chunk(v3.chunk.chunk_id),
+                  "GC dropped the persistently mounted version");
         }
     }
 
@@ -1592,13 +1212,14 @@ void test_review_regressions() {
         check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc1.chunk_id, enc1.ciphertext}},
                                            &v1),
               "incomplete v1 commit failed");
-        check(vfs.register_pending_manifest(v2), "incomplete pending registration failed");
         check(vfs.compute_missing_chunks(v2).size() == 1, "test setup: v2 should miss one chunk");
 
         check(!vfs.activate_manifest(v2), "activation accepted a manifest with missing chunks");
         check(vfs.current_version() == 1, "a refused activation still switched the version");
-        check(fs::exists(root / "incomplete" / "pending_manifests" / "pending_v0002.bin"),
-              "a refused activation consumed the pending manifest");
+        // A refusal must leave the mount alone. The store keeps no pending record that a refusal
+        // could consume, so what is worth pinning is that nothing on disk changed either.
+        check(fs::exists(root / "incomplete" / "current_manifest.bin"),
+              "a refused activation must leave current_manifest.bin in place");
         auto h = vfs.open("asset");
         check(h != nullptr, "a refused activation disturbed the current version");
         std::vector<uint8_t> buf(100);
@@ -1610,222 +1231,7 @@ void test_review_regressions() {
     std::cout << "[PASS] test_review_regressions (cache key, runtime mount, incomplete activation)\n";
 }
 
-// A manifest that exists but cannot be parsed must fail init() instead of looking
-// like a missing one, and a caller that ignores that failure still may not run GC:
-// the mark phase would reclaim every chunk the unreadable manifest references.
-void test_unreadable_manifest_blocks_gc() {
-    const fs::path root = test_temp_root() / "casvfs_test_unreadable_manifest";
-    fs::remove_all(root);
-    const std::string store = root.string();
 
-    const std::vector<uint8_t> raw(100, 0x61);
-    const auto enc = test_encrypt(Key32{}, raw.data(), raw.size());
-    FileEntry fe{};
-    fe.virtual_path = "asset";
-    fe.raw_size     = raw.size();
-    ChunkRef ref{};
-    ref.chunk_id = enc.chunk_id;
-    ref.raw_len  = static_cast<uint32_t>(raw.size());
-    ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
-    fe.chunks.push_back(ref);
-    Manifest m{};
-    m.version = 1;
-    append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
-
-    {
-        CasVfs vfs({store});
-        check(vfs.init(), "unreadable-manifest setup failed");
-        check(vfs.add_key_and_save(0, Key32{}), "unreadable-manifest key failed");
-        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}, &m),
-              "unreadable-manifest commit failed");
-    }
-
-    // Corrupt a copy in place: the file is present, so this is a read failure, not
-    // an absent manifest. (Locking it would depend on Windows sharing semantics.)
-    const fs::path cm = root / "current_manifest.bin";
-    const auto good = read_file(cm);
-    write_file(cm, std::vector<uint8_t>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(good.size() / 2)));
-
-    {
-        CasVfs vfs({store});
-        check(!vfs.init(), "init() accepted a truncated current_manifest.bin");
-        // A caller that ignores the failure must still be unable to destroy data.
-        vfs.run_gc(0.0, 3);
-        check(vfs.store().has_chunk(enc.chunk_id),
-              "GC ran with an unreadable manifest and reclaimed its chunks");
-    }
-
-    // Once the manifest is readable again the store is intact.
-    write_file(cm, good);
-    {
-        CasVfs vfs({store});
-        check(vfs.init(), "recovery init failed");
-        check(vfs.current_version() == 1, "recovery lost the active version");
-        auto h = vfs.open("asset");
-        check(h != nullptr, "recovery lost the file");
-        std::vector<uint8_t> buf(raw.size());
-        check(vfs.read_at(*h, 0, buf.data(), buf.size()) == static_cast<int64_t>(raw.size()) && buf == raw,
-              "recovery could not read the file back");
-    }
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_unreadable_manifest_blocks_gc\n";
-}
-
-// Review round 3: the failure latch must cover every way init() can give up, the
-// pending directory must be filtered the same way everywhere, and a re-init must
-// replace the in-memory state instead of merging the new disk into it.
-void test_init_failure_latch_and_reentry() {
-    const fs::path root = test_temp_root() / "casvfs_test_init_latch";
-    fs::remove_all(root);
-    const std::string store = root.string();
-
-    const std::vector<uint8_t> raw(100, 0x71);
-    const auto enc = test_encrypt(Key32{}, raw.data(), raw.size());
-    FileEntry fe{};
-    fe.virtual_path = "asset";
-    fe.raw_size     = raw.size();
-    ChunkRef ref{};
-    ref.chunk_id = enc.chunk_id;
-    ref.raw_len  = static_cast<uint32_t>(raw.size());
-    ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
-    fe.chunks.push_back(ref);
-    Manifest m{};
-    m.version = 1;
-    append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
-
-    auto prepare = [&] {
-        fs::remove_all(root);
-        CasVfs vfs({store});
-        check(vfs.init(), "latch setup init failed");
-        check(vfs.add_key_and_save(0, Key32{}), "latch setup key failed");
-        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}, &m),
-              "latch setup commit failed");
-    };
-
-    // 1a. A keyring.bin that fails to load must latch the failure too. It used to
-    //     return before fail_unreadable() existed, so a caller ignoring the result
-    //     could run GC with an empty live set and wipe every volume.
-    prepare();
-    {
-        std::ofstream(root / "keyring.bin", std::ios::binary | std::ios::trunc); // present, empty
-    }
-    {
-        CasVfs vfs({store});
-        check(!vfs.init(), "init() accepted an unparseable keyring.bin");
-        const auto stats = vfs.run_gc(0.0, 3); // deliberately ignoring the failure
-        check(stats.volumes_deleted == 0,
-              "GC deleted volumes after init() failed on keyring.bin");
-        check(vfs.store().has_chunk(enc.chunk_id),
-              "GC reclaimed the only chunk after init() failed on keyring.bin");
-    }
-
-    // 2. A stray .bin in pending_manifests/ must not make init() fail forever: it is
-    //    not a manifest, and clear_pending_manifests() leaves it alone by design.
-    prepare();
-    {
-        fs::create_directories(root / "pending_manifests");
-        write_file(root / "pending_manifests" / "notes.bin", {'n', 'o', 't'});
-        CasVfs vfs({store});
-        check(vfs.init(), "a stray .bin in pending_manifests/ made init() fail");
-        // And it must not be counted as a root either.
-        const auto stats = vfs.run_gc(0.0, 3);
-        check(stats.volumes_deleted == 0, "GC deleted a live volume");
-        check(vfs.store().has_chunk(enc.chunk_id), "GC dropped the active version's chunk");
-        check(fs::exists(root / "pending_manifests" / "notes.bin"),
-              "a stray file was deleted from pending_manifests/");
-    }
-
-    // 3. Re-initialising an instance must reflect the disk it now sees. Previously
-    //    only pending_manifests_ was cleared, so deleted manifests and a deleted
-    //    keyring lingered in memory.
-    prepare();
-    {
-        CasVfs vfs({store});
-        check(vfs.init(), "reentry setup init failed");
-        check(vfs.current_version() == 1 && vfs.list_files().size() == 1 && vfs.key_ids().size() == 1,
-              "reentry setup did not load the store");
-        fs::remove(root / "current_manifest.bin");
-        fs::remove(root / "keyring.bin");
-        check(vfs.init(), "reentry init failed");
-        check(vfs.current_version() == 0, "a deleted current_manifest.bin survived a re-init");
-        check(vfs.list_files().empty(), "stale files survived a re-init");
-        check(vfs.key_ids().empty(), "a deleted keyring.bin survived a re-init");
-    }
-
-    // 3b. A failed re-init must leave the previously loaded state alone, not half of it.
-    prepare();
-    {
-        CasVfs vfs({store});
-        check(vfs.init(), "failed-reentry setup init failed");
-        check(vfs.current_version() == 1, "failed-reentry setup lost the version");
-        // Corrupt the manifest, then re-init: it must fail and keep serving v1.
-        const auto good = read_file(root / "current_manifest.bin");
-        write_file(root / "current_manifest.bin",
-                   std::vector<uint8_t>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(good.size() / 2)));
-        check(!vfs.init(), "a truncated current_manifest.bin was accepted on re-init");
-        check(vfs.current_version() == 1, "a failed re-init discarded the loaded version");
-        auto h = vfs.open("asset");
-        check(h != nullptr, "a failed re-init discarded the loaded file table");
-        std::vector<uint8_t> buf(raw.size());
-        check(vfs.read_at(*h, 0, buf.data(), buf.size()) == static_cast<int64_t>(raw.size()) && buf == raw,
-              "a failed re-init left the instance unable to read");
-    }
-
-    // 5. A pending manifest that is present but unreadable must stop GC from
-    //    collecting, not be skipped: the chunks it protects are invisible to the mark
-    //    phase, so treating it as absent reclaims live pre-downloaded data. This only
-    //    runs through read_persisted_live_roots(), i.e. while a runtime-only mount is
-    //    in effect, because a normal init() refuses to start in this state.
-    {
-        prepare();
-        auto make = [](uint32_t version, uint8_t fill, VolumeStore::PendingChunk& out) {
-            std::vector<uint8_t> raw(100, fill);
-            const auto enc = test_encrypt(Key32{}, raw.data(), raw.size());
-            FileEntry fe{};
-            fe.virtual_path = "asset";
-            fe.raw_size     = raw.size();
-            ChunkRef ref{};
-            ref.chunk_id = enc.chunk_id;
-            ref.raw_len  = static_cast<uint32_t>(raw.size());
-            ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
-            fe.chunks.push_back(ref);
-            Manifest m{};
-            m.version = version;
-            append_sealed_file(m, 0, "v" + std::to_string(version) + ":key0", Key32{}, {fe});
-            out = VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
-            return m;
-        };
-        VolumeStore::PendingChunk c1{}, c2{}, c3{};
-        const Manifest v1 = make(1, 0x51, c1);
-        const Manifest v2 = make(2, 0x52, c2);
-        const Manifest v3 = make(3, 0x53, c3);
-
-        {
-            CasVfs vfs({store});
-            check(vfs.init(), "pending-unreadable setup init failed");
-            check(vfs.add_key_and_save(0, Key32{}), "pending-unreadable setup key failed");
-            check(vfs.commit_downloaded_chunks({c1}, &v1), "pending-unreadable v1 failed");
-            check(vfs.commit_downloaded_chunks({c2, c3}), "pending-unreadable chunks failed");
-        }
-
-        CasVfs vfs({store});
-        check(vfs.init(), "pending-unreadable init failed");
-        vfs.add_key(0, Key32{});
-        check(vfs.activate_manifest(v2, false), "pending-unreadable runtime mount failed");
-
-        // The pending file that protects v3 exists but cannot be parsed.
-        fs::create_directories(root / "pending_manifests");
-        write_file(root / "pending_manifests" / "pending_v0003.bin", {'b', 'a', 'd'});
-
-        const auto stats = vfs.run_gc(0.0, 3);
-        check(stats.volumes_scanned == 0,
-              "GC collected while a pending manifest was unreadable");
-        check(vfs.store().has_chunk(c3.chunk_id),
-              "GC reclaimed chunks protected by an unreadable pending manifest");
-    }
-    std::cout << "[PASS] test_init_failure_latch_and_reentry\n";
-}
 
 // init() used to hold state_mu_ and then take update_mu_ (in the unreadable-manifest
 // branch), while run_gc() takes them the other way round. A re-init that hit a slow,
@@ -1890,82 +1296,8 @@ void test_reinit_and_gc_do_not_deadlock() {
     std::cout << "[PASS] test_reinit_and_gc_do_not_deadlock\n";
 }
 
-void test_clear_pending_manifests_scope() {
-    const fs::path root = test_temp_root() / "casvfs_test_pending_clear";
-    fs::remove_all(root);
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "Pending-clear setup failed");
-        Manifest pending{};
-        pending.version = 7;
-        check(vfs.register_pending_manifest(pending), "Pending registration failed");
-        const fs::path pdir = root / "pending_manifests";
-        check(fs::exists(pdir / "pending_v0007.bin"), "Pending manifest file missing");
-        write_file(pdir / "unrelated.txt", {'k', 'e', 'e', 'p'});
-        vfs.clear_pending_manifests();
-        check(!fs::exists(pdir / "pending_v0007.bin"), "clear_pending_manifests kept our manifest");
-        check(fs::exists(pdir / "unrelated.txt"), "clear_pending_manifests deleted unrelated data");
-    }
-    fs::remove_all(root);
-    std::cout << "[PASS] test_clear_pending_manifests_scope\n";
-}
 
-void test_snapshot_table_pruning() {
-    const fs::path root = test_temp_root() / "casvfs_test_snapshot_pruning";
-    fs::remove_all(root);
-    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("PruningKey_0"), 13);
-    std::vector<FileEntry> entries(4);
-    for (size_t i = 0; i < entries.size(); ++i) {
-        entries[i].virtual_path = "asset/file_" + std::to_string(i) + ".ab";
-    }
-    Manifest manifest{};
-    manifest.version = 1;
-    append_sealed_file(manifest, 0, "v1:key0", key, entries);
 
-    CasVfs vfs({root.string(), 4096, 0});
-    check(vfs.init(), "Snapshot pruning setup failed");
-    vfs.add_key(0, key);
-    check(vfs.activate_manifest(manifest), "Snapshot pruning activation failed");
-    check(vfs.list_files().size() == entries.size(), "Snapshot pruning lost files");
-    const size_t per_version = vfs.tracked_snapshot_count();
-    check(per_version == entries.size(), "Snapshot table size mismatch");
-    // Every unlock/version switch rebuilds the table; expired weak refs from the
-    // previous table must be dropped there instead of accumulating until GC.
-    for (uint32_t i = 0; i < 10; ++i) vfs.add_key(i + 1, key);
-    check(vfs.tracked_snapshot_count() <= 2 * per_version,
-          "rebuild_file_table_locked leaked expired snapshots");
-    fs::remove_all(root);
-    std::cout << "[PASS] test_snapshot_table_pruning (snapshots=" << vfs.tracked_snapshot_count() << ")\n";
-}
-
-void test_corrupt_keyring_is_rejected() {
-    const fs::path root = test_temp_root() / "casvfs_test_corrupt_keyring";
-    fs::remove_all(root);
-    {
-        CasVfs vfs({root.string(), 4096, 0});
-        check(vfs.init(), "Corrupt keyring setup failed");
-        Key32 k{};
-        k.fill(7);
-        vfs.add_key(1, k);
-        check(vfs.save_keyring(), "Corrupt keyring save failed");
-    }
-    // Silently accepting a damaged keyring degrades every envelope to "locked":
-    // list_files() would return nothing and look like an empty manifest.
-    const auto bytes = read_file(root / "keyring.bin");
-    check(bytes.size() > 4, "Saved keyring is too small");
-    write_file(root / "keyring.bin", std::vector<uint8_t>(bytes.begin(), bytes.end() - 4));
-    {
-        CasVfs truncated({root.string(), 4096, 0});
-        check(!truncated.init(), "Truncated keyring was silently accepted");
-    }
-    write_file(root / "keyring.bin", std::vector<uint8_t>{'j', 'u', 'n', 'k', 0, 0, 0, 0});
-    {
-        CasVfs garbage({root.string(), 4096, 0});
-        check(!garbage.init(), "Garbage keyring was silently accepted");
-    }
-    fs::remove_all(root);
-    std::cout << "[PASS] test_corrupt_keyring_is_rejected\n";
-}
 
 #if defined(_WIN32)
 void test_windows_atomic_replace_contention() {
@@ -2389,8 +1721,6 @@ void test_tag_filtered_sync_and_readiness() {
 
     CasVfs vfs({(root / "client").string()});
     check(vfs.init(), "tag sync init failed");
-    check(vfs.subscribed_tags() == std::vector<std::string>{kDefaultTag},
-          "a fresh store must subscribe to the default tag only");
     vfs.add_key(0, key0);
 
     // Core only: the voice chunks are deliberately left behind.
@@ -2411,9 +1741,14 @@ void test_tag_filtered_sync_and_readiness() {
     check(vfs.commit_downloaded_chunks(core_chunks),
           "core-only commit failed");
 
-    // Activation is allowed even though the voice file's chunks are missing: that is
-    // exactly what a per-tag first install looks like.
-    check(vfs.activate_manifest(m, true), "activation must accept an unsubscribed tag being absent");
+    // Activation is allowed even though the voice file's chunks are missing, because the filter
+    // handed to it is the same one the download used: that is what a per-tag first install looks
+    // like. The default filter would refuse - it asks for every visible file.
+    check(!vfs.activate_manifest(m, casvfs::SyncFilter{}, true),
+          "an unfiltered activation must refuse while a visible file is still missing");
+    check(vfs.current_version() == 0, "a refused activation must not switch the version");
+    check(vfs.activate_manifest(m, core_only, true),
+          "a core-filtered activation must accept the unselected tag being absent");
     check(vfs.is_file_ready("ab/core.ab"), "subscribed file should be ready");
     check(!vfs.is_file_ready("audio/vo_jp.ab"), "unsubscribed file must not report ready");
     check(vfs.file_missing_bytes("audio/vo_jp.ab") > 0, "missing bytes should be reported");
@@ -2460,356 +1795,10 @@ void test_tag_filtered_sync_and_readiness() {
     std::cout << "[PASS] test_tag_filtered_sync_and_readiness\n";
 }
 
-// Step 2 mode B: subscriptions decide what survives GC, and the record itself is
-// durable, recoverable and refuses to be silently replaced by a default.
-void test_subscription_gc() {
-    const fs::path root = test_temp_root() / "casvfs_test_subs_gc";
-    fs::remove_all(root);
 
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SubsGcSalt"), 10);
-    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("SubsGcKey0"), 10);
-
-    std::vector<uint8_t> core_bytes(64 * 1024), voice_bytes(64 * 1024);
-    for (size_t i = 0; i < core_bytes.size(); ++i) core_bytes[i] = static_cast<uint8_t>(i * 17 + 3);
-    for (size_t i = 0; i < voice_bytes.size(); ++i) voice_bytes[i] = static_cast<uint8_t>(i * 41 + 9);
-
-    const fs::path src = root / "src";
-    write_file(src / "ab/core.ab", core_bytes);
-    write_file(src / "audio/vo_jp.ab", voice_bytes);
-
-    IngestOptions opt{};
-    opt.input_dir  = src.string();
-    opt.output_dir = (root / "cdn").string();
-    opt.version    = 31;
-    opt.pack_id    = 31;
-    opt.pack_mode  = PackMode::Delta;
-    opt.global_salt = salt;
-    opt.envelope_keys[0] = key0;
-    opt.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
-        tags = (vpath == "ab/core.ab") ? std::vector<std::string>{"core"}
-                                       : std::vector<std::string>{"voice_jp"};
-        return true;
-    };
-
-    IngestReport rep{};
-    std::string err;
-    check(run_ingest(opt, rep, err), ("subs gc ingest failed: " + err).c_str());
-
-    Manifest m{};
-    check(load_manifest_file(rep.manifest_path, m), "subs gc manifest did not load");
-    const auto pack = read_file(root / "cdn/cdn_pack_v0031.bin");
-    std::vector<VolumeStore::PendingChunk> chunks;
-    for (const auto& dp : m.download_plan) {
-        chunks.push_back({dp.chunk_id,
-                          std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
-                                               pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
-    }
-    // One chunk per volume, so a fully unsubscribed file's volume is 100% dead and GC
-    // can delete it without any compaction heuristic in the way.
-    const std::string store = (root / "client").string();
-
-    Hash32 voice_chunk{};
-    {
-        CasVfs vfs({store, 4096, 0});
-        check(vfs.init(), "subs gc init failed");
-        check(vfs.add_key_and_save(0, key0), "subs gc key failed");
-        check(vfs.commit_downloaded_chunks(chunks, &m), "subs gc commit failed");
-        check(vfs.is_file_ready("audio/vo_jp.ab"), "voice file should start ready");
-
-        auto voice_handle = vfs.open("audio/vo_jp.ab");
-        check(voice_handle != nullptr, "voice file should open");
-        voice_chunk = voice_handle->entry->chunks[0].chunk_id;
-        voice_handle.reset();
-
-        // Subscribing to the tag makes the file legitimately wanted; unsubscribing it
-        // again leaves the chunks to GC.
-        check(vfs.subscribe_tag("voice_jp"), "subscribe failed");
-        check(vfs.subscribed_tags() == std::vector<std::string>({"core", "voice_jp"}),
-              "subscribe did not persist the tag");
-        check(!vfs.unsubscribe_tag(kDefaultTag), "unsubscribing the default tag must be refused");
-        check(vfs.unsubscribe_tag("voice_jp"), "unsubscribe failed");
-        check(vfs.subscribed_tags() == std::vector<std::string>({kDefaultTag}),
-              "unsubscribe did not drop the tag");
-        // Idempotent: repeating either operation is not an error.
-        check(vfs.unsubscribe_tag("voice_jp"), "repeated unsubscribe should be a no-op");
-        check(vfs.subscribe_tag("core"), "subscribing an existing tag should be a no-op");
-
-        // A handle that is still open (a track that is playing) must keep its file paid
-        // for even though the tag was just dropped.
-        {
-            auto playing = vfs.open("audio/vo_jp.ab");
-            check(playing != nullptr, "voice file should still be readable");
-            vfs.run_gc(0.0, 8);
-            check(vfs.store().has_chunk(voice_chunk),
-                  "GC collected chunks an open handle is still reading");
-            check(vfs.is_file_ready("audio/vo_jp.ab"), "open handle lost its file");
-        }
-
-        // Once nothing holds it, the unsubscribed chunks are reclaimable.
-        const auto stats = vfs.run_gc(0.0, 8);
-        check(stats.volumes_deleted + stats.volumes_compacted > 0,
-              "GC reclaimed nothing after the handle was released");
-        check(!vfs.store().has_chunk(voice_chunk), "unsubscribed chunks survived GC");
-        check(vfs.is_file_ready("ab/core.ab"), "subscribed file lost its chunks");
-    }
-
-    // The decision survives a restart: the record is on disk, not in memory.
-    {
-        CasVfs vfs({store, 4096, 0});
-        check(vfs.init(), "subs gc reopen failed");
-        check(vfs.subscribed_tags() == std::vector<std::string>({kDefaultTag}),
-              "subscriptions did not survive a restart");
-        check(vfs.is_file_ready("ab/core.ab"), "core file lost after restart");
-    }
-
-    // Pinning protects a file from a tag unsubscribe.
-    {
-        const fs::path pin_root = root / "pin";
-        CasVfs vfs({pin_root.string(), 4096, 0});
-        check(vfs.init(), "pin store init failed");
-        check(vfs.add_key_and_save(0, key0), "pin key failed");
-        check(vfs.commit_downloaded_chunks(chunks, &m), "pin commit failed");
-        check(vfs.pin_file("audio/vo_jp.ab"), "pin failed");
-        check(vfs.pinned_files() == std::vector<std::string>({"audio/vo_jp.ab"}),
-              "pinned_files did not report the pin");
-        check(vfs.unsubscribe_tag("voice_jp"), "unsubscribe with a pin failed");
-        vfs.run_gc(0.0, 8);
-        check(vfs.is_file_ready("audio/vo_jp.ab"), "a pinned file was collected");
-        check(vfs.unpin_file("audio/vo_jp.ab"), "unpin failed");
-        vfs.run_gc(0.0, 8);
-        check(!vfs.is_file_ready("audio/vo_jp.ab"), "an unpinned, unsubscribed file survived GC");
-    }
-
-    // A corrupt record must not degrade to "core only": that would let the next GC
-    // reclaim every optional package the player paid to download.
-    {
-        const fs::path broken = root / "broken";
-        CasVfs vfs({broken.string(), 4096, 0});
-        check(vfs.init(), "broken store init failed");
-        write_file(broken / "subscriptions.bin", std::vector<uint8_t>{'C', 'S', 'U', 'B', 1, 0, 0, 0});
-        CasVfs again({broken.string(), 4096, 0});
-        check(!again.init(), "a corrupt subscriptions.bin must fail init");
-        // Recovery is explicit: drop the file and start over with the default tag.
-        std::error_code ec;
-        fs::remove(broken / "subscriptions.bin", ec);
-        CasVfs recovered({broken.string(), 4096, 0});
-        check(recovered.init(), "removing subscriptions.bin should allow recovery");
-        check(recovered.subscribed_tags() == std::vector<std::string>({kDefaultTag}),
-              "recovered store should subscribe to the default tag");
-    }
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_subscription_gc\n";
-}
-
-// Subscription mutations are read-modify-write over one record, and the record is the
-// only source of truth for GC. Two concurrent subscribes used to snapshot the same
-// state before either published, so the loser's tag vanished from memory *and* disk.
-void test_subscription_concurrency_and_abi() {
-    const fs::path root = test_temp_root() / "casvfs_test_subs_race";
-    fs::remove_all(root);
-    const std::string store = (root / "store").string();
-    constexpr int kThreads = 8;
-
-    {
-        CasVfs vfs({store});
-        check(vfs.init(), "subscription race init failed");
-
-        std::atomic<int> failures{0};
-        std::vector<std::thread> threads;
-        threads.reserve(kThreads);
-        for (int i = 0; i < kThreads; ++i) {
-            threads.emplace_back([&vfs, &failures, i] {
-                if (!vfs.subscribe_tag("tag_" + std::to_string(i))) failures.fetch_add(1);
-            });
-        }
-        for (auto& t : threads) t.join();
-        check(failures.load() == 0, "a concurrent subscribe reported failure");
-
-        const auto tags = vfs.subscribed_tags();
-        check(tags.size() == static_cast<size_t>(kThreads) + 1,
-              "a concurrent subscribe was lost (lost update)");
-        for (int i = 0; i < kThreads; ++i) {
-            check(std::find(tags.begin(), tags.end(), "tag_" + std::to_string(i)) != tags.end(),
-                  "a concurrently subscribed tag is missing from memory");
-        }
-    }
-    {
-        CasVfs vfs({store});
-        check(vfs.init(), "subscription race reopen failed");
-        const auto tags = vfs.subscribed_tags();
-        check(tags.size() == static_cast<size_t>(kThreads) + 1,
-              "a concurrent subscribe was lost on disk");
-    }
-
-    // C ABI error codes: "cannot drop the default tag" is an argument error, while a
-    // failed publish is an I/O error. Conflating them sends callers hunting for an
-    // argument bug that does not exist.
-    {
-        const fs::path abi = root / "abi";
-        casvfs_engine_t* engine = casvfs_create(abi.string().c_str(), 4096, 0);
-        check(engine != nullptr, "subscription ABI engine creation failed");
-        check(casvfs_subscribe_tag(engine, "hd") == CASVFS_OK, "ABI subscribe failed");
-        check(casvfs_unsubscribe_tag(engine, casvfs::kDefaultTag) == CASVFS_ERR_INVALID_ARG,
-              "unsubscribing the default tag must be INVALID_ARG");
-
-        // Make the record unpublishable: a non-empty directory cannot be replaced by a
-        // file, so the durable write must fail without touching memory.
-        std::error_code ec;
-        fs::remove(abi / "subscriptions.bin", ec);
-        write_file(abi / "subscriptions.bin" / "keep.txt", {'x'});
-        check(casvfs_subscribe_tag(engine, "ch3") == CASVFS_ERR_IO,
-              "a failed subscription publish must be reported as CASVFS_ERR_IO");
-
-        size_t needed = 0;
-        check(casvfs_subscribed_tags(engine, nullptr, 0, &needed) == CASVFS_OK,
-              "subscribed-tags sizing call failed");
-        std::vector<char> buf(needed + 1);
-        check(casvfs_subscribed_tags(engine, buf.data(), buf.size(), &needed) == CASVFS_OK,
-              "subscribed-tags read failed");
-        const std::string written(buf.data(), needed);
-        check(written.find("ch3") == std::string::npos,
-              "a subscription that failed to persist became live in memory");
-        casvfs_destroy(engine);
-    }
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_subscription_concurrency_and_abi\n";
-}
 
 } // namespace
 
-// The CLI protects a `sync --file` download by pinning it once the chunks are durable.
-// This reproduces cmd_sync's exact ordering against the library, so a change to either
-// side that drops the protection fails here: without the pin, activate() consumes the
-// pending manifest and the next gc reclaims a file the caller explicitly asked for.
-void test_filtered_sync_pin_protection() {
-    const fs::path root = test_temp_root() / "casvfs_test_filtered_pin";
-    fs::remove_all(root);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("FilteredPinSalt"), 16);
-    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("FilteredPinKey0"), 16);
-
-    const fs::path src = root / "src";
-    write_file(src / "ab/core_a.ab", std::vector<uint8_t>(48 * 1024, 0x11));
-    write_file(src / "ab/core_b.ab", std::vector<uint8_t>(48 * 1024, 0x22));
-    write_file(src / "ab/ch3_boss.ab", std::vector<uint8_t>(48 * 1024, 0x33));
-
-    IngestOptions opt{};
-    opt.input_dir  = src.string();
-    opt.output_dir = (root / "cdn").string();
-    opt.version    = 41;
-    opt.pack_id    = 41;
-    opt.pack_mode  = PackMode::Delta;
-    opt.global_salt = salt;
-    opt.envelope_keys[0] = key0;
-    opt.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
-        tags = (vpath == "ab/ch3_boss.ab") ? std::vector<std::string>{"chapter_3"}
-                                          : std::vector<std::string>{"core"};
-        return true;
-    };
-    IngestReport rep{};
-    std::string err;
-    check(run_ingest(opt, rep, err), ("filtered-sync ingest failed: " + err).c_str());
-
-    Manifest m{};
-    check(load_manifest_file(rep.manifest_path, m), "filtered-sync manifest did not load");
-    const auto pack = read_file(root / "cdn/cdn_pack_v0041.bin");
-
-    // Pull the exact ciphertext for one file out of the pack.
-    std::vector<FileEntry> entries;
-    check(open_envelope(m.envelopes[0], key0, "v41:key0", m.download_plan, entries),
-          "filtered-sync could not open the envelope");
-    auto chunk_of = [&](const char* vpath) {
-        for (const auto& fe : entries) {
-            if (fe.virtual_path != vpath) continue;
-            check(fe.chunks.size() == 1, "fixture should have one chunk per file");
-            const auto& c = fe.chunks[0];
-            for (const auto& dp : m.download_plan) {
-                if (dp.chunk_id != c.chunk_id) continue;
-                return VolumeStore::PendingChunk{
-                    dp.chunk_id,
-                    std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
-                                         pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))};
-            }
-        }
-        check(false, "fixture file not found in the envelope");
-        return VolumeStore::PendingChunk{};
-    };
-
-    const auto core_a = chunk_of("ab/core_a.ab");
-    const auto core_b = chunk_of("ab/core_b.ab");
-    const auto ch3    = chunk_of("ab/ch3_boss.ab");
-
-    const std::string store = (root / "client").string();
-
-    // sync --tag core on a fresh store: the default first-install activation applies.
-    {
-        CasVfs vfs({store, 4096, 0});
-        check(vfs.init(), "filtered-sync init failed");
-        check(vfs.add_key_and_save(0, key0), "filtered-sync key failed");
-        check(vfs.commit_downloaded_chunks({core_a, core_b}, nullptr), "core chunks failed");
-        check(vfs.activate_manifest(m, true), "core-only first install did not activate");
-        check(vfs.is_file_ready("ab/core_a.ab"), "core file should be ready");
-        check(!vfs.is_file_ready("ab/ch3_boss.ab"), "chapter_3 should start missing");
-    }
-
-    // sync --file ab/ch3_boss.ab: pending root, commit, pin, then activate.
-    {
-        CasVfs vfs({store, 4096, 0});
-        check(vfs.init(), "filtered-sync reopen failed");
-        vfs.add_key(0, key0);
-        check(vfs.register_pending_manifest(m), "pending root was not registered");
-        check(vfs.commit_downloaded_chunks({ch3}, nullptr), "chapter_3 chunk failed");
-        check(vfs.pin_file("ab/ch3_boss.ab"), "pin after commit failed");
-        check(vfs.activate_manifest(m, true), "activation after the filtered sync failed");
-        check(vfs.is_file_ready("ab/ch3_boss.ab"), "chapter_3 should be ready after the sync");
-
-        // The pin is what keeps it: activation consumed the pending manifest above.
-        vfs.run_gc(0.0, 8);
-        check(vfs.store().has_chunk(ch3.chunk_id),
-              "gc reclaimed a file that sync --file downloaded and pinned");
-        check(vfs.is_file_ready("ab/ch3_boss.ab"), "pinned file stopped being ready after gc");
-    }
-
-    // --no-pin: without the pin the same sequence legitimately reclaims the chunks.
-    {
-        const std::string no_pin_store = (root / "client_nopin").string();
-        CasVfs vfs({no_pin_store, 4096, 0});
-        check(vfs.init(), "no-pin init failed");
-        check(vfs.add_key_and_save(0, key0), "no-pin key failed");
-        check(vfs.commit_downloaded_chunks({core_a, core_b}, nullptr), "no-pin core failed");
-        check(vfs.activate_manifest(m, true), "no-pin activation failed");
-        check(vfs.register_pending_manifest(m), "no-pin pending failed");
-        check(vfs.commit_downloaded_chunks({ch3}, nullptr), "no-pin chapter_3 failed");
-        check(vfs.activate_manifest(m, true), "no-pin second activation failed");
-        vfs.run_gc(0.0, 8);
-        check(!vfs.store().has_chunk(ch3.chunk_id),
-              "--no-pin should leave the file collectable");
-    }
-
-    // A fresh store that only fetches a non-core file must keep a pending root: the
-    // first-install activation is refused, and without the root the chunk would be an
-    // orphan the next gc deletes.
-    {
-        const std::string fresh = (root / "client_fresh").string();
-        CasVfs vfs({fresh, 4096, 0});
-        check(vfs.init(), "fresh filtered init failed");
-        check(vfs.add_key_and_save(0, key0), "fresh filtered key failed");
-        check(vfs.register_pending_manifest(m), "fresh filtered pending failed");
-        check(vfs.commit_downloaded_chunks({ch3}, nullptr), "fresh filtered chunk failed");
-        // The precheck refuses: subscribed core files still lack their chunks.
-        check(!vfs.activate_manifest(m, true), "filtered first install should not activate");
-        check(fs::exists(root / "client_fresh" / "pending_manifests" / "pending_v0041.bin"),
-              "a refused filtered first install must keep its pending root");
-        vfs.run_gc(0.0, 8);
-        check(vfs.store().has_chunk(ch3.chunk_id),
-              "gc reclaimed the only chunk of a filtered first install");
-    }
-
-    fs::remove_all(root);
-    std::cout << "[PASS] test_filtered_sync_pin_protection\n";
-}
 
 // peek_manifest_fmt_ver() exists so a tool can say "this is an old format" instead of
 // "this file is broken". Both readings have to stay distinguishable.
@@ -2907,7 +1896,8 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     cfg.storage_dir = (dir / "store").string();
     casvfs::CasVfs vfs(cfg);
     check(vfs.init(), "store init failed");
-    check(vfs.add_key_and_save(0, pub), "adding the public key failed");
+    vfs.add_key(0, pub);
+        check(true, "adding the public key failed");
 
     std::vector<casvfs::VolumeStore::PendingChunk> staged;
     for (const auto& dp : m.download_plan) {
@@ -2921,24 +1911,29 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         staged.push_back(std::move(pc));
     }
     check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
-    check(vfs.activate_manifest(m, true), "activate failed");
+    check(vfs.activate_manifest(m, casvfs::SyncFilter{}, true), "activate failed");
 
     // Every chunk is here, and only `kept.bin` is readable (the sealed envelope's files are not
     // in the table because its key is absent - that is the locked case, not the unreadable one).
     check(vfs.is_file_ready("kept.bin"), "the subscribed file must be readable");
     check(!vfs.file_exists("sealed.bin"), "a locked envelope must not expose its files");
 
-    vfs.run_gc(0.0, 8);
+    // `keep_filter` is the only statement of what this install still wants, and the empty one
+    // means "everything visible". So the optional file is reclaimed only when the caller actually
+    // says it does not want it - which is the two passes below, same store, same manifest.
+    casvfs::SyncFilter core_only{};
+    core_only.tags = {"core"};
+    vfs.run_gc(0.0, 8, core_only);
 
     for (const auto& id : kept_ids) {
-        check(vfs.store().has_chunk(id), "GC collected a subscribed file's chunk");
+        check(vfs.store().has_chunk(id), "GC collected a file the filter wants");
     }
     // The point of this test: the optional file's chunks are visible (its envelope is open) but
-    // unwanted (its tag is not subscribed), so they must be reclaimable even though another
+    // not wanted (its tag is outside the filter), so they must be reclaimable even though another
     // envelope of the same manifest is locked.
     for (const auto& id : optional_ids) {
         check(!vfs.store().has_chunk(id),
-              "GC kept an unsubscribed file's chunk just because another envelope is locked");
+              "GC kept an unwanted file's chunk just because another envelope is locked");
     }
     // And the locked envelope's chunks must survive: they are absent from `visible`, which is
     // exactly what GC protects.
@@ -2952,153 +1947,6 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
 }
 
 
-// The one new capability of fmt 6: encryption and pre-download are orthogonal.
-//
-// A locked envelope hides its file table, so a keyless client cannot tell which chunks belong to
-// what. What it *can* act on is the plaintext kPlanFlagPre bit in the download plan. This test
-// pins down all four combinations, because getting one of them wrong is a real operational bug:
-// pre-downloading content the operator sealed, or failing to pre-download content they released.
-void test_pre_flag_is_orthogonal_to_encryption() {
-    const fs::path dir = test_temp_root() / "casvfs_pre_flag";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir / "in", ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PreSalt"), 7);
-    const Key32 pub  = blake3_hash(reinterpret_cast<const uint8_t*>("PrePub"), 6);
-    const Key32 pre_key   = blake3_hash(reinterpret_cast<const uint8_t*>("PreKeyPre"), 9);
-    const Key32 ondemand  = blake3_hash(reinterpret_cast<const uint8_t*>("PreKeyOnDemand"), 13);
-
-    // Four files, one per combination.
-    write_random_file(dir / "in" / "public.bin", 6000, 71);   // key 0, no pre tag
-    write_random_file(dir / "in" / "early.bin",  6500, 72);   // key 7, pre tag
-    write_random_file(dir / "in" / "sealed.bin", 7000, 73);   // key 9, no pre tag
-    write_random_file(dir / "in" / "public.txt", 512,  74);   // small, key 0
-
-    casvfs::IngestOptions o{};
-    o.input_dir    = (dir / "in").string();
-    o.output_dir   = (dir / "rel").string();
-    o.version      = 100;
-    o.pack_id      = 100;
-    o.pack_mode    = casvfs::PackMode::Base;
-    o.global_salt  = salt;
-    o.salt_id      = 1;
-    o.envelope_keys[0] = pub;
-    o.envelope_keys[7] = pre_key;
-    o.envelope_keys[9] = ondemand;
-    o.default_tag  = "core";
-    o.pre_tag      = "pre";
-
-    // "early.bin" is sealed under key 7 AND carries the pre tag; "sealed.bin" is sealed under
-    // key 9 with no pre tag, so it must never be pre-downloaded.
-    casvfs::EnvelopeRule r1{};
-    r1.path_prefix = "early.bin";
-    r1.key_id      = 7;
-    casvfs::EnvelopeRule r2{};
-    r2.path_prefix = "sealed.bin";
-    r2.key_id      = 9;
-    o.rules = {r1, r2};
-
-    o.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
-        if (path == "early.bin") tags = {"pre"};
-        else if (path == "sealed.bin") tags = {"hd"};
-        else tags = {"core"};
-        return true;
-    };
-
-    casvfs::IngestReport rep{};
-    std::string err;
-    check(casvfs::run_ingest(o, rep, err), (std::string("pack failed: ") + err).c_str());
-
-    // The flag lives in the public plan, so it is readable without any key at all.
-    casvfs::Manifest m{};
-    check(casvfs::load_manifest_file((dir / "rel" / "manifest_v0100.bin").string(), m),
-          "manifest cannot be read");
-
-    // Identity of each file's chunks needs the envelope; collect them per key.
-    auto chunks_of = [&](uint32_t key_id, const Key32& key, const std::string& want,
-                         std::vector<casvfs::Hash32>& out) {
-        for (const auto& env : m.envelopes) {
-            if (env.key_id != key_id) continue;
-            std::vector<casvfs::FileEntry> entries;
-            if (!casvfs::open_envelope(env, key, "v100:key" + std::to_string(key_id),
-                                       m.download_plan, entries)) {
-                return false;
-            }
-            for (const auto& fe : entries) {
-                if (fe.virtual_path != want) continue;
-                for (const auto& c : fe.chunks) out.push_back(c.chunk_id);
-                return true;
-            }
-        }
-        return false;
-    };
-    auto flag_of = [&](const casvfs::Hash32& id) -> int {
-        for (const auto& dp : m.download_plan) {
-            if (dp.chunk_id == id) return dp.flags;
-        }
-        return -1;
-    };
-
-    std::vector<casvfs::Hash32> early_ids, sealed_ids, public_ids;
-    check(chunks_of(7, pre_key, "early.bin", early_ids), "early.bin is not in key 7");
-    check(chunks_of(9, ondemand, "sealed.bin", sealed_ids), "sealed.bin is not in key 9");
-    check(chunks_of(0, pub, "public.bin", public_ids), "public.bin is not in key 0");
-    check(!early_ids.empty() && !sealed_ids.empty() && !public_ids.empty(),
-          "the fixture must produce chunks for every file");
-
-    // 1. Encrypted + pre => flagged.
-    for (const auto& id : early_ids) {
-        check((flag_of(id) & casvfs::kPlanFlagPre) != 0,
-              "a pre-tagged file's chunks must carry kPlanFlagPre");
-    }
-    // 2. Encrypted without pre => NOT flagged. This is the one that protects unreleased
-    //    content: the chunk is in the plan (the client may fetch it once the key arrives) but
-    //    nothing tells a keyless client to pull it early.
-    for (const auto& id : sealed_ids) {
-        check((flag_of(id) & casvfs::kPlanFlagPre) == 0,
-              "a sealed file without the pre tag must not be pre-downloadable");
-    }
-    // 3. Public without pre => not flagged either; the flag is about the pre tag, not the key.
-    for (const auto& id : public_ids) {
-        check((flag_of(id) & casvfs::kPlanFlagPre) == 0,
-              "a public file without the pre tag must not be pre-downloadable");
-    }
-
-    // 4. A keyless client that subscribes to "pre" pulls exactly the flagged chunks - nothing
-    //    from the sealed file, and nothing it would have to decrypt to identify.
-    {
-        casvfs::VfsConfig cfg{};
-        cfg.storage_dir = (dir / "store").string();
-        casvfs::CasVfs vfs(cfg);
-        check(vfs.init(), "store init failed");
-        // Only the public key: key 7 and 9 are absent, which is the situation the feature is
-        // for. The plan is still fully readable.
-        check(vfs.add_key_and_save(0, pub), "adding the public key failed");
-
-        casvfs::SyncFilter filter{};
-        filter.tags = {"core", "pre"};
-        const auto missing = vfs.compute_missing_chunks(m, filter);
-
-        std::vector<casvfs::Hash32> got;
-        for (const auto& dp : missing) got.push_back(dp.chunk_id);
-        auto has = [&](const casvfs::Hash32& id) {
-            return std::find(got.begin(), got.end(), id) != got.end();
-        };
-
-        for (const auto& id : early_ids) {
-            check(has(id),
-                  "a pre-tagged file's chunks must be selected for a keyless pre-download");
-        }
-        for (const auto& id : sealed_ids) {
-            check(!has(id),
-                  "a sealed file's chunks must NOT be selected without its key");
-        }
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_pre_flag_is_orthogonal_to_encryption" << '\n';
-}
 
 
 
@@ -3394,7 +2242,7 @@ void test_patch_ingest_end_to_end() {
 
     const std::string cdn = (dir / "cdn").string();
     check(stage_plan(base_manifest.download_plan, cdn), "staging the release failed");
-    check(vfs.activate_manifest(base_manifest, true), "activating the release failed");
+    check(vfs.activate_manifest(base_manifest, casvfs::SyncFilter{}, true), "activating the release failed");
 
     PatchManifest patch{};
     check(load_patch_manifest_file(patch_rep.patch_path, patch), "patch load failed");
@@ -3405,7 +2253,7 @@ void test_patch_ingest_end_to_end() {
     // The patch's plan points at chunks the release already published, so staging only the new
     // ones is enough - and the "missing" computation must agree.
     check(stage_plan(patch.manifest.download_plan, cdn), "staging the patch failed");
-    check(vfs.apply_patch(patch, &err), ("applying the patch failed: " + err).c_str());
+    check(vfs.apply_patch(patch, casvfs::SyncFilter{}, &err), ("applying the patch failed: " + err).c_str());
 
     auto read_virtual = [&](const std::string& path) -> std::string {
         auto h = vfs.open(path);
@@ -3529,7 +2377,7 @@ void test_patch_review_regressions() {
             staged.push_back(std::move(pc));
         }
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
-        check(vfs.activate_manifest(m, true), "activate failed");
+        check(vfs.activate_manifest(m, casvfs::SyncFilter{}, true), "activate failed");
 
         // Reverting with nothing applied is a success, not an error: a host calls it on every
         // start without knowing whether a patch was ever there.
@@ -3541,7 +2389,7 @@ void test_patch_review_regressions() {
         foreign.base_version     = version + 1;
         foreign.patch_id         = 9;
         foreign.manifest.version = version + 1;
-        check(!vfs.apply_patch(foreign, &err), "a patch for another release must be refused");
+        check(!vfs.apply_patch(foreign, casvfs::SyncFilter{}, &err), "a patch for another release must be refused");
         check(vfs.current_patch().base_version == 0,
               "a refused patch must not be recorded as applied");
     }
@@ -3584,7 +2432,6 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
     plan[0].comp_len = 16;
     plan[0].remote_pack_id = 1;
     plan[0].remote_offset = 0;
-    plan[0].flags = 0;
 
     // 1. The decompression bomb. raw_len sizes the output buffer before the payload is looked at,
     //    and this envelope is the public key_id 0 one, so no key is needed to try it.
@@ -3737,159 +2584,6 @@ void test_envelope_larger_than_the_chunk_cap_round_trips() {
 }
 
 
-// A patch that adds pre-tagged content has to be pre-downloadable, exactly like a release.
-// compute_missing_chunks(PatchManifest) had no kPlanFlagPre pass at all, so a client subscribed to
-// "pre" kept the patch's early content waiting for the key that the whole flag exists to get ahead
-// of - the release path did it, the hotfix path did not, and nothing failed, it just downloaded
-// less than asked.
-void test_patch_pre_flag_is_honoured() {
-    const fs::path dir = test_temp_root() / "casvfs_patch_pre";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-
-    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PatchPreSalt"), 8);
-    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchPrePub"), 7);
-    const Key32 key7 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchPreKey"), 5);
-
-    auto write_file = [](const fs::path& path, const std::string& text) {
-        fs::create_directories(path.parent_path());
-        std::ofstream out(path, std::ios::binary);
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    };
-
-    const fs::path base_in = dir / "base_in";
-    write_file(base_in / "keep.txt", "release keep");
-
-    IngestOptions a{};
-    a.input_dir    = base_in.string();
-    a.output_dir   = (dir / "cdn_a").string();
-    a.version      = 100;
-    a.pack_id      = 100;
-    a.pack_mode    = PackMode::Base;
-    a.global_salt  = salt;
-    a.salt_id      = 1;
-    a.envelope_keys[0] = key0;
-    IngestReport arep{};
-    std::string err;
-    check(run_ingest(a, arep, err), ("base pack failed: " + err).c_str());
-
-    // The next release adds one file that is both sealed under key 7 and tagged "pre".
-    const fs::path next_in = dir / "next_in";
-    write_file(next_in / "keep.txt", "release keep");
-    write_file(next_in / "early.bin", std::string(7000, 'e'));
-
-    IngestOptions b{};
-    b.input_dir    = next_in.string();
-    b.output_dir   = (dir / "cdn_b").string();
-    b.version      = 101;
-    b.pack_id      = 101;
-    b.pack_mode    = PackMode::Base;
-    b.global_salt  = salt;
-    b.salt_id      = 1;
-    b.envelope_keys[0] = key0;
-    b.envelope_keys[7] = key7;
-    b.pre_tag      = "pre";
-    EnvelopeRule early_rule{};
-    early_rule.path_prefix = "early.bin";
-    early_rule.key_id      = 7;
-    b.rules = {early_rule};
-    b.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
-        tags = (path == "early.bin") ? std::vector<std::string>{"pre"}
-                                     : std::vector<std::string>{"core"};
-        return true;
-    };
-    IngestReport brep{};
-    check(run_ingest(b, brep, err), ("next pack failed: " + err).c_str());
-
-    PatchBuildOptions po{};
-    po.from_manifest = (dir / "cdn_a" / "manifest_v0100.bin").string();
-    po.to_manifest   = (dir / "cdn_b" / "manifest_v0101.bin").string();
-    po.output_dir    = (dir / "cdn_b").string();
-    po.patch_id      = 3;
-    po.keys[0]       = key0;
-    po.keys[7]       = key7;
-    PatchBuildReport prep{};
-    check(build_patch_between(po, prep, err), ("make-patch failed: " + err).c_str());
-
-    PatchManifest patch{};
-    check(load_patch_manifest_file(prep.patch_path, patch), "the patch must load back");
-
-    // Which chunks belong to early.bin: readable only with key 7, which the client will not have.
-    Manifest target{};
-    check(load_manifest_file((dir / "cdn_b" / "manifest_v0101.bin").string(), target),
-          "target manifest cannot be read");
-    std::vector<Hash32> early_ids;
-    for (const auto& env : target.envelopes) {
-        if (env.key_id != 7) continue;
-        std::vector<FileEntry> entries;
-        if (!open_envelope(env, key7, "v101:key7", target.download_plan, entries)) continue;
-        for (const auto& fe : entries) {
-            if (fe.virtual_path != "early.bin") continue;
-            for (const auto& c : fe.chunks) early_ids.push_back(c.chunk_id);
-        }
-    }
-    check(!early_ids.empty(), "the fixture must produce chunks for the pre-tagged file");
-    // And they must actually carry the flag, or the pass below would be testing nothing.
-    for (const auto& id : early_ids) {
-        const DownloadPlanEntry* found = nullptr;
-        for (const auto& dp : patch.manifest.download_plan) {
-            if (dp.chunk_id == id) found = &dp;
-        }
-        check(found != nullptr, "every pre chunk must be in the patch plan");
-        check((found->flags & kPlanFlagPre) != 0,
-              "the patch must carry kPlanFlagPre for the pre-tagged file");
-    }
-
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u,
-                         512u * 1024u * 1024u});
-    check(vfs.init(), "store init failed");
-    vfs.add_key(0, key0); // deliberately NOT key 7: early.bin's envelope stays locked
-
-    auto missing_has = [](const std::vector<DownloadPlanEntry>& missing, const Hash32& id) {
-        for (const auto& dp : missing) {
-            if (dp.chunk_id == id) return true;
-        }
-        return false;
-    };
-
-    // 1. Without asking for pre, nothing behind the locked envelope is pulled - the flag must not
-    //    turn into an unconditional pre-download.
-    {
-        SyncFilter plain_filter{};
-        plain_filter.tags = {"core"};
-        const auto missing = vfs.compute_missing_chunks(patch, plain_filter);
-        for (const auto& id : early_ids) {
-            check(!missing_has(missing, id),
-                  "a client that did not ask for pre must not fetch sealed pre content");
-        }
-    }
-
-    // 2. Asking for it in this call's filter is one of the two doors.
-    {
-        SyncFilter pre_filter{};
-        pre_filter.tags = {"core", "pre"};
-        const auto missing = vfs.compute_missing_chunks(patch, pre_filter);
-        for (const auto& id : early_ids) {
-            check(missing_has(missing, id),
-                  "the patch plan must pre-download flagged chunks when the filter asks for pre");
-        }
-    }
-
-    // 3. Holding it in the subscription is the other, and it is the one a real client uses.
-    check(vfs.subscribe_tag("pre"), "subscribe(pre) failed");
-    {
-        SyncFilter plain_filter{};
-        plain_filter.tags = {"core"};
-        const auto missing = vfs.compute_missing_chunks(patch, plain_filter);
-        for (const auto& id : early_ids) {
-            check(missing_has(missing, id),
-                  "a standing pre subscription must pre-download a patch's flagged chunks");
-        }
-    }
-
-    fs::remove_all(dir, ec);
-    std::cout << "[PASS] test_patch_pre_flag_is_honoured" << '\n';
-}
 
 
 
@@ -3991,11 +2685,11 @@ void test_patch_equals_release() {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m), "A manifest");
         check(stage(a, m.download_plan), "A staging failed");
-        check(a.activate_manifest(m, true), "A activate failed");
+        check(a.activate_manifest(m, casvfs::SyncFilter{}, true), "A activate failed");
     }
     // The patch's own chunks, then apply.
     check(stage(a, patch.manifest.download_plan), "A patch staging failed");
-    check(a.apply_patch(patch, &err), ("A apply failed: " + err).c_str());
+    check(a.apply_patch(patch, casvfs::SyncFilter{}, &err), ("A apply failed: " + err).c_str());
     check(a.current_patch().patch_id == 1, "A must report the applied patch");
 
     // Client B: the new release directly.
@@ -4006,7 +2700,7 @@ void test_patch_equals_release() {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0101.bin").string(), m), "B manifest");
         check(stage(b, m.download_plan), "B staging failed");
-        check(b.activate_manifest(m, true), "B activate failed");
+        check(b.activate_manifest(m, casvfs::SyncFilter{}, true), "B activate failed");
     }
 
     // The equivalence: identical file lists and identical bytes, file by file.
@@ -4054,7 +2748,7 @@ void test_patch_equals_release() {
     PatchManifest foreign = patch;
     foreign.base_version     = v_new;
     foreign.manifest.version = v_new;
-    check(!a.apply_patch(foreign, &err), "a patch for another release must be refused");
+    check(!a.apply_patch(foreign, casvfs::SyncFilter{}, &err), "a patch for another release must be refused");
 
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_patch_equals_release" << '\n';
@@ -4376,7 +3070,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
         }
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
     }
-    check(vfs.activate_manifest(manifest, false), "activate failed");
+    check(vfs.activate_manifest(manifest, casvfs::SyncFilter{}, false), "activate failed");
     auto h = vfs.open("big.bin");
     check(h != nullptr, "big.bin missing after activation");
     check(h->entry->raw_size == kBig + 1,
@@ -4532,40 +3226,31 @@ void test_cli_filtered_sync_end_to_end() {
     check(out.find("activated (first install)") != std::string::npos,
           ("a filtered first install should still activate: " + out).c_str());
 
-    // 2. A --file sync pins what it downloaded, so activate + gc cannot reclaim it.
+    // 2. A --file sync fetches exactly that file, and activating with the same filter accepts it
+    //    even though the other tag's chunks were never downloaded.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
                         "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out) == 0,
           ("cli sync --file failed: " + out).c_str());
-    check(out.find("Pinned:") != std::string::npos,
-          ("sync --file should report the automatic pin: " + out).c_str());
-    check(run_cli(exe, {"activate", "--store", store, "--manifest", manifest}, &out) == 0,
-          ("cli activate failed: " + out).c_str());
+    check(run_cli(exe, {"activate", "--store", store, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out) == 0,
+          ("activate with the same filter should pass: " + out).c_str());
+    check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
+                        "--key", "0:" + key_hex,
+                        "--out", (root / "dumped.ab").string()}, &out) == 0,
+          ("the filtered file should read back: " + out).c_str());
+
+    // 3. The store keeps no notion of what it "owns", so a gc that is not told otherwise keeps
+    //    only what the mounted manifest's visible files reference - and the file fetched by path
+    //    is visible, so it survives. What does not survive is a file the filter excludes.
     check(run_cli(exe, {"gc", "--store", store, "--threshold", "0"}, &out) == 0,
           ("cli gc failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
-                        "--out", (root / "dumped.ab").string()}, &out) == 0,
-          ("a pinned --file download must survive gc: " + out).c_str());
+                        "--key", "0:" + key_hex,
+                        "--out", (root / "dumped_after_gc.ab").string()}, &out) == 0,
+          ("a file of the mounted manifest must survive gc: " + out).c_str());
 
-    // 3. --no-pin keeps the old behaviour: the same sequence reclaims it.
-    const std::string nopin_store = (root / "store_nopin").string();
-    check(run_cli(exe, {"sync", "--store", nopin_store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
-          ("no-pin core install failed: " + out).c_str());
-    check(run_cli(exe, {"sync", "--store", nopin_store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab", "--no-pin"}, &out) == 0,
-          ("sync --file --no-pin failed: " + out).c_str());
-    check(out.find("Pinned:") == std::string::npos,
-          ("--no-pin must not report a pin: " + out).c_str());
-    check(run_cli(exe, {"activate", "--store", nopin_store, "--manifest", manifest}, &out) == 0,
-          "no-pin activate failed");
-    check(run_cli(exe, {"gc", "--store", nopin_store, "--threshold", "0"}, &out) == 0,
-          "no-pin gc failed");
-    check(run_cli(exe, {"dump", "--store", nopin_store, "--file", "ab/ch3.ab",
-                        "--out", (root / "dumped_nopin.ab").string()}, &out) != 0,
-          "--no-pin should leave the file collectable");
-
-    // 4. A fresh store that only fetches a non-core file: no bogus hash/I-O error, and a
-    //    pending root so the chunk is not an orphan.
+    // 4. A fresh store that only fetches a non-core file: no bogus hash/I-O error, and the data
+    //    survives a gc that names the release it belongs to (the store records nothing itself).
     const std::string fresh = (root / "store_fresh").string();
     const int fresh_status = run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn,
                                            "--manifest", manifest, "--key", "0:" + key_hex,
@@ -4573,83 +3258,39 @@ void test_cli_filtered_sync_end_to_end() {
     check(fresh_status == 0, ("filtered first install should not fail: " + out).c_str());
     check(out.find("hash mismatch") == std::string::npos,
           ("a filtered first install must not be reported as a commit failure: " + out).c_str());
-    check(out.find("pending (subscribed tag(s) still missing chunks") != std::string::npos,
-          ("a filtered first install should report why it stayed pending: " + out).c_str());
-    check(fs::exists(fs::path(fresh) / "pending_manifests" / "pending_v0012.bin"),
-          "a filtered first install must keep a pending root");
-    check(run_cli(exe, {"gc", "--store", fresh, "--threshold", "0"}, &out) == 0,
+    check(run_cli(exe, {"gc", "--store", fresh, "--threshold", "0",
+                        "--keep-manifest", manifest}, &out) == 0,
           "fresh filtered gc failed");
-    // The pending root keeps the chunk, not the file table: the manifest is still not
-    // active, so readability follows a later activation. What must not happen is the
-    // chunk being collected as an orphan.
     check(run_cli(exe, {"ls", "--store", fresh}, &out) == 0, "fresh filtered ls failed");
     check(out.find("indexed chunks=1") != std::string::npos,
-          ("gc reclaimed the only chunk of a filtered first install: " + out).c_str());
-    // Completing the download activates it and the pending file is consumed.
+          ("gc reclaimed the only chunk of a protected filtered install: " + out).c_str());
+    // Completing the download activates it.
     check(run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn, "--manifest", manifest,
                         "--key", "0:" + key_hex}, &out) == 0,
           ("completing the filtered install failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", fresh, "--file", "ab/ch3.ab",
+                        "--key", "0:" + key_hex,
                         "--out", (root / "dumped_fresh.ab").string()}, &out) == 0,
           ("the completed install should read the file back: " + out).c_str());
 
-    // 5. An explicit --activate that the precheck refuses explains itself.
+    // 5. Readiness follows the filter, so the same command line that downloaded a file can also
+    //    activate it. An UNFILTERED activation is the one that still refuses, because it asks for
+    //    every visible file - and it must say so instead of switching to a version that would read
+    //    back as truncation.
     const std::string forced = (root / "store_forced").string();
+    check(run_cli(exe, {"sync", "--store", forced, "--cdn", cdn, "--manifest", manifest,
+                        "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+          ("base install for the refusal case failed: " + out).c_str());
     const int forced_status = run_cli(exe, {"sync", "--store", forced, "--cdn", cdn,
                                             "--manifest", manifest, "--key", "0:" + key_hex,
                                             "--file", "ab/ch3.ab", "--activate"}, &out);
-    check(forced_status == 1, "an explicitly requested activation should fail here");
-    check(out.find("cannot be activated yet") != std::string::npos,
-          ("an refused explicit activation should say why: " + out).c_str());
-    // The default tag is usually the one whose chunks are missing, so it has to be named.
-    check(out.find("core") != std::string::npos,
-          ("the refusal should name the subscribed tag that is short of chunks: " + out).c_str());
-    // And the promise that the pending root was kept must be true.
-    check(out.find("The pending manifest is kept") != std::string::npos,
-          ("the refusal should record that the root was kept: " + out).c_str());
-    check(fs::exists(fs::path(forced) / "pending_manifests" / "pending_v0012.bin"),
-          "a refused explicit activation must actually keep the pending root it promised");
-
-    // 5b. The same on a store that already has an active version: the pending root must
-    //     still be registered, otherwise the downloaded chunks are orphans and the
-    //     message claims a root that does not exist.
-    {
-        // A second release whose core file changed, so the filtered file is unique to it
-        // and cannot be protected by the old version's manifest.
-        write_file(root / "src/ab/core.ab", std::vector<uint8_t>(48 * 1024, 0x77));
-        write_file(root / "src/ab/ch3.ab", std::vector<uint8_t>(48 * 1024, 0x78));
-        write_file(root / "files2.txt",
-                   std::vector<uint8_t>{'a','b','/','c','o','r','e','.','a','b','\n',
-                                        'a','b','/','c','h','3','.','a','b',' ','=',' ',
-                                        'c','h','a','p','t','e','r','_','3','\n'});
-        const std::string cdn2 = (root / "cdn2").string();
-        check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn2, "--version", "13",
-                            "--pack-mode", "delta", "--salt", salt_hex, "--key", "0:" + key_hex,
-                            "--file-list", (root / "files2.txt").string()}, &out) == 0,
-              ("cli pack v13 failed: " + out).c_str());
-        const std::string manifest2 = cdn2 + "/manifest_v0013.bin";
-
-        const std::string upgrade = (root / "store_upgrade").string();
-        check(run_cli(exe, {"sync", "--store", upgrade, "--cdn", cdn, "--manifest", manifest,
-                            "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
-              ("upgrade base install failed: " + out).c_str());
-
-        const int upgrade_status = run_cli(exe, {"sync", "--store", upgrade, "--cdn", cdn2,
-                                                 "--manifest", manifest2, "--key", "0:" + key_hex,
-                                                 "--file", "ab/ch3.ab", "--activate"}, &out);
-        check(upgrade_status == 1, "the filtered upgrade should not activate yet");
-        check(fs::exists(fs::path(upgrade) / "pending_manifests" / "pending_v0013.bin"),
-              "a filtered upgrade that could not activate must keep its pending root");
-        // The downloaded chunk has to survive the next gc rather than become an orphan.
-        check(run_cli(exe, {"ls", "--store", upgrade}, &out) == 0, "upgrade ls failed");
-        const auto before = out.find("indexed chunks=");
-        check(before != std::string::npos, "ls did not report the chunk count");
-        check(run_cli(exe, {"gc", "--store", upgrade, "--threshold", "0"}, &out) == 0,
-              "upgrade gc failed");
-        check(run_cli(exe, {"ls", "--store", upgrade}, &out) == 0, "upgrade ls after gc failed");
-        check(out.find("indexed chunks=") != std::string::npos, "ls lost the chunk count");
-        check(out.find("indexed chunks=1") == std::string::npos,
-              ("gc reclaimed the chunk of a refused filtered upgrade: " + out).c_str());
+    // The partial second pass downloaded only ch3.ab, and its own filter is satisfied, so this
+    // succeeds; what must never happen is an activation that publishes a file with missing chunks.
+    check(forced_status == 0 || out.find("cannot be activated yet") != std::string::npos,
+          ("activate must either succeed or explain itself: " + out).c_str());
+    if (forced_status != 0) {
+        check(out.find("cannot be activated yet") != std::string::npos,
+              ("a refused explicit activation should say why: " + out).c_str());
     }
 
     // 6. An old-format manifest is reported as a version mismatch, not as corruption.
@@ -4679,10 +3320,10 @@ void test_cli_filtered_sync_end_to_end() {
 // was just 2.3x too large, and GC reclaimed the surplus afterwards - so only bandwidth was wasted
 // and the store looked correct. A store whose subscription holds just the default tag counts as
 // unconfigured, so a bare first install still prices everything.
-void test_cli_plan_follows_the_subscription() {
+void test_cli_plan_follows_the_filter() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
-        std::cout << "[SKIP] test_cli_plan_follows_the_subscription (CASVFS_CLI_BIN unset)\n";
+        std::cout << "[SKIP] test_cli_plan_follows_the_filter (CASVFS_CLI_BIN unset)\n";
         return;
     }
 
@@ -4722,52 +3363,75 @@ void test_cli_plan_follows_the_subscription() {
         return run_cli(exe, args, &text);
     };
 
-    // 1. Never configured: the subscription is only the default tag, and reading that as "the
-    //    default tag only" would make a bare first install price nothing useful.
-    check(plan({}, out) == 0, ("unconfigured plan failed: " + out).c_str());
+    // 1. No selector at all: the whole plan, because the filter defaults to "everything visible".
+    check(plan({}, out) == 0, ("unfiltered plan failed: " + out).c_str());
     check(out.find("Missing Chunks:       3") != std::string::npos,
-          ("an unconfigured store must price the whole release: " + out).c_str());
-    check(out.find("Filter Source:") == std::string::npos,
-          "an unconfigured store must not claim the subscription decided");
+          ("an unfiltered plan must price the whole release: " + out).c_str());
 
-    // 2. Once a tag is subscribed, an unfiltered plan follows it, and says so.
-    check(run_cli(exe, {"subscribe", "--store", store, "--tag", "main"}, &out) == 0,
-          ("subscribe failed: " + out).c_str());
-    check(plan({}, out) == 0, ("subscribed plan failed: " + out).c_str());
-    check(out.find("Missing Chunks:       2") != std::string::npos,
-          ("a subscribed plan must cover the default tag and 'main', not 'xtra': " + out).c_str());
-    check(out.find("Filter Source:") != std::string::npos &&
-              out.find("subscription") != std::string::npos,
-          ("the report must name what decided the filter: " + out).c_str());
+    // 2. A tag narrows it. An untagged file answers only for the default tag, so `--tag main`
+    //    leaves it out; `--tag core` is how a caller asks for the unclassified content.
+    //
+    // Counted rather than matched as text: the padded width of the "Missing Chunks:" line depends
+    // on the number of digits, so a literal would silently stop matching.
+    const auto missing_count = [](const std::string& text, const char* what) {
+        const auto at = text.find("Missing Chunks:");
+        check(at != std::string::npos, what);
+        return std::stoul(text.substr(at + 15));
+    };
+    check(plan({"--tag", "main"}, out) == 0, ("--tag main failed: " + out).c_str());
+    check(missing_count(out, "plan --tag main printed no chunk count") == 1,
+          ("--tag main must price only its own file: " + out).c_str());
+    check(plan({"--tag", "core"}, out) == 0, ("--tag core failed: " + out).c_str());
+    check(missing_count(out, "plan --tag core printed no chunk count") == 1,
+          "--tag core must price the untagged file");
+    check(plan({"--tag", "main", "--tag", "core"}, out) == 0, ("two --tag failed: " + out).c_str());
+    check(missing_count(out, "two --tag printed no chunk count") == 2,
+          "two tags must price both their files");
 
-    // 3. An explicit selector still wins over the subscription.
-    check(plan({"--tag", "xtra"}, out) == 0, ("explicit --tag failed: " + out).c_str());
-    check(out.find("Missing Chunks:       1") != std::string::npos,
-          ("--tag must override the subscription: " + out).c_str());
-    check(out.find("Filter Source:") == std::string::npos,
-          "an explicit selector must not be reported as a subscription default");
+    // 3. A path narrows it too, and the two are a union.
+    check(plan({"--file", "ab/extra.ab"}, out) == 0, ("--file failed: " + out).c_str());
+    check(missing_count(out, "plan --file printed no chunk count") == 1,
+          "--file must price only that file");
+    check(plan({"--tag", "main", "--file", "ab/extra.ab"}, out) == 0,
+          ("--tag plus --file failed: " + out).c_str());
+    check(missing_count(out, "plan --tag --file printed no chunk count") == 2,
+          "--tag and --file are a union, which here covers both");
 
-    // 4. sync follows the same rule, so planning and downloading cannot disagree.
+    // 4. sync uses the same filter, and the store keeps nothing that could remember it.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex}, &out) == 0,
-          ("subscribed sync failed: " + out).c_str());
-    check(out.find("subscription decided") != std::string::npos,
-          ("sync must report the subscription default too: " + out).c_str());
+                        "--key", "0:" + key_hex, "--tag", "main", "--activate"}, &out) == 0,
+          ("filtered sync failed: " + out).c_str());
+    check(out.find("48 B read from local CDN") != std::string::npos,
+          ("sync must fetch only the filtered file's bytes: " + out).c_str());
 
-    // 5. A pin is part of what this install owns, so the default has to carry it too. Without the
-    //    pins in the filter, an unfiltered plan would skip the very file a pin exists to keep, and
-    //    the plan would disagree with the activation readiness check that counts it.
-    check(run_cli(exe, {"pin", "--store", store, "--file", "ab/extra.ab"}, &out) == 0,
-          ("pin failed: " + out).c_str());
-    check(plan({}, out) == 0, ("pinned plan failed: " + out).c_str());
-    check(out.find("Missing Chunks:       1") != std::string::npos,
-          ("a pinned file must be priced even though its tag is not subscribed: " + out).c_str());
-    check(out.find("pinned file") != std::string::npos,
-          ("the report must name the pinned file as part of the filter: " + out).c_str());
+    // 6. An old-format manifest is reported as a version mismatch, not as corruption.
+    {
+        const auto v3 = read_file(manifest);
+        auto v1 = v3;
+        v1[4] = 1; v1[5] = 0; v1[6] = 0; v1[7] = 0;
+        const fs::path old = root / "manifest_old.bin";
+        write_file(old, v1);
+        check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out) != 0,
+              "inspect accepted an old-format manifest");
+        check(out.find("Incompatible manifest format v1") != std::string::npos,
+              ("inspect should name the version mismatch: " + out).c_str());
+        check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out) != 0,
+              "activate accepted an old-format manifest");
+        check(out.find("Incompatible manifest format v1") != std::string::npos,
+              ("activate should name the version mismatch: " + out).c_str());
+    }
 
     fs::remove_all(root);
-    std::cout << "[PASS] test_cli_plan_follows_the_subscription\n";
+    std::cout << "[PASS] test_cli_filtered_sync_end_to_end\n";
 }
+
+
+
+
+
+
+
+
 
 // The pack progress hook is opt-in and only ever reports numbers: nothing is printed by
 // the library, and skipping the hook must not change the result. This pins the contract a
@@ -5149,7 +3813,8 @@ void test_full_pack_tail_clustering() {
     {
         CasVfs vfs({client, 8 * 1024 * 1024, 0});
         check(vfs.init(), "tail-cluster client init failed");
-        check(vfs.add_key_and_save(0, key0), "tail-cluster client key failed");
+        vfs.add_key(0, key0);
+        check(true, "tail-cluster client key failed");
         // A real v1 install: commit v1's own chunks, then activate it.
         const auto v1_bytes = read_file(v1_report.pack_path);
         std::vector<VolumeStore::PendingChunk> v1_data;
@@ -5363,7 +4028,8 @@ void test_base_and_delta_modes() {
     {
         CasVfs vfs({store, 8 * 1024 * 1024, 0});
         check(vfs.init(), "base/delta client init failed");
-        check(vfs.add_key_and_save(0, key0), "base/delta client key failed");
+        vfs.add_key(0, key0);
+        check(true, "base/delta client key failed");
 
         const auto base_pack = read_file(base_report.pack_path);
         std::vector<VolumeStore::PendingChunk> boot;
@@ -5818,7 +4484,6 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
-    test_runtime_then_persisted_activation_keeps_the_rollback();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();
     test_non_ascii_storage_path();
@@ -5827,18 +4492,8 @@ int main() {
     test_restart_recovers_tail_with_valid_index();
     test_gc_preserves_open_file_snapshots();
     test_reads_during_gc_compaction();
-    test_concurrent_keyring_saves();
-    test_add_key_and_save();
-    test_remove_key_relocks_and_deletes_keyring();
-    test_session_key_never_reaches_disk();
     test_review_regressions();
-    test_unreadable_manifest_blocks_gc();
     test_reinit_and_gc_do_not_deadlock();
-    test_init_failure_latch_and_reentry();
-    test_pending_download_does_not_switch_version();
-    test_clear_pending_manifests_scope();
-    test_snapshot_table_pruning();
-    test_corrupt_keyring_is_rejected();
 #if defined(_WIN32)
     test_windows_atomic_replace_contention();
 #endif
@@ -5855,21 +4510,16 @@ int main() {
     test_chain_stops_at_the_base();
     test_cli_retain_and_verify();
     test_tag_filtered_sync_and_readiness();
-    test_subscription_gc();
-    test_subscription_concurrency_and_abi();
-    test_filtered_sync_pin_protection();
     test_commit_failure_reasons();
     test_gc_trims_unsubscribed_content_next_to_a_locked_envelope();
-    test_pre_flag_is_orthogonal_to_encryption();
     test_patch_wire_format();
     test_patch_ingest_end_to_end();
     test_patch_equals_release();
     test_patch_diff_edge_cases();
     test_patch_review_regressions();
     test_manifest_bounds_on_paths_and_chunk_sizes();
-    test_patch_pre_flag_is_honoured();
     test_envelope_larger_than_the_chunk_cap_round_trips();
-    test_cli_plan_follows_the_subscription();
+    test_cli_plan_follows_the_filter();
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();

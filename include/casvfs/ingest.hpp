@@ -106,15 +106,6 @@ struct IngestOptions {
     // tag would belong to no subscription and could be garbage collected while the
     // client still lists it.
     std::string default_tag = kDefaultTag;
-    // Files carrying this tag get their chunks marked kPlanFlagPre in the (public) download
-    // plan, which is what lets a keyless client pre-download exactly the content the operator
-    // allowed to arrive early. Empty disables the flag entirely.
-    //
-    // This is orthogonal to encryption, and deliberately so: encrypted + pre means "sealed, but
-    // the bytes may arrive before the key does"; encrypted without pre means "sealed, and the
-    // chunks must not be fetched until the key arrives". A keyless client learns from the plan
-    // only that a chunk may be pre-downloaded - never which file it belongs to.
-    std::string pre_tag = "pre";
 
     // Optional progress hook. Called once after the input scan, then once per file, then
     // once when sealing starts. When it is set, run_ingest() also pre-stats the inputs so

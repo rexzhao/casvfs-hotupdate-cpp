@@ -93,24 +93,6 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     return true;
 }
 
-// Flags every plan entry whose chunk a pre-tagged file references.
-//
-// `pre_chunks` is collected during the chunk pass and applied once at the end: looking a chunk
-// up in the plan for every pre chunk would be O(chunks * plan), which on a release with half a
-// million chunks and tens of thousands of pre chunks is billions of comparisons. One set build
-// and one scan is linear.
-//
-// A chunk a pre file shares with a non-pre file ends up flagged, which is the intended reading:
-// "at least one pre-tagged file references this chunk". The bit never changes where a chunk
-// lives, so a keyless client cannot infer file structure from it.
-void apply_pre_flags(Manifest& manifest,
-                     const std::unordered_set<Hash32, Hash32Hash>& pre_chunks) {
-    if (pre_chunks.empty()) return;
-    for (auto& dp : manifest.download_plan) {
-        if (pre_chunks.find(dp.chunk_id) != pre_chunks.end()) dp.flags |= kPlanFlagPre;
-    }
-}
-
 std::string pack_file_path(const std::string& output_dir, uint32_t pack_id) {
     std::ostringstream oss;
     oss << output_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
@@ -778,8 +760,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Chunks emitted by this run, so a chunk shared by several files is written once.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted;
     // Chunk ids referenced by at least one pre-tagged file. Collected during the pass and
-    // applied to the finished plans in one sweep - see apply_pre_flags().
-    std::unordered_set<Hash32, Hash32Hash> pre_chunks;
     uint64_t delta_cursor = 0;
     // full_cursor tracks the front (previous-version) section; the clustered tail is
     // written to its own file and appended once everything has been chunked.
@@ -846,10 +826,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
         FileEntry fe{};
         fe.virtual_path = vpath;
-        // Decided before the tags are moved into the entry.
-        const bool pre_flag_for_file =
-            !opts.pre_tag.empty() &&
-            std::find(tags.begin(), tags.end(), opts.pre_tag) != tags.end();
         fe.tags = std::move(tags);
 
         auto emit_chunk = [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
@@ -935,10 +911,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         delta_manifest.download_plan.push_back(dp);
                     }
                 }
-                // Recorded here, applied once after the chunk pass (see apply_pre_flags): the
-                // flag never adds or removes a chunk, so a keyless client learns nothing about
-                // which file this is - only that it is allowed to arrive early.
-                if (pre_flag_for_file) pre_chunks.insert(mle.chunk_id);
                 emitted.emplace(mle.chunk_id, full_dp);
                 return true;
         };
@@ -1076,8 +1048,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     // Both plans are complete now, so the pre bit is applied in one linear sweep each. Doing it
     // any earlier would have to re-scan a growing plan per chunk.
-    apply_pre_flags(delta_manifest, pre_chunks);
-    apply_pre_flags(full_manifest, pre_chunks);
 
     {
         // Group the chunked files by envelope key_id (ordered map keeps envelope order

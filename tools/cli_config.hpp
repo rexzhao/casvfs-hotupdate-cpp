@@ -50,20 +50,19 @@ inline const std::vector<OptionSpec>& all_options() {
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
-        {"allow-salt-change", false}, {"pending", false},     {"no-activate", false},
+        {"allow-salt-change", false}, {"no-activate", false},
         {"read-threads", true},   {"ab-rewrite", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
         {"patch", true},           {"base-version", true},  {"from", true},
         {"to", true},              {"max-files", true},
         {"delay", true},
-        {"clear-pending", false},  {"verbose", false},        {"json", false},
+        {"keep-manifest", true},   {"verbose", false},        {"json", false},
         // Both are flags of a single command, but a config file is parsed before the command
         // is known, so they must be listed here or "list = 1" / "clear = 1" is rejected as
         // an unknown option.
         {"list", false},           {"clear", false},
         {"activate", false},
-        {"no-pin", false},
         {"key-id", true},
     };
     return options;
@@ -89,26 +88,22 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "cdn", "patch",
     };
     static const std::vector<std::string> sync = {
-        "store", "cdn", "manifest", "key", "activate", "pending", "no-pin",
+        "store", "cdn", "manifest", "key", "activate",
         "max-gap", "max-range", "max-vol", "delay", "tag", "file", "patch",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "status"};
-    static const std::vector<std::string> add_key = {"store", "key"};
-    static const std::vector<std::string> remove_key = {"store", "key-id", "key"};
-    static const std::vector<std::string> activate = {"store", "manifest", "version"};
+    // activate takes the manifest by path and the filter on the command line; there is no
+    // --version any more, because the store keeps no pending list to resolve it against.
+    static const std::vector<std::string> activate = {"store", "manifest", "tag", "file", "key"};
     static const std::vector<std::string> gc = {
-        "store", "threshold", "max-volumes", "clear-pending",
+        "store", "threshold", "max-volumes", "tag", "file", "keep-manifest",
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
     static const std::vector<std::string> retain = {"cdn", "out", "base-version", "verbose"};
     static const std::vector<std::string> verify = {"manifest", "cdn", "out"};
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
-    static const std::vector<std::string> subscribe = {"store", "tag"};
-    static const std::vector<std::string> unsubscribe = {"store", "tag"};
-    static const std::vector<std::string> pin = {"store", "file"};
-    static const std::vector<std::string> unpin = {"store", "file"};
 
     if (command == "pack")          return &pack;
     if (command == "make-patch")    return &make_patch;
@@ -116,8 +111,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "sync")          return &sync;
     if (command == "dump")          return &dump;
     if (command == "ls")            return &ls;
-    if (command == "add-key")       return &add_key;
-    if (command == "remove-key")    return &remove_key;
     if (command == "activate")      return &activate;
     if (command == "gc")            return &gc;
     if (command == "rebuild-index") return &rebuild;
@@ -125,10 +118,6 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     if (command == "retain")        return &retain;
     if (command == "verify")        return &verify;
     if (command == "diff-dedup")    return &diff;
-    if (command == "subscribe")     return &subscribe;
-    if (command == "unsubscribe")   return &unsubscribe;
-    if (command == "pin")           return &pin;
-    if (command == "unpin")         return &unpin;
     return nullptr;
 }
 

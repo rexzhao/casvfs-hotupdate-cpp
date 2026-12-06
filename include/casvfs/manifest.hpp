@@ -7,7 +7,11 @@
 
 namespace casvfs {
 
-// Client keyring mapping key_id -> 32-byte envelope key
+// Client keyring mapping key_id -> 32-byte envelope key.
+//
+// Memory only. Holding keys on disk is the host's decision, not the VFS's: a host that wants them
+// back after a restart writes them wherever it already stores secrets, and one that must not
+// (an event key) simply keeps the engine alive.
 class Keyring {
 public:
     void set_key(uint32_t key_id, const Key32& key);
@@ -15,9 +19,6 @@ public:
     bool get_key(uint32_t key_id, Key32& out) const;
     void remove_key(uint32_t key_id);
     std::vector<uint32_t> list_key_ids() const;
-
-    std::vector<uint8_t> serialize() const;
-    bool deserialize(const uint8_t* data, size_t len);
 
 private:
     std::unordered_map<uint32_t, Key32> keys_;

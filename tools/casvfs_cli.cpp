@@ -156,14 +156,8 @@ void print_usage(const char* prog) {
         << "  sync          Download missing chunks from local CDN pack files (simulated HTTP Range) & commit\n"
         << "  dump          Extract/dump a virtual file from local CAS store (with BLAKE3 verification)\n"
         << "  ls            List unlocked virtual files in the local CAS store\n"
-        << "  add-key       Add an envelope key (id:64hex) to local store keyring\n"
-        << "  remove-key    Drop an envelope key (by key id) from the local keyring\n"
         << "  activate      Activate a manifest on the local CAS store\n"
         << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
-        << "  subscribe     Subscribe to a tag (persisted in subscriptions.bin)\n"
-        << "  unsubscribe   Drop a tag subscription (refused for the default tag)\n"
-        << "  pin           Protect one file from GC regardless of its tag\n"
-        << "  unpin         Stop protecting a pinned file\n"
         << "  rebuild-index Rebuild local_index.bin by scanning vol_XXXX.dat 44B frame headers\n"
         << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
         << "  diff-dedup    Measure FastCDC chunk & byte reuse ratio between two builds\n"
@@ -741,45 +735,6 @@ bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offse
     return true;
 }
 
-// A run with no explicit selector follows the store's subscription: "sync me" means "the files I
-// subscribed to". --tag/--file still win, and a run that names one of them is never widened or
-// narrowed here.
-//
-// Pinned paths come along, because they are part of the same answer: a pin exists precisely so a
-// file survives GC even when its tag is not subscribed, and activation readiness counts it. Leaving
-// it out here would let an unfiltered `sync` skip the chunks of a file the store is committed to
-// keeping - the plan and the readiness check would disagree about what this install owns.
-//
-// A store whose subscription holds only the default tag and has no pins counts as unconfigured:
-// init() seeds the subscription with `core`, and `core` is the fallback tag for files that carry
-// none, so reading that as a real selection would make a bare first `sync` install nothing at all.
-// The cost of the other reading is bounded - a store that genuinely wants "untagged files only"
-// gets the whole plan instead, and the Filter line says so before anything is downloaded.
-//
-// Returns the description to report, empty when the subscription did not decide. This is the one
-// default that changes what a sync costs by a factor of two, and "In Scope: see Missing Chunks"
-// does not say which rule chose it.
-std::string apply_default_selector(casvfs::CasVfs& vfs, casvfs::SyncFilter& filter) {
-    if (!filter.tags.empty() || !filter.virtual_paths.empty()) return {};
-    auto subs = vfs.subscribed_tags();
-    auto pins = vfs.pinned_files();
-    const bool only_default_tag =
-        subs.empty() || (subs.size() == 1 && subs.front() == casvfs::kDefaultTag);
-    if (only_default_tag && pins.empty()) return {};
-
-    std::string what;
-    if (!only_default_tag && !subs.empty()) {
-        what = std::to_string(subs.size()) + " tag(s)";
-        if (!pins.empty()) what += " + " + std::to_string(pins.size()) + " pinned file(s)";
-        what += " from the store's subscription";
-    } else {
-        what = std::to_string(pins.size()) + " pinned file(s) from the store";
-    }
-    filter.tags          = std::move(subs);
-    filter.virtual_paths = std::move(pins);
-    return what;
-}
-
 int cmd_plan(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
@@ -864,9 +819,9 @@ int cmd_plan(int argc, char** argv) {
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
-    // Decided once, before either branch prices anything: a patch and a release are both narrowed
-    // by the same rule, and --mode names its own tag set so it must not be pre-filled here.
-    const std::string default_filter = apply_default_selector(vfs, filter);
+    // Every run is narrowed by what the command line says and nothing else: the store keeps no
+    // notion of what it "owns", so there is nothing to fall back to.
+    const std::string default_filter;
 
     // A patch is priced on its own: its plan names where every chunk it needs lives, so this
     // needs no release details beyond the store's own contents.
@@ -894,11 +849,8 @@ int cmd_plan(int argc, char** argv) {
         uint64_t read_bytes = 0;
         for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
 
-        std::cout << "Patch p" << patch.patch_id << " on base v" << patch.base_version << "\n";
-        if (!default_filter.empty()) {
-            std::cout << "  Filter:          " << default_filter << "\n";
-        }
-        std::cout << "  deleted paths:   ";
+        std::cout << "Patch p" << patch.patch_id << " on base v" << patch.base_version << "\n"
+                  << "  deleted paths:   ";
         for (const auto& d : patch.deleted_paths) std::cout << d << ' ';
         std::cout << "\n"
                   << "  missing chunks:  " << patch_missing.size() << "\n"
@@ -993,10 +945,6 @@ int cmd_plan(int argc, char** argv) {
         }
         std::cout << "\n";
     }
-    if (!default_filter.empty()) {
-        std::cout << "  Filter Source:        " << default_filter
-                  << " (none given, so the subscription decided)\n";
-    }
     std::cout << "  Manifest Chunks:      " << target.download_plan.size() << "\n"
               << "  In Scope:             " << (filtered
                         ? "see Missing Chunks (tags/paths only)"
@@ -1027,8 +975,8 @@ int cmd_plan(int argc, char** argv) {
 // manifest operation, so "sync a patch" is exactly "fetch the chunks it names, then apply it".
 // Returns 0 on success, a command exit code otherwise.
 int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::string& path,
-                   const std::string& filter_desc, const casvfs::SyncFilter& filter,
-                   const casvfs::SyncPlanOptions& plan_opts, bool activate_now) {
+                   const casvfs::SyncFilter& filter, const casvfs::SyncPlanOptions& plan_opts,
+                   bool activate_now) {
     casvfs::PatchManifest patch{};
     if (!casvfs::load_patch_manifest_file(path, patch)) {
         std::cerr << "Cannot read patch " << path << char(10);
@@ -1066,12 +1014,9 @@ int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::s
     // caller one re-apply, not a corrupt store.
     std::string why;
     if (activate_now) {
-        if (!vfs.apply_patch(patch, &why)) {
+        if (!vfs.apply_patch(patch, filter, &why)) {
             std::cerr << "Cannot apply the patch: " << why << char(10);
             return 1;
-        }
-        if (!filter_desc.empty()) {
-            std::cout << "Filter: " << filter_desc << char(10);
         }
         std::cout << "Patch p" << patch.patch_id << " applied on base v" << patch.base_version
                   << " (" << fetched << " B fetched)" << char(10);
@@ -1095,16 +1040,9 @@ int cmd_sync(int argc, char** argv) {
     // Set by an explicit --activate, so the summary can tell a switch the operator
     // asked for from one this run added on its own for a first install.
     bool explicit_activate = false;
-    // Set by the historical --pending spelling to suppress the first-install
-    // activation below.
-    bool force_pending = false;
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
     // exercised against a local pack file.
     uint32_t delay_ms = 0;
-    // A file fetched by path is only protected while its pending manifest exists, so
-    // pin it once the chunks are durable. --no-pin keeps the old behaviour for callers
-    // that manage pins themselves.
-    bool auto_pin = true;
     casvfs::SyncFilter filter{};
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     // Hotfix layers, in coverage order. Kept separate from --manifest on purpose: --manifest
@@ -1135,8 +1073,6 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--file") {
             const char* v = need_val(); if (!v) return 1;
             filter.virtual_paths.emplace_back(v);
-        } else if (a == "--no-pin") {
-            auto_pin = false;
         } else if (a == "--key") {
             const char* v = need_val(); if (!v) return 1;
             uint32_t kid = 0; casvfs::Key32 k{};
@@ -1145,10 +1081,6 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--activate") {
             activate_now = true;
             explicit_activate = true;
-        } else if (a == "--pending") {
-            // Historical spelling: pending is the default now, but an explicit
-            // --pending still means "do not switch even on a first install".
-            force_pending = true;
         } else if (a == "--max-gap") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u64(v, plan_opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
@@ -1170,14 +1102,6 @@ int cmd_sync(int argc, char** argv) {
         }
     }
 
-    // Opposite outcomes: --activate switches now, --pending explicitly asks not to
-    // (it suppresses the first-install activation). Silently preferring one would
-    // make a typo'd CI line look like it did what the author meant.
-    if (activate_now && force_pending) {
-        std::cerr << "--activate and --pending ask for opposite outcomes; pass only one\n";
-        return 1;
-    }
-
     // --manifest is optional when --patch is given: "download this hotfix onto what I have" is a
     // complete request on its own. Everything else still needs a release to sync.
     const bool patch_only = !patch_paths.empty() && manifest_path.empty();
@@ -1185,14 +1109,14 @@ int cmd_sync(int argc, char** argv) {
         (manifest_path.empty() && !patch_only)) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>]... "
-                     "[--key id:64hex...] [--activate] [--pending] "
+                     "[--key id:64hex...] [--activate] "
                      "[--tag T...] [--file PATH...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
-                     "  the whole download plan is synced. --file pins each path after the chunks\n"
-                     "  are durable so a later gc cannot reclaim it; --no-pin opts out.\n"
-                     "  Without --activate the chunks land under a pending manifest and the\n"
-                     "  active version is left alone; a first install (no active version yet)\n"
+                     "  the whole download plan is synced.\n"
+                     "  Without --activate the chunks land in the store uncommitted to any\n"
+                     "  version: pass the manifest to `gc --keep-manifest` until you activate,\n"
+                     "  or the next gc reclaims them. A first install (no active version yet)\n"
                      "  does switch, since there is nothing to protect.\n";
         return 1;
     }
@@ -1214,13 +1138,7 @@ int cmd_sync(int argc, char** argv) {
             return 1;
         }
         for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-        if (!keys.empty() && !vfs.save_keyring()) {
-            std::cerr << "Failed to save keyring\n";
-            return 1;
-        }
-        const std::string default_filter = apply_default_selector(vfs, filter);
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), default_filter, filter, plan_opts,
-                              activate_now);
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
     }
 
     ReleaseTarget release{};
@@ -1235,25 +1153,9 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
-    const std::string default_filter = apply_default_selector(vfs, filter);
-
     for (const auto& kv : keys) {
         vfs.add_key(kv.first, kv.second);
     }
-    if (!keys.empty() && !vfs.save_keyring()) {
-        std::cerr << "Failed to save keyring\n";
-        return 1;
-    }
-
-    // The pending record is what keeps this run's chunks alive: a sync that is interrupted
-    // (disk full, OOM, signal, crash) leaves real data in the store, and without a pending
-    // entry GC may treat it as dead and reclaim it. It goes first, before any byte is written,
-    // so there is no window where downloaded chunks look unreferenced.
-    if (!vfs.register_pending_manifest(target)) {
-        std::cerr << "Failed to register pending manifest" << char(10);
-        return 1;
-    }
-    const bool pending_registered = true;
 
     // Chunks land in bounded batches: a first install is 12-43 GB, and buffering the whole
     // download before committing meant peak RSS equal to the release size.
@@ -1263,7 +1165,7 @@ int cmd_sync(int argc, char** argv) {
     // default: leaving it on v0 would download every chunk and then serve an empty file table,
     // which looks exactly like a broken install.
     const bool first_install = vfs.current_version() == 0;
-    if (first_install && !force_pending) {
+    if (first_install) {
         activate_now = true;
     }
     const std::vector<casvfs::MergedRangeRequest> ranges =
@@ -1317,51 +1219,24 @@ int cmd_sync(int argc, char** argv) {
     // such; refusing to activate afterwards is a different, explainable outcome.
     if (!batcher.flush()) return 1;
 
-    // Step 2: protect files that were fetched by path. Until the pending manifest is
-    // consumed they are safe, but activate() drops it and an unsubscribed, unpinned
-    // file would then be reclaimed by the next gc even though the caller asked for it.
-    // Pinning happens after a successful commit so a failed download cannot leave a
-    // stale pin behind that later makes activation demand chunks nobody has.
-    std::vector<std::string> pinned;
-    if (auto_pin && !filter.virtual_paths.empty()) {
-        for (const auto& path : filter.virtual_paths) {
-            if (vfs.pin_file(path)) {
-                pinned.push_back(path);
-            } else {
-                // pin_file() reports false only on a failed publish, so the file would
-                // stay unprotected and collectable.
-                std::cerr << "Warning: could not persist a pin for " << path
-                          << "; a later gc may reclaim it\n";
-            }
-        }
-    }
-
-    // Step 3: switch, when this run was supposed to.
+    // Step 3: switch, when this run was supposed to. The filter goes with it: the readiness
+    // check must ask about the same files this run downloaded, or a version filtered down to one
+    // tag would be refused for chunks of a tag nobody asked for.
     bool activated = false;
     if (activate_now) {
-        const bool switched = vfs.activate_manifest(target, true);
+        const bool switched = vfs.activate_manifest(target, filter, true);
         if (switched) {
             activated = true;
         } else if (explicit_activate) {
             std::cerr << "Chunks are committed, but v" << release.version()
-                      << " cannot be activated yet: subscribed tag(s)";
-            // Print every subscribed tag, including the default one: it is often the
-            // tag whose chunks are actually missing, and hiding it left the message
-            // naming no tag at all.
-            for (const auto& t : vfs.subscribed_tags()) std::cerr << ' ' << t;
-            std::cerr << " still have missing chunks.\n";
-            // Only promise a kept root when this run really registered one.
-            if (pending_registered) {
-                std::cerr << "  The pending manifest is kept, so finish the download and"
-                             " activate again.\n";
-            } else {
-                std::cerr << "  Sync the remaining chunks of this manifest, then activate again.\n";
-            }
+                      << " cannot be activated yet: the files this filter wants still have"
+                         " missing chunks.\n"
+                      << "  Sync the remaining chunks of this manifest, then activate again.\n";
             return 1;
         }
-        // An implicit first-install activation that the readiness check refuses is not
-        // an error: the chunks are on disk under the pending manifest and the next sync
-        // completes the picture. Report it as pending instead of failing the run.
+        // An implicit first-install activation that the readiness check refuses is not an error:
+        // the chunks are on disk and the next sync completes the picture. Report it as pending
+        // instead of failing the run.
     }
 
     // Step 4: the patch, on top of the release that just landed (or the one already mounted when
@@ -1373,8 +1248,7 @@ int cmd_sync(int argc, char** argv) {
                          "base release\n";
             return 1;
         }
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), default_filter, filter, plan_opts,
-                              activate_now);
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1391,10 +1265,6 @@ int cmd_sync(int argc, char** argv) {
 
     std::cout << "Sync succeeded (manifest v"
               << release.version() << ")\n"
-              << (default_filter.empty()
-                      ? std::string{}
-                      : "  Filter Source:         " + default_filter +
-                            " (none given, so the subscription decided)\n")
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
               << batcher.committed_bytes() << " B ciphertext)\n"
@@ -1404,35 +1274,6 @@ int cmd_sync(int argc, char** argv) {
               << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
-    if (!pinned.empty()) {
-        std::cout << "  Pinned:                " << pinned.size()
-                  << " file(s) (protected from gc until unpinned)\n";
-    }
-    // A tag the caller asked for but never subscribed is downloaded and then dropped by the next
-    // gc, which looks like the sync itself did nothing. Summarised rather than repeated per tag:
-    // a download profile carries hundreds of tags, and one line each buried the rest of the report.
-    {
-        const auto subs = vfs.subscribed_tags();
-        std::vector<std::string> unsubscribed;
-        for (const auto& tag : filter.tags) {
-            if (std::find(subs.begin(), subs.end(), tag) == subs.end()) {
-                unsubscribed.push_back(tag);
-            }
-        }
-        if (!unsubscribed.empty()) {
-            std::cout << "  Note:                  " << unsubscribed.size() << " tag(s) from this "
-                      << "run are not subscribed; the next gc will reclaim their chunks. "
-                      << "Subscribe first, e.g.";
-            for (size_t i = 0; i < unsubscribed.size() && i < 3; ++i) {
-                std::cout << " casvfs_cli subscribe --store " << store_dir << " --tag "
-                          << unsubscribed[i] << ";";
-            }
-            if (unsubscribed.size() > 3) {
-                std::cout << " ... (" << (unsubscribed.size() - 3) << " more)";
-            }
-            std::cout << char(10);
-        }
-    }
     if (delay_ms > 0) {
         std::cout << "  Simulated Latency:     " << delay_ms << " ms/range x " << ranges.size()
                   << " (transfer took " << elapsed_ms << " ms)\n";
@@ -1569,15 +1410,10 @@ int cmd_ls(int argc, char** argv) {
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     const auto files = has_tag ? vfs.list_files_by_tag(tag_filter) : vfs.list_files();
-    const auto subscribed = vfs.subscribed_tags();
     std::cout << "Store: " << store_dir << " (active v" << vfs.current_version()
               << ", indexed chunks=" << vfs.indexed_chunk_count()
               << ", " << (has_tag ? "listed" : "unlocked") << " files=" << files.size()
-              << ")\n"
-              << "  Subscribed:       ";
-    for (size_t i = 0; i < subscribed.size(); ++i) std::cout << (i ? ", " : "") << subscribed[i];
-    if (subscribed.empty()) std::cout << "(none)";
-    std::cout << "\n";
+              << ")\n";
     if (has_tag) std::cout << "  Tag filter:       " << tag_filter << "\n";
 
     for (const auto& f : files) {
@@ -1588,8 +1424,8 @@ int cmd_ls(int argc, char** argv) {
         std::cout << "  " << f << "  (" << h->entry->raw_size << " B, "
                   << h->entry->chunks.size() << " chunks";
         if (show_status) {
-            // Availability is per file, not per tag: a subscribed file can still be
-            // incomplete after an interrupted sync.
+            // Availability is per file, not per tag: a file the caller cares about can still
+            // be incomplete after an interrupted sync.
             const uint64_t missing = vfs.file_missing_bytes(f);
             if (missing == 0) std::cout << ", [READY]";
             else std::cout << ", [MISSING " << missing << " B]";
@@ -1599,264 +1435,39 @@ int cmd_ls(int argc, char** argv) {
     return 0;
 }
 
-int cmd_subscribe(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::string> tags;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--tag" && i + 1 < argc) tags.emplace_back(argv[++i]);
-    }
-    if (store_dir.empty() || tags.empty()) {
-        std::cerr << "Usage: casvfs_cli subscribe --store <dir> --tag <tag> [--tag ...]\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& t : tags) {
-        if (!vfs.subscribe_tag(t)) {
-            std::cerr << "Failed to persist subscription for tag: " << t << "\n";
-            return 1;
-        }
-    }
-    const auto now = vfs.subscribed_tags();
-    std::cout << "Subscribed to " << tags.size() << " tag(s); now:";
-    for (const auto& t : now) std::cout << ' ' << t;
-    std::cout << "\n";
-    return 0;
-}
-
-int cmd_unsubscribe(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::string> tags;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--tag" && i + 1 < argc) tags.emplace_back(argv[++i]);
-    }
-    if (store_dir.empty() || tags.empty()) {
-        std::cerr << "Usage: casvfs_cli unsubscribe --store <dir> --tag <tag> [--tag ...]\n"
-                     "  The default tag (\"" << casvfs::kDefaultTag
-                  << "\") cannot be dropped: an install that protects nothing would let GC\n"
-                     "  reclaim content that is still listed. Run gc to reclaim the space.\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& t : tags) {
-        if (!vfs.unsubscribe_tag(t)) {
-            std::cerr << "Cannot unsubscribe tag: " << t
-                      << (t == casvfs::kDefaultTag ? " (it is the default tag)" :
-                                                     " (failed to persist subscriptions.bin)")
-                      << "\n";
-            return 1;
-        }
-    }
-    const auto now = vfs.subscribed_tags();
-    std::cout << "Unsubscribed " << tags.size() << " tag(s); now:";
-    for (const auto& t : now) std::cout << ' ' << t;
-    std::cout << "\n  Run `gc` to reclaim space that only those tags used.\n";
-    return 0;
-}
-
-int cmd_pin(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::string> files;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--file" && i + 1 < argc) files.emplace_back(argv[++i]);
-    }
-    if (store_dir.empty() || files.empty()) {
-        std::cerr << "Usage: casvfs_cli pin --store <dir> --file <virtual_path> [--file ...]\n";
-        return 1;
-    }
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& f : files) {
-        if (!vfs.pin_file(f)) {
-            std::cerr << "Failed to persist pin for: " << f << "\n";
-            return 1;
-        }
-    }
-    std::cout << "Pinned " << files.size() << " file(s) (protected from GC regardless of tag)\n";
-    return 0;
-}
-
-int cmd_unpin(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::string> files;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--file" && i + 1 < argc) files.emplace_back(argv[++i]);
-    }
-    if (store_dir.empty() || files.empty()) {
-        std::cerr << "Usage: casvfs_cli unpin --store <dir> --file <virtual_path> [--file ...]\n";
-        return 1;
-    }
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& f : files) {
-        if (!vfs.unpin_file(f)) {
-            std::cerr << "Failed to persist unpin for: " << f << "\n";
-            return 1;
-        }
-    }
-    std::cout << "Unpinned " << files.size() << " file(s)\n";
-    return 0;
-}
-
-int cmd_add_key(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--key" && i + 1 < argc) {
-            uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
-            keys.emplace_back(kid, k);
-        }
-    }
-    if (store_dir.empty() || keys.empty()) {
-        std::cerr << "Usage: casvfs_cli add-key --store <dir> --key <id:64hex> [--key ...]\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-    if (!vfs.save_keyring()) {
-        std::cerr << "Failed to persist keyring.bin\n";
-        return 1;
-    }
-    std::cout << "Added " << keys.size() << " key(s) to " << store_dir
-              << " (unlocked files now: " << vfs.list_files().size() << ")\n";
-    return 0;
-}
-
-int cmd_remove_key(int argc, char** argv) {
-    std::string store_dir;
-    std::vector<uint32_t> key_ids;
-    for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--key-id" && i + 1 < argc) {
-            uint32_t kid = 0;
-            if (!parse_u32(argv[++i], kid)) { std::cerr << "Invalid --key-id\n"; return 1; }
-            key_ids.push_back(kid);
-        } else if (a == "--key" && i + 1 < argc) {
-            // Convenience: accept id:hex so operators can paste the same argument
-            // they used for add-key. The hex part is ignored (and never printed).
-            const std::string v = argv[++i];
-            uint32_t kid = 0;
-            casvfs::Key32 ignored{};
-            if (!parse_key_arg(v, kid, ignored)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
-            key_ids.push_back(kid);
-        }
-    }
-    if (store_dir.empty() || key_ids.empty()) {
-        std::cerr << "Usage: casvfs_cli remove-key --store <dir> --key-id <u32> [--key-id ...]\n";
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (uint32_t kid : key_ids) {
-        if (!vfs.remove_key_and_save(kid)) {
-            std::cerr << "Failed to persist keyring.bin after removing key_id=" << kid << "\n";
-            return 1;
-        }
-    }
-
-    const auto remaining = vfs.key_ids();
-    std::cout << "Removed " << key_ids.size() << " key(s) from " << store_dir
-              << " (unlocked files now: " << vfs.list_files().size() << ")\n"
-              << "  Remaining keys:";
-    if (remaining.empty()) {
-        std::cout << " none (keyring.bin deleted)";
-    } else {
-        for (uint32_t id : remaining) std::cout << ' ' << id;
-    }
-    std::cout << "\n";
-    return 0;
-}
-
 int cmd_activate(int argc, char** argv) {
     std::string store_dir;
     std::string manifest_path;
-    uint32_t from_version = 0;
-    bool has_version = false;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+    casvfs::SyncFilter filter{};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
         else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
-        else if (a == "--version" && i + 1 < argc) {
-            if (!parse_u32(argv[++i], from_version)) {
-                std::cerr << "Invalid --version\n";
+        else if (a == "--key" && i + 1 < argc) {
+            uint32_t kid = 0;
+            casvfs::Key32 k{};
+            if (!parse_key_arg(argv[++i], kid, k)) {
+                std::cerr << "Invalid --key (expected id:64hex)\n";
                 return 1;
             }
-            has_version = true;
-        }
-    }
-    if (store_dir.empty() || (manifest_path.empty() == !has_version)) {
-        std::cerr << "Usage: casvfs_cli activate --store <dir> "
-                     "(--version <manifest_version> | --manifest <path>)\n"
-                     "  --version reads the manifest sync registered under "
-                     "<store>/pending_manifests/.\n";
-        return 1;
-    }
-    // --version is the two-phase flow: sync pre-downloaded and registered a pending
-    // manifest, so the host does not need to keep the file path around.
-    if (!manifest_path.empty() && has_version) {
-        std::cerr << "Pass either --version or --manifest, not both\n";
-        return 1;
-    }
-    if (has_version) {
-        manifest_path = casvfs::CasVfs::pending_manifest_file(store_dir, from_version);
-        std::error_code ec;
-        if (!fs::exists(casvfs::fsutf8::path_from_utf8(manifest_path), ec)) {
-            // Activation consumes the pending file, so --version can only move to a
-            // pre-downloaded version. Going back to an older one needs its path.
-            std::cerr << "No pending manifest for v" << from_version << " (expected "
-                      << manifest_path << "); run sync first.\n"
-                      << "  --version only reaches a pre-downloaded version. To switch to an\n"
-                      << "  older one, including a rollback, pass its file with --manifest.\n";
+            keys.emplace_back(kid, k);
+        } else if (a == "--tag" && i + 1 < argc) {
+            filter.tags.emplace_back(argv[++i]);
+        } else if (a == "--file" && i + 1 < argc) {
+            filter.virtual_paths.emplace_back(argv[++i]);
+        } else {
+            std::cerr << "Unknown option for activate: " << a << "\n";
             return 1;
         }
+    }
+    if (store_dir.empty() || manifest_path.empty()) {
+        std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path> "
+                     "[--tag T...] [--file P...] [--key id:64hex...]\n"
+                     "  --tag/--file say which files must already be present; without them every\n"
+                     "  visible file counts. --key supplies an envelope key for this run: keys\n"
+                     "  are memory-only, so a locked envelope needs one every time.\n";
+        return 1;
     }
 
     // One store for the whole command: a second CasVfs just to peek would open every file
@@ -1868,30 +1479,22 @@ int cmd_activate(int argc, char** argv) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
+    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
-    if (has_version && release.version() != from_version) {
-        std::cerr << "Pending manifest holds v" << release.version() << ", not v"
-                  << from_version << "\n";
-        return 1;
-    }
-    // The preflight inside activate_manifest() already decides by subscription, so a
-    // per-tag install can activate a release whose other optional chunks are not local.
-    // Checking the whole plan up front refused exactly that case; when the switch is still
-    // refused, report what is missing instead.
-    if (!vfs.activate_manifest(m, true)) {
-        const auto missing = vfs.compute_missing_chunks(m);
+    if (!vfs.activate_manifest(m, filter, true)) {
+        const auto missing = vfs.compute_missing_chunks(m, filter);
         std::cerr << "Cannot activate v" << m.version;
         if (!missing.empty()) {
-            std::cerr << ": " << missing.size() << " chunk(s) of its download plan are missing.";
+            std::cerr << ": " << missing.size() << " chunk(s) of the files this filter wants are "
+                         "missing.";
         } else {
-            std::cerr << ": the subscribed files still have missing chunks.";
+            std::cerr << ": the files this filter wants still have missing chunks.";
         }
         std::cerr << "\n"
-                  << "  The current version and the pending manifest were left untouched;\n"
-                  << "  re-run sync for this manifest to finish the download.\n";
+                  << "  Nothing was changed; re-run sync for this manifest to finish the download.\n";
         return 1;
     }
     std::cout << "Activated manifest v" << m.version
@@ -1903,7 +1506,8 @@ int cmd_gc(int argc, char** argv) {
     std::string store_dir;
     double threshold = 0.35;
     uint32_t max_vols = 3;
-    bool clear_pending = false;
+    casvfs::SyncFilter keep_filter{};
+    std::vector<std::string> keep_manifest_paths;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -1912,13 +1516,40 @@ int cmd_gc(int argc, char** argv) {
             if (!parse_double(argv[++i], threshold)) { std::cerr << "Invalid --threshold\n"; return 1; }
         } else if (a == "--max-volumes" && i + 1 < argc) {
             if (!parse_u32(argv[++i], max_vols)) { std::cerr << "Invalid --max-volumes\n"; return 1; }
-        } else if (a == "--clear-pending") {
-            clear_pending = true;
+        } else if (a == "--tag" && i + 1 < argc) {
+            keep_filter.tags.emplace_back(argv[++i]);
+        } else if (a == "--file" && i + 1 < argc) {
+            keep_filter.virtual_paths.emplace_back(argv[++i]);
+        } else if (a == "--keep-manifest" && i + 1 < argc) {
+            keep_manifest_paths.emplace_back(argv[++i]);
+        } else {
+            std::cerr << "Unknown option for gc: " << a << "\n";
+            return 1;
         }
     }
     if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] [--clear-pending]\n";
+        std::cerr << "Usage: casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3]\n"
+                     "                    [--tag T...] [--file P...] [--keep-manifest <path>...]\n"
+                     "  --tag/--file say which of the mounted release's files to keep; without\n"
+                     "  them every visible file is kept. Chunks of a locked envelope are always\n"
+                     "  kept.\n"
+                     "  --keep-manifest protects a manifest the store does not have mounted, such\n"
+                     "  as a release pre-downloaded ahead of time or one kept for rollback.\n";
         return 1;
+    }
+
+    // Every protected manifest is loaded before anything is collected: a path that does not
+    // parse means this pass has no complete live set, and collecting on an incomplete one is
+    // what deletes data still in use.
+    std::vector<casvfs::Manifest> extra;
+    extra.reserve(keep_manifest_paths.size());
+    for (const auto& path : keep_manifest_paths) {
+        casvfs::Manifest m{};
+        if (!casvfs::load_manifest_file(path, m)) {
+            std::cerr << "Cannot read protected manifest " << path << "\n";
+            return 1;
+        }
+        extra.push_back(std::move(m));
     }
 
     casvfs::VfsConfig cfg{};
@@ -1928,9 +1559,8 @@ int cmd_gc(int argc, char** argv) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
     }
-    if (clear_pending) vfs.clear_pending_manifests();
 
-    const auto s = vfs.run_gc(threshold, max_vols);
+    const auto s = vfs.run_gc(threshold, max_vols, keep_filter, extra);
     std::cout << "GC completed:\n"
               << "  Volumes Scanned:   " << s.volumes_scanned << "\n"
               << "  Volumes Deleted:   " << s.volumes_deleted << "\n"
@@ -2636,14 +2266,8 @@ int main(int argc, char** argv) {
     if (cmd == "sync")          return cmd_sync(argc, argv);
     if (cmd == "dump")          return cmd_dump(argc, argv);
     if (cmd == "ls")            return cmd_ls(argc, argv);
-    if (cmd == "add-key")       return cmd_add_key(argc, argv);
-    if (cmd == "remove-key")    return cmd_remove_key(argc, argv);
     if (cmd == "activate")      return cmd_activate(argc, argv);
     if (cmd == "gc")            return cmd_gc(argc, argv);
-    if (cmd == "subscribe")     return cmd_subscribe(argc, argv);
-    if (cmd == "unsubscribe")   return cmd_unsubscribe(argc, argv);
-    if (cmd == "pin")           return cmd_pin(argc, argv);
-    if (cmd == "unpin")         return cmd_unpin(argc, argv);
     if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
     if (cmd == "inspect")       return cmd_inspect(argc, argv);
     if (cmd == "retain")        return cmd_retain(argc, argv);

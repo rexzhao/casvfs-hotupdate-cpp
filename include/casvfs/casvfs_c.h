@@ -71,42 +71,47 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
 
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
 
-/* Keyring management (32-byte envelope key).
+/* Attaches the engine to the mounted release's envelopes.
  *
- * persist_keyring != 0 adds the key and writes keyring.bin atomically: CASVFS_OK means the key is
- * durable and live, CASVFS_ERR_IO means neither changed (safe to retry). persist_keyring == 0
- * keeps it in memory only - nothing reaches disk, the key dies with the engine, and the host must
- * supply it again after a restart. That is the option for event keys that must not be recoverable
- * from a device dump. */
+ * The keyring is in memory, so it does NOT survive casvfs_destroy: a re-created engine starts with
+ * no keys and therefore an empty file table, even though current_manifest.bin is still mounted.
+ * Every read-only entry point then sees nothing (an empty file table), exactly as it would for an
+ * envelope whose key was never supplied. A host that wants a re-opened engine to serve the same
+ * files hands it the same keys again.
+ *
+ * Keyring, memory only (32-byte envelope key).
+ *
+ * Nothing is written to disk: the key dies with the engine. A host that wants its keys back after
+ * a restart stores them where it already keeps secrets, and one that must not (an event key
+ * delivered by a server response) simply does not. */
 CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     casvfs_engine_t* engine,
     uint32_t key_id,
-    const uint8_t key32[32],
-    int32_t persist_keyring);
+    const uint8_t key32[32]);
 
-/* Drops a key from memory and from keyring.bin; the file is deleted once no keys
- * remain. Files that were only reachable through that envelope become invisible
- * again (their chunks are untouched). Removing an unknown key returns CASVFS_OK,
- * so cleanup paths are idempotent. CASVFS_ERR_IO means nothing changed. */
+/* Drops a key from memory. Files that were only reachable through that envelope become invisible
+ * again (their chunks are untouched). Removing an unknown key returns CASVFS_OK, so cleanup paths
+ * are idempotent. */
 CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     casvfs_engine_t* engine,
     uint32_t key_id);
 
 /* Manifest management. The manifest always arrives as bytes: a host reads the file (or the
  * response body) itself, so one entry point covers both and there is no second path that could
- * validate differently. persist_atomic != 0 makes the switch survive a crash. */
+ * validate differently. persist_atomic != 0 makes the switch survive a crash.
+ *
+ * tags_nl / files_nl / include_all_when_empty decide which files must already be present before
+ * the switch is allowed - the same filter that drives planning and GC, so the three cannot
+ * disagree about which files this operation is responsible for. NULL files_nl means "none"; with
+ * both selectors empty, include_all_when_empty = 0 requires nothing beyond what is stored. */
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
     size_t manifest_len,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
     int32_t persist_atomic);
-
-CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len);
-
-CASVFS_API void CASVFS_CALL casvfs_clear_pending_manifests(casvfs_engine_t* engine);
 
 /* Sync planning & 3-phase crash-safe chunk commit.
  *
@@ -192,23 +197,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     char* buf,
     size_t cap,
     size_t* out_len);
-/* Subscription management (mode B). The record is the single source of truth for
- * activation preflight, planning and GC; every call writes it durably before touching
- * memory, so a failed call (CASVFS_ERR_IO) leaves both unchanged. All are idempotent.
- * casvfs_unsubscribe_tag refuses "core" with CASVFS_ERR_INVALID_ARG (an argument error,
- * never conflated with a failed write). */
-CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_tag(casvfs_engine_t* engine, const char* tag);
-CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_tag(casvfs_engine_t* engine, const char* tag);
-CASVFS_API int32_t CASVFS_CALL casvfs_pin_file(casvfs_engine_t* engine, const char* virtual_path);
-CASVFS_API int32_t CASVFS_CALL casvfs_unpin_file(casvfs_engine_t* engine, const char* virtual_path);
-
-/* Subscribed tags / pinned files as a '\n'-separated list, same buffer contract as
- * casvfs_file_tags. */
-CASVFS_API int32_t CASVFS_CALL casvfs_subscribed_tags(
-    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
-CASVFS_API int32_t CASVFS_CALL casvfs_pinned_files(
-    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len);
-
 /* Files of one tag as a '\n'-separated list, same buffer contract. A tag with no local
  * files yields a zero-length list, which is not an error. */
 CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
@@ -244,10 +232,16 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_patch_ranges_bytes(
     size_t* out_total_chunks);
 
 /* Applies a patch on top of the mounted release. Refused (CASVFS_ERR_INVALID_ARG) when the
- * patch targets another release or when a subscribed file's chunks are still missing; the engine
- * is then left exactly as it was. CASVFS_ERR_CORRUPT means the bytes are not a valid patch. */
+ * patch targets another release or when a file the filter wants still has missing chunks; the
+ * engine is then left exactly as it was. CASVFS_ERR_CORRUPT means the bytes are not a valid
+ * patch. The filter has the same meaning as in casvfs_activate_manifest. */
 CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(
-    casvfs_engine_t* engine, const uint8_t* patch_bytes, size_t patch_len);
+    casvfs_engine_t* engine,
+    const uint8_t* patch_bytes,
+    size_t patch_len,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty);
 
 /* Drops the applied patch, returning the mounted release's own file table. */
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
@@ -258,11 +252,25 @@ CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
 CASVFS_API int32_t CASVFS_CALL casvfs_current_patch_info(
     casvfs_engine_t* engine, uint32_t* out_base_version, uint32_t* out_patch_id);
 
-/* Mark-Sweep-Compact Volume GC */
+/* Mark-Sweep-Compact Volume GC.
+ *
+ * What is always kept: the mounted manifest's files the filter selects, every plan chunk no
+ * openable envelope accounts for (a locked envelope's content must survive until its key
+ * arrives), and every entry still held by an open handle.
+ *
+ * extra_manifests are marked wholesale. That is how a host protects something the VFS cannot see:
+ * a release it pre-downloaded but has not mounted, or a version it keeps for rollback. Pass 0 for
+ * none. The VFS stores no such list, so what survives is exactly what the host says survives. */
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     casvfs_engine_t* engine,
     double compaction_threshold,
     uint32_t max_volumes,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
+    const uint8_t* const* extra_manifests,
+    const size_t* extra_manifest_lens,
+    size_t extra_manifest_count,
     casvfs_gc_stats_t* out_stats);
 
 /* Index recovery from vol_XXXX.dat 44B frame headers */

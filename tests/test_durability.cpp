@@ -210,7 +210,8 @@ int main() {
     check(!failed_append_store.has_chunk(alive.chunk_id), "Unsynced volume was published in index");
     for (const auto& event : events) check(event.operation != "rename", "Index renamed before volume entry sync");
 
-    // Rollback-manifest errors must prevent the active version switch as well.
+    // A failed current_manifest.bin rename must not switch the version: the mount is recorded by
+    // one atomic replace, and a half-done one is not a mount.
     const auto vfs_dir = root / "vfs";
     CasVfs vfs({vfs_dir.string(), 4096, 0});
     check(vfs.init(), "Durability VFS init failed");
@@ -218,86 +219,48 @@ int main() {
     first.version = 1;
     Manifest second{};
     second.version = 2;
+    // A real chunk, so the store has a volume to scan. Without it "GC did not run" and "GC found
+    // nothing" are the same number, and the assertion below would pass for the wrong reason.
+    check(vfs.commit_downloaded_chunks({alive}), "Durability VFS data commit failed");
     check(vfs.activate_manifest(first), "Initial activation failed");
-    fail_after_rename = (vfs_dir / "rollback_manifest.bin").string();
-    check(!vfs.activate_manifest(second), "Activation ignored rollback durability failure");
+    fail_after_rename = (vfs_dir / "current_manifest.bin").string();
+    check(!vfs.activate_manifest(second), "Activation ignored current-manifest durability failure");
     fail_after_rename.clear();
     Manifest persisted{};
-    check(vfs.current_version() == 1 && load_manifest_file((vfs_dir / "current_manifest.bin").string(), persisted) &&
-          persisted.version == 1, "Failed rollback commit switched current version");
-
-    events.clear();
-    check(vfs.register_pending_manifest(second), "Durable pending registration failed");
-    const auto pending_dir = vfs_dir / "pending_manifests";
-    event_index("dir-sync", pending_dir);
-    event_index("dir-sync", vfs_dir);
-    const auto pending_rename = event_index("rename", pending_dir / "pending_v0002.bin");
-    event_index("dir-sync", pending_dir, pending_rename + 1);
-
-    // Activating the pending version must also persist the unlink of its file:
-    // an unconfirmed unlink can resurrect a manifest whose chunks GC reclaimed.
-    events.clear();
-    check(vfs.activate_manifest(second), "Activation of pending version failed");
-    event_index("rename", vfs_dir / "current_manifest.bin");
-    event_index("dir-sync", pending_dir);
-
-    // Explicit cleanup must sync the pending directory too.
-    check(vfs.register_pending_manifest(second), "Re-register pending failed");
-    events.clear();
-    vfs.clear_pending_manifests();
-    event_index("dir-sync", pending_dir);
-
-    // An unwalkable pending directory means the unlinks were never confirmed,
-    // so GC must pause exactly like it does for a failed unlink. chmod cannot
-    // deny root, so skip the case there.
-    if (::geteuid() != 0) {
-        const auto enum_dir = root / "pending_enum";
-        CasVfs enum_vfs({enum_dir.string(), 4096, 0});
-        check(enum_vfs.init(), "Enumeration-failure VFS init failed");
-        const auto pending_chunk = chunk(512, 9);
-        check(enum_vfs.commit_downloaded_chunks({pending_chunk}), "Enumeration-failure download failed");
-        Manifest enumerating{};
-        enumerating.version = 4;
-        enumerating.download_plan.push_back({pending_chunk.chunk_id, 2, 0,
-                                             static_cast<uint32_t>(pending_chunk.ciphertext.size())});
-        check(enum_vfs.register_pending_manifest(enumerating),
-              "Enumeration-failure pending registration failed");
-        check(enum_vfs.run_gc().volumes_scanned >= 1, "Enumeration-failure GC baseline failed");
-        const auto enum_pdir = enum_dir / "pending_manifests";
-        fs::permissions(enum_pdir, fs::perms::none);
-        enum_vfs.clear_pending_manifests();
-        fs::permissions(enum_pdir, fs::perms::owner_all);
-        check(enum_vfs.run_gc().volumes_scanned == 0,
-              "GC collected while a pending manifest may still be on disk");
+    check(vfs.current_version() == 1,
+          "a failed manifest rename must leave the previous version mounted");
+    // The injected failure lands on the directory sync, i.e. after the rename itself: the new
+    // manifest IS at its final name but not durably so. That is the definition of the ambiguous
+    // state - memory says v1, the disk may already say v2 - which is why GC must not mark from
+    // either one until a fresh init() re-reads the file.
+    check(vfs.run_gc().volumes_scanned == 0,
+          "GC ran while current_manifest.bin was in an unknown state");
+    {
+        CasVfs reopened({vfs_dir.string(), 4096, 0});
+        check(reopened.init(), "Reopen after an uncertain manifest write failed");
+        check(reopened.run_gc().volumes_scanned != 0,
+              "a fresh init() must clear the uncertain-manifest pause");
     }
 
-    // A failed current-manifest directory sync can leave the NEW version on
-    // disk while the old one remains in memory. GC must not erase that new data.
-    for (bool pending : {false, true}) {
-        const auto dir = root / (pending ? "uncertain_pending" : "uncertain_current");
-        {
-            CasVfs uncertain({dir.string(), 4096, 0});
-            check(uncertain.init() && uncertain.activate_manifest(first), "Uncertain-write setup failed");
-            Manifest next = second;
-            next.download_plan.push_back({alive.chunk_id, 2, 0, static_cast<uint32_t>(alive.ciphertext.size())});
-            if (pending) {
-                check(uncertain.commit_downloaded_chunks({alive}), "Pending test download failed");
-                fail_after_rename = (dir / "pending_manifests/pending_v0002.bin").string();
-                check(!uncertain.register_pending_manifest(next), "Pending sync failure not propagated");
-            } else {
-                fail_after_rename = (dir / "current_manifest.bin").string();
-                check(!uncertain.commit_downloaded_chunks({alive}, &next), "Current sync failure not propagated");
-            }
-            fail_after_rename.clear();
-            check(uncertain.run_gc().volumes_scanned == 0, "GC used uncertain manifest metadata");
-            check(uncertain.store().has_chunk(alive.chunk_id), "GC erased ambiguously published data");
-        }
-        CasVfs reopened({dir.string(), 4096, 0});
-        check(reopened.init(), "Reopen after uncertain manifest write failed");
-        check(reopened.run_gc().volumes_scanned != 0, "Reopened engine did not resume GC");
-        check(reopened.store().has_chunk(alive.chunk_id), "Reopened GC lost persisted manifest data");
+    // A runtime-only mount writes nothing, so it cannot leave the disk ambiguous: GC may run, and
+    // what it collects is decided by extra_live_manifests rather than by a divergence flag.
+    {
+        const auto dir = root / "runtime_only";
+        CasVfs rt({dir.string(), 4096, 0});
+        check(rt.init(), "Runtime-only setup failed");
+        check(rt.commit_downloaded_chunks({alive}), "Runtime-only data commit failed");
+        check(rt.activate_manifest(first, SyncFilter{}, true), "Runtime-only v1 commit failed");
+        check(rt.activate_manifest(second, SyncFilter{}, false), "Runtime-only v2 mount failed");
+        check(!fs::exists(dir / "rollback_manifest.bin"),
+              "a mount must never write a rollback manifest");
+        check(rt.run_gc().volumes_scanned != 0,
+              "a runtime-only mount must not pause GC");
+        Manifest persisted_rt{};
+        check(load_manifest_file((dir / "current_manifest.bin").string(), persisted_rt) &&
+                  persisted_rt.version == 1,
+              "a runtime-only mount changed current_manifest.bin");
     }
 
     fs::remove_all(root);
-    std::cout << "[PASS] POSIX durability ordering, EINTR, directory-sync failures, rollback and pending persistence\n";
+    std::cout << "[PASS] POSIX durability ordering, EINTR, directory-sync failures, manifest replace\n";
 }

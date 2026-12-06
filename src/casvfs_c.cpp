@@ -144,21 +144,13 @@ CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine) {
 CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     casvfs_engine_t* engine,
     uint32_t key_id,
-    const uint8_t key32[32],
-    int32_t persist_keyring) {
+    const uint8_t key32[32]) {
     if (!engine || !engine->impl || !key32) return CASVFS_ERR_INVALID_ARG;
     try {
         casvfs::Key32 k{};
         std::memcpy(k.data(), key32, 32);
-        if (persist_keyring == 0) {
-            // Session-scoped key: nothing is written (not even by a later save/persist call),
-            // so the key dies with the engine.
-            engine->impl->add_key_session(key_id, k);
-            return CASVFS_OK;
-        }
-        // Write-then-publish: on CASVFS_ERR_IO the key is live neither in keyring.bin nor in
-        // memory, so callers can retry without diverging.
-        return engine->impl->add_key_and_save(key_id, k) ? CASVFS_OK : CASVFS_ERR_IO;
+        engine->impl->add_key(key_id, k);
+        return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -169,10 +161,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     uint32_t key_id) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
-        // Same write-then-publish contract: on CASVFS_ERR_IO the key is still live
-        // in memory and on disk, so callers can retry. Removing an unknown key is
-        // a no-op, which keeps cleanup code idempotent.
-        return engine->impl->remove_key_and_save(key_id) ? CASVFS_OK : CASVFS_ERR_IO;
+        // Removing an unknown key is a no-op, which keeps cleanup code idempotent.
+        engine->impl->remove_key(key_id);
+        return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -182,6 +173,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
     size_t manifest_len,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
     int32_t persist_atomic) {
     if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0) {
         return CASVFS_ERR_INVALID_ARG;
@@ -191,41 +185,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
         if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
             return CASVFS_ERR_CORRUPT;
         }
-        return engine->impl->activate_manifest(m, persist_atomic != 0)
+        const casvfs::SyncFilter filter =
+            make_filter(tags_nl, files_nl, include_all_when_empty);
+        return engine->impl->activate_manifest(m, filter, persist_atomic != 0)
             ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_register_pending_manifest_bytes(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len) {
-    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::Manifest m{};
-        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
-            return CASVFS_ERR_CORRUPT;
-        }
-        return engine->impl->register_pending_manifest(m) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API void CASVFS_CALL casvfs_clear_pending_manifests(casvfs_engine_t* engine) {
-    // A void entry point has no error code to report, but it still walks a directory and
-    // unlinks files, so it can throw. Letting that cross the C boundary terminates the host
-    // process; the in-memory list is already cleared by then, which is the part callers rely
-    // on before re-registering.
-    try {
-        if (engine && engine->impl) {
-            engine->impl->clear_pending_manifests();
-        }
-    } catch (...) {
     }
 }
 
@@ -419,16 +384,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_patch_ranges_bytes(
 
 CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(casvfs_engine_t* engine,
                                                         const uint8_t* patch_bytes,
-                                                        size_t patch_len) {
+                                                        size_t patch_len,
+                                                        const char* tags_nl,
+                                                        const char* files_nl,
+                                                        int32_t include_all_when_empty) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
         casvfs::PatchManifest patch{};
         const int32_t loaded = load_one_patch(patch_bytes, patch_len, patch);
         if (loaded != CASVFS_OK) return loaded;
 
+        const casvfs::SyncFilter filter =
+            make_filter(tags_nl, files_nl, include_all_when_empty);
         std::string why;
-        if (!engine->impl->apply_patch(patch, &why)) {
-            // A patch for another release, or one whose subscribed chunks are absent, is a
+        if (!engine->impl->apply_patch(patch, filter, &why)) {
+            // A patch for another release, or one whose wanted chunks are absent, is a
             // caller-side state problem and retrying the same call cannot fix it.
             return CASVFS_ERR_INVALID_ARG;
         }
@@ -467,15 +437,41 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     casvfs_engine_t* engine,
     double compaction_threshold,
     uint32_t max_volumes,
+    const char* tags_nl,
+    const char* files_nl,
+    int32_t include_all_when_empty,
+    const uint8_t* const* extra_manifests,
+    const size_t* extra_manifest_lens,
+    size_t extra_manifest_count,
     casvfs_gc_stats_t* out_stats) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    if (extra_manifest_count > 0 && (!extra_manifests || !extra_manifest_lens)) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         double thr = (compaction_threshold > 0.0 && compaction_threshold <= 1.0)
             ? compaction_threshold : 0.35;
+
+        const casvfs::SyncFilter filter =
+            make_filter(tags_nl, files_nl, include_all_when_empty);
+        // A host-protected manifest that does not parse is an argument error, not "no list":
+        // dropping it would let this pass reclaim every chunk it still references.
+        std::vector<casvfs::Manifest> extra;
+        extra.reserve(extra_manifest_count);
+        for (size_t i = 0; i < extra_manifest_count; ++i) {
+            if (!extra_manifests[i] || extra_manifest_lens[i] == 0) {
+                return CASVFS_ERR_INVALID_ARG;
+            }
+            casvfs::Manifest m{};
+            if (!casvfs::deserialize_manifest(extra_manifests[i], extra_manifest_lens[i], m)) {
+                return CASVFS_ERR_CORRUPT;
+            }
+            extra.push_back(std::move(m));
+        }
         // max_volumes is taken literally: 0 means "delete 100% dead volumes but do not
         // compact anything", which a host that wants the cheapest possible pass cannot
         // express otherwise. It used to be replaced with 3.
-        auto s = engine->impl->run_gc(thr, max_volumes);
+        auto s = engine->impl->run_gc(thr, max_volumes, filter, extra);
         if (out_stats) {
             out_stats->volumes_scanned   = s.volumes_scanned;
             out_stats->volumes_deleted   = s.volumes_deleted;
@@ -523,71 +519,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     try {
         const auto tags = engine->impl->file_tags(virtual_path);
         return write_list(tags, buf, cap, out_len);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_subscribe_tag(casvfs_engine_t* engine, const char* tag) {
-    if (!engine || !engine->impl || !tag || tag[0] == '\0') return CASVFS_ERR_INVALID_ARG;
-    try {
-        return engine->impl->subscribe_tag(tag) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_unsubscribe_tag(casvfs_engine_t* engine, const char* tag) {
-    if (!engine || !engine->impl || !tag || tag[0] == '\0') return CASVFS_ERR_INVALID_ARG;
-    // The default tag is the fallback subscription, so dropping it is an invalid
-    // request rather than a failure to persist. Check it here: unsubscribe_tag() also
-    // returns false when subscriptions.bin could not be written, and reporting that as
-    // "invalid argument" would send the caller looking for a bug in its own arguments.
-    if (std::strcmp(tag, casvfs::kDefaultTag) == 0) return CASVFS_ERR_INVALID_ARG;
-    try {
-        return engine->impl->unsubscribe_tag(tag) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_pin_file(casvfs_engine_t* engine, const char* virtual_path) {
-    if (!engine || !engine->impl || !virtual_path || virtual_path[0] == '\0') {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        return engine->impl->pin_file(virtual_path) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_unpin_file(casvfs_engine_t* engine, const char* virtual_path) {
-    if (!engine || !engine->impl || !virtual_path || virtual_path[0] == '\0') {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        return engine->impl->unpin_file(virtual_path) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_subscribed_tags(
-    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
-    try {
-        return write_list(engine->impl->subscribed_tags(), buf, cap, out_len);
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_pinned_files(
-    casvfs_engine_t* engine, char* buf, size_t cap, size_t* out_len) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
-    try {
-        return write_list(engine->impl->pinned_files(), buf, cap, out_len);
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

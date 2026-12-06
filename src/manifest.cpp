@@ -33,10 +33,8 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     with_meta += std::to_string(plain_raw_len);
     return with_meta;
 }
-constexpr uint32_t kKeyringMagic  = 0x47524B43u; // "CKRG"
-
-constexpr size_t kKeyringEntryBytes      = 4 + 32;
-constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4 + 1; // fmt 6 added the flags byte
+// fmt 8: chunk_id(32) + remote_pack_id(4) + remote_offset(8) + comp_len(4).
+constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4;
 constexpr size_t kMinEnvelopeEntryBytes  = 4 + 4 + 1 + 4 + 4;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
 // + file_tag_count(2) + chunk_count(4).
@@ -74,37 +72,6 @@ std::vector<uint32_t> Keyring::list_key_ids() const {
     ids.reserve(keys_.size());
     for (const auto& kv : keys_) ids.push_back(kv.first);
     return ids;
-}
-
-std::vector<uint8_t> Keyring::serialize() const {
-    BinWriter w;
-    w.write_u32(kKeyringMagic);
-    w.write_u32(static_cast<uint32_t>(keys_.size()));
-    for (const auto& kv : keys_) {
-        w.write_u32(kv.first);
-        w.write_bytes(kv.second.data(), 32);
-    }
-    return w.take();
-}
-
-bool Keyring::deserialize(const uint8_t* data, size_t len) {
-    if (!data && len > 0) return false;
-    BinReader r(data, len);
-    uint32_t magic = 0, count = 0;
-    if (!r.read_u32(magic) || magic != kKeyringMagic || !r.read_u32(count)) return false;
-    if (static_cast<size_t>(count) > r.remaining() / kKeyringEntryBytes) return false;
-
-    std::unordered_map<uint32_t, Key32> tmp;
-    tmp.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t kid = 0;
-        Key32 k{};
-        if (!r.read_u32(kid) || !r.read_bytes(k.data(), 32)) return false;
-        tmp[kid] = k;
-    }
-    if (!r.at_end()) return false;
-    keys_ = std::move(tmp);
-    return true;
 }
 
 // ============================================================================
@@ -414,7 +381,6 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
         w.write_u32(dp.remote_pack_id);
         w.write_u64(dp.remote_offset);
         w.write_u32(dp.comp_len);
-        w.write_u8(dp.flags);
     }
 
     w.write_u32(static_cast<uint32_t>(m.envelopes.size()));
@@ -456,8 +422,7 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         if (!r.read_bytes(dp.chunk_id.data(), 32) ||
             !r.read_u32(dp.remote_pack_id) ||
             !r.read_u64(dp.remote_offset) ||
-            !r.read_u32(dp.comp_len) ||
-            !r.read_u8(dp.flags)) {
+            !r.read_u32(dp.comp_len)) {
             return false;
         }
     }
