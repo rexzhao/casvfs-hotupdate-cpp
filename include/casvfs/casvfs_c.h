@@ -233,7 +233,25 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(
     const uint8_t* range_bytes,
     size_t range_len);
 
-/* Releases the handle. Every range committed before this is already on disk. */
+/* Writes anything still buffered and reports whether it landed.
+ *
+ * Call it after the download loop and check the result. Without this call the same write happens
+ * inside casvfs_plan_destroy, which cannot report anything - and a full disk during the last batch
+ * would then look like a successful download: the mount succeeds, and every read of those chunks
+ * fails later, far from the cause. Checking here turns that into one error at the place that can
+ * retry.
+ *
+ * Not a required step: every range committed before the buffer filled is already durable, and
+ * destroy still writes the tail for a host that does not call this.
+ *
+ * Returns CASVFS_OK, CASVFS_ERR_IO when the write failed (the buffer is kept, so retrying is
+ * possible), or CASVFS_ERR_INVALID_ARG. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan);
+
+/* Releases the handle, writing anything still buffered first.
+ *
+ * Cannot report a write failure, which is why casvfs_plan_flush exists. Never throws: an exception
+ * escaping into C would terminate the process. */
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 
 /* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */

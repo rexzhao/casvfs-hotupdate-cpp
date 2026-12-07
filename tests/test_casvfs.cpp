@@ -4889,6 +4889,125 @@ void test_base_and_delta_modes() {
 // A file that moves between envelopes (or an unchanged salt) must not be carried over: the
 // carried entry's chunks were sealed under the previous envelope's content key, so placing them
 // in a different envelope publishes a file whose AEAD can never open.
+// A file that moves between envelopes (or an unchanged salt) must not be carried over: the
+// carried entry's chunks were sealed under the previous envelope's content key, so placing them
+// in a different envelope publishes a file whose AEAD can never open.
+// A carried file whose chunk cannot be located must fall back on its own. The subtle part is what
+// it must NOT do: disturb the rows a previously carried file already added, including a chunk the
+// two of them share.
+//
+// Reaching that path needs a previous manifest with an entry whose chunk row is absent from its
+// plan - a damaged or hand-edited release. The fixture builds three files: x and y share one chunk
+// (identical bytes), z has its own. Deleting z's row is what a corrupt plan looks like, and the
+// old insert-then-undo code would then erase the shared row that x and y depend on.
+void test_carry_over_failure_leaves_earlier_files_intact() {
+    const fs::path dir = test_temp_root() / "casvfs_carry_shared";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SharedSalt"), 9);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("SharedKey0"), 9);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    const std::vector<uint8_t> shared(72 * 1024, 0x2B);
+    const std::vector<uint8_t> own(40 * 1024, 0x3C);
+    write_file(dir / "in" / "ab/x.bin", shared);
+    write_file(dir / "in" / "ab/y.bin", shared);
+    write_file(dir / "in" / "ab/z.bin", own);
+    const std::string d_shared = to_hex(blake3_hash(shared.data(), shared.size()));
+    const std::string d_own    = to_hex(blake3_hash(own.data(), own.size()));
+
+    IngestOptions base{};
+    base.input_dir        = (dir / "in").string();
+    base.output_dir       = (dir / "cdn").string();
+    base.version          = 800;
+    base.pack_id          = 800;
+    base.pack_mode        = PackMode::Base;
+    base.global_salt      = salt;
+    base.salt_id          = 1;
+    base.envelope_keys[0] = key0;
+    base.include_files    = {"ab/x.bin", "ab/y.bin", "ab/z.bin"};
+    IngestReport r0{};
+    std::string err;
+    check(run_ingest(base, r0, err), ("shared fixture pack failed: " + err).c_str());
+
+    Manifest v800{};
+    check(load_manifest_file(r0.manifest_path, v800), "v800 manifest unreadable");
+
+    // Corrupt the previous plan: drop z's row, and only z's. x and y share their own row, which is
+    // a different chunk id, so this leaves them whole.
+    Hash32 shared_id{}, own_id{};
+    {
+        std::vector<FileEntry> entries;
+        for (const auto& env : v800.envelopes) {
+            if (open_envelope(env, key0, "v800:key0", entries)) break;
+        }
+        for (const auto& fe : entries) {
+            if (fe.chunks.empty()) continue;
+            if (fe.virtual_path == "ab/z.bin") own_id = fe.chunks.front().chunk_id;
+            if (fe.virtual_path == "ab/x.bin") shared_id = fe.chunks.front().chunk_id;
+        }
+    }
+    check(shared_id != Hash32{}, "the fixture must locate the shared chunk");
+    check(own_id != Hash32{}, "the fixture must locate z's chunk");
+    check(shared_id != own_id, "the fixture needs the two chunks to differ");
+    for (auto& env : v800.envelopes) {
+        env.download_plan.erase(
+            std::remove_if(env.download_plan.begin(), env.download_plan.end(),
+                           [&](const DownloadPlanEntry& dp) { return dp.chunk_id == own_id; }),
+            env.download_plan.end());
+    }
+
+    // Next release: all three unchanged, so all three want to be carried over. z cannot be - its
+    // chunk is not locatable in that plan - and x/y must survive that.
+    IngestOptions next{};
+    next.input_dir          = (dir / "in").string();
+    next.output_dir         = (dir / "cdn").string();
+    next.version            = 801;
+    next.pack_id            = 801;
+    next.pack_mode          = PackMode::Delta;
+    next.global_salt        = salt;
+    next.salt_id            = 1;
+    next.envelope_keys[0]   = key0;
+    next.include_files      = {"ab/x.bin", "ab/y.bin", "ab/z.bin"};
+    next.expected_md5       = {{"ab/x.bin", d_shared}, {"ab/y.bin", d_shared}, {"ab/z.bin", d_own}};
+    next.previous_md5       = next.expected_md5;
+    next.previous_manifests = {v800};
+    IngestReport r1{};
+    check(run_ingest(next, r1, err), ("shared carry failed: " + err).c_str());
+
+    // x and y share one chunk, so two files carried over; z was re-packed.
+    check(r1.files_skipped == 2,
+          ("x and y must be carried over and z re-packed, got " +
+           std::to_string(r1.files_skipped)).c_str());
+
+    Manifest v801{};
+    check(load_manifest_file(r1.manifest_path, v801), "v801 manifest unreadable");
+    std::set<std::string> carried_ids;
+    size_t files = 0;
+    for (const auto& env : v801.envelopes) {
+        for (const auto& dp : env.download_plan) carried_ids.insert(to_hex(dp.chunk_id));
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, key0, "v801:key0", entries)) continue;
+        for (const auto& fe : entries) {
+            files++;
+            check(!fe.chunks.empty(), "a file must keep its chunk");
+        }
+    }
+    check(files == 3, ("all three files must be present, got " + std::to_string(files)).c_str());
+    check(carried_ids.count(to_hex(shared_id)) == 1,
+          "the shared chunk must still be in the plan: the failure of z must not erase it");
+    check(carried_ids.count(to_hex(own_id)) == 1,
+          "z must have been re-packed, so its chunk must be in the plan too");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_carry_over_failure_leaves_earlier_files_intact\n";
+}
+
 void test_carry_over_refuses_cross_envelope_reuse() {
     const fs::path dir = test_temp_root() / "casvfs_carry_envelope";
     std::error_code ec;

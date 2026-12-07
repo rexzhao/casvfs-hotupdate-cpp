@@ -341,14 +341,16 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
             // The chunk's own location within the range: gap bytes are downloaded but ignored.
             if (c.remote_offset < r.start_offset) return CASVFS_ERR_CORRUPT;
             const uint64_t rel = c.remote_offset - r.start_offset;
-            if (rel + c.comp_len > want) return CASVFS_ERR_CORRUPT;
+            // Subtracting rather than adding: rel + comp_len can wrap for a corrupt plan, and a
+            // wrapped sum passes a ">" test it should fail.
+            if (rel > want || c.comp_len > want - rel) return CASVFS_ERR_CORRUPT;
 
             casvfs::VolumeStore::PendingChunk pc{};
             pc.chunk_id   = c.chunk_id;
             pc.ciphertext.assign(range_bytes + rel, range_bytes + rel + c.comp_len);
             // Verified here so a corrupt transfer is reported as crypto, not as a write failure.
-            // append_and_commit_chunks verifies again; the double check is cheap next to the
-            // BLAKE3 it already runs and keeps this function's contract explicit.
+            // This is the only verification: flush_pending() hand the batch to the store with
+            // verify_hash = false, because redoing it there would hash every byte twice.
             if (casvfs::blake3_hash(pc.ciphertext.data(), pc.ciphertext.size()) != pc.chunk_id) {
                 return CASVFS_ERR_CRYPTO;
             }
@@ -372,15 +374,34 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
     }
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan) {
+    if (!engine || !engine->impl || plan == nullptr) return CASVFS_ERR_INVALID_ARG;
+    if (plan->engine != engine) return CASVFS_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> guard(plan->commit_mu);
+        // A failed write leaves the buffer intact, so the caller can retry or free the handle.
+        return flush_pending(engine, *plan) ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     if (plan == nullptr) return;
-    // Anything still buffered is written before the handle goes away, so a host that simply
-    // destroys the plan after the loop does not lose the tail. An engine that is already gone
-    // cannot take them, and there is nothing better to do than drop them - that state means the
-    // caller destroyed the engine first, which is its own bug and not one to hide here.
-    if (plan->engine != nullptr && plan->engine->impl) {
-        std::lock_guard<std::mutex> guard(plan->commit_mu);
-        flush_pending(plan->engine, *plan);
+    // Anything still buffered is written before the handle goes away, so a host that never called
+    // casvfs_plan_flush does not lose the tail. The result cannot be reported here - that is what
+    // the explicit flush is for - so this is a best-effort backstop, not the error path.
+    //
+    // Every step is wrapped: an exception reaching C would terminate the process, and a destructor
+    // is the last place it should be able to happen.
+    try {
+        if (plan->engine != nullptr && plan->engine->impl) {
+            std::lock_guard<std::mutex> guard(plan->commit_mu);
+            flush_pending(plan->engine, *plan);
+        }
+    } catch (...) {
+        // Deliberately swallowed: there is no way to report it and the handle is going away
+        // regardless. A caller that needs to know must call casvfs_plan_flush.
     }
     delete plan;
 }

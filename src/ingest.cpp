@@ -708,39 +708,34 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             FileEntry carried = have->second.entry;
             carried.tags      = std::move(read_tags[i]);
             const uint64_t bytes = carried.raw_size;
-            publish_md5[vpath] = want->second;
 
-            // The entries name their chunks by plan_pos, so this run's plan has to contain them
-            // even though nothing was written. Their locations come from the previous release -
-            // a look-up, not a re-pack.
+            // Every chunk has to resolve before anything is recorded. Checking first and writing
+            // second is what makes the failure path a no-op: an earlier version inserted rows as
+            // it went and tried to undo them, which could erase a chunk a *previous* carried file
+            // also depended on (their shared row was already in `seen`), corrupting a file that
+            // had nothing to do with this one.
             bool plan_ok = true;
-            auto& plan = delta_plan[carried_key_id];
-            auto& seen = delta_plan_seen[carried_key_id];
             for (const auto& c : carried.chunks) {
-                const auto loc = known_chunks.find(c.chunk_id);
-                if (loc == known_chunks.end()) {
+                if (known_chunks.find(c.chunk_id) == known_chunks.end()) {
                     // Should not happen: the entry came from the release those locations came
                     // from. Falling back to a real pack is the safe answer if it ever does.
                     plan_ok = false;
                     break;
                 }
-                if (seen.insert(c.chunk_id).second) plan.push_back(loc->second);
             }
             if (!plan_ok) {
-                // Undo: the rows added above belong to a file that is about to be re-packed the
-                // normal way, which will add its own.
-                for (const auto& c : carried.chunks) {
-                    if (!seen.erase(c.chunk_id)) continue;
-                    for (size_t j = 0; j < plan.size(); ++j) {
-                        if (plan[j].chunk_id == c.chunk_id) {
-                            plan.erase(plan.begin() + static_cast<std::ptrdiff_t>(j));
-                            break;
-                        }
-                    }
-                }
                 remaining.push_back(std::move(reads[i]));
                 remaining_tags.push_back(std::move(read_tags[i]));
                 continue;
+            }
+
+            // Commit: the entries name their chunks by plan_pos, so this run's plan has to
+            // contain them even though nothing was written.
+            publish_md5[vpath] = want->second;
+            auto& plan = delta_plan[carried_key_id];
+            auto& seen = delta_plan_seen[carried_key_id];
+            for (const auto& c : carried.chunks) {
+                if (seen.insert(c.chunk_id).second) plan.push_back(known_chunks.at(c.chunk_id));
             }
             out_report.files_skipped++;
             out_report.bytes_skipped += bytes;
