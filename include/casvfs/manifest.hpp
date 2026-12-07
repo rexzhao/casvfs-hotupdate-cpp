@@ -57,10 +57,10 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
                               const std::vector<DownloadPlanEntry>& download_plan,
                               std::vector<FileEntry>& out);
 
-// Seal (encrypt) an envelope: serialize FileEntries, compress inside the AEAD
-// boundary and record the codec in plain_flags. Every chunk_id must be present in
-// `download_plan`; local compression keeps the output deterministic for identical
-// input and codec.
+// Seal (encrypt) an envelope: serialize FileEntries against `download_plan`, compress inside the
+// AEAD boundary and record the codec in plain_flags. The plan is copied into the returned envelope
+// and its (chunk_id, comp_len) rows become part of the AAD, so from here on the location table is
+// as tamper-evident as the entries. Local compression keeps the output deterministic.
 ManifestEnvelope seal_envelope(uint32_t key_id,
                                const std::string& aad,
                                const Key32& key,
@@ -68,13 +68,14 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
                                const std::vector<DownloadPlanEntry>& download_plan,
                                int compression_level = 3);
 
-// Open an envelope: verify env.aad == expected_aad, bound plain_raw_len, decrypt,
-// decompress and rehydrate against `download_plan`. A locked/foreign envelope or a
-// plan that does not describe these chunks is reported as false, never as partial data.
+// Open an envelope: verify env.aad == expected_aad, prove the plan matches the AAD, bound
+// plain_raw_len, decrypt, decompress and rehydrate against env.download_plan. Self-contained by
+// design - passing a plan from elsewhere would let a caller resolve chunk ids the envelope never
+// named. A locked, foreign, spliced or tampered envelope is reported as false, never as partial
+// data.
 bool open_envelope(const ManifestEnvelope& env,
                    const Key32& key,
                    const std::string& expected_aad,
-                   const std::vector<DownloadPlanEntry>& download_plan,
                    std::vector<FileEntry>& out_entries);
 
 // Serialize / deserialize full Manifest binary representation (fmt_ver 3 only)

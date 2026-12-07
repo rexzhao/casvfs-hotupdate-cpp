@@ -43,7 +43,23 @@ struct SyncPlanOptions {
 struct SyncFilter {
     std::vector<std::string> tags;
     std::vector<std::string> virtual_paths;
+    // Envelopes to take wholesale without holding their key: "pre-download this event before it
+    // goes live". A locked envelope has no readable file table, so tags/paths cannot address it -
+    // this names it by key_id instead, and its own download_plan is what gets planned.
+    //
+    // It applies to locked envelopes only. Once the key is in the keyring the envelope is
+    // readable, and tags/paths decide which of its files to take - otherwise a host that
+    // pre-downloaded an event would keep pulling files it deliberately excluded (an hd_tex tag)
+    // for as long as it kept passing the same argument.
+    std::vector<uint32_t> locked_key_ids;
+    // Only consulted when nothing above is set: true plans the whole release (still the default,
+    // since an empty filter used to mean "everything"), false plans nothing.
     bool include_all_when_empty = true;
+
+    // A filter that names something, regardless of which of the three selectors did.
+    bool has_selector() const {
+        return !tags.empty() || !virtual_paths.empty() || !locked_key_ids.empty();
+    }
 };
 
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.

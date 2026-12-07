@@ -124,7 +124,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
  * apart.
  *
  * Only files inside an envelope the keyring can open are addressable by tag or path; a locked
- * envelope has no readable file table.
+ * envelope has no readable file table. locked_key_ids names such envelopes by key_id: each one
+ * named there is planned in full, which is how a host pre-downloads an event before the key is
+ * released. The array is a count, not a '
+' list, because key ids are integers; NULL with a zero
+ * count means "none", and a non-zero count without a pointer is an invalid argument.
+ *
+ * locked_key_ids applies to *locked* envelopes only. Once the key is in the keyring the envelope is
+ * readable, and tags/files decide - so pre-downloading an event does not silently pull the files
+ * the host excluded by tag for as long as it keeps passing the argument.
  *
  * max_gap_bytes is taken literally: 0 merges only byte-adjacent chunks (no hole at all), and
  * UINT64_MAX disables the limit entirely.
@@ -137,6 +145,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_ranges(
     size_t manifest_len,
     const char* tags_nl,
     const char* files_nl,
+    const uint32_t* locked_key_ids,
+    size_t locked_key_id_count,
     int32_t include_all_when_empty,
     uint64_t max_gap_bytes,
     uint64_t max_range_bytes,
@@ -231,6 +241,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_patch_ranges_bytes(
     size_t patch_len,
     const char* tags_nl,
     const char* files_nl,
+    const uint32_t* locked_key_ids,
+    size_t locked_key_id_count,
     int32_t include_all_when_empty,
     uint64_t max_gap_bytes,
     uint64_t max_range_bytes,
@@ -273,6 +285,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     uint32_t max_volumes,
     const char* tags_nl,
     const char* files_nl,
+    const uint32_t* locked_key_ids,
+    size_t locked_key_id_count,
     int32_t include_all_when_empty,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,

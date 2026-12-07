@@ -10,6 +10,7 @@
 #include <fstream>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace casvfs {
 
@@ -25,13 +26,47 @@ constexpr uint32_t kManifestMagic = 0x464E4D43u; // "CMNF"
 // manifest could be edited to claim plain_raw_len = 256 MB and the reader would allocate
 // that much before authentication ever ran; with it, any change to flags or length makes the
 // tag check fail. fmt_ver 4 is the version that introduced it.
+// fmt 9: the envelope's own download_plan is plaintext, and it is what turns a plan_pos into a
+// chunk_id, so it has to be authenticated alongside the ciphertext.
+//
+// What is covered: (chunk_id, comp_len) of every row, in order. chunk_id is the identity of the
+// blob and comp_len is its stored length, so a swapped or edited row fails the tag instead of
+// pointing a reader at somebody else's bytes. What is deliberately not covered:
+// remote_pack_id and remote_offset - where a blob is served from is a mirroring decision that must
+// stay free to change without re-sealing, and a lie about it only breaks the download, never
+// redirects a verified chunk to wrong content.
 std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
-                                   uint32_t plain_raw_len) {
+                                   uint32_t plain_raw_len,
+                                   const std::vector<DownloadPlanEntry>& download_plan) {
     std::string with_meta = aad;
     with_meta += "|f";
     with_meta += std::to_string(plain_flags);
     with_meta += "|l";
     with_meta += std::to_string(plain_raw_len);
+
+    // A fixed-size summary rather than the rows themselves: the AAD stays a short string whatever
+    // the plan size, and BLAKE3 over the rows binds them in order (a swap changes the sum).
+    with_meta += "|p";
+    with_meta += std::to_string(download_plan.size());
+    if (!download_plan.empty()) {
+        Blake3Hasher h;
+        for (const auto& dp : download_plan) {
+            h.update(dp.chunk_id.data(), dp.chunk_id.size());
+            const uint8_t le[4] = {
+                static_cast<uint8_t>(dp.comp_len & 0xFFu),
+                static_cast<uint8_t>((dp.comp_len >> 8) & 0xFFu),
+                static_cast<uint8_t>((dp.comp_len >> 16) & 0xFFu),
+                static_cast<uint8_t>((dp.comp_len >> 24) & 0xFFu),
+            };
+            h.update(le, sizeof(le));
+        }
+        const Hash32 sum = h.finalize();
+        static const char* kHex = "0123456789abcdef";
+        for (uint8_t b : sum) {
+            with_meta += kHex[b >> 4];
+            with_meta += kHex[b & 0x0Fu];
+        }
+    }
     return with_meta;
 }
 // fmt 8: chunk_id(32) + remote_pack_id(4) + remote_offset(8) + comp_len(4).
@@ -363,12 +398,15 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
                                const std::vector<FileEntry>& entries,
                                const std::vector<DownloadPlanEntry>& download_plan,
                                int compression_level) {
+    // The plan is copied into the envelope before sealing: from here on it is part of the same
+    // authenticated document as the entries, so plan_pos resolves against exactly this vector.
     ManifestEnvelope env{};
-    env.key_id = key_id;
-    env.aad    = aad;
+    env.key_id        = key_id;
+    env.aad           = aad;
+    env.download_plan = download_plan;
 
     std::vector<uint8_t> plain;
-    if (!serialize_file_entries(entries, download_plan, plain)) return env;
+    if (!serialize_file_entries(entries, env.download_plan, plain)) return env;
     if (plain.size() > kMaxEnvelopePlainBytes) return env;
 
     // Compress inside the AEAD boundary and record the codec next to the ciphertext
@@ -377,8 +415,10 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
     env.plain_flags   = cr.flags;
     env.plain_raw_len = static_cast<uint32_t>(plain.size());
 
-    // The header fields are authenticated as part of the AAD (see envelope_aad_with_meta).
-    const std::string meta_aad = envelope_aad_with_meta(aad, env.plain_flags, env.plain_raw_len);
+    // The header fields and the plan are authenticated as part of the AAD (see
+    // envelope_aad_with_meta).
+    const std::string meta_aad =
+        envelope_aad_with_meta(aad, env.plain_flags, env.plain_raw_len, env.download_plan);
 
     // Deterministic synthetic 12-byte nonce derived from (key, aad, stored payload) so
     // offline builds are 100% deterministic.
@@ -403,7 +443,6 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
 bool open_envelope(const ManifestEnvelope& env,
                    const Key32& key,
                    const std::string& expected_aad,
-                   const std::vector<DownloadPlanEntry>& download_plan,
                    std::vector<FileEntry>& out_entries) {
     // Version-bound (or shard-bound) AAD is checked before any crypto so a spliced
     // envelope is rejected as a mismatch rather than as a generic decrypt failure.
@@ -422,7 +461,8 @@ bool open_envelope(const ManifestEnvelope& env,
     // changed plain_flags or plain_raw_len produces a different AAD, so the tag no longer
     // verifies and nothing is decompressed with an attacker-chosen bound.
     const std::string meta_aad =
-        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len);
+        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len,
+                               env.download_plan);
 
     std::vector<uint8_t> payload;
     if (!chacha20_poly1305_decrypt(
@@ -442,7 +482,7 @@ bool open_envelope(const ManifestEnvelope& env,
         return false;
     }
     if (plain.size() != env.plain_raw_len) return false;
-    if (!deserialize_file_entries(plain.data(), plain.size(), download_plan, out_entries)) {
+    if (!deserialize_file_entries(plain.data(), plain.size(), env.download_plan, out_entries)) {
         return false;
     }
     // The chunk key is not in the manifest: it is derived from the key that just opened this
@@ -462,18 +502,18 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
     w.write_u32(m.version);
     w.write_u32(m.salt_id);
 
-    w.write_u32(static_cast<uint32_t>(m.download_plan.size()));
-    for (const auto& dp : m.download_plan) {
-        w.write_bytes(dp.chunk_id.data(), 32);
-        w.write_u32(dp.remote_pack_id);
-        w.write_u64(dp.remote_offset);
-        w.write_u32(dp.comp_len);
-    }
-
     w.write_u32(static_cast<uint32_t>(m.envelopes.size()));
     for (const auto& env : m.envelopes) {
         w.write_u32(env.key_id);
         w.write_string(env.aad);
+        // fmt 9: the envelope's own location table, ahead of its sealed payload.
+        w.write_u32(static_cast<uint32_t>(env.download_plan.size()));
+        for (const auto& dp : env.download_plan) {
+            w.write_bytes(dp.chunk_id.data(), 32);
+            w.write_u32(dp.remote_pack_id);
+            w.write_u64(dp.remote_offset);
+            w.write_u32(dp.comp_len);
+        }
         w.write_u8(env.plain_flags);
         w.write_u32(env.plain_raw_len);
         w.write_u32(static_cast<uint32_t>(env.cipher_blob.size()));
@@ -495,23 +535,9 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     }
 
     Manifest m{};
-    uint32_t dp_count = 0, env_count = 0;
+    uint32_t env_count = 0;
     if (!r.read_u32(m.version) || !r.read_u32(m.salt_id)) {
         return false;
-    }
-    if (!r.read_u32(dp_count)) return false;
-    if (static_cast<size_t>(dp_count) > r.remaining() / kDownloadPlanEntryBytes) {
-        return false;
-    }
-    m.download_plan.resize(dp_count);
-    for (uint32_t i = 0; i < dp_count; ++i) {
-        auto& dp = m.download_plan[i];
-        if (!r.read_bytes(dp.chunk_id.data(), 32) ||
-            !r.read_u32(dp.remote_pack_id) ||
-            !r.read_u64(dp.remote_offset) ||
-            !r.read_u32(dp.comp_len)) {
-            return false;
-        }
     }
 
     if (!r.read_u32(env_count)) return false;
@@ -519,11 +545,31 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         return false;
     }
     m.envelopes.resize(env_count);
+    // A repeated key_id is refused rather than merged: since fmt 9 each envelope owns the
+    // location table for its own chunks, so two envelopes under one key would be two competing
+    // plans for the same content key, and which one a reader trusts would depend on order.
+    std::unordered_set<uint32_t> seen_key_ids;
+    seen_key_ids.reserve(env_count);
     for (uint32_t i = 0; i < env_count; ++i) {
         auto& env = m.envelopes[i];
-        uint32_t blob_len = 0;
-        if (!r.read_u32(env.key_id) || !r.read_string(env.aad) ||
-            !r.read_u8(env.plain_flags) || !r.read_u32(env.plain_raw_len) ||
+        uint32_t blob_len = 0, dp_count = 0;
+        if (!r.read_u32(env.key_id) || !r.read_string(env.aad)) return false;
+        if (!seen_key_ids.insert(env.key_id).second) return false;
+        if (!r.read_u32(dp_count)) return false;
+        if (static_cast<size_t>(dp_count) > r.remaining() / kDownloadPlanEntryBytes) {
+            return false;
+        }
+        env.download_plan.resize(dp_count);
+        for (uint32_t j = 0; j < dp_count; ++j) {
+            auto& dp = env.download_plan[j];
+            if (!r.read_bytes(dp.chunk_id.data(), 32) ||
+                !r.read_u32(dp.remote_pack_id) ||
+                !r.read_u64(dp.remote_offset) ||
+                !r.read_u32(dp.comp_len)) {
+                return false;
+            }
+        }
+        if (!r.read_u8(env.plain_flags) || !r.read_u32(env.plain_raw_len) ||
             !r.read_u32(blob_len)) {
             return false;
         }

@@ -380,16 +380,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // while the published offsets point at bytes that now belong to another version.
         // Re-using a pack id across versions is never correct: old manifests keep pointing at
         // that file, so they must be given a distinct one.
-        for (const auto& dp : pm.download_plan) {
-            if (dp.remote_pack_id != opts.pack_id) continue;
+        bool collides = false;
+        pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            if (dp.remote_pack_id == opts.pack_id) collides = true;
+            known_chunks[dp.chunk_id] = dp;
+        });
+        if (collides) {
             out_error = "Previous manifest v" + std::to_string(pm.version) +
                         " locates chunks in pack " + std::to_string(opts.pack_id) +
                         ", which this run overwrites; pick a different pack id for this "
                         "version (or re-pack that version instead of a new one)";
             return false;
-        }
-        for (const auto& dp : pm.download_plan) {
-            known_chunks[dp.chunk_id] = dp;
         }
     }
 
@@ -469,7 +470,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (have_tip) {
             for (const auto& pm : opts.previous_manifests) {
                 if (pm.version != tip_version) continue;
-                for (const auto& dp : pm.download_plan) prev_tip_chunks.insert(dp.chunk_id);
+                pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+                    prev_tip_chunks.insert(dp.chunk_id);
+                });
             }
         }
     }
@@ -537,8 +540,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     uint64_t full_cursor      = 0;
     uint64_t full_tail_cursor = 0;
     // Tail entries are collected with offsets relative to the tail file and rebased by
-    // full_cursor when the two sections are joined.
-    std::vector<DownloadPlanEntry> full_tail_plan;
+    // full_cursor when the two sections are joined. Per key_id, because fmt 9 makes the plan an
+    // envelope-local table: a chunk may only be indexed from the envelope that owns it.
+    std::map<uint32_t, std::vector<DownloadPlanEntry>> full_tail_plan;
+
+    // Plan tables under construction, split the same way. A chunk is routed to the bucket of the
+    // key_id whose envelope will carry it, which is the same key_id that derived its content key.
+    std::map<uint32_t, std::vector<DownloadPlanEntry>> delta_plan;
+    std::map<uint32_t, std::vector<DownloadPlanEntry>> full_plan;
+    // Location of an already-emitted chunk, per manifest kind and key_id: chunk_id is unique
+    // within one content key but not across key_ids, so the key has to be part of the lookup.
+    std::map<std::pair<uint32_t, Hash32>, DownloadPlanEntry> delta_located;
+    std::map<std::pair<uint32_t, Hash32>, DownloadPlanEntry> full_located;
 
     // Every file is chunked first; envelopes are sealed afterwards because the v2
     // envelope stores a download_plan index per chunk, so the plans must be complete.
@@ -663,14 +676,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                                        static_cast<std::streamsize>(comp_len));
                         if (!full_ofs) return false;
                         full_cursor += comp_len;
-                        full_manifest.download_plan.push_back(full_dp);
+                        full_plan[key_id].push_back(full_dp);
                     } else {
                         full_dp.remote_offset = full_tail_cursor;
                         full_tail_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
                                             static_cast<std::streamsize>(comp_len));
                         if (!full_tail_ofs) return false;
                         full_tail_cursor += comp_len;
-                        full_tail_plan.push_back(full_dp);
+                        full_tail_plan[key_id].push_back(full_dp);
                     }
                     out_report.new_pack_bytes += comp_len;
                     out_report.new_unique_chunks++;
@@ -679,7 +692,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     auto hist_it = known_chunks.find(mle.chunk_id);
                     if (hist_it != known_chunks.end()) {
                         out_report.reused_chunks++;
-                        delta_manifest.download_plan.push_back(hist_it->second);
+                        delta_plan[key_id].push_back(hist_it->second);
                     } else {
                         DownloadPlanEntry dp{};
                         dp.chunk_id       = mle.chunk_id;
@@ -695,7 +708,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         out_report.new_unique_chunks++;
                         out_report.new_pack_bytes += comp_len;
                         known_chunks[mle.chunk_id] = dp;
-                        delta_manifest.download_plan.push_back(dp);
+                        delta_plan[key_id].push_back(dp);
                     }
                 }
                 emitted.emplace(mle.chunk_id, full_dp);
@@ -778,9 +791,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     out_error = "Failed to read the full pack staging file: " + full_tail_path;
                     return false;
                 }
-                for (auto& dp : full_tail_plan) {
-                    dp.remote_offset += full_cursor;
-                    full_manifest.download_plan.push_back(dp);
+                for (auto& kvtail : full_tail_plan) {
+                    for (auto& dp : kvtail.second) {
+                        dp.remote_offset += full_cursor;
+                        full_plan[kvtail.first].push_back(dp);
+                    }
                 }
                 full_cursor += full_tail_cursor;
             }
@@ -820,7 +835,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // it. A stale or self-referential previous manifest (e.g. re-packing the
         // same version) would otherwise publish offsets into a pack that was just
         // truncated.
-        for (const auto& dp : delta_manifest.download_plan) {
+        for (const auto& kvplan : delta_plan) {
+          for (const auto& dp : kvplan.second) {
             if (dp.remote_pack_id != opts.pack_id) continue;
             // Phrased so a near-UINT64_MAX offset cannot wrap the check into a pass.
             if (dp.comp_len > delta_cursor || dp.remote_offset > delta_cursor - dp.comp_len) {
@@ -830,6 +846,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                             std::to_string(delta_cursor) + " bytes";
                 return false;
             }
+          }
         }
     }
 
@@ -871,8 +888,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
             if (want_delta) {
                 ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                        delta_manifest.download_plan,
-                                                        opts.compression_level);
+                                                        delta_plan[kid], opts.compression_level);
                 if (sealed.cipher_blob.empty()) {
                     out_error = "Delta manifest cannot describe the files of key_id=" +
                                 std::to_string(kid) +
@@ -883,8 +899,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
             if (want_base) {
                 ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                        full_manifest.download_plan,
-                                                        opts.compression_level);
+                                                        full_plan[kid], opts.compression_level);
                 if (sealed.cipher_blob.empty()) {
                     out_error = "Full manifest cannot describe the files of key_id=" +
                                 std::to_string(kid) +

@@ -210,7 +210,7 @@ bool absorb_manifest(const Manifest& manifest, const std::unordered_map<uint32_t
         std::vector<FileEntry> entries;
         const std::string aad = "v" + std::to_string(manifest.version) + ":key" +
                                 std::to_string(env.key_id);
-        if (!open_envelope(env, kit->second, aad, manifest.download_plan, entries)) {
+        if (!open_envelope(env, kit->second, aad, entries)) {
             err = "key_id=" + std::to_string(env.key_id) +
                   " does not open its envelope (wrong key, or the envelope was sealed for "
                   "another release)";
@@ -239,9 +239,10 @@ bool load_release_snapshot(const std::string& manifest_path,
         err = "cannot read manifest " + manifest_path;
         return false;
     }
-    out.version       = m.version;
-    out.salt_id       = m.salt_id;
-    out.download_plan = m.download_plan;
+    out.version = m.version;
+    out.salt_id = m.salt_id;
+    m.for_each_plan_entry(
+        [&](const DownloadPlanEntry& dp) { out.download_plan.push_back(dp); });
     return absorb_manifest(m, keys, out, err);
 }
 
@@ -352,11 +353,25 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
 
     // The target release's own plan is the authority for where a chunk lives. It came out of the
     // snapshot read above, so this does not touch the packs a second time.
+    //
+    // fmt 9: the plan is per envelope, so each chunk is routed back to the key_id whose envelope
+    // carries it. The chunk itself does not publish that - it is BLAKE3 of a blob sealed with
+    // derive_content_key(envelope_key[key_id]) - so the file entries, which do know their
+    // envelope, are indexed by chunk id in the same pass that reads the snapshot.
+    std::unordered_map<Hash32, uint32_t, Hash32Hash> chunk_owner;
+    chunk_owner.reserve(to.download_plan.size());
+    for (const auto& kv : to.files) {
+        for (const auto& c : kv.second.entry.chunks) chunk_owner.emplace(c.chunk_id, kv.second.key_id);
+    }
+
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> to_locations;
     to_locations.reserve(to.download_plan.size());
     for (const auto& dp : to.download_plan) to_locations[dp.chunk_id] = dp;
 
-    std::unordered_map<Hash32, size_t, Hash32Hash> plan_index;
+    // Per-key_id plan and index: plan_pos is an index into the payload envelope's own plan now,
+    // so one shared vector would make every envelope's indices ambiguous.
+    std::map<uint32_t, std::vector<DownloadPlanEntry>> plan_by_key;
+    std::map<uint32_t, std::unordered_map<Hash32, size_t, Hash32Hash>> index_by_key;
     // What a client holding the from-release already has on disk. Reusing a chunk it already
     // stores costs no download, so it must not be counted in new_bytes - that field is what the
     // release script quotes as "this hotfix costs N bytes", and counting shared chunks inflated
@@ -365,12 +380,14 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     from_chunks.reserve(from.download_plan.size());
     for (const auto& dp : from.download_plan) from_chunks.insert(dp.chunk_id);
 
-    auto locate = [&](const Hash32& id) -> bool {
-        if (plan_index.find(id) != plan_index.end()) return true;
+    auto locate = [&](const Hash32& id, uint32_t key_id) -> bool {
+        auto& plan  = plan_by_key[key_id];
+        auto& index = index_by_key[key_id];
+        if (index.find(id) != index.end()) return true;
         const auto it = to_locations.find(id);
         if (it == to_locations.end()) return false;
-        plan_index[id] = patch.manifest.download_plan.size();
-        patch.manifest.download_plan.push_back(it->second);
+        index[id] = plan.size();
+        plan.push_back(it->second);
         if (from_chunks.find(id) == from_chunks.end()) out.new_bytes += it->second.comp_len;
         return true;
     };
@@ -378,7 +395,8 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     std::map<uint32_t, std::vector<FileEntry>> by_key;
     for (auto& rf : changed) {
         for (const auto& c : rf.entry.chunks) {
-            if (!locate(c.chunk_id)) {
+            // Owned by the envelope the entry came out of, not inferred from the chunk.
+            if (!locate(c.chunk_id, rf.key_id)) {
                 err = "chunk " + std::string("of ") + rf.entry.virtual_path +
                       " is not described by the target release's plan";
                 return false;
@@ -386,7 +404,7 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         }
         by_key[rf.key_id].push_back(std::move(rf.entry));
     }
-    out.chunk_count = patch.manifest.download_plan.size();
+    for (const auto& kv : plan_by_key) out.chunk_count += kv.second.size();
 
     // Seal one envelope per key_id, under the patch AAD so it cannot be moved into a manifest.
     for (auto& kv : by_key) {
@@ -397,7 +415,7 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         }
         ManifestEnvelope env = seal_envelope(
             kv.first, patch_envelope_aad(from.version, patch_id, kv.first), kit->second, kv.second,
-            patch.manifest.download_plan, opts.compression_level);
+            plan_by_key[kv.first], opts.compression_level);
         if (env.cipher_blob.empty()) {
             err = "failed to seal the patch envelope for key_id=" + std::to_string(kv.first);
             return false;

@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 #include <random>
@@ -277,7 +278,7 @@ void test_end_to_end_lifecycle() {
 
         size_t total_ranges = 0;
         size_t total_chunks = 0;
-        check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1,
+        check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, nullptr, 0, 1,
                                  64 * 1024, 4 * 1024 * 1024, nullptr, 0, &total_ranges,
                                  &total_chunks) ==
                   CASVFS_OK,
@@ -288,7 +289,7 @@ void test_end_to_end_lifecycle() {
         // per-range counts first. Handing every range the same base (which this test used to
         // do) hides the bug it is meant to catch, because range 0 then reads range N's data.
         if (total_ranges > 0) {
-            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1,
+            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, nullptr, 0, 1,
                                      64 * 1024, 4 * 1024 * 1024, reqs.data(), reqs.size(),
                                      &total_ranges, &total_chunks) == CASVFS_OK,
                   "casvfs_plan_ranges header pass failed");
@@ -301,7 +302,7 @@ void test_end_to_end_lifecycle() {
                 offset           += fit;
             }
             check(offset == total_chunks, "the per-range counts do not add up");
-            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1,
+            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, nullptr, 0, 1,
                                      64 * 1024, 4 * 1024 * 1024, reqs.data(), reqs.size(),
                                      &total_ranges, &total_chunks) == CASVFS_OK,
                   "casvfs_plan_ranges fill failed");
@@ -326,7 +327,10 @@ void test_end_to_end_lifecycle() {
         // Pull missing chunks from simulated CDN packs
         std::vector<std::vector<uint8_t>> chunk_storage;
         std::vector<casvfs_chunk_input_t> inputs;
-        for (const auto& dp : m.download_plan) {
+        // fmt 9 keeps locations inside each envelope; this fixture wants the release's whole plan.
+        std::vector<DownloadPlanEntry> all_plan;
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) { all_plan.push_back(dp); });
+        for (const auto& dp : all_plan) {
             std::ostringstream pname;
             pname << (tmp_root / "cdn").string() << "/cdn_pack_v"
                   << std::setw(4) << std::setfill('0') << dp.remote_pack_id << ".bin";
@@ -336,9 +340,9 @@ void test_end_to_end_lifecycle() {
             pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(dp.comp_len));
             chunk_storage.push_back(std::move(buf));
         }
-        for (size_t i = 0; i < m.download_plan.size(); ++i) {
+        for (size_t i = 0; i < all_plan.size(); ++i) {
             casvfs_chunk_input_t ci{};
-            std::memcpy(ci.chunk_id, m.download_plan[i].chunk_id.data(), 32);
+            std::memcpy(ci.chunk_id, all_plan[i].chunk_id.data(), 32);
             ci.ciphertext = chunk_storage[i].data();
             ci.comp_len   = static_cast<uint32_t>(chunk_storage[i].size());
             inputs.push_back(ci);
@@ -405,14 +409,14 @@ void test_end_to_end_lifecycle() {
     {
         const uint8_t* extra_list[1] = {m2_bytes.data()};
         const size_t   extra_lens[1] = {m2_bytes.size()};
-        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, extra_list, extra_lens, 1,
+        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, 1, extra_list, extra_lens, 1,
                             &gc1) == CASVFS_OK,
               "GC with a protected pre-download failed");
     }
     // A length array without the matching bytes is an argument error, not "protect nothing":
     // silently protecting nothing is what deletes a pre-download.
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 1, &gc1) ==
-              CASVFS_ERR_INVALID_ARG,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, 1,
+                        &gc1) == CASVFS_ERR_INVALID_ARG,
           "run_gc must reject extra manifest count without arrays");
 
     // Keys are memory-only, so the re-created engine has none at all. Activating in that state
@@ -502,8 +506,8 @@ void test_end_to_end_lifecycle() {
     check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
           "re-activate v2 failed");
     casvfs_gc_stats_t gc2{};
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0, &gc2) ==
-              CASVFS_OK,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, 0,
+                        &gc2) == CASVFS_OK,
           "Final GC failed");
     // Verify v2 files are still 100% intact after GC
     {
@@ -645,7 +649,8 @@ void test_security_and_crash_hardening() {
         Manifest forged_v200{};
         forged_v200.version = 200;
         forged_v200.salt_id = 1;
-        forged_v200.download_plan = plan;
+        // fmt 9: the plan belongs to the envelope, so a spliced envelope brings its own table
+        // with it - which is exactly why the AAD must cover that table (it does).
         forged_v200.envelopes.push_back(old_env);
 
         CasVfs vfs(VfsConfig{(tmp_root / "replay_store").string(), 128 * 1024, 1024 * 1024});
@@ -825,19 +830,20 @@ struct TestVersion {
     std::vector<uint8_t> plaintext;
 };
 
-// Builds a one-file manifest whose plan and envelope describe the same chunk. The v2
-// envelope addresses chunks by plan index, so the plan has to exist before sealing.
+// Builds a one-file manifest whose plan and envelope describe the same chunk. FileEntry::plan_pos
+// indexes the *envelope's* plan, so that table is built here and handed straight to the seal.
 void append_sealed_file(Manifest& manifest,
                         uint32_t key_id,
                         const std::string& aad,
                         const Key32& key,
                         std::vector<FileEntry> entries) {
+    std::vector<DownloadPlanEntry> plan;
     for (const auto& fe : entries) {
         for (const auto& c : fe.chunks) {
-            manifest.download_plan.push_back({c.chunk_id, manifest.version, 0, c.comp_len});
+            plan.push_back({c.chunk_id, manifest.version, 0, c.comp_len});
         }
     }
-    ManifestEnvelope env = seal_envelope(key_id, aad, key, entries, manifest.download_plan);
+    ManifestEnvelope env = seal_envelope(key_id, aad, key, entries, plan);
     check(!env.cipher_blob.empty(), "seal_envelope could not describe its own download_plan");
     manifest.envelopes.push_back(std::move(env));
 }
@@ -1084,14 +1090,16 @@ void test_review_regressions() {
 
         Manifest m{};
         check(load_manifest_file(rep.manifest_path, m), "cache regression manifest unreadable");
-        check(m.download_plan.size() == 1, "test setup: both files should share one chunk id");
+        check(m.total_plan_entries() == 1,
+              "test setup: both files should share one chunk id");
+        const std::vector<DownloadPlanEntry>& only_plan = m.envelopes.at(0).download_plan;
 
         CasVfs vfs({(root / "store").string()});
         check(vfs.init(), "cache regression init failed");
         vfs.add_key(0, Key32{});
         const auto pack = read_file(rep.pack_path);
         std::vector<VolumeStore::PendingChunk> chunks;
-        for (const auto& dp : m.download_plan) {
+        for (const auto& dp : only_plan) {
             VolumeStore::PendingChunk pc{};
             pc.chunk_id = dp.chunk_id;
             pc.ciphertext.assign(pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
@@ -1256,10 +1264,27 @@ void test_reinit_and_gc_do_not_deadlock() {
     chunk.chunk_id = blake3_hash(chunk.ciphertext.data(), chunk.ciphertext.size());
     Manifest m{};
     m.version = 1;
-    m.download_plan.push_back({chunk.chunk_id, 1, 0, static_cast<uint32_t>(chunk.ciphertext.size())});
+    // The commit persists this manifest, so it has to be a real one: an envelope that names the
+    // chunk in its plan, sealed under the public key. The case never activates it - it exists so
+    // the commit has something to point at, which since fmt 9 can only be an envelope.
+    // A real file entry so the activation below can succeed: a commit that mounts requires every
+    // chunk of every file to be present, which is exactly what this fixture does - one raw chunk,
+    // one file made of it.
+    {
+        FileEntry fe{};
+        fe.virtual_path = "x.bin";
+        fe.raw_size = chunk.ciphertext.size();
+        ChunkRef ref{};
+        ref.chunk_id = chunk.chunk_id;
+        ref.raw_len  = static_cast<uint32_t>(chunk.ciphertext.size());
+        ref.comp_len = ref.raw_len;
+        fe.chunks.push_back(ref);
+        append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
+    }
     {
         CasVfs vfs({store});
         check(vfs.init(), "reinit/gc setup init failed");
+        vfs.add_key(0, Key32{});
         check(vfs.commit_downloaded_chunks({chunk}, &m), "reinit/gc setup commit failed");
     }
 
@@ -1374,13 +1399,14 @@ void test_manifest_v3_wire_format() {
     Manifest m{};
     m.version = 1;
     append_sealed_file(m, 0, "v1:key0", key0, {fe});
-    check(m.download_plan.size() == fe.chunks.size(), "plan must describe every chunk");
+    check(m.total_plan_entries() == fe.chunks.size(), "plan must describe every chunk");
+    const std::vector<DownloadPlanEntry>& m_plan = m.envelopes.at(0).download_plan;
 
     // 41-byte ChunkRef: 32 bytes of chunk_id + 8 of raw_offset + 4 of comp_len are gone.
     // The fixed part is the tag table (u16 count + strings), the file count, and one
     // file header; everything above that is the per-chunk cost.
     std::vector<uint8_t> payload;
-    check(serialize_file_entries({fe}, m.download_plan, payload), "serialize_file_entries failed");
+    check(serialize_file_entries({fe}, m_plan, payload), "serialize_file_entries failed");
     size_t tag_table_bytes = 2;
     for (const auto& tag : fe.tags) tag_table_bytes += 4 + tag.size();
     // A FileEntry header is path + raw_size(8) + tag count(2) + tag indices(2 each) +
@@ -1396,7 +1422,7 @@ void test_manifest_v3_wire_format() {
     // chunk_id/comp_len, so reads must see the exact original entry including tags.
     {
         std::vector<FileEntry> got;
-        check(open_envelope(m.envelopes[0], key0, "v1:key0", m.download_plan, got),
+        check(open_envelope(m.envelopes[0], key0, "v1:key0", got),
               "envelope did not round-trip");
         check(got.size() == 1 && got[0].chunks.size() == fe.chunks.size(),
               "round-trip lost files or chunks");
@@ -1424,7 +1450,7 @@ void test_manifest_v3_wire_format() {
     // A wrong expected AAD (cross-version or cross-shard splice) is rejected before use.
     {
         std::vector<FileEntry> got;
-        check(!open_envelope(m.envelopes[0], key0, "v2:key0", m.download_plan, got),
+        check(!open_envelope(m.envelopes[0], key0, "v2:key0", got),
               "mismatched expected_aad opened an envelope");
     }
 
@@ -1433,7 +1459,7 @@ void test_manifest_v3_wire_format() {
     {
         Manifest empty_plan{};
         std::vector<uint8_t> ignored;
-        check(!serialize_file_entries({fe}, empty_plan.download_plan, ignored),
+        check(!serialize_file_entries({fe}, std::vector<DownloadPlanEntry>{}, ignored),
               "seal accepted a chunk that is absent from the download plan");
     }
 
@@ -1453,7 +1479,7 @@ void test_manifest_v3_wire_format() {
         Manifest forged{};
         std::vector<uint8_t> plain;
         // Build a payload whose first chunk index is 99 while the plan has 4 entries.
-        std::vector<DownloadPlanEntry> big_plan = m.download_plan;
+        std::vector<DownloadPlanEntry> big_plan = m_plan;
         for (int i = 0; i < 100; ++i) {
             DownloadPlanEntry dp{};
             dp.chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>(&i), sizeof(i));
@@ -1464,7 +1490,7 @@ void test_manifest_v3_wire_format() {
         tamper[0].chunks[0].chunk_id = big_plan.back().chunk_id;
         // Serializing against the 4-entry plan must fail: index 99 is not there.
         std::vector<uint8_t> never;
-        check(!serialize_file_entries(tamper, m.download_plan, never),
+        check(!serialize_file_entries(tamper, m_plan, never),
               "serializer accepted a chunk index beyond the plan");
     }
 
@@ -1474,10 +1500,10 @@ void test_manifest_v3_wire_format() {
         mismatched.raw_size += 1;
         ManifestEnvelope env{};
         std::vector<uint8_t> plain;
-        check(sealed_payload({mismatched}, m.download_plan, env, plain),
+        check(sealed_payload({mismatched}, m_plan, env, plain),
               "setup: sealing a mismatched raw_size should work");
         std::vector<FileEntry> got;
-        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+        check(!open_envelope(env, key0, "v1:key0", got),
               "sum(raw_len) != raw_size was accepted");
     }
 
@@ -1486,11 +1512,11 @@ void test_manifest_v3_wire_format() {
         ManifestEnvelope env = m.envelopes[0];
         env.plain_raw_len = kMaxEnvelopePlainBytes + 1u;
         std::vector<FileEntry> got;
-        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+        check(!open_envelope(env, key0, "v1:key0", got),
               "plain_raw_len above the limit was accepted");
 
         env.plain_raw_len = kMinEnvelopePlainBytes - 1u;
-        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+        check(!open_envelope(env, key0, "v1:key0", got),
               "plain_raw_len below the minimum was accepted");
     }
 
@@ -1505,12 +1531,12 @@ void test_manifest_v3_wire_format() {
         const uint32_t honest_len = env.plain_raw_len;
         env.plain_raw_len = honest_len + 1u; // in range, so only the tag can catch it
         std::vector<FileEntry> got;
-        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+        check(!open_envelope(env, key0, "v1:key0", got),
               "a forged plain_raw_len inside the legal range was accepted");
 
         env = m.envelopes[0];
         env.plain_flags = static_cast<uint8_t>(env.plain_flags ^ 0x01u);
-        check(!open_envelope(env, key0, "v1:key0", m.download_plan, got),
+        check(!open_envelope(env, key0, "v1:key0", got),
               "a forged plain_flags was accepted");
     }
 
@@ -1520,7 +1546,7 @@ void test_manifest_v3_wire_format() {
         empty.version = 1;
         append_sealed_file(empty, 0, "v1:key0", key0, {});
         std::vector<FileEntry> got{fe};
-        check(open_envelope(empty.envelopes[0], key0, "v1:key0", empty.download_plan, got),
+        check(open_envelope(empty.envelopes[0], key0, "v1:key0", got),
               "empty envelope failed to open");
         check(got.empty(), "empty envelope reported files");
     }
@@ -1577,7 +1603,7 @@ void test_manifest_v3_wire_format() {
         Manifest delta{};
         check(load_manifest_file(rep.manifest_path, delta), "ingested manifest did not load");
         std::vector<FileEntry> entries;
-        check(open_envelope(delta.envelopes[0], key0, "v7:key0", delta.download_plan, entries),
+        check(open_envelope(delta.envelopes[0], key0, "v7:key0", entries),
               "ingested envelope did not open");
         check(entries.size() == 2, "ingested envelope lost files");
         // Files the packager did not classify land in the default tag, never in "no tag".
@@ -1638,7 +1664,7 @@ void test_tag_whitelist_packing() {
     Manifest m{};
     check(load_manifest_file(rep.manifest_path, m), "tagged manifest did not load");
     std::vector<FileEntry> entries;
-    check(open_envelope(m.envelopes[0], key0, "v11:key0", m.download_plan, entries),
+    check(open_envelope(m.envelopes[0], key0, "v11:key0", entries),
           "tagged envelope did not open");
     check(entries.size() == 3, "tagged envelope lost files");
 
@@ -1910,8 +1936,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         for (const auto& env : m.envelopes) {
             if (env.key_id != key_id) continue;
             std::vector<casvfs::FileEntry> entries;
-            if (!casvfs::open_envelope(env, key, "v100:key" + std::to_string(key_id),
-                                       m.download_plan, entries)) {
+            if (!casvfs::open_envelope(env, key, "v100:key" + std::to_string(key_id), entries)) {
                 return false;
             }
             for (const auto& fe : entries) {
@@ -1940,7 +1965,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         check(true, "adding the public key failed");
 
     std::vector<casvfs::VolumeStore::PendingChunk> staged;
-    for (const auto& dp : m.download_plan) {
+    m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         std::vector<uint8_t> bytes;
         check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
                               dp.comp_len, bytes),
@@ -1949,7 +1974,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         pc.chunk_id   = dp.chunk_id;
         pc.ciphertext = std::move(bytes);
         staged.push_back(std::move(pc));
-    }
+    });
     check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
     check(vfs.activate_manifest(m), "activate failed");
 
@@ -2039,11 +2064,9 @@ void test_patch_wire_format() {
         dp.remote_pack_id = 261130;
         dp.remote_offset  = 0;
         dp.comp_len       = ref.comp_len;
-        pm.manifest.download_plan.push_back(dp);
-
         ManifestEnvelope env = seal_envelope(
             0, patch_envelope_aad(base_version, patch_id, 0), key, {fe},
-            pm.manifest.download_plan);
+            std::vector<DownloadPlanEntry>{dp});
         check(!env.cipher_blob.empty(), "patch envelope sealing failed");
         pm.manifest.envelopes.push_back(env);
         return pm;
@@ -2065,7 +2088,7 @@ void test_patch_wire_format() {
         check(back.deleted_paths[0] == "hotfix/also_gone.bin" &&
                   back.deleted_paths[1] == "hotfix/gone.bin",
               "deleted_paths must come back sorted");
-        check(back.manifest.download_plan.size() == 1, "download_plan lost in round trip");
+        check(back.manifest.total_plan_entries() == 1, "download_plan lost in round trip");
 
         const auto bytes2 =
             serialize_patch_manifest(make_patch(1, 0x11, {"hotfix/also_gone.bin", "hotfix/gone.bin"}));
@@ -2078,13 +2101,11 @@ void test_patch_wire_format() {
         const auto p1 = make_patch(1, 0x11, {});
         std::vector<FileEntry> out;
         check(!open_envelope(p1.manifest.envelopes[0], key,
-                             patch_envelope_aad(base_version, 2, 0),
-                             p1.manifest.download_plan, out),
+                             patch_envelope_aad(base_version, 2, 0), out),
               "a p1 envelope must not open under p2's AAD");
         out.clear();
         check(open_envelope(p1.manifest.envelopes[0], key,
-                            patch_envelope_aad(base_version, 1, 0),
-                            p1.manifest.download_plan, out),
+                            patch_envelope_aad(base_version, 1, 0), out),
               "a p1 envelope must open under p1's AAD");
 
         const std::string patch_aad = patch_envelope_aad(base_version, 1, 0);
@@ -2243,7 +2264,7 @@ void test_patch_review_regressions() {
         check(pm.manifest.envelopes.size() == 1, "the patch must carry one envelope");
         std::vector<FileEntry> entries;
         check(open_envelope(pm.manifest.envelopes[0], key0,
-                            patch_envelope_aad(version, 1, 0), pm.manifest.download_plan, entries),
+                            patch_envelope_aad(version, 1, 0), entries),
               "a patch containing an empty file must open");
         bool saw_empty = false;
         for (const auto& fe : entries) {
@@ -2270,7 +2291,7 @@ void test_patch_review_regressions() {
         check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m),
               "manifest load failed");
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& dp : m.download_plan) {
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
             check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
                                   dp.comp_len, bytes),
@@ -2279,7 +2300,7 @@ void test_patch_review_regressions() {
             pc.chunk_id   = dp.chunk_id;
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
-        }
+        });
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
         check(vfs.activate_manifest(m), "activate failed");
 
@@ -2537,7 +2558,7 @@ void test_envelope_larger_than_the_chunk_cap_round_trips() {
           "the fixture must stay inside the envelope cap");
 
     std::vector<FileEntry> opened;
-    check(casvfs::open_envelope(env, pub, "v100:key0", plan, opened),
+    check(casvfs::open_envelope(env, pub, "v100:key0", opened),
           "an envelope above the per-chunk cap must still open");
     check(opened.size() == kEntries,
           ("every entry must come back, got " + std::to_string(opened.size())).c_str());
@@ -2547,7 +2568,7 @@ void test_envelope_larger_than_the_chunk_cap_round_trips() {
     // An envelope sealed under a different version must still be refused at the AAD, so the larger
     // ceiling did not loosen the binding that makes a spliced envelope fail.
     std::vector<FileEntry> spliced;
-    check(!casvfs::open_envelope(env, pub, "v101:key0", plan, spliced),
+    check(!casvfs::open_envelope(env, pub, "v101:key0", spliced),
           "a larger ceiling must not weaken the version binding");
 
     std::cout << "[PASS] test_envelope_larger_than_the_chunk_cap_round_trips" << '\n';
@@ -2624,7 +2645,7 @@ void test_activation_replaces_the_file_table() {
 
     auto stage = [&](const Manifest& m, const fs::path& cdn) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& dp : m.download_plan) {
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
             if (!read_pack_range(cdn / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
                                  dp.comp_len, bytes)) {
@@ -2634,7 +2655,7 @@ void test_activation_replaces_the_file_table() {
             pc.chunk_id   = dp.chunk_id;
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
-        }
+        });
         return staged;
     };
 
@@ -2753,7 +2774,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         bool found = false;
         for (const auto& env : base.envelopes) {
             std::vector<FileEntry> entries;
-            if (!open_envelope(env, key0, "v300:key0", base.download_plan, entries)) continue;
+            if (!open_envelope(env, key0, "v300:key0", entries)) continue;
             for (const auto& fe : entries) {
                 if (fe.virtual_path == "shared.txt" && !fe.chunks.empty()) {
                     shared_id = fe.chunks[0].chunk_id;
@@ -2770,7 +2791,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
 
     auto stage = [&](const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& dp : m.download_plan) {
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
             if (!read_pack_range(dir / "cdn_a" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
                                  dp.comp_len, bytes)) {
@@ -2780,7 +2801,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
             pc.chunk_id   = dp.chunk_id;
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
-        }
+        });
         return staged;
     };
 
@@ -2788,14 +2809,14 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     check(vfs.activate_manifest(base), "base activation failed");
 
     std::vector<VolumeStore::PendingChunk> patch_chunks;
-    for (const auto& dp : patch.manifest.download_plan) {
+    patch.manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         std::vector<uint8_t> bytes;
         if (!read_pack_range(dir / "cdn_b" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
                              dp.comp_len, bytes)) {
             check(false, "cannot read a patch chunk");
         }
         patch_chunks.push_back({dp.chunk_id, std::move(bytes)});
-    }
+    });
     check(vfs.commit_downloaded_chunks(patch_chunks), "patch staging failed");
     check(vfs.apply_patch(patch, &err), ("apply failed: " + err).c_str());
     check(vfs.store().has_chunk(shared_id), "test setup: the shared chunk must be present");
@@ -2893,8 +2914,10 @@ void test_patch_equals_release() {
     check(casvfs::load_patch_manifest_file(prep.patch_path, patch), "the patch must load back");
 
     const std::string cdn = (dir / "cdn").string();
-    auto stage = [&](casvfs::CasVfs& vfs, const std::vector<DownloadPlanEntry>& plan) {
+    auto stage = [&](casvfs::CasVfs& vfs, const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
+        std::vector<DownloadPlanEntry> plan;
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) { plan.push_back(dp); });
         for (const auto& dp : plan) {
             std::vector<uint8_t> bytes;
             if (!read_pack_range(cdn + "/" + cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
@@ -2916,11 +2939,11 @@ void test_patch_equals_release() {
     {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m), "A manifest");
-        check(stage(a, m.download_plan), "A staging failed");
+        check(stage(a, m), "A staging failed");
         check(a.activate_manifest(m), "A activate failed");
     }
     // The patch's own chunks, then apply.
-    check(stage(a, patch.manifest.download_plan), "A patch staging failed");
+    check(stage(a, patch.manifest), "A patch staging failed");
     check(a.apply_patch(patch, &err), ("A apply failed: " + err).c_str());
     check(a.current_patch().patch_id == 1, "A must report the applied patch");
 
@@ -2931,7 +2954,7 @@ void test_patch_equals_release() {
     {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0101.bin").string(), m), "B manifest");
-        check(stage(b, m.download_plan), "B staging failed");
+        check(stage(b, m), "B staging failed");
         check(b.activate_manifest(m), "B activate failed");
     }
 
@@ -3290,7 +3313,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
     // does, without the network.
     {
         std::vector<casvfs::VolumeStore::PendingChunk> staged;
-        for (const auto& dp : manifest.download_plan) {
+        manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
             check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
                                   dp.comp_len, bytes),
@@ -3299,7 +3322,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
             pc.chunk_id   = dp.chunk_id;
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
-        }
+        });
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
     }
     check(vfs.activate_manifest(manifest), "activate failed");
@@ -3579,6 +3602,276 @@ void test_cli_filtered_sync_end_to_end() {
 // The command line is the only statement of what a run is about. plan/sync/activate/gc all take
 // the same --tag/--file, and the store remembers none of them: what a store holds after a filtered
 // install is exactly what that install named, and re-running the same command downloads nothing.
+// ============================================================================
+// fmt 9: per-envelope download_plan and locked_key_ids pre-download
+// ============================================================================
+
+// One encrypted chunk plus the file entry that references it, ready to be sealed into an envelope.
+struct EnvFixture {
+    std::vector<FileEntry>         entries;
+    std::vector<DownloadPlanEntry> plan;
+    std::vector<std::vector<uint8_t>> ciphertexts; // parallel to `plan`
+};
+
+static EnvFixture make_env_fixture(const Key32& envelope_key, uint32_t pack_id, uint32_t salt,
+                                   const std::vector<std::pair<std::string, std::string>>& files) {
+    EnvFixture fx{};
+    size_t index = 0;
+    for (const auto& [vpath, tag] : files) {
+        // Filled from the file's own name plus its position: two files whose names happen to be
+        // the same length ("a.bin" and "b.bin") must still produce two different chunks, or a test
+        // that swaps plan rows would be swapping two rows that are byte-identical.
+        const size_t seed = std::hash<std::string>{}(vpath) + index * 131u;
+        std::vector<uint8_t> payload(64 * 1024, static_cast<uint8_t>(seed & 0xFFu));
+        payload[0] = static_cast<uint8_t>((seed >> 8) & 0xFFu);
+        payload[1] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
+        ++index;
+        const auto enc = test_encrypt(envelope_key, payload.data(), payload.size());
+
+        FileEntry fe{};
+        fe.virtual_path = vpath;
+        fe.raw_size     = payload.size();
+        if (!tag.empty()) fe.tags.push_back(tag);
+
+        ChunkRef ref{};
+        ref.chunk_id = enc.chunk_id;
+        ref.raw_len  = static_cast<uint32_t>(payload.size());
+        ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+        fe.chunks.push_back(ref);
+
+        DownloadPlanEntry dp{};
+        dp.chunk_id       = enc.chunk_id;
+        dp.remote_pack_id = pack_id;
+        dp.remote_offset  = 0;
+        dp.comp_len       = ref.comp_len;
+
+        fx.ciphertexts.push_back(enc.ciphertext);
+        fx.plan.push_back(dp);
+        fx.entries.push_back(std::move(fe));
+    }
+    (void)salt;
+    return fx;
+}
+
+// A release with three envelopes: key_id 0 (public, two tags), and two events at 20101/20102.
+// A client holding only the public key must be able to pre-download exactly one of the events.
+static Manifest make_three_envelope_manifest(const Key32& k0, const Key32& k20101,
+                                             const Key32& k20102) {
+    Manifest m{};
+    m.version = 100;
+    m.salt_id = 1;
+
+    auto pub = make_env_fixture(k0, 100, 1, {{"core/main.bin", "core"}, {"hd/hd_tex.bin", "hd_tex"}});
+    auto ev1 = make_env_fixture(k20101, 100, 1, {{"event/a.bin", "event_a"}});
+    auto ev2 = make_env_fixture(k20102, 100, 1, {{"event/b.bin", "event_b"}});
+
+    m.envelopes.push_back(
+        seal_envelope(0, "v100:key0", k0, pub.entries, pub.plan));
+    m.envelopes.push_back(
+        seal_envelope(20101, "v100:key20101", k20101, ev1.entries, ev1.plan));
+    m.envelopes.push_back(
+        seal_envelope(20102, "v100:key20102", k20102, ev2.entries, ev2.plan));
+    return m;
+}
+
+void test_fmt9_locked_key_ids_plan_exactly_that_envelope() {
+    const fs::path root = test_temp_root() / "casvfs_fmt9_locked";
+    fs::remove_all(root);
+
+    const Key32 k0     = Key32{};
+    const Key32 k20101 = Key32{0x11};
+    const Key32 k20102 = Key32{0x22};
+    const Manifest m = make_three_envelope_manifest(k0, k20101, k20102);
+
+    CasVfs vfs(VfsConfig{(root / "store").string(), 64u * 1024u * 1024u,
+                         512u * 1024u * 1024u});
+    check(vfs.init(), "fmt9 init failed");
+    vfs.add_key(0, k0);
+
+    const auto plan_chunks = [&](const SyncFilter& f) {
+        const auto missing = vfs.compute_missing_chunks(m, f);
+        std::set<std::string> ids;
+        for (const auto& dp : missing) ids.insert(to_hex(dp.chunk_id));
+        return ids;
+    };
+    const auto chunks_of = [&](uint32_t env_index) {
+        std::set<std::string> ids;
+        for (const auto& dp : m.envelopes.at(env_index).download_plan) {
+            ids.insert(to_hex(dp.chunk_id));
+        }
+        return ids;
+    };
+
+    // 1. Only the event, nothing public. The other event and both public chunks must be absent -
+    //    this is the case the whole change exists for: pre-download one locked activity without
+    //    dragging the releasable content along.
+    {
+        SyncFilter f{};
+        f.include_all_when_empty = true; // ignored: a selector is present
+        f.locked_key_ids = {20101};
+        const auto got = plan_chunks(f);
+        check(got == chunks_of(1), "locked_key_ids=20101 must plan exactly that envelope");
+        check(got.count(to_hex(m.envelopes[0].download_plan[0].chunk_id)) == 0,
+              "a public chunk must not be planned for a locked-only filter");
+        check(got.count(to_hex(m.envelopes[2].download_plan[0].chunk_id)) == 0,
+              "the other locked envelope must not be planned");
+    }
+
+    // 2. A tag plus a locked event: the tag narrows the readable envelope, the key id adds the
+    //    locked one, and hd_tex stays out.
+    {
+        SyncFilter f{};
+        f.tags           = {"core"};
+        f.locked_key_ids = {20101};
+        const auto got   = plan_chunks(f);
+        std::set<std::string> want = chunks_of(1);
+        // core/main.bin is the first file of the public envelope.
+        want.insert(to_hex(m.envelopes[0].download_plan[0].chunk_id));
+        check(got == want, "tags + locked_key_ids must plan the tag set plus that envelope");
+        check(got.count(to_hex(m.envelopes[0].download_plan[1].chunk_id)) == 0,
+              "hd_tex must stay out of a core-only plan");
+    }
+
+    // 3. Unfiltered still means the whole release.
+    {
+        SyncFilter f{};
+        check(plan_chunks(f).size() == 4, "an unfiltered plan must cover every envelope");
+    }
+
+    // 4. include_all_when_empty=false with a locked id: the selector wins, nothing is dropped.
+    {
+        SyncFilter f{};
+        f.include_all_when_empty = false;
+        f.locked_key_ids         = {20102};
+        check(plan_chunks(f) == chunks_of(2),
+              "a locked id must plan its envelope even when include_all_when_empty is false");
+    }
+
+    // 5. Nothing selected and include_all_when_empty=false plans nothing.
+    {
+        SyncFilter f{};
+        f.include_all_when_empty = false;
+        check(plan_chunks(f).empty(), "no selector and include_all=false must plan nothing");
+    }
+
+    // 6. Once the key is handed over, the same argument stops applying: tags decide, so an
+    //    unlocked event no longer drags in everything it contains.
+    {
+        vfs.add_key(20101, k20101);
+        SyncFilter f{};
+        f.tags           = {"core"};
+        f.locked_key_ids = {20101};
+        const auto got   = plan_chunks(f);
+        check(got.size() == 1,
+              ("an unlocked envelope must be filtered by tag, got " +
+               std::to_string(got.size()) + " chunk(s)").c_str());
+        check(got.count(to_hex(m.envelopes[0].download_plan[0].chunk_id)) == 1,
+              "only the core chunk should remain");
+    }
+
+    std::cout << "[PASS] test_fmt9_locked_key_ids_plan_exactly_that_envelope\n";
+}
+
+void test_fmt9_plan_is_bound_by_the_aad() {
+    const Key32 k0 = Key32{};
+    const Key32 k1 = Key32{0x33};
+
+    auto fx = make_env_fixture(k0, 100, 1, {{"a.bin", "core"}});
+    ManifestEnvelope env = seal_envelope(0, "v100:key0", k0, fx.entries, fx.plan);
+    check(!env.cipher_blob.empty(), "fmt9 AAD fixture: sealing failed");
+
+    // Control: the untouched envelope opens.
+    {
+        std::vector<FileEntry> got;
+        check(open_envelope(env, k0, "v100:key0", got), "an untouched envelope must open");
+    }
+
+    // Swapping chunk_id in the plaintext plan must fail: the AAD covers it, so a client can no
+    // longer be pointed at another chunk while the ciphertext still verifies.
+    {
+        ManifestEnvelope tampered = env;
+        tampered.download_plan[0].chunk_id = blake3_hash(reinterpret_cast<const uint8_t*>("x"), 1);
+        std::vector<FileEntry> got;
+        check(!open_envelope(tampered, k0, "v100:key0", got),
+              "a swapped plan chunk_id must fail the AAD");
+    }
+
+    // Editing comp_len is the other half of a location lie and must fail the same way.
+    {
+        ManifestEnvelope tampered = env;
+        tampered.download_plan[0].comp_len += 1;
+        std::vector<FileEntry> got;
+        check(!open_envelope(tampered, k0, "v100:key0", got),
+              "an edited plan comp_len must fail the AAD");
+    }
+
+    // Reordering two rows changes what plan_pos means, so it must fail too.
+    {
+        auto fx2 = make_env_fixture(k0, 100, 1, {{"a.bin", "core"}, {"b.bin", "core"}});
+        ManifestEnvelope two = seal_envelope(0, "v100:key0", k0, fx2.entries, fx2.plan);
+        check(!two.cipher_blob.empty(), "fmt9 AAD fixture: two-row sealing failed");
+        {
+            std::vector<FileEntry> got;
+            check(open_envelope(two, k0, "v100:key0", got),
+                  "the two-row envelope must open before it is tampered with");
+        }
+        std::swap(two.download_plan[0], two.download_plan[1]);
+        std::vector<FileEntry> got;
+        check(!open_envelope(two, k0, "v100:key0", got),
+              "reordering the plan must fail the AAD");
+    }
+
+    // A plan row may be relocated freely: where a blob is served from is not part of the seal,
+    // so mirroring a pack does not require re-sealing.
+    {
+        ManifestEnvelope moved = env;
+        moved.download_plan[0].remote_pack_id = 999;
+        moved.download_plan[0].remote_offset  = 123456;
+        std::vector<FileEntry> got;
+        check(open_envelope(moved, k0, "v100:key0", got),
+              "relocating a chunk must not break the seal");
+    }
+
+    // An envelope opened with the wrong expected AAD is refused before any crypto.
+    {
+        ManifestEnvelope env1 = seal_envelope(1, "v100:key1", k1,
+                                              make_env_fixture(k1, 100, 1, {{"c.bin", "x"}}).entries,
+                                              make_env_fixture(k1, 100, 1, {{"c.bin", "x"}}).plan);
+        std::vector<FileEntry> got;
+        check(!open_envelope(env1, k0, "v100:key0", got),
+              "an envelope sealed for another key must not open");
+    }
+
+    std::cout << "[PASS] test_fmt9_plan_is_bound_by_the_aad\n";
+}
+
+void test_fmt9_duplicate_key_id_is_rejected() {
+    const Key32 k0 = Key32{};
+    Manifest m{};
+    m.version = 100;
+    m.salt_id = 1;
+    auto fx1 = make_env_fixture(k0, 100, 1, {{"a.bin", "core"}});
+    auto fx2 = make_env_fixture(k0, 100, 1, {{"b.bin", "core"}});
+    m.envelopes.push_back(seal_envelope(0, "v100:key0", k0, fx1.entries, fx1.plan));
+    m.envelopes.push_back(seal_envelope(0, "v100:key0", k0, fx2.entries, fx2.plan));
+
+    const auto bytes = serialize_manifest(m);
+    check(!bytes.empty(), "fmt9 duplicate fixture: serialization failed");
+
+    Manifest back{};
+    check(!deserialize_manifest(bytes.data(), bytes.size(), back),
+          "a manifest with two envelopes under one key_id must be refused");
+
+    // And one envelope is still fine, so the check is not simply rejecting everything.
+    m.envelopes.pop_back();
+    const auto ok = serialize_manifest(m);
+    Manifest good{};
+    check(deserialize_manifest(ok.data(), ok.size(), good),
+          "a single-envelope manifest must still parse");
+    check(good.total_plan_entries() == 1, "the plan must survive the round trip");
+
+    std::cout << "[PASS] test_fmt9_duplicate_key_id_is_rejected\n";
+}
 void test_cli_plan_follows_the_filter() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -3938,7 +4231,7 @@ void test_input_scan_robustness() {
         check(load_manifest_file((root / "cdn/manifest_v0061.bin").string(), m),
               "scan manifest did not load");
         std::vector<FileEntry> entries;
-        check(open_envelope(m.envelopes[0], key0, "v61:key0", m.download_plan, entries),
+        check(open_envelope(m.envelopes[0], key0, "v61:key0", entries),
               "scan envelope did not open");
         bool saw_nested = false;
         for (const auto& fe : entries) {
@@ -4019,7 +4312,7 @@ void test_full_pack_tail_clustering() {
     check(load_manifest_file(v1_report.manifest_path, v1_manifest),
           "tail-cluster v1 manifest did not load");
     std::unordered_set<Hash32, Hash32Hash> v1_chunks;
-    for (const auto& dp : v1_manifest.download_plan) v1_chunks.insert(dp.chunk_id);
+    v1_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) { v1_chunks.insert(dp.chunk_id); });
 
     // Change four files spread across the order, and add two that sort into the middle.
     for (const char* changed : {"a", "g", "j", "t"}) {
@@ -4050,9 +4343,9 @@ void test_full_pack_tail_clustering() {
     // 1. Layout: previous-version chunks in front, everything new strictly after them and
     //    packed back to back with no hole in between.
     std::vector<DownloadPlanEntry> front, tail;
-    for (const auto& dp : v2_manifest.download_plan) {
+    v2_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         (v1_chunks.count(dp.chunk_id) != 0 ? front : tail).push_back(dp);
-    }
+    });
     check(!front.empty() && !tail.empty(), "tail-cluster fixture should have both sections");
 
     auto by_offset = [](const DownloadPlanEntry& a, const DownloadPlanEntry& b) {
@@ -4087,11 +4380,11 @@ void test_full_pack_tail_clustering() {
         // A real v1 install: commit v1's own chunks, then activate it.
         const auto v1_bytes = read_file(v1_report.pack_path);
         std::vector<VolumeStore::PendingChunk> v1_data;
-        for (const auto& dp : v1_manifest.download_plan) {
+        v1_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             v1_data.push_back({dp.chunk_id,
                                std::vector<uint8_t>(v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                     v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
-        }
+        });
         check(vfs.commit_downloaded_chunks(v1_data, &v1_manifest), "tail-cluster v1 activation failed");
 
         const auto ranges = vfs.build_range_sync_plan(v2_manifest);
@@ -4118,7 +4411,7 @@ void test_full_pack_tail_clustering() {
               "a v1 client could not apply the clustered update");
 
         std::vector<FileEntry> entries;
-        check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", v2_manifest.download_plan, entries),
+        check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", entries),
               "tail-cluster v2 envelope did not open (incremental)");
         for (const auto& fe : entries) {
             auto handle = vfs.open(fe.virtual_path);
@@ -4139,15 +4432,15 @@ void test_full_pack_tail_clustering() {
         vfs.add_key(0, key0);
         const auto pack_bytes = read_file(v2_report.pack_path);
         std::vector<VolumeStore::PendingChunk> chunks;
-        for (const auto& dp : v2_manifest.download_plan) {
+        v2_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             chunks.push_back({dp.chunk_id,
                               std::vector<uint8_t>(pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                    pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
-        }
+        });
         check(vfs.commit_downloaded_chunks(chunks, &v2_manifest), "tail-cluster fresh commit failed");
 
         std::vector<FileEntry> entries;
-        check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", v2_manifest.download_plan, entries),
+        check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", entries),
               "tail-cluster v2 envelope did not open");
         check(entries.size() == 22, "tail-cluster fixture should hold 22 files");
         for (const auto& fe : entries) {
@@ -4237,11 +4530,11 @@ void test_base_and_delta_modes() {
     Manifest base_manifest{};
     check(load_manifest_file(base_report.manifest_path, base_manifest),
           "base manifest did not load");
-    check(!base_manifest.download_plan.empty(), "base manifest has no chunks");
-    for (const auto& dp : base_manifest.download_plan) {
+    check(base_manifest.total_plan_entries() > 0, "base manifest has no chunks");
+    base_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         check(dp.remote_pack_id == 81u,
               "a base manifest must not reference any other pack");
-    }
+    });
 
     // The release index describes that single pair and names the mode.
     const auto index_text = read_file(base_report.release_index_path);
@@ -4277,10 +4570,10 @@ void test_base_and_delta_modes() {
           "delta manifest did not load");
     bool references_base = false;
     bool references_missing_pack = false;
-    for (const auto& dp : delta_manifest.download_plan) {
+    delta_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         if (dp.remote_pack_id == 81u) references_base = true;
         if (dp.remote_pack_id != 81u && dp.remote_pack_id != 82u) references_missing_pack = true;
-    }
+    });
     check(references_base, "delta should reuse chunks from the base pack");
     check(!references_missing_pack, "delta must not reference a pack outside {base, own}");
 
@@ -4302,11 +4595,11 @@ void test_base_and_delta_modes() {
 
         const auto base_pack = read_file(base_report.pack_path);
         std::vector<VolumeStore::PendingChunk> boot;
-        for (const auto& dp : base_manifest.download_plan) {
+        base_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             boot.push_back({dp.chunk_id,
                             std::vector<uint8_t>(base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                  base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
-        }
+        });
         check(vfs.commit_downloaded_chunks(boot, &base_manifest), "base install failed");
 
         const auto ranges = vfs.build_range_sync_plan(delta_manifest);
@@ -4328,8 +4621,7 @@ void test_base_and_delta_modes() {
         check(vfs.commit_downloaded_chunks(update, &delta_manifest), "delta update failed");
 
         std::vector<FileEntry> entries;
-        check(open_envelope(delta_manifest.envelopes[0], key0, "v82:key0",
-                            delta_manifest.download_plan, entries),
+        check(open_envelope(delta_manifest.envelopes[0], key0, "v82:key0", entries),
               "delta envelope did not open");
         check(entries.size() == 7, "the updated version should hold 7 files");
         for (const auto& fe : entries) {
@@ -4789,6 +5081,9 @@ int main() {
     test_patch_review_regressions();
     test_manifest_bounds_on_paths_and_chunk_sizes();
     test_envelope_larger_than_the_chunk_cap_round_trips();
+    test_fmt9_locked_key_ids_plan_exactly_that_envelope();
+    test_fmt9_plan_is_bound_by_the_aad();
+    test_fmt9_duplicate_key_id_is_rejected();
     test_cli_plan_follows_the_filter();
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();

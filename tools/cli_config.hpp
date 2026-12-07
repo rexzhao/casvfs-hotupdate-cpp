@@ -57,7 +57,8 @@ inline const std::vector<OptionSpec>& all_options() {
         {"patch", true},           {"base-version", true},  {"from", true},
         {"to", true},              {"max-files", true},
         {"delay", true},
-        {"keep-manifest", true},   {"verbose", false},        {"json", false},
+        {"keep-manifest", true},   {"locked-key-id", true},
+        {"verbose", false},        {"json", false},
         {"activate", false},
     };
     return options;
@@ -81,12 +82,13 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
+        "locked-key-id",
         // --cdn lets verify/plan read from the packs instead of only from what is installed.
         "cdn", "patch",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "manifest", "key",
-        "max-gap", "max-range", "max-vol", "delay", "tag", "file", "patch",
+        "max-gap", "max-range", "max-vol", "delay", "tag", "file", "patch", "locked-key-id",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "status"};
@@ -95,6 +97,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> activate = {"store", "manifest", "tag", "file", "key"};
     static const std::vector<std::string> gc = {
         "store", "threshold", "max-volumes", "tag", "file", "keep-manifest", "key",
+        "locked-key-id",
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};

@@ -773,6 +773,9 @@ int cmd_plan(int argc, char** argv) {
         } else if (a == "--tag") {
             const char* v = need_val(); if (!v) return 1;
             filter.tags.emplace_back(v);
+        } else if (a == "--locked-key-id") {
+            const char* v = need_val(); if (!v) return 1;
+            filter.locked_key_ids.push_back(static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
         } else if (a == "--file") {
             const char* v = need_val(); if (!v) return 1;
             filter.virtual_paths.emplace_back(v);
@@ -909,7 +912,7 @@ int cmd_plan(int argc, char** argv) {
                   << "  \"local_version\": " << vfs.current_version() << ",\n"
                   << "  \"filtered\": " << (filtered ? "true" : "false") << ",\n"
                   << "  \"local_indexed_chunks\": " << vfs.indexed_chunk_count() << ",\n"
-                  << "  \"total_manifest_chunks\": " << target.download_plan.size() << ",\n"
+                  << "  \"total_manifest_chunks\": " << target.total_plan_entries() << ",\n"
                   << "  \"missing_chunks\": " << missing.size() << ",\n"
                   << "  \"missing_bytes\": " << missing_bytes << ",\n"
                   << "  \"merged_ranges\": " << ranges.size() << ",\n"
@@ -956,10 +959,10 @@ int cmd_plan(int argc, char** argv) {
         }
         std::cout << "\n";
     }
-    std::cout << "  Manifest Chunks:      " << target.download_plan.size() << "\n"
+    std::cout << "  Manifest Chunks:      " << target.total_plan_entries() << "\n"
               << "  In Scope:             " << (filtered
                         ? "see Missing Chunks (tags/paths only)"
-                        : std::to_string(target.download_plan.size()))
+                        : std::to_string(target.total_plan_entries()))
               << "\n"
               << "  Missing Chunks:       " << missing.size() << " (" << missing_bytes << " B)\n"
               << "  Merged HTTP Ranges:   " << ranges.size() << " (total " << range_bytes << " B including gaps)\n";
@@ -1073,6 +1076,9 @@ int cmd_sync(int argc, char** argv) {
         } else if (a == "--tag") {
             const char* v = need_val(); if (!v) return 1;
             filter.tags.emplace_back(v);
+        } else if (a == "--locked-key-id") {
+            const char* v = need_val(); if (!v) return 1;
+            filter.locked_key_ids.push_back(static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
         } else if (a == "--file") {
             const char* v = need_val(); if (!v) return 1;
             filter.virtual_paths.emplace_back(v);
@@ -1443,6 +1449,9 @@ int cmd_activate(int argc, char** argv) {
             keys.emplace_back(kid, k);
         } else if (a == "--tag" && i + 1 < argc) {
             filter.tags.emplace_back(argv[++i]);
+        } else if (a == "--locked-key-id" && i + 1 < argc) {
+            filter.locked_key_ids.push_back(
+                static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
         } else if (a == "--file" && i + 1 < argc) {
             filter.virtual_paths.emplace_back(argv[++i]);
         } else {
@@ -1663,7 +1672,7 @@ int cmd_inspect(int argc, char** argv) {
                 std::cout << "Patch v" << pm.base_version << " p" << pm.patch_id
                           << " (fmt_ver=" << fmt << ")\n"
                           << "  deleted_paths:    " << pm.deleted_paths.size() << "\n"
-                          << "  download_plan:    " << pm.manifest.download_plan.size() << "\n"
+                          << "  download_plan:    " << pm.manifest.total_plan_entries() << "\n"
                           << "  envelopes:        " << pm.manifest.envelopes.size() << "\n";
                 for (const auto& del : pm.deleted_paths) {
                     std::cout << "    - " << del << "\n";
@@ -1682,8 +1691,7 @@ int cmd_inspect(int argc, char** argv) {
                     std::vector<casvfs::FileEntry> entries;
                     const std::string expected =
                         casvfs::patch_envelope_aad(pm.base_version, pm.patch_id, env.key_id);
-                    if (casvfs::open_envelope(env, k, expected, pm.manifest.download_plan,
-                                              entries)) {
+                    if (casvfs::open_envelope(env, k, expected, entries)) {
                         std::cout << "[UNLOCKED] " << entries.size() << " file(s)\n";
                         for (const auto& fe : entries) {
                             std::cout << "    " << fe.virtual_path << " (" << fe.raw_size
@@ -1703,7 +1711,7 @@ int cmd_inspect(int argc, char** argv) {
     }
     std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id
               << ", fmt_ver=" << casvfs::kManifestFmtVer << ")\n"
-              << "  download_plan entries: " << m.download_plan.size() << "\n"
+              << "  download_plan entries: " << m.total_plan_entries() << "\n"
               << "  envelopes:             " << m.envelopes.size() << "\n";
     for (const auto& env : m.envelopes) {
         // Derive the expectation the runtime will use instead of trusting the AAD
@@ -1723,7 +1731,7 @@ int cmd_inspect(int argc, char** argv) {
         casvfs::Key32 k{};
         if (kr.get_key(env.key_id, k)) {
             std::vector<casvfs::FileEntry> entries;
-            if (casvfs::open_envelope(env, k, expected_aad, m.download_plan, entries)) {
+            if (casvfs::open_envelope(env, k, expected_aad, entries)) {
                 std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
                 for (const auto& fe : entries) {
                     std::cout << "    - " << fe.virtual_path
@@ -1871,7 +1879,7 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
         return false;
     }
     out.version = manifest.version;
-    for (const auto& dp : manifest.download_plan) {
+    manifest.for_each_plan_entry([&](const casvfs::DownloadPlanEntry& dp) {
         auto& need = out.packs[dp.remote_pack_id];
         ++need.chunks;
         need.first = std::min<uint64_t>(need.first, dp.remote_offset);
@@ -1881,7 +1889,7 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
                                  ? std::numeric_limits<uint64_t>::max()
                                  : dp.remote_offset + dp.comp_len;
         need.end   = std::max<uint64_t>(need.end, end);
-    }
+    });
     // The caller checks whether those packs exist: `verify` reports each one by name and
     // `retain` treats a missing pack as its own failure, and doing it here as well would turn
     // "which pack is missing" into one opaque error.
@@ -2066,12 +2074,12 @@ int cmd_retain(int argc, char** argv) {
                                       " (base v" + std::to_string(pm.base_version) + ", p" +
                                       std::to_string(pm.patch_id) + ")";
             std::set<uint32_t> referenced;
-            for (const auto& dp : pm.manifest.download_plan) {
+            pm.manifest.for_each_plan_entry([&](const casvfs::DownloadPlanEntry& dp) {
                 const std::string name = pack_name_for(dp.remote_pack_id);
                 keep.insert(name);
                 keep_reason[name].push_back(pm.base_version);
                 referenced.insert(dp.remote_pack_id);
-            }
+            });
             for (uint32_t id : referenced) {
                 if (id == 0 || id >= floor_version) continue;
                 std::cerr << "warning: " << label << " references pack v" << id

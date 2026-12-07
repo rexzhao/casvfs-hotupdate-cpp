@@ -56,7 +56,13 @@ struct DownloadPlanEntry {
 //    tags directly. A v6 image is refused at the version check rather than misread.
 // 8: download_plan entries lost their flags byte (the pre-download marker is gone with it), so
 //    an entry is 48 bytes: chunk_id(32) + remote_pack_id(4) + remote_offset(8) + comp_len(4).
-constexpr uint32_t kManifestFmtVer = 8u;
+// 9: download_plan moved into each ManifestEnvelope. Since fmt 5 derives a distinct content key
+//    per key_id, chunk ids are already disjoint between key_ids, so a top-level plan was only a
+//    concatenation of per-envelope plans - except that it forced an all-or-nothing download: a
+//    keyless client could not ask for "this locked event" without also taking every public chunk.
+//    FileEntry::plan_pos is now an index into *its own* envelope's plan, and each envelope's plan
+//    is covered by the AEAD AAD, so the plaintext location table can no longer be spliced.
+constexpr uint32_t kManifestFmtVer = 9u;
 
 // Tag given to a file that the packager did not classify. A caller that filters by tag usually
 // wants to include it, since "no tag" must not silently mean "never downloaded".
@@ -81,10 +87,22 @@ constexpr size_t kChunkRefWireBytes = 4 + 4 + 1;
 // anyone who can serve a manifest, corrupt one on disk, or hold a mirror.
 constexpr uint32_t kMaxChunkRawBytes = 64u * 1024u * 1024u;
 
-// Encrypted envelope holding a group of FileEntries
+// Encrypted envelope holding a group of FileEntries, and the location table for exactly their
+// chunks.
+//
+// The plan lives here rather than on the Manifest because the two are one unit: FileEntry::plan_pos
+// is an index into this vector, so an envelope opened against some other envelope's plan would
+// resolve chunk ids that were never its own. Keeping them adjacent makes that unrepresentable,
+// and lets a client that holds only some keys download the locked envelopes it names without
+// pulling anything it did not ask for (see SyncFilter::locked_key_ids).
 struct ManifestEnvelope {
     uint32_t             key_id = 0; // 0 = public base key; others = pre-release/event key
     std::string          aad;        // e.g., "v201:key20101"
+    // Locations for the chunks this envelope's entries reference, in plan_pos order. Plaintext,
+    // but authenticated: envelope_aad_with_meta() hashes (chunk_id, comp_len) of every entry, so
+    // editing a row in place invalidates the seal. remote_pack_id/remote_offset are deliberately
+    // not covered - mirroring the same blobs to another pack must stay possible.
+    std::vector<DownloadPlanEntry> download_plan;
     // Compression of the serialized FileEntries performed before AEAD. Without the
     // codec bit set the payload is raw (this is also what an uncompressed /
     // hand-built envelope carries).
@@ -120,11 +138,30 @@ struct FileEntry {
 };
 
 // Complete version manifest
+//
+// There is no top-level download_plan: every location lives in the envelope that references it.
+// Callers that need "all chunks of this release" - GC for a manifest whose keys are absent, a
+// retention scan, a plan over an unfiltered client - walk the envelopes instead; for_each_plan_entry()
+// exists so that walk is written once.
 struct Manifest {
-    uint32_t                       version = 0;
-    uint32_t                       salt_id = 0;
-    std::vector<DownloadPlanEntry> download_plan;
-    std::vector<ManifestEnvelope>  envelopes;
+    uint32_t                      version = 0;
+    uint32_t                      salt_id = 0;
+    std::vector<ManifestEnvelope> envelopes;
+
+    // Number of location rows across every envelope.
+    size_t total_plan_entries() const {
+        size_t n = 0;
+        for (const auto& env : envelopes) n += env.download_plan.size();
+        return n;
+    }
+    // Every location row, envelope by envelope. Used where the caller genuinely means the whole
+    // release and cannot (or need not) know which key owns which chunk.
+    template <typename Fn>
+    void for_each_plan_entry(Fn&& fn) const {
+        for (const auto& env : envelopes) {
+            for (const auto& dp : env.download_plan) fn(dp);
+        }
+    }
 };
 
 // Local index record: ChunkID -> (VolID, Offset, CompLen)
