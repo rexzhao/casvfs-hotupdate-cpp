@@ -4928,6 +4928,162 @@ void test_base_and_delta_modes() {
 // manifest. load_previous_manifest_chain therefore stops at the version recorded in the
 // directory's base.json, both when scanning a directory and when walking a single
 // file's ancestors.
+void test_unchanged_files_are_carried_over() {
+    const fs::path dir = test_temp_root() / "casvfs_carry_over";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("CarrySalt"), 9);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("CarryKey"), 8);
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    // Three files; `stable` and `shared` never change, `edited` does.
+    std::vector<uint8_t> stable_bytes(96 * 1024, 0x41);
+    std::vector<uint8_t> shared_bytes(64 * 1024, 0x42);
+    std::vector<uint8_t> edited_v1(48 * 1024, 0x43);
+    std::vector<uint8_t> edited_v2(48 * 1024, 0x44);
+
+    const fs::path in_v1 = dir / "in1";
+    write_file(in_v1 / "ab/stable.bin", stable_bytes);
+    write_file(in_v1 / "ab/shared.bin", shared_bytes);
+    write_file(in_v1 / "ab/edited.bin", edited_v1);
+
+    auto md5_of = [](const std::vector<uint8_t>& bytes) {
+        // Any stable digest works; the packer only compares strings. Using the byte count plus a
+        // BLAKE3 prefix keeps the fixture honest without pulling in an MD5 implementation.
+        const Hash32 h = blake3_hash(bytes.data(), bytes.size());
+        return to_hex(h);
+    };
+
+    auto pack = [&](const fs::path& in, uint32_t version, uint32_t pack_id, PackMode mode,
+                    const std::vector<Manifest>& prev,
+                    const std::unordered_map<std::string, std::string>& expected,
+                    const std::unordered_map<std::string, std::string>& previous) {
+        IngestOptions o{};
+        o.input_dir          = in.string();
+        o.output_dir         = (dir / "cdn").string();
+        o.version            = version;
+        o.pack_id            = pack_id;
+        o.pack_mode          = mode;
+        o.global_salt        = salt;
+        o.salt_id            = 1;
+        o.envelope_keys[0]   = key0;
+        o.include_files      = {"ab/stable.bin", "ab/shared.bin", "ab/edited.bin"};
+        o.expected_md5       = expected;
+        o.previous_md5       = previous;
+        o.previous_manifests = prev;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("carry-over pack failed: " + err).c_str());
+        return rep;
+    };
+
+    const std::unordered_map<std::string, std::string> md5_v1 = {
+        {"ab/stable.bin", md5_of(stable_bytes)},
+        {"ab/shared.bin", md5_of(shared_bytes)},
+        {"ab/edited.bin", md5_of(edited_v1)},
+    };
+    const IngestReport r1 = pack(in_v1, 500, 500, PackMode::Base, {}, md5_v1, {});
+    check(r1.files_skipped == 0, "the first release has no previous digests to match");
+
+    Manifest v1{};
+    check(load_manifest_file(r1.manifest_path, v1), "v500 manifest unreadable");
+
+    // The sidecar the run wrote is what the next run reads.
+    const std::string sidecar = r1.manifest_path + ".md5";
+    check(fs::is_regular_file(fsutf8::path_from_utf8(sidecar)),
+          "the digest sidecar must be written next to the manifest");
+
+    const fs::path in_v2 = dir / "in2";
+    write_file(in_v2 / "ab/stable.bin", stable_bytes);
+    write_file(in_v2 / "ab/shared.bin", shared_bytes);
+    write_file(in_v2 / "ab/edited.bin", edited_v2);   // only this one changed
+
+    std::unordered_map<std::string, std::string> md5_v2 = md5_v1;
+    md5_v2["ab/edited.bin"] = md5_of(edited_v2);
+
+    // Two of three digests are unchanged: those two must be carried over without being read.
+    const IngestReport r2 =
+        pack(in_v2, 501, 501, PackMode::Delta, {v1}, md5_v2, md5_v1);
+    check(r2.files_skipped == 2,
+          ("two unchanged files must be carried over, got " +
+           std::to_string(r2.files_skipped)).c_str());
+    check(r2.total_files == 3, "every file must still appear in the release");
+    check(r2.new_unique_chunks > 0, "the edited file must have been packed");
+
+    // The published manifest must describe the same three files, with the same content for the
+    // two that were carried over - a carried entry reuses the previous chunk ids, so this also
+    // proves the plan rows were restored rather than invented.
+    Manifest v2{};
+    check(load_manifest_file(r2.manifest_path, v2), "v501 manifest unreadable");
+    std::map<std::string, std::vector<uint8_t>> contents_v1, contents_v2;
+    auto read_all = [&](const Manifest& m, std::map<std::string, std::vector<uint8_t>>& out) {
+        for (const auto& env : m.envelopes) {
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key0, "v" + std::to_string(m.version) + ":key0", entries))
+                continue;
+            for (const auto& fe : entries) {
+                std::vector<uint8_t> joined;
+                for (const auto& c : fe.chunks) {
+                    joined.insert(joined.end(), c.chunk_id.begin(), c.chunk_id.end());
+                }
+                out[fe.virtual_path] = joined;
+            }
+        }
+    };
+    read_all(v1, contents_v1);
+    read_all(v2, contents_v2);
+    check(contents_v1.size() == 3, "v500 must describe three files");
+    check(contents_v2.size() == 3, "v501 must describe three files");
+    check(contents_v1["ab/stable.bin"] == contents_v2["ab/stable.bin"],
+          "a carried file must keep its chunk sequence");
+    check(contents_v1["ab/shared.bin"] == contents_v2["ab/shared.bin"],
+          "the second carried file must keep its chunk sequence");
+    check(contents_v1["ab/edited.bin"] != contents_v2["ab/edited.bin"],
+          "the edited file must have been re-packed");
+
+    // A changed digest must force a re-pack. Compared against v501's own sidecar, so only the
+    // two files whose claimed digest differs are re-read - `edited.bin` is unchanged since v501
+    // and is still carried over, which is the point: the decision is per file, not per run.
+    {
+        auto md5_changed = md5_v2;
+        md5_changed["ab/stable.bin"] = md5_of(std::vector<uint8_t>(1, 0x01));
+        md5_changed["ab/shared.bin"] = md5_of(std::vector<uint8_t>(1, 0x02));
+        const IngestReport r3 = pack(in_v2, 502, 502, PackMode::Delta, {v2}, md5_changed, md5_v2);
+        check(r3.files_skipped == 1,
+              ("only the unchanged file may be carried over, got " +
+               std::to_string(r3.files_skipped)).c_str());
+    }
+
+    // Without a transform-free path or without digests the run must still work, just slower.
+    {
+        IngestOptions o{};
+        o.input_dir        = in_v2.string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = 503;
+        o.pack_id          = 503;
+        o.pack_mode        = PackMode::Delta;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        o.include_files    = {"ab/stable.bin"};
+        o.previous_manifests = {v2};
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), "a run without digests must still succeed");
+        check(rep.files_skipped == 0, "no digests means nothing to carry over");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_unchanged_files_are_carried_over\n";
+}
+
 void test_chain_stops_at_the_base() {
     const fs::path root = test_temp_root() / "casvfs_test_base_cut";
     fs::remove_all(root);
@@ -5354,6 +5510,7 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_unchanged_files_are_carried_over();
     test_chain_stops_at_the_base();
     test_cli_retain_and_verify();
     test_tag_filtered_sync_and_readiness();

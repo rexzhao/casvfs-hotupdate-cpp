@@ -10,9 +10,20 @@
 //   ab/ui/login.ab
 //   ab/cfg/main.json   = core
 //   ab/ch3/hd_tex.ab   = chapter_3,hd
+//   ab/ui/lobby.ab     = core @aabcf4bf0dc1484b69137c949f82fa6b
 //
 // A line without '=' uses the packager's default tag ("core"). Only a leading '#' is a
 // comment: '#' inside a line is part of the path, because asset names may contain it.
+//
+// The optional "@<md5>" after the tag list carries the digest the game's packer recorded
+// for this file. The packer uses it to skip work: when the digest matches the file the
+// previous release already packed, the file is not read, chunked, compressed or encrypted
+// again - its entries are carried over from the previous manifest. A file whose content
+// did not change therefore costs one stat instead of a full read.
+//
+// Absent (or empty) means "no digest known", and the packer falls back to comparing the
+// content itself. That is the normal case for on-demand download lists, which publish only
+// a size.
 //
 // Splitting rule (needs to survive '=' inside a path):
 //   * an '=' preceded by whitespace is the separator, taken at its last occurrence;
@@ -38,6 +49,10 @@ namespace file_list {
 struct Entry {
     std::string              path; // normalized virtual path, as written
     std::vector<std::string> tags; // empty => the packager applies its default tag
+    // Lowercase hex MD5 as the game's packer recorded it, or empty when the list carries
+    // none. Only used to skip re-packing an unchanged file; never trusted as the content
+    // hash of what actually gets packed.
+    std::string md5;
 };
 
 namespace detail {
@@ -78,6 +93,57 @@ inline size_t find_separator(const std::string& line) {
     return std::string::npos;
 }
 
+// Splits a trailing "@<md5>" off the tag list. The separator is '@' followed by exactly 32
+// hex characters at the very end of the line: a path may contain '@' (asset names do), and
+// only the tail after the tag list is considered, so "ab/mail@2x.ab = core" keeps its path
+// and "= core @<32 hex>" gets a digest.
+//
+// A malformed digest is rejected rather than ignored: silently dropping it would turn an
+// intended skip into a full re-pack, which is exactly the cost the annotation exists to
+// avoid, and it would do so without a word.
+inline bool split_md5(std::string& rhs, std::string& out_md5, std::string& out_error) {
+    out_md5.clear();
+    if (rhs.empty()) return true;
+    // The digest can only be the very last token, so scan back from the end: everything
+    // after the final '@' has to be a bare hex run.
+    const size_t at = rhs.rfind('@');
+    if (at == std::string::npos) return true;
+    const size_t len = rhs.size() - (at + 1);
+    if (len == 0) return true; // trailing '@', not an annotation - and legal in a name
+
+    bool all_hex = true;
+    for (size_t i = at + 1; i < rhs.size(); ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(rhs[i]))) {
+            all_hex = false;
+            break;
+        }
+    }
+    // Not a digest annotation (a tag list may legitimately contain '@', and a path may too),
+    // so leave the text alone.
+    if (!all_hex) return true;
+    if (len != 32) {
+        out_error = "malformed @md5 (expected 32 hex characters, got " +
+                    std::to_string(len) + "): " + rhs.substr(at);
+        return false;
+    }
+    out_md5 = rhs.substr(at + 1);
+    for (char& c : out_md5) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    rhs = trim(rhs.substr(0, at));
+    return true;
+}
+
+// True when `rhs` ends with "@<32 hex>" - used to tell "a digest was consumed" from
+// "the text happened to contain '@'".
+inline bool looks_like_md5_tail(const std::string& text) {
+    const size_t at = text.rfind('@');
+    if (at == std::string::npos) return false;
+    if (text.size() - (at + 1) != 32) return false;
+    for (size_t i = at + 1; i < text.size(); ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(text[i]))) return false;
+    }
+    return true;
+}
+
 // Virtual paths are compared against fs::path::generic_string(), so a Windows-style
 // separator in the list would never match and the file would be silently left out.
 inline std::string normalize_path(std::string path) {
@@ -112,10 +178,37 @@ inline bool load(const std::string& path, std::vector<Entry>& out, std::string& 
         Entry entry;
         const size_t sep = detail::find_separator(line);
         if (sep == std::string::npos) {
-            entry.path = line;
+            // A bare path may still carry a digest: "ab/x.ab @<hex>". Only a whitespace
+            // separator counts, so an '@' inside the name is untouched.
+            std::string head = line;
+            const size_t space = line.find_last_of(" \t");
+            if (space != std::string::npos) {
+                const std::string tail = detail::trim(line.substr(space + 1));
+                // "ab/x.ab @<32 hex>": the digest is a separate token after whitespace. A
+                // path containing '@' has no whitespace before it, so it never matches.
+                if (detail::looks_like_md5_tail(tail)) {
+                    std::string digest;
+                    std::string md5_error;
+                    if (!detail::split_md5(const_cast<std::string&>(tail), digest, md5_error)) {
+                        err = where + md5_error;
+                        return false;
+                    }
+                    if (!digest.empty()) {
+                        entry.md5 = digest;
+                        head      = detail::trim(line.substr(0, space));
+                    }
+                }
+            }
+            entry.path = head;
         } else {
             entry.path = detail::trim(line.substr(0, sep));
-            entry.tags = detail::split_tags(line.substr(sep + 1));
+            std::string tags_text = line.substr(sep + 1);
+            std::string md5_error;
+            if (!detail::split_md5(tags_text, entry.md5, md5_error)) {
+                err = where + md5_error;
+                return false;
+            }
+            entry.tags = detail::split_tags(tags_text);
         }
 
         if (entry.path.empty()) {

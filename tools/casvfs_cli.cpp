@@ -193,6 +193,11 @@ void print_usage(const char* prog) {
 // above the retention tooling these were written for, and moving the definitions up would
 // only churn the diff.
 std::string pack_name_for(uint32_t pack_id);
+// Reads a "<manifest>.md5" sidecar into path -> hex digest. Returns the number of entries, or
+// -1 when the file cannot be read. Malformed lines are skipped rather than fatal: the sidecar
+// is an accelerator, and one bad line should cost that file a re-pack, not the whole shortcut.
+long read_digest_sidecar(const std::string& path,
+                         std::unordered_map<std::string, std::string>& out);
 bool pack_id_from_name(const std::string& name, uint32_t& out_id);
 bool manifest_version_from_name(const std::string& name, uint32_t& out_version);
 
@@ -452,9 +457,18 @@ int cmd_pack(int argc, char** argv) {
                       << " listed file(s)\n";
         }
         auto tags_by_path = std::make_shared<std::map<std::string, std::vector<std::string>>>();
+        size_t with_md5 = 0;
         for (const auto& entry : listed) {
             opts.include_files.push_back(entry.path);
             (*tags_by_path)[entry.path] = entry.tags;
+            if (!entry.md5.empty()) {
+                opts.expected_md5[entry.path] = entry.md5;
+                ++with_md5;
+            }
+        }
+        if (with_md5 > 0) {
+            std::cout << "Digests in " << file_list_path << ": " << with_md5 << " of "
+                      << listed.size() << " file(s)\n";
         }
         opts.tag_resolver = [tags_by_path](const std::string& virtual_path,
                                            std::vector<std::string>& out_tags) {
@@ -479,6 +493,43 @@ int cmd_pack(int argc, char** argv) {
         if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err)) {
             std::cerr << err << "\n";
             return 1;
+        }
+    }
+
+    // Digests of the newest previous release, so an unchanged file can be carried over instead
+    // of re-read. Missing or malformed is not an error: the sidecar only accelerates, and a
+    // release packed before it existed simply takes the full path.
+    if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
+        uint32_t newest_version = 0;
+        for (const auto& pm : opts.previous_manifests) {
+            newest_version = std::max(newest_version, pm.version);
+        }
+        // Look for "<manifest dir>/manifest_vNNNN.bin.md5" in every directory the caller named.
+        // --prev-manifest accepts a manifest file or a release directory, so both spellings of
+        // the same release have to be tried before giving up on the shortcut.
+        std::string side;
+        for (const auto& p : prev_manifest_paths) {
+            std::error_code sec;
+            const fs::path given = casvfs::fsutf8::path_from_utf8(p);
+            const bool is_dir = fs::is_directory(given, sec);
+            const fs::path dir = is_dir ? given : given.parent_path();
+            std::ostringstream name;
+            name << "manifest_v" << std::setw(4) << std::setfill('0') << newest_version << ".bin.md5";
+            const fs::path candidate = dir / name.str();
+            if (fs::is_regular_file(candidate, sec)) {
+                side = casvfs::fsutf8::utf8_from_path(candidate);
+                break;
+            }
+        }
+        if (!side.empty()) {
+            const long loaded = read_digest_sidecar(side, opts.previous_md5);
+            if (loaded < 0) {
+                std::cerr << "warning: digest sidecar is unreadable: " << side
+                          << " (packing every file in full)\n";
+                opts.previous_md5.clear();
+            } else if (loaded > 0) {
+                std::cout << "Previous digests: " << loaded << " from " << side << "\n";
+            }
         }
     }
 
@@ -1773,12 +1824,39 @@ int cmd_diff_dedup(int argc, char** argv) {
     return 0;
 }
 
+long read_digest_sidecar(const std::string& path,
+                         std::unordered_map<std::string, std::string>& out) {
+    out.clear();
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
+    if (!ifs) return -1;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        // "md5<TAB>path": the digest is fixed-width, so a tab in a path cannot be mistaken for
+        // the separator (the path is everything after the first tab).
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos || tab != 32) continue;
+        std::string digest = line.substr(0, tab);
+        bool hex_ok = true;
+        for (char c : digest) {
+            if (!std::isxdigit(static_cast<unsigned char>(c))) { hex_ok = false; break; }
+        }
+        if (!hex_ok) continue;
+        for (char& c : digest) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string vpath = line.substr(tab + 1);
+        if (!vpath.empty()) out[vpath] = digest;
+    }
+    return static_cast<long>(out.size());
+}
+
 // ---------------------------------------------------------------------------
 // retain / verify - read-only release maintenance
 // ---------------------------------------------------------------------------
 
 // "<dir>/cdn_pack_vNNNN.bin", matching how run_ingest names packs.
 std::string pack_name_for(uint32_t pack_id) {
+
     std::ostringstream oss;
     oss << "cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
     return oss.str();

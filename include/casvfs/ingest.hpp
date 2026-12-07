@@ -97,6 +97,26 @@ struct IngestOptions {
     // and the input tree is not scanned. A missing, duplicated, absolute or ".."-
     // escaping entry fails the run instead of being skipped.
     std::vector<std::string> include_files;
+    // Content digest per whitelisted path, as the game's packer recorded it (hex MD5,
+    // lowercase). Absent entries mean "no digest known" and are packed normally.
+    //
+    // This is a shortcut, not an authority. When the digest for a path matches the digest
+    // recorded in the previous release AND that release's entry for the path is still
+    // reusable, the file is not opened: its entries are carried over from the previous
+    // manifest, so an unchanged file costs a stat instead of a read, a chunk pass, a
+    // compression and an encryption. Anything else - no digest, a changed digest, a path
+    // the previous release does not have, or a previous entry that cannot be reused - falls
+    // back to reading and chunking the file, which is the only way to know what it is.
+    //
+    // A path listed on-demand (download lists publish only a size) has no digest and always
+    // takes the full path. That is deliberate: their content is exactly what changes without
+    // the packagelist saying so.
+    std::unordered_map<std::string, std::string> expected_md5;
+    // The digest each path had in the previous release, read from its "<manifest>.md5" sidecar.
+    // A path present in both maps with the same digest is the trigger for the carry-over path;
+    // everything else is packed normally. Filled by the caller (the CLI reads the sidecar next
+    // to the newest --prev-manifest) because the library does not guess at file locations.
+    std::unordered_map<std::string, std::string> previous_md5;
     // Returns false to exclude the file, or fills out_tags (order does not matter: the
     // result is sorted and de-duplicated). An empty list means default_tag. Only called
     // for files that survived the whitelist.
@@ -123,6 +143,11 @@ struct IngestReport {
     uint64_t new_unique_chunks  = 0;
     uint64_t new_pack_bytes     = 0;
     uint64_t raw_fallback_chunks = 0;
+    // Files whose digest matched the previous release and whose entries were carried over
+    // instead of being read. These never reached the chunk pass, so they are not counted in
+    // total_raw_bytes/total_chunks - the numbers describe the work this run actually did.
+    uint64_t files_skipped      = 0;
+    uint64_t bytes_skipped      = 0;
     std::string manifest_path;      // the manifest this run published
     std::string pack_path;          // the pack this run published
     std::string release_index_path;

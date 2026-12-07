@@ -37,6 +37,13 @@ Examples
 
 Output defaults to `path = tag` lines, which is what `pack --file-list` reads (use
 --emit path for bare paths, --emit tags for the tag names).
+
+Every manifest file carries its digest as `path = tag @<md5>`. That digest is what lets
+`pack --prev-manifest` skip a file entirely when its content did not change: without it the
+packer must read, chunk, compress and encrypt every file just to discover the result is the
+same as last time. Files from the download list have no digest (the list publishes only a
+size) and are written without one; the packer treats that as "compare the content" and
+takes the normal path.
 """
 
 import argparse
@@ -175,8 +182,14 @@ def retag_dynamic(tags: dict, selected, dynamic_name: str) -> tuple:
 
 
 def collect_files(tags: dict, selected) -> tuple:
-    """Returns (sorted paths, per-tag stats, owners map, files claimed by >1 tag)."""
+    """Returns (sorted paths, per-tag stats, owners map, files claimed by >1 tag, digests).
+
+    `digests` maps path -> the md5 the packagelist recorded. A path claimed by several tags
+    keeps the first digest seen for it: two tags disagreeing about one file's digest would
+    mean the packagelist is inconsistent, and re-pack is the safe answer either way.
+    """
     owners = collections.defaultdict(set)   # path -> tags
+    digests = {}                            # path -> md5 (lowercase hex)
     stats = []                              # (tag, files, bytes, declared size)
     for tag in selected:
         entry = tags[tag]
@@ -194,10 +207,18 @@ def collect_files(tags: dict, selected) -> tuple:
             files += 1
             if isinstance(meta, list) and len(meta) >= 2 and isinstance(meta[1], int):
                 size += meta[1]
+            if isinstance(meta, list) and meta and isinstance(meta[0], str):
+                digest = meta[0].strip().lower()
+                # The packagelist format is '<md5>', <size>, <flag>. Anything that is not 32
+                # hex characters is not a digest we can hand to the packer, so it is dropped
+                # rather than emitted as a value the packer would reject at load time.
+                if len(digest) == 32 and all(c in "0123456789abcdef" for c in digest):
+                    digests.setdefault(path, digest)
         declared = entry.get(SIZE_KEY)
         stats.append((tag, files, size, declared))
     owners = {p: sorted(t) for p, t in owners.items()}
-    return sorted(owners.keys()), stats, owners, {p: t for p, t in owners.items() if len(t) > 1}
+    return (sorted(owners.keys()), stats, owners,
+            {p: t for p, t in owners.items() if len(t) > 1}, digests)
 
 
 def load_download_list(path: Path) -> dict:
@@ -417,7 +438,7 @@ def main(argv=None) -> int:
         if not selected:
             raise PackagelistError("the selection is empty; check --tags/--tag-prefix")
 
-        paths, stats, owners, duplicates = collect_files(tags, selected)
+        paths, stats, owners, duplicates, digests = collect_files(tags, selected)
 
         if args.dedupe:
             # First tag in sorted order keeps the file, so the result stays
@@ -482,8 +503,15 @@ def main(argv=None) -> int:
             return 0
 
         if args.emit == "tagged":
-            # "path = tag" lines; --dedupe leaves the single surviving owner.
-            lines = [f"{path} = {','.join(owners[path])}" for path in paths]
+            # "path = tag @md5" lines; --dedupe leaves the single surviving owner. The digest
+            # is appended only when the packagelist recorded one - a download-list entry has
+            # none, and inventing a placeholder would make the packer compare against a
+            # digest that never matches.
+            lines = []
+            for path in paths:
+                digest = digests.get(path)
+                suffix = f" @{digest}" if digest else ""
+                lines.append(f"{path} = {','.join(owners[path])}{suffix}")
 
         if args.verify:
             root = Path(args.verify_root) if args.verify_root else args.input.parent
@@ -508,6 +536,15 @@ def main(argv=None) -> int:
             print(f"tags:            {len(stats)}", file=sink)
             print(f"unique files:    {len(paths)}", file=sink)
             print(f"bytes (per-tag): {total_bytes}", file=sink)
+            # How much of this list can skip a re-pack. Only --emit tagged carries the digests,
+            # so the number is informational for the other formats.
+            with_digest = sum(1 for p in paths if p in digests)
+            if args.emit == "tagged":
+                print(f"with digest:     {with_digest}/{len(paths)} (the rest are re-packed "
+                      f"every run)", file=sink)
+            elif with_digest:
+                print(f"note: {with_digest} file(s) have a digest, but --emit {args.emit} "
+                      f"does not write it; use --emit tagged", file=sink)
             if args.dynamic_tag and moved_files:
                 if any(stat[0] == args.dynamic_tag for stat in stats):
                     print(f"moved to {args.dynamic_tag}: {moved_files} files, {moved_bytes} B",

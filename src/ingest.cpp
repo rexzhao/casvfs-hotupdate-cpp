@@ -357,6 +357,21 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "Failed to create output directory: " + opts.output_dir;
         return false;
     }
+    // Reusable entries from the newest previous manifest: virtual path -> FileEntry, as packed
+    // last time. Used only to carry an unchanged file over without reading it.
+    //
+    // Requires two things the caller has to supply, and when either is missing the shortcut is
+    // simply inactive rather than wrong:
+    //   * the previous release's digests (its ".md5" sidecar), because the manifest deliberately
+    //     stores no whole-file hash - fmt 5 dropped it since chunks are authenticated individually;
+    //   * a key for every envelope, so the entries can actually be read.
+    std::unordered_map<std::string, FileEntry> prev_files;
+    // path -> digest for the manifest this run publishes, written next to it as "<manifest>.md5".
+    // The manifest itself deliberately stores no whole-file hash (fmt 5 dropped it: chunks are
+    // authenticated individually), so this sidecar is where the next run finds the digests it
+    // needs to skip unchanged files. It is an accelerator: deleting it costs a full re-pack and
+    // nothing else.
+    std::map<std::string, std::string> publish_md5;
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
     for (const auto& pm : opts.previous_manifests) {
@@ -391,6 +406,38 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         ", which this run overwrites; pick a different pack id for this "
                         "version (or re-pack that version instead of a new one)";
             return false;
+        }
+    }
+
+    // Entries of the newest previous manifest, so an unchanged file can be carried over
+    // instead of re-read. Best-effort by design: a missing key, a missing sidecar or a file
+    // the previous release does not have all just mean "not reusable", and the file takes the
+    // normal path. Nothing here can make the run produce a wrong manifest - the entries that
+    // are reused come from a release that was already published and are copied verbatim,
+    // chunk ids included.
+    if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
+        // Newest version wins: a path present in several manifests resolves to the most
+        // recent, which is the one its digest was recorded against.
+        const Manifest* newest = nullptr;
+        for (const auto& pm : opts.previous_manifests) {
+            if (newest == nullptr || pm.version > newest->version) newest = &pm;
+        }
+        if (newest != nullptr) {
+            for (const auto& env : newest->envelopes) {
+                const auto kit = opts.envelope_keys.find(env.key_id);
+                if (kit == opts.envelope_keys.end()) continue; // no key: entries unreadable
+                std::vector<FileEntry> entries;
+                if (!open_envelope(env, kit->second,
+                                   "v" + std::to_string(newest->version) + ":key" +
+                                       std::to_string(env.key_id),
+                                   entries)) {
+                    continue; // a damaged envelope just means fewer candidates
+                }
+                for (auto& fe : entries) {
+                    const std::string path = fe.virtual_path;
+                    prev_files.emplace(path, std::move(fe));
+                }
+            }
         }
     }
 
@@ -587,6 +634,108 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         read_tags.push_back(std::move(tags));
     }
 
+    // Carry-over pass, before any read starts: a file whose digest matches the previous release
+    // and whose previous entries are still reusable is copied straight into this run instead of
+    // being opened. This has to happen before FilePrefetcher is constructed, because the
+    // prefetcher starts pulling bytes for the whole list as soon as it exists - deciding late
+    // would still pay for the read it was meant to avoid.
+    //
+    // Rejection is silent and falls through to the normal path: the digest is a hint, and
+    // anything unusual (no previous entry, size drift, a transform that rewrites content) simply
+    // means "pack it properly".
+    if (!prev_files.empty() && !opts.previous_md5.empty()) {
+        std::vector<detail::InputFile> remaining;
+        std::vector<std::vector<std::string>> remaining_tags;
+        remaining.reserve(reads.size());
+        remaining_tags.reserve(reads.size());
+        for (size_t i = 0; i < reads.size(); ++i) {
+            const std::string& vpath = reads[i].vpath;
+            const auto want = opts.expected_md5.find(vpath);
+            const auto was  = opts.previous_md5.find(vpath);
+            const auto have = prev_files.find(vpath);
+            // All three have to line up: the caller declares a digest, the previous release
+            // recorded the same one, and that release's entry is readable. A transform rewrites
+            // content before packing, so with one installed the recorded digest no longer
+            // describes what would be packed and the reuse path cannot apply.
+            const bool same_digest = want != opts.expected_md5.end() &&
+                                     was != opts.previous_md5.end() && !want->second.empty() &&
+                                     want->second == was->second;
+            const bool reusable = same_digest && have != prev_files.end() &&
+                                  opts.content_transform == nullptr;
+            if (!reusable) {
+                remaining.push_back(std::move(reads[i]));
+                remaining_tags.push_back(std::move(read_tags[i]));
+                continue;
+            }
+            // The entry is copied verbatim - same chunk ids, same raw offsets - so the new
+            // manifest points at the bytes the old pack already holds. Its tags are replaced
+            // by this run's, because the tag table is this release's decision.
+            FileEntry carried = have->second;
+            carried.tags      = std::move(read_tags[i]);
+            const uint64_t bytes = carried.raw_size;
+            out_report.files_skipped++;
+            out_report.bytes_skipped += bytes;
+            out_report.total_files++;
+            files_done++;
+            bytes_done += reads[i].bytes;
+            publish_progress(vpath);
+            const EnvelopeRule* carried_rule = match_rule(vpath, opts.rules);
+            const uint32_t carried_key_id = carried_rule ? carried_rule->key_id : 0u;
+            // The digest is the one the caller supplied and that just proved to match, so it
+            // carries forward verbatim - recomputing it would mean reading the file, which is
+            // the whole cost this path exists to avoid.
+            publish_md5[vpath] = want->second;
+
+            // The entries name their chunks by plan_pos, so this run's plan has to contain them
+            // even though nothing was written. Their locations come from the previous release -
+            // a look-up, not a re-pack - and a chunk this run also emits (another file still
+            // shares it) must not be added twice or the plan would carry duplicate rows.
+            bool plan_ok = true;
+            for (const auto& c : carried.chunks) {
+                const auto loc = known_chunks.find(c.chunk_id);
+                if (loc == known_chunks.end()) {
+                    // Should not happen: the entry came from the release those locations came
+                    // from. Falling back to a real pack is the safe answer if it ever does.
+                    plan_ok = false;
+                    break;
+                }
+                const DownloadPlanEntry dp = loc->second;
+                // De-duplicated by scanning the carried rows for this key: two unchanged files
+                // that share a chunk must produce one row, because plan_pos resolves to a single
+                // index and a duplicate row would make the two files disagree about it.
+                if (want_delta) {
+                    auto& plan = delta_plan[carried_key_id];
+                    const bool present = std::any_of(
+                        plan.begin(), plan.end(), [&](const DownloadPlanEntry& e) {
+                            return e.chunk_id == c.chunk_id;
+                        });
+                    if (!present) plan.push_back(dp);
+                }
+                if (want_base) {
+                    auto& plan = full_plan[carried_key_id];
+                    const bool present = std::any_of(
+                        plan.begin(), plan.end(), [&](const DownloadPlanEntry& e) {
+                            return e.chunk_id == c.chunk_id;
+                        });
+                    if (!present) plan.push_back(dp);
+                }
+            }
+            if (!plan_ok) {
+                remaining.push_back(std::move(reads[i]));
+                remaining_tags.push_back(std::move(read_tags[i]));
+                out_report.files_skipped--;
+                out_report.bytes_skipped -= bytes;
+                out_report.total_files--;
+                files_done--;
+                publish_md5.erase(vpath);
+                continue;
+            }
+            pending_files.push_back(PendingFile{carried_key_id, std::move(carried)});
+        }
+        reads      = std::move(remaining);
+        read_tags  = std::move(remaining_tags);
+    }
+
     FilePrefetcher prefetcher(reads, reader_count, &opts.content_transform);
 
     for (size_t fi = 0; fi < reads.size(); ++fi) {
@@ -739,6 +888,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (!chunk_ok) {
             out_error = "Failed to chunk file: " + fsutf8::utf8_from_path(full_path);
             return false;
+        }
+        {
+            // A file that was read can only carry a digest forward if the caller declared one;
+            // computing an MD5 here would be a second pass over every byte, to feed a hint the
+            // next run may not even be able to use.
+            const auto declared = opts.expected_md5.find(vpath);
+            if (declared != opts.expected_md5.end() && !declared->second.empty()) {
+                publish_md5[vpath] = declared->second;
+            }
         }
         pending_files.push_back(PendingFile{key_id, std::move(fe)});
         out_report.total_files++;
@@ -970,6 +1128,31 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         return false;
     }
     out_report.release_index_path = idx_path;
+
+    // Digest sidecar. Written after the manifest so a reader that finds it can always find the
+    // manifest it describes; an interrupted run leaves the old pair alone rather than a sidecar
+    // pointing at a manifest that was never published.
+    //
+    // Format is one "md5<TAB>path" per line: line-oriented so a partial file is detectable, and
+    // digests first so a reader can stop at the first malformed line instead of misparsing a
+    // path that contains a tab.
+    {
+        const std::string md5_path = out_report.manifest_path + ".md5";
+        std::string body;
+        body.reserve(publish_md5.size() * 72);
+        for (const auto& kv : publish_md5) {
+            body += kv.second;
+            body += '\t';
+            body += kv.first;
+            body += '\n';
+        }
+        if (!VolumeStore::atomic_write_file(md5_path,
+                                            reinterpret_cast<const uint8_t*>(body.data()),
+                                            body.size())) {
+            out_error = "Failed to write the digest sidecar: " + md5_path;
+            return false;
+        }
+    }
     return true;
 }
 

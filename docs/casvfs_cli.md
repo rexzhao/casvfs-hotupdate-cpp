@@ -122,6 +122,32 @@ casvfs_cli pack --in ./assets --out ./cdn --version 261204 \
 
 `--file-list` 是严格白名单，取代递归扫描：一行一个相对路径。它是唯一能只打一棵树里某几个文件、同时不让构建垃圾混进去的方式。
 
+**可选摘要**：行尾可以带 `@<md5>`，即游戏打包器为这个文件记录的摘要。
+
+```
+ab/ui/lobby.ab = core @aabcf4bf0dc1484b69137c949f82fa6b
+```
+
+配合 `--prev-manifest` 使用时，若这个摘要与上一版记录的相同，`pack` 就**不读这个文件**——切块、压缩、加密全部跳过，条目直接从上一版清单搬过来。一个没变的文件因此只花一次 stat，而不是一次完整读取。
+
+上一版的摘要来自 pack 自己写的 `<manifest>.md5` 旁路文件：
+
+```
+cdn/manifest_v0200.bin        清单
+cdn/manifest_v0200.bin.md5    摘要旁路，一行 "md5<TAB>path"
+```
+
+旁路文件缺失、摘要对不上、文件在上一版里不存在、或者用了 `--ab-rewrite`（它会在打包前改写内容，摘要便不再描述被打包的东西）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
+
+`scripts/gen_tag_filelist.py` 会从 `packagelist.txt` 自动带上摘要：
+
+```bash
+python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
+# 输出中每条 manifest 文件都带 @md5；download 列表里的条目没有摘要，保持原样
+```
+
+按需下载（download list）的文件只有大小、没有摘要，所以它们总是走完整流程——这些文件的内容恰恰是随手改而不改 packagelist 的那一类。
+
 **`--tags` / `--tag-prefix` / `--exclude-tags` 必须配合 `--file-list`。** tag 来自 `--file-list` 里 `<path> = tag,tag` 的条目；没有文件清单时每个文件都归入默认 tag，筛选无从选择，所以 CLI 会直接拒绝而不是打出一个筛选完全没起作用的包。
 
 ```bash
