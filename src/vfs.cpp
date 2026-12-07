@@ -390,9 +390,12 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     // the image is damaged or was sealed for another version - refuse rather than publish a table
     // the plan disagrees with.
     std::string auth_error;
+    size_t      envelopes_seen = 0;
+    size_t      envelopes_opened = 0;
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         for (const auto& env : target.base.envelopes) {
+            ++envelopes_seen;
             Key32 key{};
             if (!keyring_.get_key(env.key_id, key)) continue;
             std::vector<FileEntry> ignored;
@@ -402,10 +405,12 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
                              std::to_string(env.key_id) + " that failed to authenticate";
                 break;
             }
+            ++envelopes_opened;
         }
         if (auth_error.empty()) {
             for (const auto& p : target.patches) {
                 for (const auto& env : p.manifest.envelopes) {
+                    ++envelopes_seen;
                     Key32 key{};
                     if (!keyring_.get_key(env.key_id, key)) continue;
                     std::vector<FileEntry> ignored;
@@ -418,12 +423,19 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
                                      " that failed to authenticate";
                         break;
                     }
+                    ++envelopes_opened;
                 }
                 if (!auth_error.empty()) break;
             }
         }
     }
     if (!auth_error.empty()) return fail(std::move(auth_error));
+    // Envelopes exist but not one of them opened: no usable key was ever delivered. Mounting here
+    // would publish an empty file table, which reads like a store that lost its data rather than a
+    // host that has not sent any key yet.
+    if (envelopes_seen > 0 && envelopes_opened == 0) {
+        return fail("no usable envelope key: none of the target's key ids is in the keyring");
+    }
 
     // The mount record follows the base only. A chain is runtime state, like a single patch was:
     // a restart returns to the release current_manifest.bin names, and the host re-assembles the

@@ -275,10 +275,13 @@ void test_end_to_end_lifecycle() {
     // per-chunk marshal, and the manifest is parsed once for the entire sync.
     auto sync_manifest_to_vfs = [&](casvfs_engine_t* eng, const std::string& man_path, bool activate) {
         auto mbytes = read_file(man_path);
-        casvfs_plan_t* plan = casvfs_plan_create(eng, mbytes.data(), mbytes.size(), nullptr,
-                                                 nullptr, nullptr, 0, 1, 64 * 1024,
-                                                 4 * 1024 * 1024);
+        casvfs_target_t* target = casvfs_target_create(mbytes.data(), mbytes.size());
+        check(target != nullptr, "casvfs_target_create failed");
+        casvfs_plan_t* plan = casvfs_plan_create(eng, target);
         check(plan != nullptr, "casvfs_plan_create failed");
+        check(casvfs_plan_set_range_limits(plan, 64 * 1024, 4 * 1024 * 1024) == CASVFS_OK,
+              "casvfs_plan_set_range_limits failed");
+        check(casvfs_plan_build(plan, nullptr, nullptr) == CASVFS_OK, "casvfs_plan_build failed");
 
         const size_t ranges = casvfs_plan_range_count(plan);
         for (size_t i = 0; i < ranges; ++i) {
@@ -305,15 +308,17 @@ void test_end_to_end_lifecycle() {
             check(rc == CASVFS_OK, ("casvfs_plan_commit_range failed: " +
                                     std::to_string(rc)).c_str());
         }
-        // No flush call: the handle writes anything still buffered when it is destroyed.
+        // The final batch is written here, and the result is checked: a full disk would otherwise
+        // only surface much later, as a read failing on a version that looked downloaded.
+        check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "casvfs_plan_flush failed");
         casvfs_plan_destroy(plan);
 
         if (activate) {
-            // Committing and mounting are separate calls: the mount needs the filter that says
-            // which files must already be present, and commit has no way to guess it.
-            check(casvfs_activate_manifest(eng, mbytes.data(), mbytes.size()) == CASVFS_OK,
-                  "casvfs_activate_manifest failed");
+            // Downloading and switching are separate calls: the switch needs the filter that says
+            // which files must already be present, and a commit has no way to guess it.
+            check(casvfs_activate_target(eng, target) == CASVFS_OK, "casvfs_activate_target failed");
         }
+        casvfs_target_destroy(target);
     };
 
     // Create client VFS via C ABI with small 128KB max volume size to exercise multi-volume & GC
@@ -380,13 +385,23 @@ void test_end_to_end_lifecycle() {
     // Keys are memory-only, so the re-created engine has none at all. Activating in that state
     // is refused rather than mounting an empty file table - that would look like a store that
     // lost its data instead of a host that has not delivered any key yet.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) != CASVFS_OK,
-          "activation with no usable key must be refused");
+    {
+        casvfs_target_t* t = casvfs_target_create(m2_bytes.data(), m2_bytes.size());
+        check(t != nullptr, "target for v2 must parse");
+        check(casvfs_activate_target(eng, t) != CASVFS_OK,
+              "activation with no usable key must be refused");
+        casvfs_target_destroy(t);
+    }
     check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "re-add public key failed");
 
     // With the public key back, v2 mounts; the event envelope stays locked until its key arrives.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
-          "activate v2 with the public key failed");
+    {
+        casvfs_target_t* t = casvfs_target_create(m2_bytes.data(), m2_bytes.size());
+        check(t != nullptr, "target for v2 must parse");
+        check(casvfs_activate_target(eng, t) == CASVFS_OK,
+              "activate v2 with the public key failed");
+        casvfs_target_destroy(t);
+    }
     check(casvfs_open(eng, "event/boss_201.ab") == nullptr,
           "Locked event file should NOT be openable before release key");
 
@@ -461,8 +476,12 @@ void test_end_to_end_lifecycle() {
         std::cerr << m << "\n";
     }
     // Activate v2, then run GC to reclaim dead v1 chunks.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
-          "re-activate v2 failed");
+    {
+        casvfs_target_t* t = casvfs_target_create(m2_bytes.data(), m2_bytes.size());
+        check(t != nullptr, "target for v2 must parse");
+        check(casvfs_activate_target(eng, t) == CASVFS_OK, "re-activate v2 failed");
+        casvfs_target_destroy(t);
+    }
     casvfs_gc_stats_t gc2{};
     check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0,
                         &gc2) == CASVFS_OK,
@@ -5017,6 +5036,236 @@ void test_carry_over_failure_leaves_earlier_files_intact() {
 // The point of a chain: v100 plus two patches must need only what v102 needs. A file patch1
 // changed but patch2 changed again contributes nothing from patch1; a file patch1 added and patch2
 // deleted contributes nothing at all. Downloading each step in turn would fetch both.
+// The whole C surface, in the shape a host uses it: build a chain, plan the tip, download it,
+// switch. The pieces are covered individually elsewhere; this checks they compose - in particular
+// that the plan a target produces asks only for what the tip needs.
+void test_c_abi_target_chain_end_to_end() {
+    const fs::path dir = test_temp_root() / "casvfs_cabi_chain";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("AbiSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("AbiKey0"), 6);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    const std::vector<uint8_t> a1(40 * 1024, 0x01), a2(40 * 1024, 0x02);
+    const std::vector<uint8_t> b1(24 * 1024, 0x03), keep(16 * 1024, 0x04);
+
+    auto pack = [&](uint32_t version, const std::map<std::string, std::vector<uint8_t>>& files) {
+        fs::remove_all(dir / "src", ec);
+        for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
+        IngestOptions o{};
+        o.input_dir        = (dir / "src").string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = PackMode::Base;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("abi pack failed: " + err).c_str());
+    };
+    pack(200, {{"ab/a.bin", a1}, {"ab/k.bin", keep}});
+    pack(201, {{"ab/a.bin", a2}, {"ab/k.bin", keep}, {"ab/b.bin", b1}});
+    pack(202, {{"ab/a.bin", a1}, {"ab/k.bin", keep}});
+
+    auto man = [&](uint32_t v) {
+        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+    };
+    auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
+        PatchBuildOptions po{};
+        po.from_manifest = man(from);
+        po.to_manifest   = man(to);
+        po.output_dir    = (dir / "cdn").string();
+        po.patch_id      = id;
+        po.keys[0]       = key0;
+        PatchBuildReport rep{};
+        std::string err;
+        check(build_patch_between(po, rep, err), ("abi patch failed: " + err).c_str());
+        return read_file(rep.patch_path);
+    };
+    const auto p1 = make_patch(200, 201, 1);
+    const auto p2 = make_patch(201, 202, 2);
+
+    const auto m200 = read_file(man(200));
+    const auto m202 = read_file(man(202));
+
+    casvfs_engine_t* eng =
+        casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+    check(eng != nullptr, "engine create failed");
+    check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
+
+    // Mount v200 through a target, which is also the only way to activate now.
+    auto stage_via_target = [&](const uint8_t* mb, size_t ml, const std::vector<std::vector<uint8_t>>& patches) {
+        casvfs_target_t* t = casvfs_target_create(mb, ml);
+        check(t != nullptr, "target create failed");
+        for (const auto& p : patches) {
+            check(casvfs_target_add_patch(t, p.data(), p.size()) == CASVFS_OK, "add_patch failed");
+        }
+        casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+        check(plan != nullptr, "plan create failed");
+        size_t n = 0;
+        uint64_t bytes = 0;
+        check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "build failed");
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t pack_id = 0;
+            uint64_t start = 0, end = 0;
+            check(casvfs_plan_get_range(plan, i, &pack_id, &start, &end) == CASVFS_OK, "get_range");
+            std::ostringstream pn;
+            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+               << pack_id << ".bin";
+            std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
+            std::ifstream pfs(pn.str(), std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open pack");
+            pfs.seekg(static_cast<std::streamoff>(start));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                  "commit_range failed");
+        }
+        check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
+        casvfs_plan_destroy(plan);
+        return t;
+    };
+
+    casvfs_target_t* mounted = stage_via_target(m200.data(), m200.size(), {});
+    check(casvfs_target_base_version(mounted) == 200, "base must be v200");
+    check(casvfs_target_tip_version(mounted) == 200, "tip must be v200 with no patch");
+    check(casvfs_activate_target(eng, mounted) == CASVFS_OK, "activate v200 failed");
+    casvfs_target_destroy(mounted);
+
+    // Now the chain, assembled from what is mounted.
+    casvfs_target_t* from_mounted = casvfs_target_from_mounted(eng);
+    check(from_mounted != nullptr, "from_mounted must return the mounted target");
+    check(casvfs_target_base_version(from_mounted) == 200, "mounted base must be v200");
+    check(casvfs_target_tip_version(from_mounted) == 200, "mounted tip must be v200");
+
+    // Out of order is refused: p2 starts at v201, the chain is at v200.
+    check(casvfs_target_add_patch(from_mounted, p2.data(), p2.size()) == CASVFS_ERR_INVALID_ARG,
+          "a patch that does not start at the tip must be refused");
+    check(casvfs_target_add_patch(from_mounted, p1.data(), p1.size()) == CASVFS_OK,
+          "p1 must chain onto v200");
+    check(casvfs_target_tip_version(from_mounted) == 201, "tip must be v201 after p1");
+    check(casvfs_target_add_patch(from_mounted, p2.data(), p2.size()) == CASVFS_OK,
+          "p2 must chain onto v201");
+    check(casvfs_target_tip_version(from_mounted) == 202, "tip must be v202 after p2");
+
+    // Garbage is a corrupt patch, not a broken chain - the two are different answers.
+    {
+        const uint8_t junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        check(casvfs_target_add_patch(from_mounted, junk, sizeof(junk)) == CASVFS_ERR_CORRUPT,
+              "unparseable bytes must be reported as corrupt");
+    }
+
+    // The plan for the chain must ask only for what v202 needs, and A must still read as v200
+    // until activate_target is called.
+    {
+        casvfs_plan_t* plan = casvfs_plan_create(eng, from_mounted);
+        check(plan != nullptr, "chain plan create failed");
+        size_t n = 0;
+        uint64_t bytes = 0;
+        check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "chain build failed");
+        // v202's A equals v200's A, so an unchanged file; B is gone. What is left to fetch is
+        // nothing at all, which is the strongest form of "only the tip is planned".
+        check(n == 0, ("the chain must need nothing, got " + std::to_string(n) +
+                       " range(s)").c_str());
+        check(bytes == 0, "an empty plan must claim no bytes");
+
+        casvfs_file_t* f = casvfs_open(eng, "ab/a.bin");
+        check(f != nullptr, "A must be readable before the switch");
+        std::vector<uint8_t> got(a1.size());
+        check(casvfs_read_at(eng, f, 0, got.data(), got.size()) ==
+                  static_cast<int64_t>(got.size()) && got == a1,
+              "A must still read as v200's content before activate_target");
+        casvfs_close(f);
+        casvfs_plan_destroy(plan);
+    }
+
+    check(casvfs_activate_target(eng, from_mounted) == CASVFS_OK, "activate chain failed");
+    casvfs_target_destroy(from_mounted);
+
+    // After the switch: v202's view, and the chain is what from_mounted reports now.
+    {
+        casvfs_file_t* gone = casvfs_open(eng, "ab/b.bin");
+        check(gone == nullptr, "B must be gone after the chain");
+        if (gone) casvfs_close(gone);
+        casvfs_file_t* k = casvfs_open(eng, "ab/k.bin");
+        check(k != nullptr, "the untouched file must survive the chain");
+        if (k) casvfs_close(k);
+    }
+    {
+        casvfs_target_t* now = casvfs_target_from_mounted(eng);
+        check(now != nullptr, "from_mounted after activation");
+        check(casvfs_target_base_version(now) == 200, "the base stays v200 across a chain");
+        check(casvfs_target_tip_version(now) == 202, "the tip must be v202");
+        casvfs_target_destroy(now);
+    }
+
+    // revert_patch drops the whole chain at once.
+    check(casvfs_revert_patch(eng) == CASVFS_OK, "revert_patch failed");
+    {
+        casvfs_file_t* gone = casvfs_open(eng, "ab/b.bin");
+        check(gone == nullptr, "after reverting to v200, B (added by p1) must be gone again");
+        if (gone) casvfs_close(gone);
+    }
+
+    // An unmounted engine reports no target rather than a zero-version one.
+    {
+        casvfs_engine_t* fresh =
+            casvfs_create((dir / "store2").string().c_str(), 1u << 20, 4u << 20);
+        check(fresh != nullptr, "fresh engine create failed");
+        check(casvfs_target_from_mounted(fresh) == nullptr,
+              "an unmounted engine must report no target");
+        casvfs_destroy(fresh);
+    }
+
+    // A target built from a manifest alone still plans and activates, which is the fresh-install
+    // path.
+    {
+        casvfs_engine_t* fresh =
+            casvfs_create((dir / "store3").string().c_str(), 1u << 20, 4u << 20);
+        check(fresh != nullptr, "second fresh engine");
+        check(casvfs_add_key(fresh, 0, key0.data()) == CASVFS_OK, "add key");
+        casvfs_target_t* t = casvfs_target_create(m202.data(), m202.size());
+        check(t != nullptr, "v202 target");
+        check(casvfs_target_base_version(t) == 202 && casvfs_target_tip_version(t) == 202,
+              "a manifest-only target starts and ends at its own version");
+        casvfs_plan_t* plan = casvfs_plan_create(fresh, t);
+        size_t n = 0;
+        check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_OK, "fresh build");
+        check(n > 0, "a fresh install must have something to download");
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t pack_id = 0;
+            uint64_t start = 0, end = 0;
+            check(casvfs_plan_get_range(plan, i, &pack_id, &start, &end) == CASVFS_OK, "range");
+            std::ostringstream pn;
+            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+               << pack_id << ".bin";
+            std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
+            std::ifstream pfs(pn.str(), std::ios::binary);
+            pfs.seekg(static_cast<std::streamoff>(start));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(casvfs_plan_commit_range(fresh, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                  "fresh commit");
+        }
+        check(casvfs_plan_flush(fresh, plan) == CASVFS_OK, "fresh flush");
+        check(casvfs_activate_target(fresh, t) == CASVFS_OK, "fresh activate");
+        casvfs_plan_destroy(plan);
+        casvfs_target_destroy(t);
+        casvfs_destroy(fresh);
+    }
+
+    casvfs_destroy(eng);
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_c_abi_target_chain_end_to_end\n";
+}
+
 void test_target_chain_plans_only_the_tip() {
     const fs::path dir = test_temp_root() / "casvfs_target_chain";
     std::error_code ec;
@@ -5506,10 +5755,22 @@ void test_plan_handle_rejects_bad_range_bytes() {
     check(eng != nullptr, "engine create failed");
     check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
 
-    casvfs_plan_t* plan = casvfs_plan_create(eng, mbytes.data(), mbytes.size(), nullptr, nullptr,
-                                             nullptr, 0, 1, 64 * 1024, 4u << 20);
+    casvfs_target_t* target = casvfs_target_create(mbytes.data(), mbytes.size());
+    check(target != nullptr, "casvfs_target_create failed");
+    casvfs_plan_t* plan = casvfs_plan_create(eng, target);
     check(plan != nullptr, "casvfs_plan_create failed");
-    check(casvfs_plan_range_count(plan) > 0, "the fixture must produce at least one range");
+    check(casvfs_plan_range_count(plan) == 0, "an unbuilt plan must report no ranges");
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "an unbuilt plan must refuse get_range");
+    check(casvfs_plan_set_range_limits(plan, 64 * 1024, 4u << 20) == CASVFS_OK,
+          "range limits failed");
+    size_t built_ranges = 0;
+    check(casvfs_plan_build(plan, &built_ranges, nullptr) == CASVFS_OK, "build failed");
+    check(built_ranges > 0, "the fixture must produce at least one range");
+    check(casvfs_plan_build(plan, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "a second build must be refused");
+    check(casvfs_plan_add_tag(plan, "core") == CASVFS_ERR_INVALID_ARG,
+          "configuration after build must be refused");
 
     uint32_t pack_id = 0;
     uint64_t start = 0, end = 0;
@@ -5543,9 +5804,9 @@ void test_plan_handle_rejects_bad_range_bytes() {
     {
         std::vector<uint8_t> bad = good;
         bad[bad.size() / 2] ^= 0xFF;
-        casvfs_plan_t* p2 = casvfs_plan_create(eng, mbytes.data(), mbytes.size(), nullptr, nullptr,
-                                               nullptr, 0, 1, 64 * 1024, 4u << 20);
+        casvfs_plan_t* p2 = casvfs_plan_create(eng, target);
         check(p2 != nullptr, "second plan failed");
+        check(casvfs_plan_build(p2, nullptr, nullptr) == CASVFS_OK, "second build failed");
         check(casvfs_plan_commit_range(eng, p2, 0, bad.data(), bad.size()) == CASVFS_ERR_CRYPTO,
               "a corrupted payload must be reported as a crypto failure");
         casvfs_plan_destroy(p2);
@@ -5573,8 +5834,10 @@ void test_plan_handle_rejects_bad_range_bytes() {
           "get_range must accept NULL outputs");
 
     casvfs_plan_destroy(plan);
+    casvfs_target_destroy(target);
     check(casvfs_plan_range_count(nullptr) == 0, "a NULL plan must report zero ranges");
     casvfs_plan_destroy(nullptr); // must not crash
+    casvfs_target_destroy(nullptr);
 
     casvfs_destroy(eng);
     fs::remove_all(dir, ec);
@@ -6163,6 +6426,7 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_c_abi_target_chain_end_to_end();
     test_target_chain_plans_only_the_tip();
     test_patch_names_its_target_version();
     test_carry_over_refuses_cross_envelope_reuse();

@@ -22,11 +22,28 @@ struct casvfs_file {
 //
 // The ranges already carry each chunk's location inside the range, so commit_range needs nothing
 // beyond the byte buffer the host fetched.
+// A base release plus the patches that lead away from it, owned by the caller.
+//
+// A plain value: building one costs a few copies of already-parsed manifests, and the alternative -
+// a handle into the engine's state - would make "assemble the target for a version I am not
+// serving" impossible, which is the whole reason the type exists.
+struct casvfs_target {
+    casvfs::ReleaseTarget value;
+};
+
 struct casvfs_plan {
     std::vector<casvfs::MergedRangeRequest> ranges;
     // The engine that built it. A plan's chunk ids were resolved against that engine's keyring and
     // store; committing into a different one would write bytes it cannot describe.
     casvfs_engine_t* engine = nullptr;
+
+    // Configuration, accumulated until build() freezes it. `built` is what makes the two phases
+    // distinguishable: after it, every setter refuses and the range list is read-only.
+    bool                   built = false;
+    casvfs::SyncFilter     filter{};
+    casvfs::SyncPlanOptions opts{};
+    // Copied from the target at creation, so the caller may destroy the target immediately.
+    casvfs::ReleaseTarget  target{};
 
     // Verified chunks waiting to be written. See CASVFS_PLAN_FLUSH_BYTES for why they wait at all.
     // Guarded by commit_mu_: hosts download ranges in parallel and commit them as they finish.
@@ -58,14 +75,6 @@ int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap,
     return CASVFS_OK;
 }
 
-
-// "--max-gap 0" has to mean "do not merge across a hole": the option value is applied
-// literally, and UINT64_MAX is how a caller asks for no limit at all.
-void apply_range_options(uint64_t max_gap_bytes, uint64_t max_range_bytes,
-                         casvfs::SyncPlanOptions& opts) {
-    opts.max_gap_bytes   = max_gap_bytes;
-    opts.max_range_bytes = max_range_bytes;
-}
 
 casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
                                const uint32_t* locked_key_ids, size_t locked_key_id_count,
@@ -160,24 +169,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     }
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len) {
-    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0) {
-        return CASVFS_ERR_INVALID_ARG;
-    }
-    try {
-        casvfs::Manifest m{};
-        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
-            return CASVFS_ERR_CORRUPT;
-        }
-        return engine->impl->activate_manifest(m) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
 namespace {
 
 // Parses one patch image. An argument mistake and bytes that arrived but failed to parse are
@@ -192,94 +183,182 @@ int32_t load_one_patch(const uint8_t* buf, size_t len, casvfs::PatchManifest& ou
 
 namespace {
 
-// Builds the handle from a ready range list. Shared by the release and patch entry points so the
-// two cannot drift in how they report an empty plan.
-casvfs_plan_t* make_plan(casvfs_engine_t* engine,
-                         std::vector<casvfs::MergedRangeRequest> ranges) {
-    auto* plan = new (std::nothrow) casvfs_plan();
-    if (plan == nullptr) return nullptr;
-    plan->ranges = std::move(ranges);
-    plan->engine = engine;
-    return plan;
-}
-
-// Everything both entry points do before building: validate, make the filter, size the ranges.
-// Returns CASVFS_OK and leaves `filter`/`opts` ready, or an error code the caller returns as-is.
-int32_t plan_arguments(const uint32_t* locked_key_ids, size_t locked_key_id_count,
-                       const char* tags_nl, const char* files_nl, int32_t include_all_when_empty,
-                       uint64_t max_gap_bytes, uint64_t max_range_bytes,
-                       casvfs::SyncFilter& filter, casvfs::SyncPlanOptions& opts) {
-    // A count without a pointer is a caller bug, not an empty list: silently planning the whole
-    // release would download gigabytes it asked to narrow.
-    if (locked_key_ids == nullptr && locked_key_id_count != 0) return CASVFS_ERR_INVALID_ARG;
-    filter = make_filter(tags_nl, files_nl, locked_key_ids, locked_key_id_count,
-                         include_all_when_empty);
-    apply_range_options(max_gap_bytes, max_range_bytes, opts);
-    return CASVFS_OK;
-}
-
 } // namespace
 
-CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len,
-    const char* tags_nl,
-    const char* files_nl,
-    const uint32_t* locked_key_ids,
-    size_t locked_key_id_count,
-    int32_t include_all_when_empty,
-    uint64_t max_gap_bytes,
-    uint64_t max_range_bytes) {
-    if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0) return nullptr;
+CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* manifest_bytes,
+                                                             size_t manifest_len) {
+    if (!manifest_bytes || manifest_len == 0) return nullptr;
     try {
-        casvfs::Manifest m{};
-        // Bytes that arrived but do not parse are a corrupt argument, not an I/O failure. The
-        // handle constructor has no error channel, so a NULL return is the whole report; a host
-        // that needs to tell "corrupt" from "out of memory" validates the manifest itself first.
-        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) return nullptr;
-        casvfs::SyncFilter filter{};
-        casvfs::SyncPlanOptions opts{};
-        if (plan_arguments(locked_key_ids, locked_key_id_count, tags_nl, files_nl,
-                           include_all_when_empty, max_gap_bytes, max_range_bytes, filter,
-                           opts) != CASVFS_OK) {
+        auto* t = new (std::nothrow) casvfs_target();
+        if (t == nullptr) return nullptr;
+        // A manifest that does not parse is a corrupt argument, and the constructor has no error
+        // channel, so NULL is the whole report. A host that needs to tell that apart from an
+        // allocation failure validates the bytes itself first.
+        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, t->value.base)) {
+            delete t;
             return nullptr;
         }
-        return make_plan(engine, engine->impl->build_range_sync_plan(m, filter, opts));
+        return t;
     } catch (...) {
         return nullptr;
     }
 }
 
-CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create_patch(
-    casvfs_engine_t* engine,
-    const uint8_t* patch_bytes,
-    size_t patch_len,
-    const char* tags_nl,
-    const char* files_nl,
-    const uint32_t* locked_key_ids,
-    size_t locked_key_id_count,
-    int32_t include_all_when_empty,
-    uint64_t max_gap_bytes,
-    uint64_t max_range_bytes) {
+CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine_t* engine) {
     if (!engine || !engine->impl) return nullptr;
     try {
-        casvfs::PatchManifest patch{};
-        if (load_one_patch(patch_bytes, patch_len, patch) != CASVFS_OK) return nullptr;
-        casvfs::SyncFilter filter{};
-        casvfs::SyncPlanOptions opts{};
-        if (plan_arguments(locked_key_ids, locked_key_id_count, tags_nl, files_nl,
-                           include_all_when_empty, max_gap_bytes, max_range_bytes, filter,
-                           opts) != CASVFS_OK) {
-            return nullptr;
-        }
-        return make_plan(engine, engine->impl->build_range_sync_plan(patch, filter, opts));
+        casvfs::ReleaseTarget mounted = engine->impl->current_target();
+        // Nothing mounted is not an error, but it is not a target either: a caller that gets NULL
+        // knows to start from a manifest instead of planning against a version that does not exist.
+        if (mounted.base.version == 0) return nullptr;
+        auto* t = new (std::nothrow) casvfs_target();
+        if (t == nullptr) return nullptr;
+        t->value = std::move(mounted);
+        return t;
     } catch (...) {
         return nullptr;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
+                                                       const uint8_t* patch_bytes,
+                                                       size_t patch_len) {
+    if (target == nullptr) return CASVFS_ERR_INVALID_ARG;
+    // Distinguishing "you handed me the wrong step" from "these bytes are not a patch" is the
+    // difference between a caller bug and a broken download, so the parse error is reported as
+    // CORRUPT and the chain mismatch as INVALID_ARG.
+    if (!patch_bytes || patch_len == 0) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::PatchManifest patch{};
+        if (!casvfs::deserialize_patch_manifest(patch_bytes, patch_len, patch)) {
+            return CASVFS_ERR_CORRUPT;
+        }
+        const uint32_t tip = target->value.tip_version();
+        if (patch.base_version != tip) return CASVFS_ERR_INVALID_ARG;
+        if (patch.target_version == patch.base_version) return CASVFS_ERR_INVALID_ARG;
+        target->value.patches.push_back(std::move(patch));
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API uint32_t CASVFS_CALL casvfs_target_base_version(const casvfs_target_t* target) {
+    return target == nullptr ? 0 : target->value.base.version;
+}
+
+CASVFS_API uint32_t CASVFS_CALL casvfs_target_tip_version(const casvfs_target_t* target) {
+    return target == nullptr ? 0 : target->value.tip_version();
+}
+
+CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target) { delete target; }
+
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
+                                                      const casvfs_target_t* target) {
+    if (!engine || !engine->impl || target == nullptr) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return engine->impl->activate_target(target->value) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine,
+                                                         const casvfs_target_t* target) {
+    if (!engine || !engine->impl || target == nullptr) return nullptr;
+    try {
+        std::unique_ptr<casvfs_plan_t> plan(new (std::nothrow) casvfs_plan());
+        if (!plan) return nullptr;
+        plan->engine = engine;
+        // Copied, not referenced: the caller may destroy the target as soon as the plan exists,
+        // and a build() that ran later against freed data would be the kind of bug that only shows
+        // up under load.
+        plan->target = target->value;
+        plan->filter = casvfs::SyncFilter{};
+        plan->opts   = casvfs::SyncPlanOptions{};
+        return plan.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+namespace {
+
+// Every setter shares the same two preconditions. Returning INVALID_ARG rather than silently
+// ignoring the call is what makes "configure, then build" a contract instead of a convention: a
+// host that configures after building is told, rather than getting a plan that disagrees with its
+// settings.
+bool configure_allowed(const casvfs_plan_t* plan) { return plan != nullptr && !plan->built; }
+
+} // namespace
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const char* tag) {
+    if (!configure_allowed(plan) || tag == nullptr || tag[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    plan->filter.tags.emplace_back(tag);
+    return CASVFS_OK;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
+                                                    const char* virtual_path) {
+    if (!configure_allowed(plan) || virtual_path == nullptr || virtual_path[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    plan->filter.virtual_paths.emplace_back(virtual_path);
+    return CASVFS_OK;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan,
+                                                             uint32_t key_id) {
+    if (!configure_allowed(plan)) return CASVFS_ERR_INVALID_ARG;
+    plan->filter.locked_key_ids.push_back(key_id);
+    return CASVFS_OK;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_include_all_when_empty(casvfs_plan_t* plan,
+                                                                     int32_t include_all) {
+    if (!configure_allowed(plan)) return CASVFS_ERR_INVALID_ARG;
+    plan->filter.include_all_when_empty = include_all != 0;
+    return CASVFS_OK;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_range_limits(casvfs_plan_t* plan,
+                                                            uint64_t max_gap_bytes,
+                                                            uint64_t max_range_bytes) {
+    if (!configure_allowed(plan)) return CASVFS_ERR_INVALID_ARG;
+    plan->opts.max_gap_bytes   = max_gap_bytes;
+    plan->opts.max_range_bytes = max_range_bytes;
+    return CASVFS_OK;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
+                                                 size_t* out_range_count,
+                                                 uint64_t* out_total_bytes) {
+    if (plan == nullptr || plan->built) return CASVFS_ERR_INVALID_ARG;
+    if (plan->engine == nullptr || !plan->engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        // The merge happens here, once, against the whole chain. Planning is also where a chain
+        // is checked for contiguity: a target that describes a release nobody produced must not
+        // silently produce a download list for it.
+        plan->ranges = plan->engine->impl->build_range_sync_plan(plan->target, plan->filter,
+                                                                 plan->opts);
+        plan->built  = true;
+        if (out_range_count != nullptr) *out_range_count = plan->ranges.size();
+        if (out_total_bytes != nullptr) {
+            uint64_t total = 0;
+            for (const auto& r : plan->ranges) total += r.end_offset - r.start_offset + 1;
+            *out_total_bytes = total;
+        }
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
     }
 }
 
 CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan) {
+    // Empty before build is the honest answer: the list does not exist yet, and a host that reads
+    // this first gets zero rather than a number that changes under it.
     return plan == nullptr ? 0 : plan->ranges.size();
 }
 
@@ -288,7 +367,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
                                                      uint32_t* out_pack_id,
                                                      uint64_t* out_start_offset,
                                                      uint64_t* out_end_offset) {
-    if (plan == nullptr || range_index >= plan->ranges.size()) return CASVFS_ERR_INVALID_ARG;
+    if (plan == nullptr || !plan->built || range_index >= plan->ranges.size()) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     const auto& r = plan->ranges[range_index];
     if (out_pack_id != nullptr) *out_pack_id = r.remote_pack_id;
     if (out_start_offset != nullptr) *out_start_offset = r.start_offset;
@@ -323,7 +404,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
     // A plan's chunk ids were resolved against the engine that built it. Writing them into another
     // store would land bytes that engine cannot describe, and the caller would never see an error.
     if (plan->engine != engine) return CASVFS_ERR_INVALID_ARG;
-    if (range_index >= plan->ranges.size()) return CASVFS_ERR_INVALID_ARG;
+    if (!plan->built || range_index >= plan->ranges.size()) return CASVFS_ERR_INVALID_ARG;
     const auto& r = plan->ranges[range_index];
     if (!range_bytes && range_len > 0) return CASVFS_ERR_INVALID_ARG;
 
@@ -464,30 +545,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
 
 // ---- Manifest patch ----
 //
-// A patch is the file-table delta between two releases, so these are manifest operations: plan
-// what it still needs, apply it, drop it. There is no stack and nothing is persisted - a restart
+// A patch is the file-table delta between two releases, so applying one is a manifest operation:
+// assemble a chain, plan what its tip still needs, switch to it. Nothing is persisted - a restart
 // returns to the release current_manifest.bin names.
-
-CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(casvfs_engine_t* engine,
-                                                        const uint8_t* patch_bytes,
-                                                        size_t patch_len) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
-    try {
-        casvfs::PatchManifest patch{};
-        const int32_t loaded = load_one_patch(patch_bytes, patch_len, patch);
-        if (loaded != CASVFS_OK) return loaded;
-
-        std::string why;
-        if (!engine->impl->apply_patch(patch, &why)) {
-            // A patch for another release, or one whose wanted chunks are absent, is a
-            // caller-side state problem and retrying the same call cannot fix it.
-            return CASVFS_ERR_INVALID_ARG;
-        }
-        return CASVFS_OK;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
 
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;

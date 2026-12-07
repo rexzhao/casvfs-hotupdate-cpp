@@ -20,32 +20,115 @@ typedef struct casvfs_gc_stats {
     uint64_t bytes_relocated;
 } casvfs_gc_stats_t;
 
+/* Engine lifecycle */
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
+    const char* storage_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes);
+
+CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
+
+/* Reports the library version, for a host that logs what it loaded. */
+CASVFS_API const char* CASVFS_CALL casvfs_version(void);
+
+/* Reports the active compression codec. Useful when a host wants to confirm zstd linkage. */
+CASVFS_API const char* CASVFS_CALL casvfs_codec_name(void);
+
+/* Attaches a key to the engine's keyring, so the envelopes for that key_id can be opened.
+ *
+ * The keyring is memory only, so it does NOT survive casvfs_destroy: a re-created engine starts
+ * with no keys and therefore an empty file table, even though current_manifest.bin is still
+ * mounted. Every read-only entry point then sees nothing, exactly as it would for an envelope whose
+ * key was never supplied. A host that wants a re-opened engine to serve the same files hands it the
+ * same keys again.
+ *
+ * Nothing is written to disk: the key dies with the engine. A host that wants its keys back after
+ * a restart stores them where it already keeps secrets, and one that must not (an event key
+ * delivered by a server response) simply does not. */
+CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
+    casvfs_engine_t* engine,
+    uint32_t key_id,
+    const uint8_t key32[32]);
+
+/* Drops a key from memory. Files that were only reachable through that envelope become invisible
+ * again (their chunks are untouched). Removing an unknown key returns CASVFS_OK, so cleanup paths
+ * are idempotent. */
+CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
+    casvfs_engine_t* engine,
+    uint32_t key_id);
+
+/* A release plus the patches that lead away from it.
+ *
+ * A patch is a step: it edits one release into the next. Two of them chain when the first's target
+ * equals the second's base, which is how "v100 -> v101 -> v102" is expressible without publishing a
+ * v102 release. A target holds that whole chain and expands nothing: building one is cheap, so a
+ * host can assemble the target for a version it is not serving, plan what that version still needs,
+ * download it, and switch once - all while readers keep seeing the old version.
+ *
+ * Add patches in order, starting from the base. Each must land where the previous ended; that check
+ * is what keeps a chain from describing a release nobody produced.
+ *
+ * The handle copies what it needs, so it may be destroyed independently of any plan built from it. */
+typedef struct casvfs_target casvfs_target_t;
+
+/* A target whose base is `manifest_bytes`. Returns NULL when the bytes do not parse. */
+CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* manifest_bytes,
+                                                             size_t manifest_len);
+
+/* The mounted release plus whatever patches are applied, as a target. Returns NULL when nothing is
+ * mounted. The result is independent: destroying it does not affect the engine. */
+CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine_t* engine);
+
+/* Appends one step. `patch.base_version` must equal the current tip.
+ *
+ * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG when the chain would break (the patch does not start
+ * where the target ends), or CASVFS_ERR_CORRUPT when the bytes are not a valid patch. */
+CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
+                                                       const uint8_t* patch_bytes,
+                                                       size_t patch_len);
+
+/* The version the chain starts from. */
+CASVFS_API uint32_t CASVFS_CALL casvfs_target_base_version(const casvfs_target_t* target);
+
+/* The version the chain ends at: the base when no patch was added, otherwise the last step's
+ * target. This is what a plan describes and what activation serves. */
+CASVFS_API uint32_t CASVFS_CALL casvfs_target_tip_version(const casvfs_target_t* target);
+
+CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target);
+
+/* Publishes a target: its base becomes the mounted release and its patches become the overlay.
+ *
+ * Atomic from a reader's point of view - the file table is built from the merged chain and swapped
+ * in once, so an open handle keeps the bytes it opened and only lookup changes.
+ *
+ * Like mounting, it does not audit the store: whether every chunk is present is the host's
+ * decision, made by planning first. It does authenticate - a chain that is not contiguous, or an
+ * envelope whose key is held and which still will not open, is refused and the engine is left
+ * exactly as it was. */
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
+                                                      const casvfs_target_t* target);
+
 /* Download plan: an opaque handle over "what is still missing, as HTTP ranges".
  *
- * A host wants two things and nothing else: which ranges to fetch, and where to hand the bytes
- * back. It has no business slicing a range into chunks, computing offsets within it, or matching
- * a chunk id to a byte span - all three are properties of the pack format, not of the download.
+ * Two phases: configure, build once, then fetch and commit. Nothing about the pack format reaches
+ * the caller - no chunk ids, no offsets within a range, no nested pointer arrays.
  *
- * Each plan resolves the manifest once. The earlier three-call protocol (size, then headers, then
- * fill) parsed the manifest each time and made every caller walk a nested pointer array to splice
- * the chunks back together.
- *
- * Typical use:
- *
- *     casvfs_plan_t* plan = casvfs_plan_create(engine, manifest, len, nullptr, nullptr,
- *                                              nullptr, 0, 1, 64 << 20, 8 << 20);
- *     size_t n = casvfs_plan_range_count(plan);
+ *     casvfs_plan_t* plan = casvfs_plan_create(engine, target);
+ *     casvfs_plan_add_tag(plan, "core");
+ *     size_t n = 0;
+ *     casvfs_plan_build(plan, &n, NULL);
  *     for (size_t i = 0; i < n; ++i) {
  *         uint32_t pack; uint64_t start, end;
  *         casvfs_plan_get_range(plan, i, &pack, &start, &end);
- *         fetch(pack, start, end,  buffer, &len);              // the host's HTTP layer
- *         casvfs_plan_commit_range(engine, plan, i, buffer, len);  // slices and verifies
+ *         fetch(pack, start, end, &buf, &len);            // the host's HTTP layer
+ *         casvfs_plan_commit_range(engine, plan, i, buf, len);
  *     }
+ *     casvfs_plan_flush(engine, plan);
  *     casvfs_plan_destroy(plan);
  *
- * The plan is immutable once built, so casvfs_plan_get_range may be called from any thread, and
- * casvfs_plan_commit_range may too. A plan is bound to the engine that created it, and must be
- * destroyed before that engine: the handle keeps buffered bytes that only the engine can write. */
+ * A plan is bound to the engine that created it and copies the target, so the target may be
+ * destroyed first. get_range is pure reads and may be called from several download threads;
+ * commit_range and flush must not run concurrently with each other. */
 typedef struct casvfs_plan casvfs_plan_t;
 
 /* How many verified bytes casvfs_plan_commit_range may accumulate before writing them out.
@@ -71,137 +154,65 @@ typedef struct casvfs_plan casvfs_plan_t;
 #define CASVFS_PLAN_FLUSH_CHUNKS 4096u
 #endif
 
-/* Error codes */
-#define CASVFS_OK               0
-#define CASVFS_ERR_INVALID_ARG -1
-#define CASVFS_ERR_IO          -2
-#define CASVFS_ERR_NOT_FOUND   -3
-#define CASVFS_ERR_CRYPTO      -4
-#define CASVFS_ERR_CORRUPT     -5
-#define CASVFS_ERR_INTERNAL    -6
+/* Creates a plan for `target`. Defaults: include_all_when_empty = 1, max_gap = 64 KiB,
+ * max_range = 4 MiB. Returns NULL when the engine or target is unusable. */
+CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine,
+                                                         const casvfs_target_t* target);
 
-/* Library version & active codec info */
-CASVFS_API const char* CASVFS_CALL casvfs_version(void);
-CASVFS_API const char* CASVFS_CALL casvfs_codec_name(void);
+/* ---- configuration, before casvfs_plan_build ---- */
 
-/* Engine lifecycle */
-CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
-    const char* storage_dir,
-    uint64_t max_volume_size_bytes,
-    size_t lru_cache_bytes);
+/* Each returns CASVFS_OK, or CASVFS_ERR_INVALID_ARG after the plan has been built (the range list
+ * is frozen by then) or for a NULL plan or empty string. */
 
-CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
+/* Include files carrying this tag. Tags and files are a union: a file matching either is taken. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const char* tag);
 
-/* Attaches the engine to the mounted release's envelopes.
- *
- * The keyring is in memory, so it does NOT survive casvfs_destroy: a re-created engine starts with
- * no keys and therefore an empty file table, even though current_manifest.bin is still mounted.
- * Every read-only entry point then sees nothing (an empty file table), exactly as it would for an
- * envelope whose key was never supplied. A host that wants a re-opened engine to serve the same
- * files hands it the same keys again.
- *
- * Keyring, memory only (32-byte envelope key).
- *
- * Nothing is written to disk: the key dies with the engine. A host that wants its keys back after
- * a restart stores them where it already keeps secrets, and one that must not (an event key
- * delivered by a server response) simply does not. */
-CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
-    casvfs_engine_t* engine,
-    uint32_t key_id,
-    const uint8_t key32[32]);
+/* Include this exact virtual path. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
+                                                    const char* virtual_path);
 
-/* Drops a key from memory. Files that were only reachable through that envelope become invisible
- * again (their chunks are untouched). Removing an unknown key returns CASVFS_OK, so cleanup paths
- * are idempotent. */
-CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
-    casvfs_engine_t* engine,
-    uint32_t key_id);
+/* Take this envelope wholesale without holding its key - "pre-download this event before it goes
+ * live". Applies to locked envelopes only: once the key is in the keyring, tags and files decide,
+ * so a host that unlocked an event does not keep pulling the tags it excluded. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan,
+                                                             uint32_t key_id);
 
-/* Manifest management. The manifest always arrives as bytes: a host reads the file (or the
- * response body) itself, so one entry point covers both and there is no second path that could
- * validate differently. The switch is recorded by atomically replacing current_manifest.bin, so it
- * survives a crash; there is no "this process only" form (a mount the disk does not know about is
- * a divergence a later casvfs_run_gc settles by deleting one side's chunks). A temporary overlay
- * is casvfs_apply_patch_bytes, which is runtime-only by definition.
- *
- * The mount is all-or-nothing: every envelope the engine can open is authenticated and every chunk
- * of every file in them must already be committed, or the call is refused. There is no filter
- * parameter - "which tags must be downloaded before switching" is the host's policy, decided with
- * casvfs_plan_create before it calls this (a partial mount is not something a reader could act on).
- *
- * A manifest with envelopes but no usable key is refused too: mounting it would publish an empty
- * file table that looks like a store which lost its data. */
-CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len);
+/* With no tag, file or locked key id set: 1 (the default) means the whole tip, 0 means nothing. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_include_all_when_empty(casvfs_plan_t* plan,
+                                                                     int32_t include_all);
 
-/* Builds a download plan for a release manifest.
- *
- * Returns a handle the caller owns, or NULL on failure (malformed manifest, allocation failure).
- * Use casvfs_plan_patch_create for a patch instead. Build a fresh plan after committing or
- * after the keys change; a plan is a snapshot of "missing as of now".
- *
- * tags_nl / files_nl are '\n'-separated UTF-8 lists; NULL or "" means "none". They are a union:
- * a file matching either is included. With both empty, include_all_when_empty decides whether the
- * whole download plan is planned (1, which also reaches chunks behind still-locked envelopes) or
- * nothing is (0).
- *
- * Only files inside an envelope the keyring can open are addressable by tag or path; a locked
- * envelope has no readable file table. locked_key_ids names such envelopes by key_id, and each one
- * named there is planned in full - that is how a host pre-downloads an event before its key is
- * released. The array is a count rather than a list because key ids are integers; NULL with a zero
- * count means "none", and a non-zero count without a pointer is an invalid argument.
- *
- * locked_key_ids applies to *locked* envelopes only. Once the key is in the keyring the envelope is
- * readable and tags/files decide, so pre-downloading an event does not keep pulling the files the
- * host excluded by tag.
- *
- * max_gap_bytes is taken literally: 0 merges only byte-adjacent chunks (no hole at all), and
- * UINT64_MAX disables the limit. Two chunks closer than that are fetched in one request, and the
- * bytes between them are downloaded but ignored - they are not part of any chunk.
- *
- * max_range_bytes bounds one request. A chunk larger than it still gets its own range rather than
- * being dropped. */
-CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(
-    casvfs_engine_t* engine,
-    const uint8_t* manifest_bytes,
-    size_t manifest_len,
-    const char* tags_nl,
-    const char* files_nl,
-    const uint32_t* locked_key_ids,
-    size_t locked_key_id_count,
-    int32_t include_all_when_empty,
-    uint64_t max_gap_bytes,
-    uint64_t max_range_bytes);
+/* max_gap_bytes: merge two chunks into one request when the hole between them is at most this
+ * (0 merges only byte-adjacent chunks, UINT64_MAX disables the limit). The bytes in the hole are
+ * downloaded but ignored - they belong to no chunk.
+ * max_range_bytes: cap on one request. A chunk larger than it still gets its own range. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_range_limits(casvfs_plan_t* plan,
+                                                            uint64_t max_gap_bytes,
+                                                            uint64_t max_range_bytes);
 
-/* Same, for a hotfix patch instead of a release. Ranges come from the patch's own chunks. */
-CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create_patch(
-    casvfs_engine_t* engine,
-    const uint8_t* patch_bytes,
-    size_t patch_len,
-    const char* tags_nl,
-    const char* files_nl,
-    const uint32_t* locked_key_ids,
-    size_t locked_key_id_count,
-    int32_t include_all_when_empty,
-    uint64_t max_gap_bytes,
-    uint64_t max_range_bytes);
+/* ---- build ---- */
 
-/* How many HTTP requests this plan describes. */
+/* Resolves the chain and computes the range list. Call once; a second call returns
+ * CASVFS_ERR_INVALID_ARG. `out_range_count` and `out_total_bytes` may be NULL.
+ *
+ * This is where the merge happens, so a chained target asks only for what its tip needs: a file a
+ * later patch overwrote or deleted contributes nothing from the earlier step. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
+                                                 size_t* out_range_count,
+                                                 uint64_t* out_total_bytes);
+
+/* ---- query and commit, after build ---- */
+
+/* How many HTTP requests this plan describes. 0 before the plan is built. */
 CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan);
 
-/* The range at `range_index`: which pack to ask for, and an inclusive byte span
- * (HTTP "Range: bytes=start-end"). Returns CASVFS_OK, or CASVFS_ERR_INVALID_ARG for a NULL plan,
- * a NULL output, or an index past the end. Any output pointer may be NULL to skip it.
- *
- * Safe to call concurrently: a plan never changes after it is built. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(
-    const casvfs_plan_t* plan,
-    size_t range_index,
-    uint32_t* out_pack_id,
-    uint64_t* out_start_offset,
-    uint64_t* out_end_offset);
+/* The range at `range_index`: which pack to ask for, and an inclusive byte span (HTTP
+ * "Range: bytes=start-end"). Returns CASVFS_ERR_INVALID_ARG for a NULL plan, an index past the end,
+ * or a plan that has not been built. Any output pointer may be NULL to skip it. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
+                                                     size_t range_index,
+                                                     uint32_t* out_pack_id,
+                                                     uint64_t* out_start_offset,
+                                                     uint64_t* out_end_offset);
 
 /* Hands back the bytes of one fetched range, and lands them.
  *
@@ -209,50 +220,35 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(
  * shorter or longer buffer is refused rather than interpreted, because a truncated response would
  * otherwise be sliced into misaligned chunks and fail verification with a confusing cause.
  *
- * The library slices the range into its chunks, checks each one's BLAKE3 against the id the
- * manifest names, and writes it. A mismatch returns CASVFS_ERR_CRYPTO and writes nothing, so the
- * host re-fetches that range and nothing else is affected. Bytes between chunks - the gap
- * max_gap_bytes allowed - are ignored.
- *
- * The write is durable when this returns: no flush step, and nothing kept queued in memory. Each
- * call commits its chunks as one crash-safe batch, so a crash mid-download leaves an index that
- * describes exactly what reached the disk. Committing per range rather than batching is by
- * design: a host may fetch ranges in any order, from any number of threads, and interrupt at any
- * point, and still restart by re-planning from what the store reports.
- *
- * Safe to call from several threads at once on one plan: the store serialises the writes and
- * deduplicates chunks that are already present.
- *
- * Nothing is mounted by this - activating is casvfs_activate_manifest, a separate decision with
- * its own filter. And nothing here protects the bytes from collection: pass the manifest to
- * casvfs_run_gc's extra_manifests, or activate it, before running GC. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(
-    casvfs_engine_t* engine,
-    casvfs_plan_t* plan,
-    size_t range_index,
-    const uint8_t* range_bytes,
-    size_t range_len);
+ * The library slices the range, checks each chunk's BLAKE3 against the id the chain names, and
+ * writes it. A mismatch returns CASVFS_ERR_CRYPTO with nothing written, so the host re-fetches that
+ * range and nothing else is affected. Bytes between chunks are ignored. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
+                                                        casvfs_plan_t* plan,
+                                                        size_t range_index,
+                                                        const uint8_t* range_bytes,
+                                                        size_t range_len);
 
 /* Writes anything still buffered and reports whether it landed.
  *
- * Call it after the download loop and check the result. Without this call the same write happens
- * inside casvfs_plan_destroy, which cannot report anything - and a full disk during the last batch
- * would then look like a successful download: the mount succeeds, and every read of those chunks
- * fails later, far from the cause. Checking here turns that into one error at the place that can
- * retry.
- *
- * Not a required step: every range committed before the buffer filled is already durable, and
- * destroy still writes the tail for a host that does not call this.
- *
- * Returns CASVFS_OK, CASVFS_ERR_IO when the write failed (the buffer is kept, so retrying is
- * possible), or CASVFS_ERR_INVALID_ARG. */
+ * Call it after the loop and check the result. Without this call the same write happens inside
+ * casvfs_plan_destroy, which cannot report anything - and a full disk during the last batch would
+ * then look like a successful download: the mount succeeds, and reads of those chunks fail later,
+ * far from the cause. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan);
 
-/* Releases the handle, writing anything still buffered first.
- *
- * Cannot report a write failure, which is why casvfs_plan_flush exists. Never throws: an exception
- * escaping into C would terminate the process. */
+/* Releases the handle, writing anything still buffered first. Never throws. */
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
+
+/* Error codes */
+#define CASVFS_OK               0
+#define CASVFS_ERR_INVALID_ARG -1
+#define CASVFS_ERR_IO          -2
+#define CASVFS_ERR_NOT_FOUND   -3
+#define CASVFS_ERR_CRYPTO      -4
+#define CASVFS_ERR_CORRUPT     -5
+#define CASVFS_ERR_OOM         -6
+#define CASVFS_ERR_INTERNAL    -7
 
 /* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */
 CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
@@ -306,34 +302,13 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
 CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
     casvfs_engine_t* engine, const char* tag, char* buf, size_t cap, size_t* out_len);
 
-/* ---- Manifest patch (docs/casvfs_patch_design.md) ----
- *
- * A patch is the file-table delta between two releases; the bytes it references are already in
- * the packs those releases describe. Applying one is a manifest operation, so nothing here
- * writes to disk and nothing survives a restart: the merged table lives in memory for this
- * process, and a caller that still wants the hotfix after a restart re-applies it.
- *
- * HOST CONTRACT: on a fresh start, apply the patch BEFORE calling casvfs_run_gc(). GC marks
- * from what is mounted, so a patch applied afterwards has no protection and its chunks may be
- * reclaimed - not corruption, but the next apply downloads them again.
- */
-
-/* Applies a patch on top of the mounted release. Refused (CASVFS_ERR_INVALID_ARG) when the
- * patch targets another release or when a file the filter wants still has missing chunks; the
- * engine is then left exactly as it was. CASVFS_ERR_CORRUPT means the bytes are not a valid
- * patch. Like a mount it authenticates every envelope the engine can open and requires every
- * chunk of the files it carries to be present; a locked layer may still be missing. */
-CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(
-    casvfs_engine_t* engine,
-    const uint8_t* patch_bytes,
-    size_t patch_len);
-
-/* Drops the applied patch, returning the mounted release's own file table. */
+/* Drops every applied patch at once, returning the mounted release's own file table - the undo of
+ * casvfs_activate_target, back to the base. */
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
 
-/* Reports the applied patch. No patch writes 0 to both outputs, which is not an error - a host
- * asks this on every start. The ids are identifiers, not sequence numbers: do not compare them
- * to decide which is newer. */
+/* Reports the topmost applied patch. No patch writes 0 to both outputs, which is not an error - a
+ * host asks this on every start. The ids are identifiers, not sequence numbers. For the whole
+ * chain, use casvfs_target_from_mounted. */
 CASVFS_API int32_t CASVFS_CALL casvfs_current_patch_info(
     casvfs_engine_t* engine, uint32_t* out_base_version, uint32_t* out_patch_id);
 

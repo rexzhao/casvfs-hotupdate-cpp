@@ -762,15 +762,15 @@ int cmd_make_patch(int argc, char** argv) {
 // A release on disk is one file: manifest_vNNNN.bin. Every command that takes --manifest goes
 // through here, so a v5 tree (root plus shards) is refused in one place.
 
-struct ReleaseTarget {
+struct ReleaseSource {
     casvfs::Manifest manifest{};
     std::string      path;
 
     uint32_t version() const { return manifest.version; }
 };
 
-bool load_release_target(const std::string& path, ReleaseTarget& out) {
-    out = ReleaseTarget{};
+bool load_release_source(const std::string& path, ReleaseSource& out) {
+    out = ReleaseSource{};
     out.path = path;
     return load_manifest_or_explain(path, out.manifest);
 }
@@ -871,8 +871,8 @@ int cmd_plan(int argc, char** argv) {
 
     // Only load a release when one was named: a pure hotfix plan is priced against what the
     // store already has mounted, and an empty --manifest is not an error there.
-    ReleaseTarget release{};
-    if (!manifest_path.empty() && !load_release_target(manifest_path, release)) return 1;
+    ReleaseSource release{};
+    if (!manifest_path.empty() && !load_release_source(manifest_path, release)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
@@ -887,19 +887,15 @@ int cmd_plan(int argc, char** argv) {
     // notion of what it "owns", so there is nothing to fall back to.
     const std::string default_filter;
 
-    // A patch is priced on its own: its plan names where every chunk it needs lives, so this
-    // needs no release details beyond the store's own contents.
+    // Patches are priced as a chain on top of the mounted release. Several --patch arguments are
+    // one target, in order: v100 plus p100_101 plus p101_102 is v102, and the plan asks only for
+    // what v102 needs - a file a later patch overwrote or deleted contributes nothing from the
+    // earlier step. Pricing each patch separately would over-count exactly that.
     if (!patch_paths.empty()) {
-        if (patch_paths.size() > 1) {
-            std::cerr << "--patch takes one patch: a patch already carries everything since its "
-                         "base release, so asking for two is ambiguous\n";
-            return 1;
-        }
-        // Saying both is not "price both": this branch prices the patch and returns, so a
-        // --manifest passed alongside would be dropped without a word and the caller would read
-        // the patch's numbers as the release's.
+        // Saying both is not "price both": this branch prices the patches and returns, so a
+        // --manifest passed alongside would be dropped without a word.
         if (!manifest_path.empty()) {
-            std::cerr << "plan takes --manifest or --patch, not both: a patch is priced against "
+            std::cerr << "plan takes --manifest or --patch, not both: patches are priced against "
                          "what the store already has mounted\n";
             return 1;
         }
@@ -907,30 +903,42 @@ int cmd_plan(int argc, char** argv) {
             std::cerr << "plan --patch needs a store with a mounted version\n";
             return 1;
         }
-        casvfs::PatchManifest patch{};
-        if (!casvfs::load_patch_manifest_file(patch_paths.front(), patch)) {
-            std::cerr << "Cannot read patch " << patch_paths.front() << "\n";
-            return 1;
+
+        casvfs::ReleaseTarget target = vfs.current_target();
+        for (const auto& path : patch_paths) {
+            casvfs::PatchManifest patch{};
+            if (!casvfs::load_patch_manifest_file(path, patch)) {
+                std::cerr << "Cannot read patch " << path << "\n";
+                return 1;
+            }
+            if (patch.base_version != target.tip_version()) {
+                std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
+                          << " but the chain is at v" << target.tip_version() << "\n";
+                return 1;
+            }
+            target.patches.push_back(std::move(patch));
         }
-        const auto patch_missing = vfs.compute_missing_chunks(patch, filter);
-        const auto patch_ranges  = vfs.build_range_sync_plan(patch, filter, opts);
+
+        const auto patch_missing = vfs.compute_missing_chunks(target, filter);
+        const auto patch_ranges  = vfs.build_range_sync_plan(target, filter, opts);
 
         uint64_t payload = 0;
         for (const auto& c : patch_missing) payload += c.comp_len;
         uint64_t read_bytes = 0;
         for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
 
-        std::cout << "Patch p" << patch.patch_id << " on base v" << patch.base_version << "\n"
-                  << "  deleted paths:   ";
-        for (const auto& d : patch.deleted_paths) std::cout << d << ' ';
-        std::cout << "\n"
-                  << "  missing chunks:  " << patch_missing.size() << "\n"
+        std::cout << "Patch chain v" << target.base.version << " -> v" << target.tip_version()
+                  << " (" << target.patches.size() << " patch(es))\n";
+        for (const auto& p : target.patches) {
+            std::cout << "  p" << p.patch_id << ": v" << p.base_version << " -> v"
+                      << p.target_version << ", " << p.deleted_paths.size() << " deleted path(s)\n";
+        }
+        std::cout << "  missing chunks:  " << patch_missing.size() << "\n"
                   << "  data payload:    " << cli_progress::human_bytes(payload) << "\n"
                   << "  CDN read:        " << cli_progress::human_bytes(read_bytes) << "  in "
                   << patch_ranges.size() << " range(s)\n";
         return 0;
     }
-
 
     casvfs::Manifest target = release.manifest;
     const auto missing = vfs.compute_missing_chunks(target, filter);
@@ -942,10 +950,8 @@ int cmd_plan(int argc, char** argv) {
     for (const auto& r : ranges) range_bytes += (r.end_offset - r.start_offset + 1);
     const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty();
 
-    // A filtered plan can legitimately be empty, but the common cause is a filter that
-    // matched nothing because the target's envelopes are not openable here. Checking
-    // the target (not the local mounted version) matters: on a first install nothing is
-    // activated yet, and a new version may use a key_id this store does not hold.
+    // A filtered plan can legitimately be empty, but the common cause is a filter that matched
+    // nothing because the target's envelopes are not openable here.
     if (filtered && missing.empty()) {
         const auto key_ids = vfs.key_ids();
         bool target_openable = false;
@@ -957,9 +963,8 @@ int cmd_plan(int argc, char** argv) {
         }
         if (!target_openable) {
             std::cerr << "warning: --tag/--file can only match files of unlocked envelopes, and no\n"
-                         "  envelope of this manifest is openable here. Pass --key <id>:<hex> (or run\n"
-                         "  add-key first); the unfiltered plan works without keys because it only\n"
-                         "  reads download_plan.\n";
+                         "  envelope of this manifest is openable here. Pass --key <id>:<hex>;\n"
+                         "  the unfiltered plan works without keys because it only reads the plan.\n";
         }
     }
 
@@ -990,7 +995,8 @@ int cmd_plan(int argc, char** argv) {
 
     std::cout << "Download Plan (target v" << target.version
               << ", local v" << vfs.current_version() << ")\n"
-              << "  Local Store:          " << store_dir << " (" << vfs.indexed_chunk_count() << " chunks indexed)\n";
+              << "  Local Store:          " << store_dir << " (" << vfs.indexed_chunk_count()
+              << " chunks indexed)\n";
     if (filtered) {
         std::cout << "  Filter:               ";
         // A profile carries hundreds of tags; listing them all buried the numbers this command
@@ -1001,18 +1007,6 @@ int cmd_plan(int argc, char** argv) {
         }
         if (shown < filter.tags.size()) {
             std::cout << " ... (" << filter.tags.size() << " tags total)";
-        }
-        if (!filter.virtual_paths.empty()) {
-            const size_t fshown =
-                verbose ? filter.virtual_paths.size()
-                        : std::min<size_t>(filter.virtual_paths.size(), 8);
-            for (size_t i = 0; i < fshown; ++i) {
-                std::cout << (shown == 0 && i == 0 ? "file=" : ", file=")
-                          << filter.virtual_paths[i];
-            }
-            if (fshown < filter.virtual_paths.size()) {
-                std::cout << " ... (" << filter.virtual_paths.size() << " files total)";
-            }
         }
         std::cout << "\n";
     }
@@ -1045,20 +1039,35 @@ int cmd_plan(int argc, char** argv) {
 // Shared by the pure-hotfix path and the main sync path so the two cannot drift: a patch is a
 // manifest operation, so "sync a patch" is exactly "fetch the chunks it names, then apply it".
 // Returns 0 on success, a command exit code otherwise.
-int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::string& path,
-                   const casvfs::SyncFilter& filter, const casvfs::SyncPlanOptions& plan_opts) {
-    casvfs::PatchManifest patch{};
-    if (!casvfs::load_patch_manifest_file(path, patch)) {
-        std::cerr << "Cannot read patch " << path << char(10);
-        return 1;
-    }
+int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
+                     const std::vector<std::string>& patch_paths,
+                     const casvfs::SyncFilter& filter,
+                     const casvfs::SyncPlanOptions& plan_opts) {
     if (vfs.current_version() == 0) {
         std::cerr << "A patch needs a mounted release: pass --manifest to install one, or "
                      "activate your current version first" << char(10);
         return 1;
     }
 
-    const auto ranges = vfs.build_range_sync_plan(patch, filter, plan_opts);
+    // Patches form one chain on top of what is mounted, in the order given. Pricing them together
+    // is what makes a chain cheap: a file a later patch overwrote contributes nothing from the
+    // earlier step, so the download is what the tip needs rather than the sum of the steps.
+    casvfs::ReleaseTarget target = vfs.current_target();
+    for (const auto& path : patch_paths) {
+        casvfs::PatchManifest patch{};
+        if (!casvfs::load_patch_manifest_file(path, patch)) {
+            std::cerr << "Cannot read patch " << path << char(10);
+            return 1;
+        }
+        if (patch.base_version != target.tip_version()) {
+            std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
+                      << " but the chain is at v" << target.tip_version() << char(10);
+            return 1;
+        }
+        target.patches.push_back(std::move(patch));
+    }
+
+    const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
     std::vector<casvfs::VolumeStore::PendingChunk> chunks;
     uint64_t fetched = 0;
     for (const auto& r : ranges) {
@@ -1079,19 +1088,20 @@ int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::s
         std::cerr << "Failed to commit the patch chunks" << char(10);
         return 1;
     }
-    // Nothing was recorded before the download: a patch is not persisted, so there is no state to
-    // protect between "chunks committed" and "applied". A crash in that window costs the caller one
-    // re-apply, not a corrupt store.
+    // Nothing was recorded before the download: a chain is not persisted, so there is no state to
+    // protect between "chunks committed" and "activated". A crash in that window costs the caller
+    // one re-apply, not a corrupt store.
     //
-    // Applying is part of syncing a patch, not a separate activation: a patch is not a release, it
-    // is an overlay on the one already mounted, and `activate` has nothing to switch to.
+    // Switching is part of syncing a patch chain, not a separate activation: the base is already
+    // mounted and `activate --manifest` has nothing new to switch to.
     std::string why;
-    if (!vfs.apply_patch(patch, &why)) {
-        std::cerr << "Cannot apply the patch: " << why << char(10);
+    if (!vfs.activate_target(target, &why)) {
+        std::cerr << "Cannot apply the patch chain: " << why << char(10);
         return 1;
     }
-    std::cout << "Patch p" << patch.patch_id << " applied on base v" << patch.base_version
-              << " (" << fetched << " B fetched)" << char(10);
+    std::cout << "Patch chain v" << target.base.version << " -> v" << target.tip_version()
+              << " (" << target.patches.size() << " patch(es), " << fetched << " B fetched)"
+              << char(10);
     return 0;
 }
 
@@ -1177,7 +1187,9 @@ int cmd_sync(int argc, char** argv) {
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
                      "  the whole download plan is synced.\n"
-                     "  sync never mounts: run `activate --manifest <path>` to switch versions.\n"
+                     "  --patch is repeatable and adds up: --patch p1 --patch p2 chains them on top\n"
+                     "  of the mounted release, and only what the tip needs is downloaded.\n"
+                     "  sync never mounts a release: run `activate --manifest <path>` to switch.\n"
                      "  Until then the chunks are unreferenced, so pass the manifest to\n"
                      "  `gc --keep-manifest` if a collection may run first.\n";
         return 1;
@@ -1186,11 +1198,6 @@ int cmd_sync(int argc, char** argv) {
     // Pure hotfix: no release to sync, just the patch on top of what is already mounted. Kept as
     // its own short path because everything below assumes a release was loaded.
     if (patch_only) {
-        if (patch_paths.size() > 1) {
-            std::cerr << "--patch takes one patch: a patch already carries everything since its "
-                         "base release\n";
-            return 1;
-        }
         casvfs::VfsConfig cfg{};
         cfg.storage_dir     = store_dir;
         cfg.max_volume_size = max_volume_size;
@@ -1200,11 +1207,11 @@ int cmd_sync(int argc, char** argv) {
             return 1;
         }
         for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts);
+        return sync_patch_chain(vfs, cdn_dir, patch_paths, filter, plan_opts);
     }
 
-    ReleaseTarget release{};
-    if (!load_release_target(manifest_path, release)) return 1;
+    ReleaseSource release{};
+    if (!load_release_source(manifest_path, release)) return 1;
     casvfs::Manifest target = release.manifest;
 
     casvfs::VfsConfig cfg{};
@@ -1296,12 +1303,7 @@ int cmd_sync(int argc, char** argv) {
     // on whatever is already mounted, not a version of its own, so it is applied here; mounting the
     // release itself is `activate`'s job.
     if (!patch_paths.empty()) {
-        if (patch_paths.size() > 1) {
-            std::cerr << "--patch takes one patch: a patch already carries everything since its "
-                         "base release\n";
-            return 1;
-        }
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts);
+        return sync_patch_chain(vfs, cdn_dir, patch_paths, filter, plan_opts);
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1531,8 +1533,8 @@ int cmd_activate(int argc, char** argv) {
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
-    ReleaseTarget release{};
-    if (!load_release_target(manifest_path, release)) return 1;
+    ReleaseSource release{};
+    if (!load_release_source(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
     // Readiness is this command's policy, not the library's: activate_manifest authenticates the
     // manifest and mounts it, and deliberately says nothing about which chunks are on disk (a

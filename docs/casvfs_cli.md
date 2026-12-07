@@ -190,7 +190,17 @@ casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...
 
 **`sync` 只下载，不挂载。** 块落盘、索引更新，当前挂载版本不受影响。挂载是 `activate` 的事。
 
-`--patch` 是例外中的例外：patch 是覆盖层，没有版本可切，所以 `sync` 拿到 patch 会直接应用它。
+`--patch` 可以重复，多条会**串成一条链**叠在已挂载版本上：
+
+```bash
+casvfs_cli sync --store ./s --cdn ./cdn \
+                --patch ./cdn/patch_v0100_p0001.bin \
+                --patch ./cdn/patch_v0101_p0002.bin --key 0:<hex>
+```
+
+链的价值在**只下末端需要的块**：patch1 改过、patch2 又改的文件只按 v102 下载；patch1 加了、patch2 删了的文件一块都不下。断链（`base_version` 接不上）会被拒绝并指出差在哪一步。
+
+`sync --patch` 会顺带切换（patch 链是已挂载版本之上的覆盖层，没有第二个版本可切）；`sync --manifest` 永远不切换，那是 `activate` 的事。
 
 `--delay` 给每个 Range 加人工延迟，用来在本地模拟慢链路、中途 Ctrl+C 观察崩溃恢复。
 

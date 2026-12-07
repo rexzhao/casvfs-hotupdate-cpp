@@ -143,25 +143,36 @@ casvfs_read_at(e, h, offset, buf, len);
 casvfs_close(h);
 ```
 
-下载：
+下载 —— 先组装一个 target，再对它做计划：
 
 ```c
-casvfs_plan_t* plan = casvfs_plan_create(e, manifest_bytes, manifest_len,
-                                         NULL, NULL, NULL, 0, 1,
-                                         64 << 20, 8 << 20);
-for (size_t i = 0, n = casvfs_plan_range_count(plan); i < n; ++i) {
+casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len);
+casvfs_target_add_patch(t, p100_101, len1);       /* 可选：串上一步热修 */
+casvfs_target_add_patch(t, p101_102, len2);       /* v100 -> v101 -> v102 */
+
+casvfs_plan_t* plan = casvfs_plan_create(e, t);
+casvfs_plan_add_tag(plan, "core");                /* 可选：按 tag 收窄 */
+casvfs_plan_build(plan, &n, NULL);
+
+for (size_t i = 0; i < n; ++i) {
     uint32_t pack; uint64_t start, end;
     casvfs_plan_get_range(plan, i, &pack, &start, &end);
 
     uint8_t* buf; size_t len;
-    http_get_range(pack, start, end, &buf, &len);      /* 宿主的 HTTP */
+    http_get_range(pack, start, end, &buf, &len);   /* 宿主的 HTTP */
 
-    casvfs_plan_commit_range(e, plan, i, buf, len);    /* 切片 + BLAKE3 + 落盘 */
+    casvfs_plan_commit_range(e, plan, i, buf, len); /* 切片 + BLAKE3 + 落盘 */
 }
-casvfs_plan_destroy(plan);                             /* 剩余缓冲在这里落盘 */
+casvfs_plan_flush(e, plan);                         /* 检查最后一批是否落盘成功 */
+
+casvfs_activate_target(e, t);                       /* 切换是独立的一步 */
+casvfs_plan_destroy(plan);
+casvfs_target_destroy(t);
 ```
 
-调用方不需要知道 chunk 的存在：没有嵌套指针数组、没有偏移换算、没有三次遍历。`commit_range` 要求缓冲区**正好**是 `end - start + 1` 字节（截断的响应会被拒绝，而不是切出错位的块），校验失败返回 `CASVFS_ERR_CRYPTO`，重下该 Range 即可。
+串一条链的价值在于**计划只覆盖链的末端**：patch1 改过、patch2 又改的文件只按 v102 的块下载；patch1 加了、patch2 删了的文件一块都不下。分两次下载会重复取这些中间版本。
+
+`commit_range` 要求缓冲区**正好**是 `end - start + 1` 字节（截断的响应会被拒绝，而不是切出错位的块），校验失败返回 `CASVFS_ERR_CRYPTO`，重下该 Range 即可。
 
 下载按 32 MiB 攒批落盘（`CASVFS_PLAN_FLUSH_BYTES`，可用 `-D` 覆盖）——实测比每 Range 提交省 11%，代价是崩溃时最多重下这么多。
 
