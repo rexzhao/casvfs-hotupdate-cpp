@@ -299,6 +299,11 @@ int cmd_pack(int argc, char** argv) {
     // --ab-rewrite: decompress UnityFS bundles in memory before packing, so a small edit no
     // longer reshuffles their compressed blocks (which is what makes a delta large today).
     bool ab_rewrite = false;
+    // "The ab-rewrite transform is the same one the previous release used" - the assertion that
+    // makes the digest skip usable together with --ab-rewrite. Only meaningful for a run whose
+    // transform matches; asserting it wrongly publishes previous bytes for a changed file, so it
+    // is an explicit flag rather than an inference.
+    bool assume_transform_unchanged = false;
     // The transform below runs on the prefetcher's worker threads (IngestOptions requires it
     // to be thread-safe), so every counter is atomic: a plain uint64_t incremented from several
     // threads is a data race, which is UB and loses counts.
@@ -387,6 +392,8 @@ int cmd_pack(int argc, char** argv) {
             opts.allow_salt_change = true;
         } else if (a == "--ab-rewrite") {
             ab_rewrite = true;
+        } else if (a == "--assume-transform-unchanged") {
+            assume_transform_unchanged = true;
         } else if (a == "--read-threads") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.read_threads)) {
@@ -543,6 +550,7 @@ int cmd_pack(int argc, char** argv) {
         // 64 MiB: the packer's own prefetch cap. Anything larger is read by the main thread,
         // so bounding the rewrite the same way keeps the two paths identical.
         ab_opts.max_input_bytes = size_t(64) << 20;
+        opts.transform_unchanged_since_previous = assume_transform_unchanged;
         opts.content_transform = [ab_opts, &ab_stats](const std::string& vpath,
                                                       std::vector<uint8_t>& data,
                                                       std::string& err) {

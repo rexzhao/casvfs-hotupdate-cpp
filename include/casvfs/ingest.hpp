@@ -117,6 +117,16 @@ struct IngestOptions {
     // everything else is packed normally. Filled by the caller (the CLI reads the sidecar next
     // to the newest --prev-manifest) because the library does not guess at file locations.
     std::unordered_map<std::string, std::string> previous_md5;
+    // Whether content_transform can be assumed unchanged since the previous release, so a file
+    // whose source digest matches may still be carried over.
+    //
+    // Off by default, because the digest describes the file on disk and the packer stores the
+    // transform's *output*: if the transform itself changed, the same source bytes would produce
+    // different chunks and carrying the old entry over would publish stale content. A caller that
+    // knows the transform is stable - the same binary, the same options - sets this, and gets the
+    // skip for --ab-rewrite runs too. The transform must be a pure function of (path, bytes),
+    // which IngestOptions::content_transform already requires.
+    bool transform_unchanged_since_previous = false;
     // Returns false to exclude the file, or fills out_tags (order does not matter: the
     // result is sorted and de-duplicated). An empty list means default_tag. Only called
     // for files that survived the whitelist.

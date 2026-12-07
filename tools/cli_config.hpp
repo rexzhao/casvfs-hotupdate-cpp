@@ -52,6 +52,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
         {"allow-salt-change", false},
         {"read-threads", true},   {"ab-rewrite", false},
+        {"assume-transform-unchanged", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
         {"patch", true},           {"base-version", true},  {"from", true},
@@ -72,6 +73,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads", "ab-rewrite",
+        "assume-transform-unchanged",
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.

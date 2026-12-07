@@ -357,15 +357,29 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "Failed to create output directory: " + opts.output_dir;
         return false;
     }
-    // Reusable entries from the newest previous manifest: virtual path -> FileEntry, as packed
-    // last time. Used only to carry an unchanged file over without reading it.
+    // Reusable entries from the newest previous manifest, keyed by virtual path. Used only to
+    // carry an unchanged file over without reading it.
+    //
+    // The envelope a file came from travels with it. A chunk's id is BLAKE3 of a blob sealed with
+    // derive_content_key(envelope_key[key_id]), so the same bytes under two key_ids are two
+    // unrelated chunk ids: an entry moved to a different envelope would name chunks sealed with a
+    // key the new envelope's readers do not hold, and every AEAD open would fail. Carrying over is
+    // therefore only legal while the file stays in the envelope it was packed under.
+    struct PrevFile {
+        uint32_t  key_id = 0;
+        FileEntry entry;
+    };
     //
     // Requires two things the caller has to supply, and when either is missing the shortcut is
     // simply inactive rather than wrong:
     //   * the previous release's digests (its ".md5" sidecar), because the manifest deliberately
     //     stores no whole-file hash - fmt 5 dropped it since chunks are authenticated individually;
     //   * a key for every envelope, so the entries can actually be read.
-    std::unordered_map<std::string, FileEntry> prev_files;
+    std::unordered_map<std::string, PrevFile> prev_files;
+    // The previous release's salt. Chunk ids are derived from it, so a new salt makes every
+    // carried chunk id meaningless even when the content key is the same.
+    uint32_t prev_salt_id = 0;
+    bool     prev_salt_known = false;
     // path -> digest for the manifest this run publishes, written next to it as "<manifest>.md5".
     // The manifest itself deliberately stores no whole-file hash (fmt 5 dropped it: chunks are
     // authenticated individually), so this sidecar is where the next run finds the digests it
@@ -423,6 +437,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (newest == nullptr || pm.version > newest->version) newest = &pm;
         }
         if (newest != nullptr) {
+            prev_salt_id    = newest->salt_id;
+            prev_salt_known = true;
             for (const auto& env : newest->envelopes) {
                 const auto kit = opts.envelope_keys.find(env.key_id);
                 if (kit == opts.envelope_keys.end()) continue; // no key: entries unreadable
@@ -435,7 +451,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 }
                 for (auto& fe : entries) {
                     const std::string path = fe.virtual_path;
-                    prev_files.emplace(path, std::move(fe));
+                    prev_files.emplace(path, PrevFile{env.key_id, std::move(fe)});
                 }
             }
         }
@@ -641,9 +657,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // would still pay for the read it was meant to avoid.
     //
     // Rejection is silent and falls through to the normal path: the digest is a hint, and
-    // anything unusual (no previous entry, size drift, a transform that rewrites content) simply
-    // means "pack it properly".
-    if (!prev_files.empty() && !opts.previous_md5.empty()) {
+    // anything unusual simply means "pack it properly". Five conditions have to hold, and every
+    // one of them protects against publishing an entry a client cannot use:
+    //
+    //   * the caller declared a digest and the previous release recorded the same one;
+    //   * a previous entry for the path exists at all;
+    //   * it came from the SAME key_id - chunk ids are sealed per envelope key, so a file that
+    //     moved between envelopes has unrelated chunk ids in the new one;
+    //   * the salt is unchanged - chunk ids are derived from it too;
+    //   * the run is Delta. A Base pack is self-contained by contract (retain deletes every
+    //     earlier pack as soon as it lands), so nothing in it may reference an older pack id;
+    //   * the transform, if any, is asserted unchanged by the caller.
+    if (!prev_files.empty() && !opts.previous_md5.empty() && !want_base) {
+        const bool salt_matches = !prev_salt_known || prev_salt_id == 0 ||
+                                  prev_salt_id == opts.salt_id;
+        // Rows already added to a plan by this pass. The normal chunk loop below tracks its own
+        // set (`emitted`), which cannot see these, so a changed file sharing a chunk with a
+        // carried one would otherwise append a second row for the same chunk_id - and plan_pos
+        // would make the two files disagree about which row is theirs.
+        std::unordered_map<uint32_t, std::unordered_set<Hash32, Hash32Hash>> delta_plan_seen;
         std::vector<detail::InputFile> remaining;
         std::vector<std::vector<std::string>> remaining_tags;
         remaining.reserve(reads.size());
@@ -653,15 +685,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             const auto want = opts.expected_md5.find(vpath);
             const auto was  = opts.previous_md5.find(vpath);
             const auto have = prev_files.find(vpath);
-            // All three have to line up: the caller declares a digest, the previous release
-            // recorded the same one, and that release's entry is readable. A transform rewrites
-            // content before packing, so with one installed the recorded digest no longer
-            // describes what would be packed and the reuse path cannot apply.
-            const bool same_digest = want != opts.expected_md5.end() &&
-                                     was != opts.previous_md5.end() && !want->second.empty() &&
-                                     want->second == was->second;
-            const bool reusable = same_digest && have != prev_files.end() &&
-                                  opts.content_transform == nullptr;
+            const bool enrich = want != opts.expected_md5.end();
+
+            const EnvelopeRule* carried_rule = match_rule(vpath, opts.rules);
+            const uint32_t carried_key_id = carried_rule ? carried_rule->key_id : 0u;
+
+            // All of these have to line up; see the note above for why each one matters.
+            const bool same_digest = enrich && was != opts.previous_md5.end() &&
+                                     !want->second.empty() && want->second == was->second;
+            const bool transform_ok = opts.content_transform == nullptr ||
+                                       opts.transform_unchanged_since_previous;
+            const bool reusable = same_digest && have != prev_files.end() && transform_ok &&
+                                  have->second.key_id == carried_key_id && salt_matches;
             if (!reusable) {
                 remaining.push_back(std::move(reads[i]));
                 remaining_tags.push_back(std::move(read_tags[i]));
@@ -670,27 +705,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             // The entry is copied verbatim - same chunk ids, same raw offsets - so the new
             // manifest points at the bytes the old pack already holds. Its tags are replaced
             // by this run's, because the tag table is this release's decision.
-            FileEntry carried = have->second;
+            FileEntry carried = have->second.entry;
             carried.tags      = std::move(read_tags[i]);
             const uint64_t bytes = carried.raw_size;
-            out_report.files_skipped++;
-            out_report.bytes_skipped += bytes;
-            out_report.total_files++;
-            files_done++;
-            bytes_done += reads[i].bytes;
-            publish_progress(vpath);
-            const EnvelopeRule* carried_rule = match_rule(vpath, opts.rules);
-            const uint32_t carried_key_id = carried_rule ? carried_rule->key_id : 0u;
-            // The digest is the one the caller supplied and that just proved to match, so it
-            // carries forward verbatim - recomputing it would mean reading the file, which is
-            // the whole cost this path exists to avoid.
             publish_md5[vpath] = want->second;
 
             // The entries name their chunks by plan_pos, so this run's plan has to contain them
             // even though nothing was written. Their locations come from the previous release -
-            // a look-up, not a re-pack - and a chunk this run also emits (another file still
-            // shares it) must not be added twice or the plan would carry duplicate rows.
+            // a look-up, not a re-pack.
             bool plan_ok = true;
+            auto& plan = delta_plan[carried_key_id];
+            auto& seen = delta_plan_seen[carried_key_id];
             for (const auto& c : carried.chunks) {
                 const auto loc = known_chunks.find(c.chunk_id);
                 if (loc == known_chunks.end()) {
@@ -699,41 +724,39 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     plan_ok = false;
                     break;
                 }
-                const DownloadPlanEntry dp = loc->second;
-                // De-duplicated by scanning the carried rows for this key: two unchanged files
-                // that share a chunk must produce one row, because plan_pos resolves to a single
-                // index and a duplicate row would make the two files disagree about it.
-                if (want_delta) {
-                    auto& plan = delta_plan[carried_key_id];
-                    const bool present = std::any_of(
-                        plan.begin(), plan.end(), [&](const DownloadPlanEntry& e) {
-                            return e.chunk_id == c.chunk_id;
-                        });
-                    if (!present) plan.push_back(dp);
-                }
-                if (want_base) {
-                    auto& plan = full_plan[carried_key_id];
-                    const bool present = std::any_of(
-                        plan.begin(), plan.end(), [&](const DownloadPlanEntry& e) {
-                            return e.chunk_id == c.chunk_id;
-                        });
-                    if (!present) plan.push_back(dp);
-                }
+                if (seen.insert(c.chunk_id).second) plan.push_back(loc->second);
             }
             if (!plan_ok) {
+                // Undo: the rows added above belong to a file that is about to be re-packed the
+                // normal way, which will add its own.
+                for (const auto& c : carried.chunks) {
+                    if (!seen.erase(c.chunk_id)) continue;
+                    for (size_t j = 0; j < plan.size(); ++j) {
+                        if (plan[j].chunk_id == c.chunk_id) {
+                            plan.erase(plan.begin() + static_cast<std::ptrdiff_t>(j));
+                            break;
+                        }
+                    }
+                }
                 remaining.push_back(std::move(reads[i]));
                 remaining_tags.push_back(std::move(read_tags[i]));
-                out_report.files_skipped--;
-                out_report.bytes_skipped -= bytes;
-                out_report.total_files--;
-                files_done--;
-                publish_md5.erase(vpath);
                 continue;
             }
+            out_report.files_skipped++;
+            out_report.bytes_skipped += bytes;
+            out_report.total_files++;
+            files_done++;
+            bytes_done += reads[i].bytes;
+            publish_progress(vpath);
             pending_files.push_back(PendingFile{carried_key_id, std::move(carried)});
         }
-        reads      = std::move(remaining);
-        read_tags  = std::move(remaining_tags);
+        reads     = std::move(remaining);
+        read_tags = std::move(remaining_tags);
+        // Hand the rows this pass added to the normal loop, so a changed file sharing a chunk
+        // with a carried one reuses the existing row instead of appending a duplicate.
+        for (auto& kv : delta_plan_seen) {
+            for (const Hash32& id : kv.second) emitted.emplace(id, DownloadPlanEntry{});
+        }
     }
 
     FilePrefetcher prefetcher(reads, reader_count, &opts.content_transform);

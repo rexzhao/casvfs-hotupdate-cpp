@@ -4928,6 +4928,157 @@ void test_base_and_delta_modes() {
 // manifest. load_previous_manifest_chain therefore stops at the version recorded in the
 // directory's base.json, both when scanning a directory and when walking a single
 // file's ancestors.
+// A file that moves between envelopes (or an unchanged salt) must not be carried over: the
+// carried entry's chunks were sealed under the previous envelope's content key, so placing them
+// in a different envelope publishes a file whose AEAD can never open.
+void test_carry_over_refuses_cross_envelope_reuse() {
+    const fs::path dir = test_temp_root() / "casvfs_carry_envelope";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("EnvSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("EnvKey0"), 7);
+    const Key32 key2 = blake3_hash(reinterpret_cast<const uint8_t*>("EnvKey2"), 7);
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    // The bytes never change; only which envelope carries the file does.
+    const std::vector<uint8_t> payload(80 * 1024, 0x5C);
+    write_file(dir / "in" / "event/a.bin", payload);
+    const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
+
+    auto pack = [&](uint32_t version, uint32_t pack_id, PackMode mode, uint32_t key_id,
+                    const std::vector<Manifest>& prev,
+                    const std::unordered_map<std::string, std::string>& previous) {
+        IngestOptions o{};
+        o.input_dir        = (dir / "in").string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = version;
+        o.pack_id          = pack_id;
+        o.pack_mode        = mode;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        o.envelope_keys[2] = key2;
+        o.include_files    = {"event/a.bin"};
+        o.expected_md5     = {{"event/a.bin", digest}};
+        o.previous_md5     = previous;
+        o.previous_manifests = prev;
+        EnvelopeRule rule{};
+        rule.path_prefix = "event/";
+        rule.key_id      = key_id;
+        o.rules          = {rule};
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("envelope carry pack failed: " + err).c_str());
+        return rep;
+    };
+
+    // v600 puts the file under key_id 2.
+    const IngestReport r1 = pack(600, 600, PackMode::Base, 2, {}, {});
+    Manifest v600{};
+    check(load_manifest_file(r1.manifest_path, v600), "v600 manifest unreadable");
+
+    // v601 moves it to key_id 0 - the "event went public" case. Same bytes, same digest.
+    const IngestReport r2 = pack(601, 601, PackMode::Delta, 0, {v600},
+                                 {{"event/a.bin", digest}});
+    check(r2.files_skipped == 0,
+          ("a file that moved to another envelope must be re-packed, skipped " +
+           std::to_string(r2.files_skipped)).c_str());
+
+    // ...and the published manifest must actually open and serve the file.
+    Manifest v601{};
+    check(load_manifest_file(r2.manifest_path, v601), "v601 manifest unreadable");
+    bool found = false;
+    for (const auto& env : v601.envelopes) {
+        const Key32 k = env.key_id == 2 ? key2 : key0;
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, k, "v601:key" + std::to_string(env.key_id), entries)) continue;
+        for (const auto& fe : entries) {
+            if (fe.virtual_path != "event/a.bin") continue;
+            found = true;
+            check(!fe.chunks.empty(), "the moved file must keep its chunk");
+        }
+    }
+    check(found, "the moved file must be present in v601");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_carry_over_refuses_cross_envelope_reuse\n";
+}
+
+// A Base pack is self-contained by contract: retain deletes every earlier pack once it lands, so
+// nothing in it may point at an older pack id. Carry-over would do exactly that.
+void test_carry_over_never_runs_in_base_mode() {
+    const fs::path dir = test_temp_root() / "casvfs_carry_base";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BaseSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("BaseKey0"), 6);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    const std::vector<uint8_t> payload(64 * 1024, 0x77);
+    write_file(dir / "in" / "ab/x.bin", payload);
+    const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
+
+    auto pack = [&](uint32_t version, uint32_t pack_id, PackMode mode,
+                    const std::vector<Manifest>& prev,
+                    const std::unordered_map<std::string, std::string>& previous) {
+        IngestOptions o{};
+        o.input_dir          = (dir / "in").string();
+        o.output_dir         = (dir / "cdn").string();
+        o.version            = version;
+        o.pack_id            = pack_id;
+        o.pack_mode          = mode;
+        o.global_salt        = salt;
+        o.salt_id            = 1;
+        o.envelope_keys[0]   = key0;
+        o.include_files      = {"ab/x.bin"};
+        o.expected_md5       = {{"ab/x.bin", digest}};
+        o.previous_md5       = previous;
+        o.previous_manifests = prev;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("base carry pack failed: " + err).c_str());
+        return rep;
+    };
+
+    const IngestReport r1 = pack(700, 700, PackMode::Base, {}, {});
+    Manifest v700{};
+    check(load_manifest_file(r1.manifest_path, v700), "v700 manifest unreadable");
+
+    // A second Base: same bytes, same digest. It must re-pack, because a Base that pointed at
+    // v700's pack would break the moment retain deletes it.
+    const IngestReport r2 = pack(701, 701, PackMode::Base, {v700}, {{"ab/x.bin", digest}});
+    check(r2.files_skipped == 0,
+          ("a Base pack must not carry entries over, skipped " +
+           std::to_string(r2.files_skipped)).c_str());
+    // The packed size is post-compression, so it says nothing about originality; what matters is
+    // that this Base wrote something at all and that nothing in it points elsewhere (checked
+    // below).
+    check(r2.new_pack_bytes > 0, "a Base pack must physically contain the file's bytes");
+
+    Manifest v701{};
+    check(load_manifest_file(r2.manifest_path, v701), "v701 manifest unreadable");
+    for (const auto& env : v701.envelopes) {
+        for (const auto& dp : env.download_plan) {
+            check(dp.remote_pack_id == 701,
+                  "every plan row of a Base pack must live in that Base's own pack");
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_carry_over_never_runs_in_base_mode\n";
+}
+
 void test_unchanged_files_are_carried_over() {
     const fs::path dir = test_temp_root() / "casvfs_carry_over";
     std::error_code ec;
@@ -5510,6 +5661,8 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_carry_over_refuses_cross_envelope_reuse();
+    test_carry_over_never_runs_in_base_mode();
     test_unchanged_files_are_carried_over();
     test_chain_stops_at_the_base();
     test_cli_retain_and_verify();
