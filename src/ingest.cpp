@@ -67,8 +67,6 @@ struct StagedArtifact {
     bool        committed = false;
 
     StagedArtifact() = default;
-    StagedArtifact(std::string final_name, std::string stage_name)
-        : final_path(std::move(final_name)), stage_path(std::move(stage_name)) {}
     StagedArtifact(const StagedArtifact&)            = delete;
     StagedArtifact& operator=(const StagedArtifact&) = delete;
 
@@ -1154,7 +1152,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // packs it still references.
         const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
         entry_artifact.final_path = man_path;
-        entry_artifact.stage_path = man_path + ".tmp";
+        // The store's own staging-name helper, not "<final>.tmp": that fixed name collides when two
+        // packers run against one output directory, and on Windows a leftover ".tmp" from a crash
+        // makes the next run write into a file something else may still hold open.
+        entry_artifact.stage_path = casvfs::VolumeStore::staging_path_for(man_path);
         if (!save_manifest_file(entry_artifact.stage_path,
                                 want_delta ? delta_manifest : full_manifest)) {
             out_error = "Failed to write manifest: " + man_path;
