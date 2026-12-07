@@ -124,6 +124,10 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     // and no new pack.
     PatchManifest patch{};
     patch.base_version     = from.version;
+    // The version this patch lands on, taken from the release it was derived against. Chaining
+    // depends on it: a patch that does not name its endpoint cannot be checked against the step it
+    // is being attached to.
+    patch.target_version   = to.version;
     patch.patch_id         = patch_id;
     patch.deleted_paths    = deleted;
     patch.manifest.version = from.version;
@@ -187,7 +191,8 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
             return false;
         }
         ManifestEnvelope env = seal_envelope(
-            kv.first, patch_envelope_aad(from.version, patch_id, kv.first), kit->second, kv.second,
+            kv.first, patch_envelope_aad(from.version, to.version, patch_id, kv.first),
+            kit->second, kv.second,
             plan_by_key[kv.first], opts.compression_level);
         if (env.cipher_blob.empty()) {
             err = "failed to seal the patch envelope for key_id=" + std::to_string(kv.first);

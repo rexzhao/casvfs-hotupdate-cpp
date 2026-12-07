@@ -1742,7 +1742,8 @@ int cmd_inspect(int argc, char** argv) {
                     // spliced envelope would print as readable here and be refused later.
                     std::vector<casvfs::FileEntry> entries;
                     const std::string expected =
-                        casvfs::patch_envelope_aad(pm.base_version, pm.patch_id, env.key_id);
+                        casvfs::patch_envelope_aad(pm.base_version, pm.target_version, pm.patch_id,
+                                                    env.key_id);
                     if (casvfs::open_envelope(env, k, expected, entries)) {
                         std::cout << "[UNLOCKED] " << entries.size() << " file(s)\n";
                         for (const auto& fe : entries) {

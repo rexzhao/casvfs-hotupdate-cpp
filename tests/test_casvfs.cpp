@@ -2075,9 +2075,10 @@ void test_patch_wire_format() {
     // One patch with `seq` embedded in its payload, so tests can tell layers apart.
     auto make_patch = [&](uint32_t patch_id, uint8_t fill, std::vector<std::string> deletes) {
         PatchManifest pm{};
-        pm.base_version  = base_version;
-        pm.patch_id      = patch_id;
-        pm.deleted_paths = std::move(deletes);
+        pm.base_version   = base_version;
+        pm.target_version = base_version + 1;
+        pm.patch_id       = patch_id;
+        pm.deleted_paths  = std::move(deletes);
         pm.manifest.version = base_version;
         pm.manifest.salt_id = 1;
 
@@ -2100,7 +2101,7 @@ void test_patch_wire_format() {
         dp.remote_offset  = 0;
         dp.comp_len       = ref.comp_len;
         ManifestEnvelope env = seal_envelope(
-            0, patch_envelope_aad(base_version, patch_id, 0), key, {fe},
+            0, patch_envelope_aad(base_version, base_version + 1, patch_id, 0), key, {fe},
             std::vector<DownloadPlanEntry>{dp});
         check(!env.cipher_blob.empty(), "patch envelope sealing failed");
         pm.manifest.envelopes.push_back(env);
@@ -2136,14 +2137,14 @@ void test_patch_wire_format() {
         const auto p1 = make_patch(1, 0x11, {});
         std::vector<FileEntry> out;
         check(!open_envelope(p1.manifest.envelopes[0], key,
-                             patch_envelope_aad(base_version, 2, 0), out),
+                             patch_envelope_aad(base_version, base_version + 1, 2, 0), out),
               "a p1 envelope must not open under p2's AAD");
         out.clear();
         check(open_envelope(p1.manifest.envelopes[0], key,
-                            patch_envelope_aad(base_version, 1, 0), out),
+                            patch_envelope_aad(base_version, base_version + 1, 1, 0), out),
               "a p1 envelope must open under p1's AAD");
 
-        const std::string patch_aad = patch_envelope_aad(base_version, 1, 0);
+        const std::string patch_aad = patch_envelope_aad(base_version, base_version + 1, 1, 0);
         // Built the same way vfs.cpp builds the other two forms, so this compares shapes.
         check(patch_aad != "v" + std::to_string(base_version) + ":key0",
               "patch AAD must differ from a plain manifest AAD");
@@ -2324,12 +2325,14 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
             entries.push_back(std::move(add));
         }
         return seal_envelope(src.key_id,
-                             patch_envelope_aad(base.version, kPatchId, src.key_id), key, entries,
-                             plan);
+                             patch_envelope_aad(base.version, base.version + 1, kPatchId,
+                                                src.key_id),
+                             key, entries, plan);
     };
 
     PatchManifest patched{};
     patched.base_version     = base.version;
+    patched.target_version   = base.version + 1;
     patched.patch_id         = kPatchId;
     patched.manifest.version = base.version;
     patched.manifest.salt_id = base.salt_id;
@@ -2452,7 +2455,7 @@ void test_patch_review_regressions() {
         check(pm.manifest.envelopes.size() == 1, "the patch must carry one envelope");
         std::vector<FileEntry> entries;
         check(open_envelope(pm.manifest.envelopes[0], key0,
-                            patch_envelope_aad(version, 1, 0), entries),
+                            patch_envelope_aad(version, version + 1, 1, 0), entries),
               "a patch containing an empty file must open");
         bool saw_empty = false;
         for (const auto& fe : entries) {
@@ -5008,6 +5011,104 @@ void test_carry_over_failure_leaves_earlier_files_intact() {
     std::cout << "[PASS] test_carry_over_failure_leaves_earlier_files_intact\n";
 }
 
+// A patch now names the version it produces, and that endpoint is part of what it authenticates.
+// The point is chaining: v100 -> v101 -> v102 is two patches whose endpoints meet, and a patch
+// offered to the wrong step must be refused before anything is merged.
+void test_patch_names_its_target_version() {
+    const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("ChainKey"), 8);
+
+    auto make_patch = [&](uint32_t base, uint32_t target, uint32_t id) {
+        PatchManifest pm{};
+        pm.base_version     = base;
+        pm.target_version   = target;
+        pm.patch_id         = id;
+        pm.manifest.version = base;
+        pm.manifest.salt_id = 1;
+
+        std::vector<uint8_t> payload(2048, 0x51);
+        const auto enc = mle_encrypt_chunk(derive_content_key(key), Key32{}, payload.data(),
+                                           payload.size());
+        FileEntry fe{};
+        fe.virtual_path = "ab/a.bin";
+        fe.raw_size     = payload.size();
+        ChunkRef ref{};
+        ref.chunk_id = enc.chunk_id;
+        ref.raw_len  = static_cast<uint32_t>(payload.size());
+        ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+        fe.chunks.push_back(ref);
+
+        DownloadPlanEntry dp{};
+        dp.chunk_id       = enc.chunk_id;
+        dp.remote_pack_id = 1;
+        dp.remote_offset  = 0;
+        dp.comp_len       = ref.comp_len;
+        ManifestEnvelope env =
+            seal_envelope(0, patch_envelope_aad(base, target, id, 0), key, {fe},
+                          std::vector<DownloadPlanEntry>{dp});
+        check(!env.cipher_blob.empty(), "chain fixture: sealing failed");
+        pm.manifest.envelopes.push_back(std::move(env));
+        return pm;
+    };
+
+    // Round trip keeps both endpoints.
+    {
+        const auto pm = make_patch(100, 101, 1);
+        const auto bytes = serialize_patch_manifest(pm);
+        check(!bytes.empty(), "a two-endpoint patch must serialize");
+        PatchManifest back{};
+        check(deserialize_patch_manifest(bytes.data(), bytes.size(), back), "round trip failed");
+        check(back.base_version == 100, "base_version lost in round trip");
+        check(back.target_version == 101, "target_version lost in round trip");
+        check(back.base_version != back.target_version, "a patch must be a step");
+    }
+
+    // A patch that lands on its own base is not a step; the reader and the writer both refuse it.
+    {
+        const auto self_loop = make_patch(100, 100, 1);
+        check(serialize_patch_manifest(self_loop).empty(), "a self-loop patch must not serialize");
+    }
+
+    // Zero endpoints are refused: an image without them cannot take part in a chain.
+    {
+        PatchManifest no_target = make_patch(100, 101, 1);
+        no_target.target_version = 0;
+        check(serialize_patch_manifest(no_target).empty(), "a patch without a target must not seal");
+    }
+
+    // The endpoint is authenticated: an envelope sealed for v101->v102 must not open as v100->v101,
+    // even though base and patch id match. This is what stops one step's sealed table from being
+    // replayed onto a different step out of the same base.
+    {
+        const auto pm = make_patch(100, 101, 1);
+        std::vector<FileEntry> out;
+        check(open_envelope(pm.manifest.envelopes[0], key,
+                            patch_envelope_aad(100, 101, 1, 0), out),
+              "setup: the envelope itself opens when named correctly");
+        out.clear();
+        check(!open_envelope(pm.manifest.envelopes[0], key,
+                             patch_envelope_aad(100, 102, 1, 0), out),
+              "a v100->v102 AAD must not open a v100->v101 envelope");
+
+        // And the AAD text differs between the two steps, which is the mechanism behind that.
+        check(patch_envelope_aad(100, 101, 1, 0) != patch_envelope_aad(100, 102, 1, 0),
+              "two steps out of one base must have distinct AADs");
+        // ...and differs from a plain release envelope, so the two can never be swapped.
+        check(patch_envelope_aad(100, 101, 1, 0) != "v100:key0",
+              "a patch AAD must differ from a release AAD");
+    }
+
+    // Two steps chain: the second starts where the first ended.
+    {
+        const auto first  = make_patch(100, 101, 1);
+        const auto second = make_patch(101, 102, 2);
+        check(first.target_version == second.base_version,
+              "the fixture must produce a chained pair");
+        check(second.target_version == 102, "the chain must end where it was built to");
+    }
+
+    std::cout << "[PASS] test_patch_names_its_target_version\n";
+}
+
 void test_carry_over_refuses_cross_envelope_reuse() {
     const fs::path dir = test_temp_root() / "casvfs_carry_envelope";
     std::error_code ec;
@@ -5849,6 +5950,7 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_patch_names_its_target_version();
     test_carry_over_refuses_cross_envelope_reuse();
     test_carry_over_never_runs_in_base_mode();
     test_plan_handle_rejects_bad_range_bytes();

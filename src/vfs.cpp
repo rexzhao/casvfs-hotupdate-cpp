@@ -209,6 +209,7 @@ void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
         std::vector<FileEntry> entries;
         if (!open_envelope(env, key,
                            patch_envelope_aad(applied_patch_.base_version,
+                                              applied_patch_.target_version,
                                               applied_patch_.patch_id, env.key_id),
                            entries)) {
             // Recorded per key_id, which is what keeps that envelope's plan alive in GC while its
@@ -498,7 +499,8 @@ std::vector<DownloadPlanEntry> CasVfs::patch_missing_chunks_locked(const PatchMa
 
         std::vector<FileEntry> entries;
         if (!open_envelope(env, key,
-                           patch_envelope_aad(patch.base_version, patch.patch_id, env.key_id),
+                           patch_envelope_aad(patch.base_version, patch.target_version, patch.patch_id,
+                                       env.key_id),
                            entries)) {
             continue;
         }
@@ -541,7 +543,8 @@ bool CasVfs::open_patch_entries_locked(const PatchManifest& patch, std::string* 
         // The AAD binds the envelope to (base_version, patch_id), so a patch sealed as one id
         // cannot be opened as another.
         if (!open_envelope(env, key,
-                           patch_envelope_aad(patch.base_version, patch.patch_id, env.key_id),
+                           patch_envelope_aad(patch.base_version, patch.target_version, patch.patch_id,
+                                       env.key_id),
                            entries)) {
             if (why) {
                 *why = "the patch has an envelope that failed to authenticate (damaged or built "
@@ -560,8 +563,12 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
         if (why) *why = std::move(message);
         return false;
     };
-    if (patch.base_version == 0 || patch.patch_id == 0) {
-        return fail("the patch has no identity (base_version or patch_id is 0)");
+    if (patch.base_version == 0 || patch.target_version == 0 || patch.patch_id == 0) {
+        return fail("the patch has no identity (base_version, target_version or patch_id is 0)");
+    }
+    if (patch.target_version == patch.base_version) {
+        return fail("the patch does not change the version (base and target are both v" +
+                    std::to_string(patch.base_version) + ")");
     }
     if (patch.manifest.version != patch.base_version) {
         return fail("the patch's manifest version disagrees with its base_version");

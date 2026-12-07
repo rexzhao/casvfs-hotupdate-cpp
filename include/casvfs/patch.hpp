@@ -17,7 +17,10 @@
 namespace casvfs {
 
 constexpr uint32_t kPatchMagic      = 0x54415043u; // "CPAT" little-endian
-constexpr uint32_t kPatchFmtVer     = 1u;
+// 2: a patch names the version it produces (`target_version`), so patches can be chained and the
+//    step they represent is part of what they authenticate. A v1 image is refused at the version
+//    check instead of being read as one that forgets where it lands.
+constexpr uint32_t kPatchFmtVer     = 2u;
 
 // A tombstone list costs ~4 bytes per path plus the path, so hitting this bound means something
 // is wrong rather than that a legitimate hotfix was refused.
@@ -35,6 +38,13 @@ struct PatchManifest {
     // collision would let one patch's envelopes be spliced into another. Ordering carries no
     // meaning - installing p1 after p3 is legitimate and means "make it p1's content".
     uint32_t patch_id = 0;
+    // The version this patch lands on. Requiring it is what makes a chain expressible: v100 ->
+    // v101 -> v102 is two patches whose (base, target) pairs meet, and a patch handed to the wrong
+    // step is detected before anything is merged rather than producing a plausible wrong table.
+    //
+    // The packer fills it from the release it was built against, so it always equals the version
+    // whose content the patch describes; hand-built patches must do the same.
+    uint32_t target_version = 0;
     // Tombstones, sorted and unique. Applied before `manifest`'s entries of the SAME layer, so a
     // path both deleted and present in one patch means "present". A later layer can also delete
     // a path an earlier layer added.
@@ -43,9 +53,11 @@ struct PatchManifest {
     Manifest manifest;
 };
 
-// "patch:v<base>:p<id>:key<key_id>". Distinct from the release form so an envelope cannot be
-// moved between a patch and a plain manifest.
-std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_t key_id);
+// "patch:v<base>-v<target>:p<id>:key<key_id>". Distinct from the release form so an envelope
+// cannot be moved between a patch and a plain manifest, and bound to both endpoints so it cannot
+// be reused for a different step out of the same base.
+std::string patch_envelope_aad(uint32_t base_version, uint32_t target_version, uint32_t patch_id,
+                               uint32_t key_id);
 
 // ---- single patch ("CPAT") ----
 

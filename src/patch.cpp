@@ -23,8 +23,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// CPAT header: magic + fmt + base_version + patch_id + deleted_count = 20 bytes.
-constexpr size_t kPatchHeaderBytes = 4 + 4 + 4 + 4 + 4;
+// CPAT header: magic + fmt + base_version + target_version + patch_id + deleted_count = 24 bytes.
+constexpr size_t kPatchHeaderBytes = 4 + 4 + 4 + 4 + 4 + 4;
 
 // The manifest format's own reader/writer, not a second copy of it: two byte-order
 // implementations in one library is how a patch and a manifest end up disagreeing about an
@@ -73,11 +73,13 @@ bool deletes_are_acceptable(const std::vector<std::string>& deletes) {
 
 } // namespace
 
-std::string patch_envelope_aad(uint32_t base_version, uint32_t patch_id, uint32_t key_id) {
+std::string patch_envelope_aad(uint32_t base_version, uint32_t target_version, uint32_t patch_id,
+                               uint32_t key_id) {
     // Same shape as "v<n>:key<id>" and distinct from it: nothing produced by a plain manifest can
-    // collide with this prefix.
-    return "patch:v" + std::to_string(base_version) + ":p" + std::to_string(patch_id) + ":key" +
-           std::to_string(key_id);
+    // collide with this prefix. Both endpoints are named because a patch is a step, not a set of
+    // entries: reusing it for a different step out of the same base would otherwise verify.
+    return "patch:v" + std::to_string(base_version) + "-v" + std::to_string(target_version) + ":p" +
+           std::to_string(patch_id) + ":key" + std::to_string(key_id);
 }
 
 bool is_valid_patch_delete_path(const std::string& path) {
@@ -95,7 +97,8 @@ bool is_valid_patch_delete_path(const std::string& path) {
 std::vector<uint8_t> serialize_patch_manifest(const PatchManifest& patch) {
     // Every precondition a reader would enforce, enforced here too: producing an image that
     // cannot be parsed back is worse than failing at pack time with a message.
-    if (patch.base_version == 0 || patch.patch_id == 0) return {};
+    if (patch.base_version == 0 || patch.target_version == 0 || patch.patch_id == 0) return {};
+    if (patch.target_version == patch.base_version) return {};
     if (patch.manifest.version != patch.base_version) return {};
     if (!deletes_are_acceptable(patch.deleted_paths)) return {};
 
@@ -109,6 +112,7 @@ std::vector<uint8_t> serialize_patch_manifest(const PatchManifest& patch) {
     w.write_u32(kPatchMagic);
     w.write_u32(kPatchFmtVer);
     w.write_u32(patch.base_version);
+    w.write_u32(patch.target_version);
     w.write_u32(patch.patch_id);
     w.write_u32(static_cast<uint32_t>(deletes.size()));
     for (const auto& p : deletes) {
@@ -124,17 +128,23 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
     if (!data || len < kPatchHeaderBytes) return false;
     BinReader r(data, len);
 
-    uint32_t magic = 0, fmt = 0, base_version = 0, patch_id = 0, delete_count = 0;
+    uint32_t magic = 0, fmt = 0, base_version = 0, target_version = 0, patch_id = 0,
+             delete_count = 0;
     if (!r.read_u32(magic) || magic != kPatchMagic) return false;
     if (!r.read_u32(fmt) || fmt != kPatchFmtVer) return false;
-    if (!r.read_u32(base_version) || !r.read_u32(patch_id) || !r.read_u32(delete_count)) {
+    if (!r.read_u32(base_version) || !r.read_u32(target_version) || !r.read_u32(patch_id) ||
+        !r.read_u32(delete_count)) {
         return false;
     }
-    if (base_version == 0 || patch_id == 0) return false;
+    if (base_version == 0 || target_version == 0 || patch_id == 0) return false;
+    // A patch that changes nothing is not a step: chaining relies on this to reject a self-loop
+    // before it can attach a patch forever.
+    if (target_version == base_version) return false;
 
     PatchManifest patch{};
-    patch.base_version = base_version;
-    patch.patch_id     = patch_id;
+    patch.base_version   = base_version;
+    patch.target_version = target_version;
+    patch.patch_id       = patch_id;
     if (!read_deletes(r, delete_count, patch.deleted_paths)) return false;
 
     uint32_t manifest_len = 0;
