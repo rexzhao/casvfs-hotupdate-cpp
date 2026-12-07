@@ -1114,7 +1114,7 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>]... "
                      "[--key id:64hex...] "
-                     "[--tag T...] [--file PATH...] "
+                     "[--tag T...] [--file PATH...] [--locked-key-id N...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
                      "  the whole download plan is synced.\n"

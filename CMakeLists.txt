@@ -109,7 +109,7 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
     # Runtime sources only. The offline half (run_ingest, build_patch_between, FastCDC) is not
     # linked in: a game client never packs, and shipping the packer in the .so/.dll would carry
     # the chunker plus the whole ingest pipeline on every phone. Anything that needs both links
-    # casvfs_static (or casvfs_offline) instead.
+    # casvfs_static instead.
     add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES})
     set_target_properties(casvfs_shared PROPERTIES OUTPUT_NAME "casvfs")
     # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.1 and create symlinks.

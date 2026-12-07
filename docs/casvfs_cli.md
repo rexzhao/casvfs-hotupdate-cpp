@@ -96,7 +96,7 @@ casvfs_cli pack --config deploy/casvfs/v0201.conf --version 261205   # 临时覆
 ```bash
 casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex> \
                 [--pack-id N] [--pack-mode base|delta] [--prev-manifest <path>...] \
-                [--tag T...] [--tag-prefix P...] [--exclude-tags T...] [--file-list F] \
+                [--file-list F] [--tags T...] [--tag-prefix P...] [--exclude-tags T...] \
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
 ```
 
@@ -120,15 +120,25 @@ casvfs_cli pack --in ./assets --out ./cdn --version 261204 \
                 --salt <64hex> --key 0:<hex>
 ```
 
-`--tag` 与 `--tag-prefix` 是并集；`--exclude-tags` 从中剔除。没有 tag 的文件归入 `core`，所以「没分类」不会变成「永远不下」。
-
 `--file-list` 是严格白名单，取代递归扫描：一行一个相对路径。它是唯一能只打一棵树里某几个文件、同时不让构建垃圾混进去的方式。
+
+**`--tags` / `--tag-prefix` / `--exclude-tags` 必须配合 `--file-list`。** tag 来自 `--file-list` 里 `<path> = tag,tag` 的条目；没有文件清单时每个文件都归入默认 tag，筛选无从选择，所以 CLI 会直接拒绝而不是打出一个筛选完全没起作用的包。
+
+```bash
+# deploy/files_v201.txt
+ab/scene_01.ab = core
+ab/scene_02.ab = core,chapter_2
+hd/tex/hero.ab = hd
+```
+
+三个筛选器作用在这张表上：`--tags` 与 `--tag-prefix` 取并集，`--exclude-tags` 从中剔除。没有 tag 的文件归入 `core`，所以「没分类」不会变成「永远不下」。
 
 ### 3.2 `plan` — 看还缺什么
 
 ```bash
 casvfs_cli plan --store <dir> --manifest <path> [--cdn <dir>] [--verbose] [--json] \
-                [--tag T...] [--file P...] [--locked-key-id N...] [--patch <path>...]
+                [--tag T...] [--file P...] [--locked-key-id N...] [--patch <path>...] \
+                [--key id:64hex...]
 ```
 
 只读。打印缺失的块数、字节数、以及合并后的 HTTP Range 情况。
@@ -148,7 +158,7 @@ casvfs_cli plan --store <dir> --manifest <path> [--cdn <dir>] [--verbose] [--jso
 
 ```bash
 casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...] \
-                [--key id:64hex...] [--tag T...] [--file P...] \
+                [--key id:64hex...] [--tag T...] [--file P...] [--locked-key-id N...] \
                 [--max-vol N] [--max-gap N] [--max-range N] [--delay ms]
 ```
 

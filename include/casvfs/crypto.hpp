@@ -63,15 +63,22 @@ bool chacha20_poly1305_decrypt(
     const uint8_t* ciphertext_with_tag, size_t total_len,
     std::vector<uint8_t>& out_plaintext);
 
-// Salted MLE helpers:
-// K = BLAKE3_Keyed(salt, payload)
-// C = ChaCha20-Poly1305(K, nonce, aad = "", P)
-// ChunkID = BLAKE3(C)
+// Salted MLE helpers. The chunk cipher is:
 //
-// The nonce is synthetic and deterministic (derived from the key and the plaintext so offline
-// builds are reproducible), not a fixed zero: a constant nonce under one key would repeat the
-// keystream and leak the XOR of two payloads. It travels with the chunk as the first 12 bytes of
-// the blob, which is why the stored chunk is 12 bytes longer than plaintext + tag.
+//   K        = derive_content_key(envelope_key) = BLAKE3_Keyed(envelope_key, "casvfs:chunk-key")
+//   nonce    = BLAKE3_Keyed(nonce_salt, payload)[0..11]
+//   C        = nonce || ChaCha20-Poly1305(K, nonce, aad = "", payload)
+//   ChunkID  = BLAKE3(C)
+//
+// The salt feeds only the nonce, not the key: the key comes from the envelope, so a client that
+// can open the envelope can derive it and one that cannot gets nothing from the manifest. The
+// domain salt exists to keep nonces disjoint when two content lines share an envelope key.
+//
+// The nonce is synthetic and deterministic - derived from the plaintext, so offline builds are
+// reproducible and identical content still converges to one chunk id - rather than a fixed zero:
+// a constant nonce under one key would repeat the keystream and leak the XOR of two payloads.
+// It travels with the chunk as the first 12 bytes of the blob, which is why the stored chunk is
+// 12 bytes longer than plaintext + tag.
 struct MleEncryptedChunk {
     Hash32 chunk_id{};
     // nonce(12) || ciphertext || tag: the synthetic nonce travels with the chunk instead of

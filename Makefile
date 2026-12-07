@@ -32,11 +32,20 @@ LDFLAGS += -lshell32
 endif
 
 BUILD_DIR := build/make
-LIB_SRCS  := src/crypto.cpp src/fastcdc.cpp src/codec.cpp src/manifest.cpp \
-             src/patch.cpp src/patch_build.cpp src/volume_store.cpp \
-             src/vfs.cpp src/ingest.cpp \
-             src/casvfs_c.cpp
-LIB_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
+# Runtime and offline halves, kept in step with CMakeLists.txt.
+#
+# The shared library is what clients link, and a player never packs: FastCDC, the ingest pipeline
+# and patch_build belong to the static archive only. If these two lists drift apart, `make` and
+# `cmake` quietly produce different libcasvfs.so, so both files carry the split.
+RUNTIME_SRCS := src/crypto.cpp src/codec.cpp src/manifest.cpp \
+                src/patch.cpp src/volume_store.cpp \
+                src/vfs.cpp src/casvfs_c.cpp
+OFFLINE_SRCS := src/fastcdc.cpp src/ingest.cpp src/patch_build.cpp
+LIB_SRCS  := $(RUNTIME_SRCS) $(OFFLINE_SRCS)
+
+RUNTIME_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(RUNTIME_SRCS))
+OFFLINE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(OFFLINE_SRCS))
+LIB_OBJS     := $(RUNTIME_OBJS) $(OFFLINE_OBJS)
 
 SHARED_LIB := $(BUILD_DIR)/libcasvfs.so
 STATIC_LIB := $(BUILD_DIR)/libcasvfs.a
@@ -129,7 +138,7 @@ $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 
 -include $(DEPS)
 
-$(SHARED_LIB): $(LIB_OBJS)
+$(SHARED_LIB): $(RUNTIME_OBJS)
 	$(CXX) -shared -o $@ $^ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(STATIC_LIB): $(LIB_OBJS)
