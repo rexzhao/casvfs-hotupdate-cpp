@@ -223,7 +223,7 @@ private:
     // Publishes already-decrypted release entries into file_table_, then layers the applied patch
     // on top. Requires state_mu_. The caller is responsible for having authenticated the envelopes
     // (open_envelope), which is what `opened` holds.
-    void apply_opened_entries_locked(const std::map<uint32_t, std::vector<FileEntry>>& opened);
+    void apply_opened_entries_locked(const std::vector<FileEntry>& opened);
     // `content_key` comes from the FileEntry: it is derived from the envelope key that
     // opened that entry, so the chunk itself carries no key.
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
@@ -234,7 +234,7 @@ private:
     // same envelopes a second time. Chunks behind a locked envelope may be missing.
     // `why` distinguishes "chunks are missing" from "an envelope did not open".
     bool release_ready_locked(const Manifest& manifest, std::string* why,
-                              std::map<uint32_t, std::vector<FileEntry>>& opened) const;
+                              std::vector<FileEntry>& opened) const;
     std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
                                                      const SyncFilter& filter) const;
     // Same, for a patch. Separate from the public overload so a caller that already holds
@@ -245,7 +245,7 @@ private:
     // Every patch envelope this keyring can open, or false with `why` when one it CAN open fails
     // to authenticate (a damaged or spliced patch).
     bool open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                   std::map<uint32_t, std::vector<FileEntry>>& opened) const;
+                                   std::vector<FileEntry>& opened) const;
 
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.

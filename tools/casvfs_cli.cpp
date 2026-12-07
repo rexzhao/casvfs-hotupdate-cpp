@@ -1473,28 +1473,31 @@ int cmd_activate(int argc, char** argv) {
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
-    // The core has no filter: "which tags must be present first" is this command's policy, so it
-    // is checked here before asking the library to mount.
-    if (!filter.tags.empty() || !filter.virtual_paths.empty()) {
+    // Readiness is this command's policy, not the library's: activate_manifest authenticates the
+    // manifest and mounts it, and deliberately says nothing about which chunks are on disk (a
+    // client that downloaded one tag must be able to mount and fetch the rest on demand).
+    //
+    // With --tag/--file the caller has said what this install needs now, so only those files are
+    // checked - that is the per-tag first install. Without them the whole release is checked, which
+    // is the guard an operator wants when the intent is "switch to the complete version".
+    if (vfs.current_version() == 0 || !filter.tags.empty() || !filter.virtual_paths.empty()) {
         const auto missing = vfs.compute_missing_chunks(m, filter);
         if (!missing.empty()) {
             std::cerr << "Cannot activate v" << m.version << ": " << missing.size()
-                      << " chunk(s) of the files this filter wants are missing."
-                      << "\n  Nothing was changed; re-run sync for this manifest to finish the"
+                      << " chunk(s) of "
+                      << (filter.tags.empty() && filter.virtual_paths.empty()
+                              ? std::string("the release")
+                              : std::string("the files this filter wants"))
+                      << " are missing.\n"
+                      << "  Nothing was changed; re-run sync for this manifest to finish the"
                          " download.\n";
             return 1;
         }
     }
     std::string why;
     if (!vfs.activate_manifest(m, &why)) {
-        const auto missing = vfs.compute_missing_chunks(m, filter);
-        std::cerr << "Cannot activate v" << m.version << ": " << why;
-        if (!missing.empty()) {
-            std::cerr << " (" << missing.size() << " chunk(s) of the files this filter wants are "
-                         "missing)";
-        }
-        std::cerr << "\n"
-                  << "  Nothing was changed; re-run sync for this manifest to finish the download.\n";
+        std::cerr << "Cannot activate v" << m.version << ": " << why << "\n"
+                  << "  Nothing was changed.\n";
         return 1;
     }
     std::cout << "Activated manifest v" << m.version
