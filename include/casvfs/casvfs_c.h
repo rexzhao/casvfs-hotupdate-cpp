@@ -272,9 +272,17 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_patch_info(
 
 /* Mark-Sweep-Compact Volume GC.
  *
- * What is always kept: the mounted manifest's files the filter selects, every plan chunk no
- * openable envelope accounts for (a locked envelope's content must survive until its key
- * arrives), and every entry still held by an open handle.
+ * What is always kept: the mounted manifest's files the filter selects, the *entire* plan of every
+ * envelope that is not openable - no key, or a key that does not authenticate it - and every entry
+ * still held by an open handle.
+ *
+ * There is deliberately no locked_key_ids parameter here. tags/files can only name readable
+ * content, and an unreadable envelope is never partially collectable: the VFS cannot decrypt it,
+ * so it cannot know which of its chunks the host would accept losing. All of them stay, and a
+ * parameter that suggested otherwise would be a trap.
+ *
+ * The decision is per envelope. One damaged or spliced envelope protects its own plan and nothing
+ * else, so a corrupt event lock cannot keep a whole releasable release alive.
  *
  * extra_manifests are marked wholesale. That is how a host protects something the VFS cannot see:
  * a release it pre-downloaded but has not mounted, or a version it keeps for rollback. Pass 0 for
@@ -285,8 +293,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     uint32_t max_volumes,
     const char* tags_nl,
     const char* files_nl,
-    const uint32_t* locked_key_ids,
-    size_t locked_key_id_count,
     int32_t include_all_when_empty,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,

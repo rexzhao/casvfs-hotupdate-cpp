@@ -428,15 +428,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     uint32_t max_volumes,
     const char* tags_nl,
     const char* files_nl,
-    const uint32_t* locked_key_ids,
-    size_t locked_key_id_count,
     int32_t include_all_when_empty,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,
     size_t extra_manifest_count,
     casvfs_gc_stats_t* out_stats) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
-    if (locked_key_ids == nullptr && locked_key_id_count != 0) return CASVFS_ERR_INVALID_ARG;
     if (extra_manifest_count > 0 && (!extra_manifests || !extra_manifest_lens)) {
         return CASVFS_ERR_INVALID_ARG;
     }
@@ -444,8 +441,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
         double thr = (compaction_threshold > 0.0 && compaction_threshold <= 1.0)
             ? compaction_threshold : 0.35;
 
-        const casvfs::SyncFilter filter = make_filter(tags_nl, files_nl, locked_key_ids,
-                                                      locked_key_id_count, include_all_when_empty);
+        const casvfs::SyncFilter filter = make_filter(tags_nl, files_nl, nullptr, 0,
+                                                      include_all_when_empty);
         // A host-protected manifest that does not parse is an argument error, not "no list":
         // dropping it would let this pass reclaim every chunk it still references.
         std::vector<casvfs::Manifest> extra;

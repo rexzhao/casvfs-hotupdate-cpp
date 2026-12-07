@@ -259,9 +259,11 @@ private:
     std::vector<DownloadPlanEntry> patch_missing_chunks_locked(const PatchManifest& patch,
                                                              const SyncFilter& filter) const;
     // Every patch envelope this keyring can open, or false with `why` when one it CAN open fails
-    // to authenticate (a damaged or spliced patch).
+    // to authenticate (a damaged or spliced patch). In that case `out_bad_key_id` names the
+    // envelope, so the caller can record exactly which one is unknown to GC.
     bool open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                   std::vector<FileEntry>& opened) const;
+                                   std::vector<FileEntry>& opened,
+                                   uint32_t* out_bad_key_id = nullptr) const;
 
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
@@ -303,19 +305,22 @@ private:
     Manifest current_manifest_;
     bool has_current_release_ = false;
     std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
-    // True when an envelope whose key IS present still failed to authenticate. The manifest is
-    // then damaged or spliced, so file_table_ is not a faithful view of its plan and GC protects
-    // the whole plan. A merely locked envelope does not set this: its files are simply absent
-    // from file_table_, so its chunks fall under the ordinary "not visible" rule.
-    bool current_manifest_unreadable_ = false;
+    // key_ids whose envelope had a key but still failed to authenticate: that envelope is
+    // damaged or spliced, so file_table_ says nothing about which of its files matter and GC
+    // keeps its whole plan.
+    //
+    // Per envelope, not one flag for the manifest: with a single flag one bad envelope forced
+    // every other envelope to be protected too, so a corrupt event lock could pin the whole
+    // releasable release. A merely locked envelope appears in neither set - its files are simply
+    // absent from file_table_, and GC decides it by the ordinary per-envelope rule.
+    std::unordered_set<uint32_t> current_unreadable_keys_;
     // The patch applied on top of current_manifest_, if any. Guarded by state_mu_. Runtime only:
     // the merged file table is rebuilt by rebuild_file_table_locked() from this plus the release,
     // and nothing about it is persisted.
     PatchManifest applied_patch_;
     bool          has_applied_patch_ = false;
-    // Same rule as current_manifest_unreadable_: set only when a key was present but the
-    // envelope still would not open, which is the only case where its contents are unknown.
-    bool          applied_patch_unreadable_ = false;
+    // Same rule as current_unreadable_keys_, for the applied patch's own envelopes.
+    std::unordered_set<uint32_t> applied_patch_unreadable_keys_;
     // Weak references do not prolong handle lifetimes or require callbacks into
     // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
     std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;

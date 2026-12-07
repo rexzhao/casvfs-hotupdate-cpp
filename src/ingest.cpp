@@ -548,10 +548,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // key_id whose envelope will carry it, which is the same key_id that derived its content key.
     std::map<uint32_t, std::vector<DownloadPlanEntry>> delta_plan;
     std::map<uint32_t, std::vector<DownloadPlanEntry>> full_plan;
-    // Location of an already-emitted chunk, per manifest kind and key_id: chunk_id is unique
-    // within one content key but not across key_ids, so the key has to be part of the lookup.
-    std::map<std::pair<uint32_t, Hash32>, DownloadPlanEntry> delta_located;
-    std::map<std::pair<uint32_t, Hash32>, DownloadPlanEntry> full_located;
 
     // Every file is chunked first; envelopes are sealed afterwards because the v2
     // envelope stores a download_plan index per chunk, so the plans must be complete.

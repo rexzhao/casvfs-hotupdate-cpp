@@ -1449,9 +1449,6 @@ int cmd_activate(int argc, char** argv) {
             keys.emplace_back(kid, k);
         } else if (a == "--tag" && i + 1 < argc) {
             filter.tags.emplace_back(argv[++i]);
-        } else if (a == "--locked-key-id" && i + 1 < argc) {
-            filter.locked_key_ids.push_back(
-                static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)));
         } else if (a == "--file" && i + 1 < argc) {
             filter.virtual_paths.emplace_back(argv[++i]);
         } else {

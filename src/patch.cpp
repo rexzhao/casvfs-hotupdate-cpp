@@ -355,14 +355,9 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     // snapshot read above, so this does not touch the packs a second time.
     //
     // fmt 9: the plan is per envelope, so each chunk is routed back to the key_id whose envelope
-    // carries it. The chunk itself does not publish that - it is BLAKE3 of a blob sealed with
-    // derive_content_key(envelope_key[key_id]) - so the file entries, which do know their
-    // envelope, are indexed by chunk id in the same pass that reads the snapshot.
-    std::unordered_map<Hash32, uint32_t, Hash32Hash> chunk_owner;
-    chunk_owner.reserve(to.download_plan.size());
-    for (const auto& kv : to.files) {
-        for (const auto& c : kv.second.entry.chunks) chunk_owner.emplace(c.chunk_id, kv.second.key_id);
-    }
+    // carries it. The chunk itself does not publish that, but ReleaseFile does - `locate()` is
+    // always called for a chunk of a known file, so the key_id travels with the entry instead of
+    // needing a separate chunk -> key_id index.
 
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> to_locations;
     to_locations.reserve(to.download_plan.size());

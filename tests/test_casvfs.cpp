@@ -409,13 +409,13 @@ void test_end_to_end_lifecycle() {
     {
         const uint8_t* extra_list[1] = {m2_bytes.data()};
         const size_t   extra_lens[1] = {m2_bytes.size()};
-        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, 1, extra_list, extra_lens, 1,
+        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, extra_list, extra_lens, 1,
                             &gc1) == CASVFS_OK,
               "GC with a protected pre-download failed");
     }
     // A length array without the matching bytes is an argument error, not "protect nothing":
     // silently protecting nothing is what deletes a pre-download.
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, 1,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 1,
                         &gc1) == CASVFS_ERR_INVALID_ARG,
           "run_gc must reject extra manifest count without arrays");
 
@@ -506,7 +506,7 @@ void test_end_to_end_lifecycle() {
     check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
           "re-activate v2 failed");
     casvfs_gc_stats_t gc2{};
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, 0,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0,
                         &gc2) == CASVFS_OK,
           "Final GC failed");
     // Verify v2 files are still 100% intact after GC
@@ -2710,9 +2710,13 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     // `shared.txt` and `other.txt` hold identical bytes, so they share one CAS chunk. The patch
     // deletes `shared.txt`; `other.txt` stays in the release with a tag the caller does not want.
     const std::vector<uint8_t> shared(64 * 1024, 0x5A);
+    // other.txt gets bytes of its own on purpose. Sharing them with shared.txt would make the two
+    // files reference one CAS chunk, and the base-release rule keeps that chunk alive no matter
+    // what the filter says - so the reclaimable-tag check below would have nothing to check.
+    const std::vector<uint8_t> other(64 * 1024, 0x6B);
     const fs::path in_a = dir / "in_a";
     write_file(in_a / "shared.txt", shared);
-    write_file(in_a / "other.txt", shared);
+    write_file(in_a / "other.txt", other);
     write_file(in_a / "keep.txt", std::vector<uint8_t>(4096, 0x11));
 
     IngestOptions a{};
@@ -2734,7 +2738,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
 
     // The next release drops shared.txt entirely, and the patch carries that deletion.
     const fs::path in_b = dir / "in_b";
-    write_file(in_b / "other.txt", shared);
+    write_file(in_b / "other.txt", other);
     write_file(in_b / "keep.txt", std::vector<uint8_t>(4096, 0x11));
     IngestOptions b{};
     b.input_dir    = in_b.string();
@@ -2821,6 +2825,27 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     check(vfs.apply_patch(patch, &err), ("apply failed: " + err).c_str());
     check(vfs.store().has_chunk(shared_id), "test setup: the shared chunk must be present");
 
+    // Chunk ids of the two files that decide the two halves of the rule below. Resolved before
+    // any GC runs, because the first pass is what collects one of them.
+    Hash32 hd_id{}, core_id{};
+    {
+        for (const auto& env : base.envelopes) {
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key0, "v300:key0", entries)) continue;
+            for (const auto& fe : entries) {
+                for (const auto& c : fe.chunks) {
+                    if (fe.virtual_path == "other.txt") hd_id = c.chunk_id;
+                    if (fe.virtual_path == "keep.txt") core_id = c.chunk_id;
+                }
+            }
+        }
+        check(hd_id != Hash32{}, "the fixture must produce a chunk for other.txt");
+        check(core_id != Hash32{}, "the fixture must produce a chunk for keep.txt");
+        check(hd_id != shared_id,
+              "test setup: other.txt must have a chunk of its own, or nothing is reclaimable");
+    }
+    check(vfs.store().has_chunk(hd_id), "test setup: the hd chunk must be present before the GC");
+
     // The caller only wants the "core" tag, so other.txt is visible but unwanted. A GC that marks
     // the merged table alone would collect the shared chunk - and shared.txt comes back on the
     // next restart, because the release is what current_manifest.bin still describes.
@@ -2829,6 +2854,36 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     vfs.run_gc(0.0, 8, core_only);
     check(vfs.store().has_chunk(shared_id),
           "GC collected a chunk the on-disk release still needs while a patch was applied");
+
+    // The other half of the same rule, and the case that used to fail: a file the patch *deleted*
+    // is absent from the merged table, so a per-envelope check that asked "is every entry of this
+    // envelope still in the table" marked the whole envelope damaged and kept everything - the
+    // unwanted `hd` chunks included, which is exactly what a selective GC exists to reclaim.
+    //
+    // The first pass above already collected hd_id, which is the correct behaviour with or without
+    // the bug. What the bug breaks is the *second* pass, run while a tombstone patch is applied:
+    // there the damaged-envelope check saw a deleted file missing from the table and pinned every
+    // chunk of the envelope, so an unwanted tag became uncollectable for as long as the patch was
+    // on. Re-staging the chunk makes this pass the one that matters.
+    {
+        std::vector<VolumeStore::PendingChunk> again;
+        for (const auto& dp : base.envelopes.at(0).download_plan) {
+            if (!(dp.chunk_id == hd_id)) continue;
+            std::vector<uint8_t> bytes;
+            check(read_pack_range(dir / "cdn_a" / cdn_pack_name(dp.remote_pack_id),
+                                  dp.remote_offset, dp.comp_len, bytes),
+                  "cannot re-read the hd chunk");
+            again.push_back({dp.chunk_id, std::move(bytes)});
+        }
+        check(!again.empty(), "the fixture must be able to restore the hd chunk");
+        check(vfs.commit_downloaded_chunks(again), "staging the hd chunk back failed");
+    }
+    check(vfs.store().has_chunk(hd_id), "test setup: the hd chunk must be back before the second GC");
+    vfs.run_gc(0.0, 8, core_only);
+    check(!vfs.store().has_chunk(hd_id),
+          "a selective GC must reclaim an unwanted tag while a tombstone patch is applied");
+    check(vfs.store().has_chunk(core_id),
+          "a wanted file's chunk must survive that same GC");
 
     // Dropping the patch proves the release really is what gets served again: shared.txt must be
     // readable, not merely present in the index.

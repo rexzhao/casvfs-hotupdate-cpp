@@ -131,12 +131,12 @@ std::vector<uint32_t> CasVfs::key_ids() const {
 }
 
 void CasVfs::rebuild_file_table_locked() {
-    // Set only when an envelope could not be opened *although its key was present*. A merely
-    // locked envelope (key absent) needs no flag: its files are not in file_table_, so its chunks
-    // are not in `visible`, and GC marks everything not visible. A key that is present and still
-    // does not authenticate the envelope means the manifest is damaged or spliced, and then the
-    // file table is not a faithful view of the plan - that is the case worth protecting whole.
-    current_manifest_unreadable_ = false;
+    // Records the key_ids whose envelope had a key but still would not open. A merely locked
+    // envelope (key absent) is not recorded: its files are simply absent from file_table_, and
+    // the per-envelope rule in run_gc() keeps its plan. A key that is present and still does not
+    // authenticate means the manifest is damaged or spliced, so the table says nothing about
+    // which of that envelope's files matter.
+    current_unreadable_keys_.clear();
     if (!has_current_release_) {
         // The one path that publishes nothing still has to leave an empty table behind.
         apply_opened_entries_locked({});
@@ -146,8 +146,8 @@ void CasVfs::rebuild_file_table_locked() {
     std::vector<FileEntry> opened;
     for (const auto& env : current_manifest_.envelopes) {
         Key32 k{};
-        // Locked, not unreadable: these chunks are unreachable through `visible` and will be
-        // protected by GC's not-visible rule, exactly like a pre-sealed release file.
+        // Locked, not unreadable: these chunks contribute nothing to file_table_, so run_gc()
+        // protects them through the per-envelope rule instead.
         if (!keyring_.get_key(env.key_id, k)) continue;
         std::vector<FileEntry> entries;
         // open_envelope() verifies the version-bound AAD, so a spliced envelope is rejected
@@ -155,7 +155,7 @@ void CasVfs::rebuild_file_table_locked() {
         if (!open_envelope(env, k,
                            expected_envelope_aad(current_manifest_.version, env.key_id),
                            entries)) {
-            current_manifest_unreadable_ = true;
+            current_unreadable_keys_.insert(env.key_id);
             continue;
         }
         for (auto& fe : entries) opened.push_back(std::move(fe));
@@ -198,11 +198,12 @@ void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
         file_table_.erase(del);
     }
     std::vector<FileEntry> patch_opened;
-    if (!open_patch_entries_locked(applied_patch_, nullptr, patch_opened)) {
-        applied_patch_unreadable_ = true;
+    uint32_t bad_key_id = 0;
+    if (!open_patch_entries_locked(applied_patch_, nullptr, patch_opened, &bad_key_id)) {
+        applied_patch_unreadable_keys_.insert(bad_key_id);
         return;
     }
-    applied_patch_unreadable_ = false;
+    applied_patch_unreadable_keys_.clear();
     for (auto& fe : patch_opened) {
         std::string path = fe.virtual_path;
         auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
@@ -328,9 +329,9 @@ bool CasVfs::activate_manifest_locked(const Manifest& release, std::string* why)
     // The patch was an edit to the release it named; that release is no longer the one being
     // served, so it ends here.
     has_applied_patch_        = false;
-    applied_patch_unreadable_ = false;
+    applied_patch_unreadable_keys_.clear();
     applied_patch_            = PatchManifest{};
-    current_manifest_unreadable_ = false;
+    current_unreadable_keys_.clear();
 
     // The table comes from the entries the preflight already decrypted. Rebuilding here would
     // open every envelope a second time for the same bytes.
@@ -518,8 +519,10 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const PatchManifes
 }
 
 bool CasVfs::open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                       std::vector<FileEntry>& opened) const {
+                                       std::vector<FileEntry>& opened,
+                                       uint32_t* out_bad_key_id) const {
     opened.clear();
+    if (out_bad_key_id) *out_bad_key_id = 0;
     for (const auto& env : patch.manifest.envelopes) {
         Key32 key{};
         if (!keyring_.get_key(env.key_id, key)) continue;
@@ -533,6 +536,9 @@ bool CasVfs::open_patch_entries_locked(const PatchManifest& patch, std::string* 
                 *why = "the patch has an envelope that failed to authenticate (damaged or built "
                        "for another release)";
             }
+            // Reported so the caller can record exactly which envelope is unknown: GC then keeps
+            // that one's plan and nothing else.
+            if (out_bad_key_id) *out_bad_key_id = env.key_id;
             return false;
         }
         for (auto& fe : entries) opened.push_back(std::move(fe));
@@ -594,7 +600,7 @@ bool CasVfs::revert_patch() {
     if (!has_applied_patch_) return true;
     applied_patch_         = PatchManifest{};
     has_applied_patch_     = false;
-    applied_patch_unreadable_  = false;
+    applied_patch_unreadable_keys_.clear();
     rebuild_file_table_locked();
     return true;
 }
@@ -923,57 +929,38 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
 
         if (has_current_release_) {
             // file_table_ is exactly the set of files this store can currently read (one entry
-            // per unlocked envelope), so no envelope has to be decrypted again here. Everything
-            // it references is "visible".
+            // per unlocked envelope), so no envelope is decrypted for this pass. Marking is by
+            // the caller's keep filter alone: a file the filter excludes contributes nothing, and
+            // its envelope's remaining chunks are decided below.
             std::unordered_set<const FileEntry*> current_entries;
-            std::unordered_set<Hash32, Hash32Hash> visible;
             for (const auto& kv : file_table_) {
                 const FileEntry& fe = *kv.second;
                 current_entries.insert(&fe);
-                const bool wanted = compiled.matches(fe);
-                for (const auto& c : fe.chunks) {
-                    visible.insert(c.chunk_id);
-                    if (wanted) live_set.insert(c.chunk_id);
-                }
+                if (!compiled.matches(fe)) continue;
+                for (const auto& c : fe.chunks) live_set.insert(c.chunk_id);
             }
             // Envelopes the file table cannot explain are marked from their own plan.
             //
             // Before fmt 9 this was a complement over the top-level plan ("every plan entry not
-            // visible"), which had two problems. It was release-wide rather than per-envelope, so
-            // one damaged envelope forced the whole plan to be protected. And since each envelope
-            // now owns its plan, the answer for a locked envelope is simply "all of it": the VFS
-            // cannot decrypt it, cannot know which tags the host would accept losing, and must
-            // not guess.
+            // visible"), which was release-wide: one damaged envelope forced the whole plan to be
+            // protected. Since each envelope now owns its plan, the answer is local and needs no
+            // decryption at all - the two facts that decide it were recorded when the table was
+            // built (rebuild_file_table_locked) rather than being recomputed here.
             //
-            // Two different reasons lead here and both mean "keep": no key (genuinely locked, the
-            // everyday pre-download case) and key present but authentication failed (damaged or
-            // spliced, plus current_manifest_unreadable_ from init). Marking a readable envelope's
-            // whole plan in the damaged case is the conservative side of an unknown.
+            // Two reasons mean "keep this envelope's whole plan":
+            //   * no key - genuinely locked, the everyday pre-download case. The VFS cannot
+            //     decrypt it and cannot know which tags the host would accept losing.
+            //   * key present, authentication failed - damaged or spliced, recorded per key_id.
+            //
+            // Recomputing either here would mean opening every envelope again under the state
+            // write lock: a second full decryption of a 200k-file table, for an answer the marking
+            // pass above already has.
             for (const auto& env : current_manifest_.envelopes) {
                 Key32 key{};
-                const bool has_key = keyring_.get_key(env.key_id, key);
-                if (has_key) {
-                    std::vector<FileEntry> entries;
-                    const bool opened =
-                        !current_manifest_unreadable_ &&
-                        open_envelope(env, key,
-                                      expected_envelope_aad(current_manifest_.version, env.key_id),
-                                      entries);
-                    if (opened) {
-                        // Already decided above from file_table_: the same entries, the same
-                        // filter, so re-marking would repeat work. Only the damaged case falls
-                        // through, and only it is kept wholesale.
-                        bool damaged = false;
-                        for (const auto& fe : entries) {
-                            if (file_table_.find(fe.virtual_path) == file_table_.end()) {
-                                // An entry the table does not hold at all means the table and the
-                                // envelope disagree; treat the envelope as unusable.
-                                damaged = true;
-                                break;
-                            }
-                        }
-                        if (!damaged) continue;
-                    }
+                const bool locked = !keyring_.get_key(env.key_id, key);
+                if (!locked && current_unreadable_keys_.find(env.key_id) ==
+                                   current_unreadable_keys_.end()) {
+                    continue;
                 }
                 for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
             }
@@ -1005,19 +992,13 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             // kept, so a sealed patch envelope's chunks survive and a merely unwanted one's do
             // not. Only while it still belongs to the mounted release.
             if (has_applied_patch_ && applied_patch_.base_version == current_manifest_.version) {
-                // Same per-envelope rule as the release, against the patch's own tables.
+                // Same per-envelope rule, from the patch's own recorded state.
                 for (const auto& env : applied_patch_.manifest.envelopes) {
                     Key32 key{};
-                    const bool has_key = keyring_.get_key(env.key_id, key);
-                    if (has_key && !applied_patch_unreadable_) {
-                        std::vector<FileEntry> entries;
-                        if (open_envelope(
-                                env, key,
-                                patch_envelope_aad(applied_patch_.base_version,
-                                                   applied_patch_.patch_id, env.key_id),
-                                entries)) {
-                            continue;
-                        }
+                    const bool locked = !keyring_.get_key(env.key_id, key);
+                    if (!locked && applied_patch_unreadable_keys_.find(env.key_id) ==
+                                       applied_patch_unreadable_keys_.end()) {
+                        continue;
                     }
                     for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
                 }
