@@ -223,7 +223,7 @@ private:
     // Publishes already-decrypted release entries into file_table_, then layers the applied patch
     // on top. Requires state_mu_. The caller is responsible for having authenticated the envelopes
     // (open_envelope), which is what `opened` holds.
-    void apply_opened_entries_locked(const std::vector<FileEntry>& opened);
+    void apply_opened_entries_locked(std::vector<FileEntry> opened);
     // `content_key` comes from the FileEntry: it is derived from the envelope key that
     // opened that entry, so the chunk itself carries no key.
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,

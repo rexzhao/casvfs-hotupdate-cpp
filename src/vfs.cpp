@@ -131,21 +131,17 @@ std::vector<uint32_t> CasVfs::key_ids() const {
 }
 
 void CasVfs::rebuild_file_table_locked() {
-    // Called on every unlock/version switch (caller holds state_mu_ exclusively), so drop
-    // snapshots that no longer have a live handle here rather than letting them accumulate
-    // until the next GC pass.
-    auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
-        [](const std::weak_ptr<const FileEntry>& weak) { return weak.expired(); });
-    file_snapshots_.erase(expired, file_snapshots_.end());
-
-    file_table_.clear();
     // Set only when an envelope could not be opened *although its key was present*. A merely
     // locked envelope (key absent) needs no flag: its files are not in file_table_, so its chunks
     // are not in `visible`, and GC marks everything not visible. A key that is present and still
     // does not authenticate the envelope means the manifest is damaged or spliced, and then the
     // file table is not a faithful view of the plan - that is the case worth protecting whole.
     current_manifest_unreadable_ = false;
-    if (!has_current_release_) return;
+    if (!has_current_release_) {
+        // The one path that publishes nothing still has to leave an empty table behind.
+        apply_opened_entries_locked({});
+        return;
+    }
 
     std::vector<FileEntry> opened;
     for (const auto& env : current_manifest_.envelopes) {
@@ -167,10 +163,23 @@ void CasVfs::rebuild_file_table_locked() {
     apply_opened_entries_locked(opened);
 }
 
-void CasVfs::apply_opened_entries_locked(const std::vector<FileEntry>& opened) {
-    for (const auto& fe : opened) {
+void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
+    // This is the only place the table is published, so it is the only place it can be replaced.
+    // Clearing here rather than in the callers: activate_manifest_locked() publishes the entries
+    // its preflight already decrypted and never goes through rebuild_file_table_locked(), so a
+    // clear that lived there let a version switch keep the previous version's files - deleted
+    // ones included - in the table until the next restart.
+    file_table_.clear();
+    // Snapshots whose handle is gone go too; otherwise they accumulate until the next GC pass.
+    auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
+        [](const std::weak_ptr<const FileEntry>& weak) { return weak.expired(); });
+    file_snapshots_.erase(expired, file_snapshots_.end());
+
+    for (auto& fe : opened) {
         std::string path = fe.virtual_path;
-        auto snapshot = std::make_shared<const FileEntry>(fe);
+        // Moved, not copied: an activation publishes every entry of the release, and a 200k-file
+        // table copied once per switch is the largest allocation in this path.
+        auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
         file_snapshots_.emplace_back(snapshot);
         file_table_[std::move(path)] = std::move(snapshot);
     }
@@ -194,9 +203,9 @@ void CasVfs::apply_opened_entries_locked(const std::vector<FileEntry>& opened) {
         return;
     }
     applied_patch_unreadable_ = false;
-    for (const auto& fe : patch_opened) {
+    for (auto& fe : patch_opened) {
         std::string path = fe.virtual_path;
-        auto snapshot = std::make_shared<const FileEntry>(fe);
+        auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
         file_snapshots_.emplace_back(snapshot);
         file_table_[std::move(path)] = std::move(snapshot);
     }

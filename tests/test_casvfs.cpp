@@ -2568,6 +2568,110 @@ void test_envelope_larger_than_the_chunk_cap_round_trips() {
 // with another release file the caller does not want, and the unwanted file puts the chunk in
 // `visible` without putting it in the live set. Marking the release on its own as well is what
 // keeps it.
+// Switching versions must replace the file table, not add to it.
+//
+// activate_manifest publishes the entries its preflight already decrypted instead of rebuilding
+// the table, so the clear has to happen where the table is published. It used to sit in the
+// rebuild path, which the switch no longer takes: v1's files - including ones v2 deleted - stayed
+// visible (open, list_files, file_exists) and GC kept their chunks alive until the process
+// restarted. A table that only ever grows is also the shape a leak takes.
+void test_activation_replaces_the_file_table() {
+    const fs::path dir = test_temp_root() / "casvfs_activate_replaces";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ReplaceKey"), 9);
+
+    auto write_file = [](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    // v1 has two files; v2 keeps one of them and drops the other.
+    const fs::path in_a = dir / "in_a";
+    write_file(in_a / "a.txt", "file a");
+    write_file(in_a / "b.txt", "file b that v2 deletes");
+
+    IngestOptions a{};
+    a.input_dir        = in_a.string();
+    a.output_dir       = (dir / "cdn_a").string();
+    a.version          = 400;
+    a.pack_id          = 400;
+    a.pack_mode        = PackMode::Base;
+    a.global_salt      = Key32{};
+    a.salt_id          = 1;
+    a.envelope_keys[0] = key0;
+    IngestReport arep{};
+    std::string err;
+    check(run_ingest(a, arep, err), ("v1 pack failed: " + err).c_str());
+
+    const fs::path in_b = dir / "in_b";
+    write_file(in_b / "a.txt", "file a");
+    write_file(in_b / "c.txt", "file c that v2 adds");
+
+    IngestOptions b{};
+    b.input_dir        = in_b.string();
+    b.output_dir       = (dir / "cdn_b").string();
+    b.version          = 401;
+    b.pack_id          = 401;
+    b.pack_mode        = PackMode::Base;
+    b.global_salt      = Key32{};
+    b.salt_id          = 1;
+    b.envelope_keys[0] = key0;
+    IngestReport brep{};
+    check(run_ingest(b, brep, err), ("v2 pack failed: " + err).c_str());
+
+    auto stage = [&](const Manifest& m, const fs::path& cdn) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        for (const auto& dp : m.download_plan) {
+            std::vector<uint8_t> bytes;
+            if (!read_pack_range(cdn / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                 dp.comp_len, bytes)) {
+                check(false, "cannot read a planned chunk");
+            }
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        return staged;
+    };
+
+    Manifest m1{};
+    Manifest m2{};
+    check(load_manifest_file((dir / "cdn_a" / "manifest_v0400.bin").string(), m1), "v1 manifest");
+    check(load_manifest_file((dir / "cdn_b" / "manifest_v0401.bin").string(), m2), "v2 manifest");
+
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, key0);
+
+    check(vfs.commit_downloaded_chunks(stage(m1, dir / "cdn_a")), "v1 staging failed");
+    check(vfs.activate_manifest(m1), "v1 activation failed");
+    check(vfs.file_exists("a.txt") && vfs.file_exists("b.txt"), "v1 must expose both its files");
+
+    check(vfs.commit_downloaded_chunks(stage(m2, dir / "cdn_b")), "v2 staging failed");
+    check(vfs.activate_manifest(m2), "v2 activation failed");
+
+    // The deleted file must be gone from every query, not merely unreadable.
+    check(!vfs.file_exists("b.txt"),
+          "a file the new version does not have must disappear from the table");
+    const auto listed = vfs.list_files();
+    check(std::find(listed.begin(), listed.end(), "b.txt") == listed.end(),
+          "list_files must not report a file the mounted version does not have");
+    check(vfs.open("b.txt") == nullptr, "open must not resurrect a file from the previous version");
+    check(std::find(listed.begin(), listed.end(), "c.txt") != listed.end(),
+          "the new version's own file must be present");
+
+    // And the table is exactly v2's, with no accumulation across the switch.
+    check(listed.size() == 2, ("the table must hold v2's two files, got " +
+                               std::to_string(listed.size())).c_str());
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_activation_replaces_the_file_table\n";
+}
+
 void test_gc_keeps_the_base_release_across_an_applied_patch() {
     const fs::path dir = test_temp_root() / "casvfs_patch_gc_base";
     std::error_code ec;
@@ -4680,6 +4784,7 @@ int main() {
     test_patch_wire_format();
     test_patch_equals_release();
     test_gc_keeps_the_base_release_across_an_applied_patch();
+    test_activation_replaces_the_file_table();
     test_patch_diff_edge_cases();
     test_patch_review_regressions();
     test_manifest_bounds_on_paths_and_chunk_sizes();

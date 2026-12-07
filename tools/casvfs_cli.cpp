@@ -1480,7 +1480,10 @@ int cmd_activate(int argc, char** argv) {
     // With --tag/--file the caller has said what this install needs now, so only those files are
     // checked - that is the per-tag first install. Without them the whole release is checked, which
     // is the guard an operator wants when the intent is "switch to the complete version".
-    if (vfs.current_version() == 0 || !filter.tags.empty() || !filter.virtual_paths.empty()) {
+    {
+        // Always checked. An earlier version skipped this when the store already had a version
+        // mounted and no selector was given - which is exactly the upgrade case, the one where an
+        // operator most needs to be told the download is incomplete.
         const auto missing = vfs.compute_missing_chunks(m, filter);
         if (!missing.empty()) {
             std::cerr << "Cannot activate v" << m.version << ": " << missing.size()
