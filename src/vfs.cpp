@@ -648,9 +648,14 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
 
     // Where every chunk the merged view references lives. Each layer's own plan is consulted, so
     // a file the chain left untouched keeps pointing at the pack that originally held it.
+    //
+    // Later layers overwrite earlier ones on the same chunk id: a repack that moved a chunk updates
+    // where it lives, and the newest layer is the one that knows. Assigning rather than emplace() is
+    // what makes that true - emplace keeps the first entry it sees, which would pin the oldest pack.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> locations;
     const auto index_layer = [&](const Manifest& m) {
-        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) { locations.emplace(dp.chunk_id, dp); });
+        m.for_each_plan_entry(
+            [&](const DownloadPlanEntry& dp) { locations[dp.chunk_id] = dp; });
     };
     index_layer(target.base);
     for (const auto& p : target.patches) index_layer(p.manifest);

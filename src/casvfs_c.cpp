@@ -296,8 +296,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const ch
     if (!configure_allowed(plan) || tag == nullptr || tag[0] == '\0') {
         return CASVFS_ERR_INVALID_ARG;
     }
-    plan->filter.tags.emplace_back(tag);
-    return CASVFS_OK;
+    // These allocate, so they are wrapped like every other entry point: std::bad_alloc crossing
+    // the C boundary terminates the process, and "the tag list grew too large" is a reportable
+    // condition, not a crash.
+    try {
+        plan->filter.tags.emplace_back(tag);
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
@@ -305,15 +312,23 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
     if (!configure_allowed(plan) || virtual_path == nullptr || virtual_path[0] == '\0') {
         return CASVFS_ERR_INVALID_ARG;
     }
-    plan->filter.virtual_paths.emplace_back(virtual_path);
-    return CASVFS_OK;
+    try {
+        plan->filter.virtual_paths.emplace_back(virtual_path);
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan,
                                                              uint32_t key_id) {
     if (!configure_allowed(plan)) return CASVFS_ERR_INVALID_ARG;
-    plan->filter.locked_key_ids.push_back(key_id);
-    return CASVFS_OK;
+    try {
+        plan->filter.locked_key_ids.push_back(key_id);
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_include_all_when_empty(casvfs_plan_t* plan,
@@ -344,6 +359,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         plan->ranges = plan->engine->impl->build_range_sync_plan(plan->target, plan->filter,
                                                                  plan->opts);
         plan->built  = true;
+        // The chain has been resolved into `ranges`, which is all the download loop needs. A
+        // 200k-file release is 25-30 MB of parsed envelopes, and holding it for the length of a
+        // multi-gigabyte download is pure waste on a phone: nothing below reads target_ again.
+        plan->target = casvfs::ReleaseTarget{};
         if (out_range_count != nullptr) *out_range_count = plan->ranges.size();
         if (out_total_bytes != nullptr) {
             uint64_t total = 0;
