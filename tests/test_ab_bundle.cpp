@@ -203,7 +203,10 @@ void test_implausible_node_count_is_refused() {
     bool patched = false;
     for (size_t i = 0; i + node_pattern.size() <= broken.size(); ++i) {
         if (std::memcmp(broken.data() + i, node_pattern.data(), node_pattern.size()) == 0) {
-            WriteBe32At(broken, i, 0x00FFFFFFu);
+            // 0xFFFFFFFF, not a merely large value: with the bound computed from info.size()
+            // (empty for an uncompressed blocksInfo) the check underflowed and never fired, so
+            // only an allocation-sized count proves it works.
+            WriteBe32At(broken, i, 0xFFFFFFFFu);
             patched = true;
             break;
         }
@@ -213,6 +216,8 @@ void test_implausible_node_count_is_refused() {
     std::string err2;
     check(!abx::Parse(broken.data(), broken.size(), b2, err2),
           "a node count larger than the payload must be refused");
+    check(err2.find("node count") != std::string::npos,
+          ("the refusal must come from the node-count bound, not from a later read: " + err2).c_str());
 }
 
 } // namespace

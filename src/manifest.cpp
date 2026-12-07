@@ -133,12 +133,38 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     // Both counts are u16 on the wire: truncating one would publish a manifest whose tags
     // belong to other files, which reads back perfectly and silently means something else.
     if (tag_table.tags.size() > 0xFFFFu) return false;
+    // Every check the reader enforces, enforced here too: an image that cannot be parsed back is
+    // worse than a pack that fails while the release script can still name the file.
+    std::unordered_set<std::string> paths;
+    paths.reserve(entries.size());
     for (const auto& fe : entries) {
         if (fe.tags.size() > 0xFFFFu) return false;
         // The reader rejects a path that is not a normalized relative name, so writing one would
         // produce an image that cannot be read back. Fail at pack time, where the release script
         // can still see which file it was.
         if (!is_valid_virtual_path(fe.virtual_path)) return false;
+        // The same path twice in one envelope: the reader refuses it, and the file table would
+        // otherwise keep whichever copy came last.
+        if (!paths.insert(fe.virtual_path).second) return false;
+        for (size_t i = 0; i < fe.tags.size(); ++i) {
+            if (fe.tags[i].empty()) return false;
+            if (fe.tags[i].find('\n') != std::string::npos ||
+                fe.tags[i].find('\r') != std::string::npos ||
+                fe.tags[i].find('\0') != std::string::npos) {
+                return false;
+            }
+            for (size_t j = i + 1; j < fe.tags.size(); ++j) {
+                if (fe.tags[i] == fe.tags[j]) return false;
+            }
+        }
+        for (const auto& c : fe.chunks) {
+            // Only the compressed bit and the codec field are defined; the reader rejects a
+            // reserved bit, so writing one would publish an unreadable image.
+            if ((c.flags & static_cast<uint8_t>(~static_cast<uint8_t>(kChunkFlagCompressed |
+                                                                    kChunkFlagCodecMask))) != 0) {
+                return false;
+            }
+        }
     }
     out.clear();
 
@@ -231,6 +257,13 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
 
     std::vector<FileEntry> tmp;
     tmp.reserve(fcount);
+    // Path uniqueness is checked with a set, not by scanning `tmp`: a linear scan is O(F^2) and
+    // a real release has ~200k files, i.e. tens of billions of string comparisons per parse.
+    std::unordered_set<std::string> seen_paths;
+    seen_paths.reserve(fcount);
+    // Marks which tag indices the entry currently being read has already used. Stamped with the
+    // entry number + 1 so it never needs clearing (0 means "not used by this entry").
+    std::vector<uint32_t> tag_epoch(tags.size(), 0);
     for (uint32_t i = 0; i < fcount; ++i) {
         FileEntry fe{};
         uint16_t tcount = 0;
@@ -254,9 +287,10 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             if (idx >= tags.size()) return false;
             // The same index twice in one entry would make tags() report a file twice for one
             // tag; the packer never emits it, and two equivalent entries must compare equal.
-            for (const auto& seen_tag : fe.tags) {
-                if (seen_tag == tags[idx]) return false;
-            }
+            // A per-entry epoch array keeps this O(1): a linear scan here is O(T^2) and a hostile
+            // envelope can declare 65535 tag references per file.
+            if (tag_epoch[idx] == static_cast<uint32_t>(i) + 1) return false;
+            tag_epoch[idx] = static_cast<uint32_t>(i) + 1;
             tag_bytes_used += kPerTagOverhead + tags[idx].size();
             if (tag_bytes_used > tag_bytes_budget) return false;
             fe.tags.push_back(tags[idx]);
@@ -304,9 +338,7 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
         if (raw_offset != fe.raw_size) return false;
         // Two entries for one path inside the same envelope would make the last one silently win
         // when the table is built, so which copy a client sees would depend on envelope order.
-        for (const auto& earlier : tmp) {
-            if (earlier.virtual_path == fe.virtual_path) return false;
-        }
+        if (!seen_paths.insert(fe.virtual_path).second) return false;
         tmp.push_back(std::move(fe));
     }
     if (!r.at_end()) return false;

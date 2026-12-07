@@ -218,6 +218,14 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     set_tests_properties(casvfs_cli_config PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # UnityFS reader/writer. Links the rewriter, not libcasvfs, so it runs wherever the tool
+    # builds - including MSVC, which is where the bundle format's edge cases actually differ.
+    if(TARGET unityfs_rewrite)
+        add_executable(casvfs_ab_bundle_tests tests/test_ab_bundle.cpp)
+        target_link_libraries(casvfs_ab_bundle_tests PRIVATE unityfs_rewrite)
+        add_test(NAME casvfs_ab_bundle COMMAND casvfs_ab_bundle_tests)
+    endif()
+
     # Fault-inject POSIX durability syscalls without test hooks in the library.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(casvfs_durability_tests tests/test_durability.cpp)

@@ -229,6 +229,10 @@ bool LooksLikeUnityFS(const uint8_t* in, size_t len) {
 
 bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* unsupported) {
     if (unsupported) *unsupported = false;
+    // Parsing fills `b`; it does not merge into it. Without this, reusing one Bundle across two
+    // calls (a caller with a loop, an error-recovery retry) accumulated both files' blocks and
+    // produced a table that matched neither.
+    b = Bundle{};
     if (!LooksLikeUnityFS(in, len)) {
         err = "not a UnityFS bundle";
         return false;
@@ -311,6 +315,10 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
             break;
         case kCompressLz4:
         case kCompressLz4HC: {
+            if (rawInfoSize > LZ4_MAX_INPUT_SIZE) {
+                err = "blocksInfo too large for LZ4";
+                return false;
+            }
             info.resize(b.uncompressedBlocksInfoSize);
             const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(rawInfo),
                                               reinterpret_cast<char*>(info.data()),
@@ -338,7 +346,8 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
     const size_t iLen = info.empty() ? size_t(rawInfoSize) : info.size();
 
     size_t q = 0;
-    auto need = [&](size_t n) { return q + n <= iLen; };
+    // Subtraction: `q + n` wraps for a crafted n and the check would then report "fits".
+    auto need = [&](size_t n) { return q <= iLen && n <= iLen - q; };
     if (!need(16 + 4)) {
         err = "blocksInfo truncated (hash/count)";
         return false;
@@ -347,8 +356,9 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
     q += 16;
     const uint32_t nblocks = RdBE32(ip + q);
     q += 4;
-    // 10 bytes per entry: refuse a count that cannot possibly fit before reserving.
-    if (!need(size_t(nblocks) * 10)) {
+    // 10 bytes per entry. Written as a division so the multiply cannot overflow on a 32-bit
+    // size_t before the comparison even happens.
+    if (nblocks > (iLen - q) / 10) {
         err = "blocksInfo truncated (block table)";
         return false;
     }
@@ -376,7 +386,11 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
         q += 4;
         // reserve() before the bytes are known is the allocation half of a bomb: a 4-byte count
         // can ask for 20 bytes per node that were never sent.
-        if (static_cast<size_t>(nnodes) > (info.size() - q) / kNodeWireBytes) {
+        //
+        // Bounded by iLen, not info.size(): for an uncompressed blocksInfo `info` is empty and
+        // the payload is rawInfo, so `info.size() - q` underflowed to ~2^64 and the check never
+        // fired. Each node also needs its one-byte NUL terminator, hence the +1.
+        if (q > iLen || nnodes > (iLen - q) / (kNodeWireBytes + 1)) {
             err = "node count exceeds the blocksInfo payload";
             return false;
         }

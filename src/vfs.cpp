@@ -236,16 +236,24 @@ bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     return false;
 }
 
+namespace {
+// "0, 20101" - what a refusal message can point at without dumping the whole manifest.
+std::string describe_key_ids(const Manifest& manifest) {
+    std::string out;
+    for (size_t i = 0; i < manifest.envelopes.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += std::to_string(manifest.envelopes[i].key_id);
+    }
+    return out;
+}
+} // namespace
+
 bool CasVfs::release_ready_locked(const Manifest& manifest, const SyncFilter& filter,
                                   std::string* why) const {
     auto fail = [&](std::string message) {
         if (why) *why = std::move(message);
         return false;
     };
-    // A manifest with an empty download_plan carries no chunks this store can fetch; skip the
-    // preflight rather than refusing to mount hand-built manifests.
-    if (manifest.download_plan.empty()) return true;
-
     const CompiledFilter compiled(filter);
     std::unordered_set<Hash32, Hash32Hash> required;
     bool saw_openable_envelope = false;
@@ -271,9 +279,22 @@ bool CasVfs::release_ready_locked(const Manifest& manifest, const SyncFilter& fi
             for (const auto& c : fe.chunks) required.insert(c.chunk_id);
         }
     }
-    // Nothing is readable yet (no key, or every envelope is locked). Publishing the version
-    // hides no data that could read back as truncated, so let it through; the files appear once
-    // the key arrives.
+    // A manifest with no chunks to fetch has nothing to be short of. Checked after the envelope
+    // loop, not before it: an empty plan used to return early and skip the authentication check
+    // above, so a damaged manifest with an empty plan mounted silently.
+    if (manifest.download_plan.empty()) return true;
+
+    // Three distinct situations, three different answers:
+    //
+    //  * some envelope opened - this is the normal case; every wanted chunk must be present.
+    //  * envelopes exist but none opened (no usable key at all) - refused. Mounting would publish
+    //    an empty file table, which is indistinguishable from a store that lost its data; a host
+    //    that has not delivered any key yet gets told so instead of debugging its own store.
+    //  * no envelopes at all (a hand-built or chunk-only manifest) - nothing to authenticate.
+    if (!manifest.envelopes.empty() && !saw_openable_envelope) {
+        return fail("no usable envelope key: none of the manifest's key ids (" +
+                    describe_key_ids(manifest) + ") is in the keyring");
+    }
     if (!saw_openable_envelope) return true;
 
     for (const auto& id : required) {
@@ -532,17 +553,6 @@ bool CasVfs::apply_patch(const PatchManifest& patch, const SyncFilter& filter,
         applied_patch_     = patch;
         has_applied_patch_ = true;
         rebuild_file_table_locked();
-        // A patch envelope whose key IS held but which still will not authenticate is a damaged
-        // or spliced patch, not content waiting for a later key. Publishing it would leave the
-        // merged table disagreeing with the patch's own plan, so undo the swap and say so.
-        if (applied_patch_unreadable_) {
-            applied_patch_            = PatchManifest{};
-            has_applied_patch_        = false;
-            applied_patch_unreadable_ = false;
-            rebuild_file_table_locked();
-            return fail("the patch has an envelope that failed to authenticate (damaged or "
-                        "built for another release)");
-        }
     }
     return true;
 }

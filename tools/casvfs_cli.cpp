@@ -1493,14 +1493,13 @@ int cmd_activate(int argc, char** argv) {
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
-    if (!vfs.activate_manifest(m, filter, true)) {
+    std::string why;
+    if (!vfs.activate_manifest(m, filter, true, &why)) {
         const auto missing = vfs.compute_missing_chunks(m, filter);
-        std::cerr << "Cannot activate v" << m.version;
+        std::cerr << "Cannot activate v" << m.version << ": " << why;
         if (!missing.empty()) {
-            std::cerr << ": " << missing.size() << " chunk(s) of the files this filter wants are "
-                         "missing.";
-        } else {
-            std::cerr << ": the files this filter wants still have missing chunks.";
+            std::cerr << " (" << missing.size() << " chunk(s) of the files this filter wants are "
+                         "missing)";
         }
         std::cerr << "\n"
                   << "  Nothing was changed; re-run sync for this manifest to finish the download.\n";
