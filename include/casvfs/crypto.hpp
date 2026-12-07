@@ -88,4 +88,11 @@ MleEncryptedChunk mle_encrypt_chunk(const Key32& content_key, const Key32& nonce
 bool mle_decrypt_chunk(const Key32& content_key, const uint8_t* blob, size_t blob_len,
                        std::vector<uint8_t>& out_payload);
 
+// Zeroes `len` bytes in a way the compiler may not elide.
+//
+// A plain memset before a buffer goes out of scope is dead-store-eliminated, so a key that was
+// "cleared" is still in the memory image. Windows and glibc both provide a call the optimiser is
+// not allowed to remove; everywhere else the volatile loop is the accepted fallback.
+void secure_zero(void* p, size_t len) noexcept;
+
 } // namespace casvfs

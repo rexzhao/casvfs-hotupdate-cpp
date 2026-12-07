@@ -2,6 +2,20 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+// windows.h defines min/max as macros, which turns every std::min/std::max below into a syntax
+// error. NOMINMAX is the documented opt-out; the alternative is parenthesising each call.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__GLIBC__)
+#include <strings.h> // explicit_bzero
+#endif
+
 namespace casvfs {
 
 namespace {
@@ -597,10 +611,13 @@ bool chacha20_poly1305_decrypt(
     uint8_t expected_tag[kAeadTagSize];
     compute_aead_tag(key, nonce, aad, aad_len, ciphertext_with_tag, ct_len, expected_tag);
 
-    // Constant-time tag comparison
-    uint8_t diff = 0;
+    // Constant-time tag comparison. `volatile` because the whole point is that the loop runs for
+    // every byte: an optimiser that noticed only the final comparison matters could break out at
+    // the first differing byte and turn this back into a timing oracle.
+    volatile uint8_t diff = 0;
     for (size_t i = 0; i < kAeadTagSize; ++i) {
-        diff |= static_cast<uint8_t>(expected_tag[i] ^ ciphertext_with_tag[ct_len + i]);
+        diff = static_cast<uint8_t>(diff |
+                                    (expected_tag[i] ^ ciphertext_with_tag[ct_len + i]));
     }
     if (diff != 0) return false;
 
@@ -639,6 +656,18 @@ bool mle_decrypt_chunk(const Key32& content_key, const uint8_t* blob, size_t blo
     if (blob == nullptr || blob_len <= kAeadNonceSize) return false;
     return chacha20_poly1305_decrypt(content_key, blob, nullptr, 0, blob + kAeadNonceSize,
                                      blob_len - kAeadNonceSize, out_payload);
+}
+
+void secure_zero(void* p, size_t len) noexcept {
+    if (p == nullptr || len == 0) return;
+#if defined(_WIN32)
+    ::SecureZeroMemory(p, len);
+#elif defined(__GLIBC__)
+    ::explicit_bzero(p, len);
+#else
+    volatile uint8_t* q = static_cast<volatile uint8_t*>(p);
+    while (len-- > 0) *q++ = 0;
+#endif
 }
 
 } // namespace casvfs

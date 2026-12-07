@@ -76,14 +76,11 @@ public:
     // Diagnostics: key ids currently held (ascending).
     std::vector<uint32_t> key_ids() const;
 
-    // Mounts a manifest as the active version. With persist_atomic the mount is recorded by
-    // atomically replacing current_manifest.bin, so it survives a restart; without it the mount
-    // exists only for this process.
-    //
-    // CONTRACT for persist_atomic = false: the store no longer remembers what the disk still names,
-    // so a later run_gc marks from this process's mount alone. If the release named on disk must
-    // survive that pass, hand it to run_gc as an extra_live_manifest - otherwise its chunks look
-    // unreferenced and are collected, and the next start mounts a version whose bytes are gone.
+    // Mounts a manifest as the active version, recording it by atomically replacing
+    // current_manifest.bin so the mount survives a restart. There is no "this process only" form:
+    // a mount that memory remembers and the disk does not is a state divergence that a later GC
+    // settles by deleting one side's chunks. A temporary overlay is apply_patch(), which is
+    // already runtime-only and says so.
     //
     // `filter` decides which files must already be present before the switch is allowed: mounting
     // a version whose wanted chunks are missing publishes files that read back as truncation, so
@@ -94,7 +91,6 @@ public:
     // not finished) or an envelope that would not authenticate (a damaged manifest).
     bool activate_manifest(const Manifest& manifest,
                            const SyncFilter& filter = SyncFilter{},
-                           bool persist_atomic = true,
                            std::string* why = nullptr);
 
     // ---- Manifest patch (docs/casvfs_patch_design.md) ----
@@ -224,7 +220,7 @@ public:
 private:
     // Requires update_mu_; acquires state_mu_ internally.
     bool activate_manifest_locked(const Manifest& manifest, const SyncFilter& filter,
-                                  bool persist_atomic, std::string* why = nullptr);
+                                  std::string* why = nullptr);
     // Reads a persisted manifest back. A release is one file, so this is just a load.
     bool save_release_file(const std::string& path, const Manifest& manifest);
     void rebuild_file_table_locked();

@@ -9,6 +9,7 @@
 #include "progress.hpp"
 #include "utf8_argv.hpp"
 #include "../src/fs_utf8.hpp"
+#include "../src/virtual_path.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1197,6 +1198,13 @@ int cmd_sync(int argc, char** argv) {
             std::cerr << "Failed to open local CDN pack: " << ppath << "\n";
             return 1;
         }
+        // A merged range is built with end >= start, but this is also the only place that acts
+        // on its two offsets: a wrapped subtraction (end < start) would ask for a size of ~2^64
+        // and throw before any read.
+        if (r.end_offset < r.start_offset) {
+            std::cerr << "Malformed range in the sync plan (end before start)\n";
+            return 1;
+        }
         const uint64_t span_len = r.end_offset - r.start_offset + 1;
         std::vector<uint8_t> range_buf(static_cast<size_t>(span_len));
         pfs.seekg(static_cast<std::streamoff>(r.start_offset), std::ios::beg);
@@ -1209,8 +1217,14 @@ int cmd_sync(int argc, char** argv) {
         bytes_fetched_from_cdn += span_len;
 
         for (const auto& c : r.chunks) {
+            // Subtraction, not addition: `rel_off + comp_len` wraps for a crafted pair and the
+            // check then reports "in bounds" for a slice that is far outside the buffer.
+            if (c.remote_offset < r.start_offset) {
+                std::cerr << "Chunk offset precedes its range\n";
+                return 1;
+            }
             const uint64_t rel_off = c.remote_offset - r.start_offset;
-            if (rel_off + c.comp_len > range_buf.size()) {
+            if (rel_off > range_buf.size() || c.comp_len > range_buf.size() - rel_off) {
                 std::cerr << "Chunk slice out of range buffer bounds\n";
                 return 1;
             }
@@ -1233,7 +1247,7 @@ int cmd_sync(int argc, char** argv) {
     // tag would be refused for chunks of a tag nobody asked for.
     bool activated = false;
     if (activate_now) {
-        const bool switched = vfs.activate_manifest(target, filter, true);
+        const bool switched = vfs.activate_manifest(target, filter);
         if (switched) {
             activated = true;
         } else if (explicit_activate) {
@@ -1401,6 +1415,9 @@ int cmd_ls(int argc, char** argv) {
             uint32_t kid = 0; casvfs::Key32 k{};
             if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
             keys.emplace_back(kid, k);
+        } else {
+            std::cerr << "Unknown option for ls: " << a << "\n";
+            return 1;
         }
     }
     if (store_dir.empty()) {
@@ -1494,7 +1511,7 @@ int cmd_activate(int argc, char** argv) {
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
     std::string why;
-    if (!vfs.activate_manifest(m, filter, true, &why)) {
+    if (!vfs.activate_manifest(m, filter, &why)) {
         const auto missing = vfs.compute_missing_chunks(m, filter);
         std::cerr << "Cannot activate v" << m.version << ": " << why;
         if (!missing.empty()) {
@@ -1604,7 +1621,14 @@ int cmd_gc(int argc, char** argv) {
 int cmd_rebuild_index(int argc, char** argv) {
     std::string store_dir;
     for (int i = 2; i < argc; ++i) {
-        if (std::string(argv[i]) == "--store" && i + 1 < argc) store_dir = argv[++i];
+        const std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else {
+            // Run on the wrong store: a mistyped --store used to become "no store given" and the
+            // command went on to rebuild whatever the empty string resolved to.
+            std::cerr << "Unknown option for rebuild-index: " << a << "\n";
+            return 1;
+        }
     }
     if (store_dir.empty()) {
         std::cerr << "Usage: casvfs_cli rebuild-index --store <dir>\n";
@@ -1632,6 +1656,9 @@ int cmd_inspect(int argc, char** argv) {
             uint32_t kid = 0; casvfs::Key32 k{};
             if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
             kr.set_key(kid, k);
+        } else {
+            std::cerr << "Unknown option for inspect: " << a << "\n";
+            return 1;
         }
     }
     if (mpath.empty()) {
@@ -1745,6 +1772,9 @@ int cmd_diff_dedup(int argc, char** argv) {
             if (!parse_u32(argv[++i], cfg.avg_size)) { std::cerr << "Invalid --avg\n"; return 1; }
         } else if (a == "--max" && i + 1 < argc) {
             if (!parse_u32(argv[++i], cfg.max_size)) { std::cerr << "Invalid --max\n"; return 1; }
+        } else {
+            std::cerr << "Unknown option for diff-dedup: " << a << "\n";
+            return 1;
         }
     }
     casvfs::DedupComparison cmp{};
@@ -1949,6 +1979,13 @@ int cmd_retain(int argc, char** argv) {
     // directory and report all packs except the base one as deletable.
     if (has_base) {
         const std::string anchor_name = base.manifest;
+        // base.json is a file inside the CDN directory that this tool reads and acts on: a
+        // manifest name with ".." or a drive prefix in it would let whoever wrote that file
+        // point retain at an arbitrary path (and, with --apply, delete packs relative to it).
+        if (!casvfs::is_valid_virtual_path(anchor_name)) {
+            std::cerr << "base.json names an unacceptable manifest path: '" << anchor_name << "'\n";
+            return 1;
+        }
         const fs::path base_manifest = casvfs::fsutf8::path_from_utf8(cdn_dir) / anchor_name;
         if (anchor_name.empty() || !fs::exists(base_manifest, ec) || ec) {
             std::cerr << "base.json records v" << base.base_version << " (" << anchor_name

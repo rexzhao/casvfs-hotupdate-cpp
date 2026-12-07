@@ -98,11 +98,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
 
 /* Manifest management. The manifest always arrives as bytes: a host reads the file (or the
  * response body) itself, so one entry point covers both and there is no second path that could
- * validate differently. persist_atomic != 0 makes the switch survive a crash.
- *
- * persist_atomic = 0 mounts for this process only, and the engine keeps no record of the manifest
- * still named on disk: a later casvfs_run_gc marks from this mount alone. Pass the on-disk release
- * in casvfs_run_gc's extra_manifests if its bytes must survive that pass.
+ * validate differently. The switch is recorded by atomically replacing current_manifest.bin, so it
+ * survives a crash; there is no "this process only" form (a mount the disk does not know about is
+ * a divergence a later casvfs_run_gc settles by deleting one side's chunks). A temporary overlay
+ * is casvfs_apply_patch_bytes, which is runtime-only by definition.
  *
  * tags_nl / files_nl / include_all_when_empty decide which files must already be present before
  * the switch is allowed - the same filter that drives planning and GC, so the three cannot
@@ -114,8 +113,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     size_t manifest_len,
     const char* tags_nl,
     const char* files_nl,
-    int32_t include_all_when_empty,
-    int32_t persist_atomic);
+    int32_t include_all_when_empty);
 
 /* Sync planning & 3-phase crash-safe chunk commit.
  *

@@ -175,8 +175,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     size_t manifest_len,
     const char* tags_nl,
     const char* files_nl,
-    int32_t include_all_when_empty,
-    int32_t persist_atomic) {
+    int32_t include_all_when_empty) {
     if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0) {
         return CASVFS_ERR_INVALID_ARG;
     }
@@ -187,8 +186,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
         }
         const casvfs::SyncFilter filter =
             make_filter(tags_nl, files_nl, include_all_when_empty);
-        return engine->impl->activate_manifest(m, filter, persist_atomic != 0)
-            ? CASVFS_OK : CASVFS_ERR_IO;
+        return engine->impl->activate_manifest(m, filter) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

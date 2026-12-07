@@ -65,7 +65,13 @@ bool Keyring::get_key(uint32_t key_id, Key32& out) const {
 }
 
 void Keyring::remove_key(uint32_t key_id) {
-    keys_.erase(key_id);
+    // Wiped before it is erased: erase() only drops the map node, and the 32 bytes stay in the
+    // freed allocation until something else reuses it. That matters most for exactly the key a
+    // caller is trying to forget - an event key removed after its window closed.
+    auto it = keys_.find(key_id);
+    if (it == keys_.end()) return;
+    secure_zero(it->second.data(), it->second.size());
+    keys_.erase(it);
 }
 
 std::vector<uint32_t> Keyring::list_key_ids() const {

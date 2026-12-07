@@ -349,8 +349,7 @@ void test_end_to_end_lifecycle() {
         if (activate) {
             // Committing and mounting are separate calls: the mount needs the filter that says
             // which files must already be present, and commit has no way to guess it.
-            check(casvfs_activate_manifest(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1,
-                                           1) == CASVFS_OK,
+            check(casvfs_activate_manifest(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1) == CASVFS_OK,
                   "casvfs_activate_manifest failed");
         }
     };
@@ -419,14 +418,12 @@ void test_end_to_end_lifecycle() {
     // Keys are memory-only, so the re-created engine has none at all. Activating in that state
     // is refused rather than mounting an empty file table - that would look like a store that
     // lost its data instead of a host that has not delivered any key yet.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1,
-                                   1) != CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1) != CASVFS_OK,
           "activation with no usable key must be refused");
     check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "re-add public key failed");
 
     // With the public key back, v2 mounts; the event envelope stays locked until its key arrives.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1,
-                                   1) == CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1) == CASVFS_OK,
           "activate v2 with the public key failed");
     check(casvfs_open(eng, "event/boss_201.ab") == nullptr,
           "Locked event file should NOT be openable before release key");
@@ -502,8 +499,7 @@ void test_end_to_end_lifecycle() {
         std::cerr << m << "\n";
     }
     // Activate v2, then run GC to reclaim dead v1 chunks.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1,
-                                   1) == CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1) == CASVFS_OK,
           "re-activate v2 failed");
     casvfs_gc_stats_t gc2{};
     check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0, &gc2) ==
@@ -664,7 +660,7 @@ void test_security_and_crash_hardening() {
         // key IS held for that envelope and it still will not authenticate, which is a damaged
         // manifest rather than content waiting for a future key.
         std::string why;
-        check(!vfs.activate_manifest(forged_v200, casvfs::SyncFilter{}, false, &why),
+        check(!vfs.activate_manifest(forged_v200, casvfs::SyncFilter{}, &why),
               "a cross-version replayed envelope must not mount");
         check(why.find("failed to authenticate") != std::string::npos,
               ("the refusal should name the envelope, not just fail: " + why).c_str());
@@ -1118,8 +1114,8 @@ void test_review_regressions() {
               "cache regression: Raw view of a cached chunk returned the wrong bytes");
     }
 
-    // 2. A runtime-only switch (persist_atomic=false) must not let GC reclaim chunks
-    //    that the on-disk manifests still reference.
+    // 2. A mount is durable and that is the only thing GC marks from, so a release the caller
+    //    still wants has to be named. There is no runtime-only mount to diverge from the disk.
     {
         fs::remove_all(root);
         auto make_version = [](uint32_t version, uint8_t fill) {
@@ -1151,54 +1147,41 @@ void test_review_regressions() {
         const std::string store = (root / "runtime").string();
         {
             CasVfs vfs({store});
-            check(vfs.init(), "runtime activation init failed");
+            check(vfs.init(), "activation init failed");
             vfs.add_key(0, Key32{});
-        check(true, "runtime activation key failed");
-            check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "runtime v1 commit failed");
-            check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "runtime chunks commit failed");
-            check(vfs.activate_manifest(v2.manifest, casvfs::SyncFilter{}, false), "runtime v2 mount failed");
-            check(vfs.activate_manifest(v3.manifest, casvfs::SyncFilter{}, false), "runtime v3 mount failed");
-            check(vfs.current_version() == 3, "runtime mount did not switch in memory");
+            check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "v1 commit failed");
+            check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "chunks commit failed");
+            check(vfs.activate_manifest(v2.manifest), "v2 mount failed");
+            check(vfs.activate_manifest(v3.manifest), "v3 mount failed");
+            check(vfs.current_version() == 3, "mount did not switch");
 
-            // GC marks from what is mounted, which is v3. The disk still names v1, but that is the
-            // host's business now: the store keeps no divergence flag and no rollback root, so a
-            // caller that needs v1's bytes across a runtime-only mount names it explicitly - which
-            // is what the restart below depends on, and what this pass demonstrates.
+            // Every mount is recorded, so there is only one thing GC can mark from: what is
+            // mounted. v1 is neither mounted nor held by a handle, so it needs to be named.
             std::vector<Manifest> keep{v1.manifest};
             vfs.run_gc(0.0, 3, SyncFilter{}, keep);
             check(vfs.store().has_chunk(v1.chunk.chunk_id),
-                  "extra_live_manifests did not protect the release still named on disk");
+                  "extra_live_manifests did not protect an older release");
             check(vfs.store().has_chunk(v3.chunk.chunk_id),
-                  "GC reclaimed chunks of the runtime-mounted version");
-            check(vfs.current_version() == 3, "GC with extra roots dropped the runtime mount");
+                  "GC reclaimed chunks of the mounted version");
+            check(vfs.current_version() == 3, "GC with extra roots dropped the mount");
         }
-        // A runtime-only mount must not have touched the disk: a restart serves v1, and its chunks
-        // are still there because nothing has collected them since.
+        // The mount is durable: a restart serves v3, not whatever came before it.
         {
             CasVfs vfs({store});
-            check(vfs.init(), "runtime restart failed");
+            check(vfs.init(), "restart failed");
             vfs.add_key(0, Key32{});
-            check(vfs.current_version() == 1, "runtime mount leaked into current_manifest.bin");
+            check(vfs.current_version() == 3, "the mount was not recorded in current_manifest.bin");
             auto h = vfs.open("asset");
-            check(h != nullptr, "runtime restart lost the on-disk version's file");
+            check(h != nullptr, "restart lost the mounted version's file");
             std::vector<uint8_t> buf(100);
-            check(vfs.read_at(*h, 0, buf.data(), buf.size()) == 100 && buf == *v1.plaintext,
-                  "runtime restart could not read the on-disk version");
+            check(vfs.read_at(*h, 0, buf.data(), buf.size()) == 100 && buf == *v3.plaintext,
+                  "restart could not read the mounted version");
         }
-        // A persisted switch records itself in current_manifest.bin and leaves the superseded
-        // release to the caller: the store writes no rollback file.
+        // The store writes no rollback file: what a superseded release is worth is the caller's
+        // decision, expressed by passing it to run_gc.
         {
-            CasVfs vfs({store});
-            check(vfs.init(), "persisted-switch init failed");
-            vfs.add_key(0, Key32{});
-            check(vfs.activate_manifest(v3.manifest, casvfs::SyncFilter{}, true),
-                  "persisted switch failed");
             check(!fs::exists(root / "runtime" / "rollback_manifest.bin"),
-                  "a persisted activation must not write a rollback manifest");
-            const auto after = vfs.run_gc(0.0, 3);
-            check(after.volumes_scanned > 0, "GC did not run after a persisted activation");
-            check(vfs.store().has_chunk(v3.chunk.chunk_id),
-                  "GC dropped the persistently mounted version");
+                  "activation must not write a rollback manifest");
         }
     }
 
@@ -1803,10 +1786,10 @@ void test_tag_filtered_sync_and_readiness() {
     // Activation is allowed even though the voice file's chunks are missing, because the filter
     // handed to it is the same one the download used: that is what a per-tag first install looks
     // like. The default filter would refuse - it asks for every visible file.
-    check(!vfs.activate_manifest(m, casvfs::SyncFilter{}, true),
+    check(!vfs.activate_manifest(m, casvfs::SyncFilter{}),
           "an unfiltered activation must refuse while a visible file is still missing");
     check(vfs.current_version() == 0, "a refused activation must not switch the version");
-    check(vfs.activate_manifest(m, core_only, true),
+    check(vfs.activate_manifest(m, core_only),
           "a core-filtered activation must accept the unselected tag being absent");
     check(vfs.is_file_ready("ab/core.ab"), "subscribed file should be ready");
     check(!vfs.is_file_ready("audio/vo_jp.ab"), "unsubscribed file must not report ready");
@@ -1970,7 +1953,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         staged.push_back(std::move(pc));
     }
     check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
-    check(vfs.activate_manifest(m, casvfs::SyncFilter{}, true), "activate failed");
+    check(vfs.activate_manifest(m, casvfs::SyncFilter{}), "activate failed");
 
     // Every chunk is here, and only `kept.bin` is readable (the sealed envelope's files are not
     // in the table because its key is absent - that is the locked case, not the unreadable one).
@@ -2300,7 +2283,7 @@ void test_patch_review_regressions() {
             staged.push_back(std::move(pc));
         }
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
-        check(vfs.activate_manifest(m, casvfs::SyncFilter{}, true), "activate failed");
+        check(vfs.activate_manifest(m, casvfs::SyncFilter{}), "activate failed");
 
         // Reverting with nothing applied is a success, not an error: a host calls it on every
         // start without knowing whether a patch was ever there.
@@ -2832,7 +2815,7 @@ void test_patch_equals_release() {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m), "A manifest");
         check(stage(a, m.download_plan), "A staging failed");
-        check(a.activate_manifest(m, casvfs::SyncFilter{}, true), "A activate failed");
+        check(a.activate_manifest(m, casvfs::SyncFilter{}), "A activate failed");
     }
     // The patch's own chunks, then apply.
     check(stage(a, patch.manifest.download_plan), "A patch staging failed");
@@ -2847,7 +2830,7 @@ void test_patch_equals_release() {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0101.bin").string(), m), "B manifest");
         check(stage(b, m.download_plan), "B staging failed");
-        check(b.activate_manifest(m, casvfs::SyncFilter{}, true), "B activate failed");
+        check(b.activate_manifest(m, casvfs::SyncFilter{}), "B activate failed");
     }
 
     // The equivalence: identical file lists and identical bytes, file by file.
@@ -3217,7 +3200,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
         }
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
     }
-    check(vfs.activate_manifest(manifest, casvfs::SyncFilter{}, false), "activate failed");
+    check(vfs.activate_manifest(manifest, casvfs::SyncFilter{}), "activate failed");
     auto h = vfs.open("big.bin");
     check(h != nullptr, "big.bin missing after activation");
     check(h->entry->raw_size == kBig + 1,
@@ -3546,8 +3529,13 @@ void test_cli_plan_follows_the_filter() {
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
                         "--key", "0:" + key_hex, "--tag", "main", "--activate"}, &out) == 0,
           ("filtered sync failed: " + out).c_str());
-    check(out.find("48 B read from local CDN") != std::string::npos,
-          ("sync must fetch only the filtered file's bytes: " + out).c_str());
+    // One range and one chunk: the other two files stay unfetched. Asserted on the counts, not
+    // on a byte total - the byte total depends on how FastCDC happens to cut a 48 KB file, which
+    // makes it a flaky proxy for "did it fetch only the filtered file".
+    check(out.find("Ranges Fetched:        1 (") != std::string::npos,
+          ("sync must fetch exactly one range: " + out).c_str());
+    check(out.find("Data Chunks:           1 (") != std::string::npos,
+          ("sync must fetch exactly one chunk: " + out).c_str());
 
     // 6. An old-format manifest is reported as a version mismatch, not as corruption.
     {

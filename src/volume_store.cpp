@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -674,6 +675,11 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     std::unordered_set<Hash32, Hash32Hash> batch_seen;
     std::vector<std::pair<Hash32, IndexRecord>> new_entries;
     new_entries.reserve(chunks.size());
+    // Where each volume stood before this batch. A batch can span several volumes (the active
+    // one fills up mid-batch), so a failure on the third leaves frames in the first two that no
+    // index entry points at - an unindexed tail the next start would either silently drop or
+    // rebuild from. Rolled back below instead of left for the disk to fill up with.
+    std::map<uint32_t, uint64_t> volume_start_size;
 
     // Phase 1: Append verified ciphertext chunks to active volume(s).
     //
@@ -697,9 +703,17 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
             // (or none) for the failure that actually happened.
             const int saved_errno = errno;
             close_write_stream_locked();
+            // append_frame_locked() already truncated the volume it was writing; the earlier
+            // volumes of this batch still hold frames nothing will ever reference.
+            for (const auto& kv : volume_start_size) {
+                std::error_code ec;
+                fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
+                if (kv.first == active_vol_id_) active_vol_size_ = kv.second;
+            }
             return fail(CommitFailure::VolumeWrite, saved_errno);
         }
         touched_vols.insert(rec.vol_id);
+        volume_start_size.emplace(rec.vol_id, rec.offset);
         new_entries.emplace_back(c.chunk_id, rec);
     }
     // fsync_volume_locked() opens its own write handle, which cannot succeed while ours is
@@ -787,6 +801,14 @@ bool VolumeStore::rebuild_index_from_volumes() {
                 }
                 if (crc32(payload.data(), payload.size()) != stored_crc) {
                     break; // Corrupt tail
+                }
+                // The CRC covers the payload, not the header that names it: a header whose
+                // chunk_id was corrupted carries a valid CRC for bytes it does not own. Without
+                // this check the index would be rebuilt pointing the wrong id at those bytes,
+                // and the corruption would only surface as a failed read much later. A frame
+                // that fails here is treated like a corrupt tail.
+                if (blake3_hash(payload.data(), payload.size()) != cid) {
+                    break;
                 }
                 IndexRecord rec{vid, offset, comp_len};
                 rebuilt[cid] = rec;
@@ -910,6 +932,12 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                     ++stats.volumes_undeleted;
                 }
             }
+            // The unlinks above only reach the directory entry, and an unconfirmed one can come
+            // back after a crash: the next start would then find an unindexed volume file, rebuild
+            // the index from it and resurrect chunks this pass had just reclaimed.
+            if (stats.volumes_deleted > 0) {
+                fsync_directory_path(fsutf8::path_from_utf8(cfg_.root_dir));
+            }
         } else {
             for (const auto& kv : backup) {
                 index_[kv.first] = kv.second;
@@ -1001,6 +1029,9 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         // space that a caller can watch sitting there.
         if (!ec) {
             stats.bytes_reclaimed += cand.vol_file_size;
+            // Same reason as the dead-volume sweep: an unpersisted unlink can resurrect the old
+            // volume, and the index no longer describes it.
+            fsync_directory_path(fsutf8::path_from_utf8(cfg_.root_dir));
         } else {
             ++stats.volumes_undeleted;
         }

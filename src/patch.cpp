@@ -357,13 +357,21 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     for (const auto& dp : to.download_plan) to_locations[dp.chunk_id] = dp;
 
     std::unordered_map<Hash32, size_t, Hash32Hash> plan_index;
+    // What a client holding the from-release already has on disk. Reusing a chunk it already
+    // stores costs no download, so it must not be counted in new_bytes - that field is what the
+    // release script quotes as "this hotfix costs N bytes", and counting shared chunks inflated
+    // it by everything the two releases have in common.
+    std::unordered_set<Hash32, Hash32Hash> from_chunks;
+    from_chunks.reserve(from.download_plan.size());
+    for (const auto& dp : from.download_plan) from_chunks.insert(dp.chunk_id);
+
     auto locate = [&](const Hash32& id) -> bool {
         if (plan_index.find(id) != plan_index.end()) return true;
         const auto it = to_locations.find(id);
         if (it == to_locations.end()) return false;
         plan_index[id] = patch.manifest.download_plan.size();
         patch.manifest.download_plan.push_back(it->second);
-        out.new_bytes += it->second.comp_len;
+        if (from_chunks.find(id) == from_chunks.end()) out.new_bytes += it->second.comp_len;
         return true;
     };
 

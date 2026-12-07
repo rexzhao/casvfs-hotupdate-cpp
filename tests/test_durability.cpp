@@ -242,23 +242,28 @@ int main() {
               "a fresh init() must clear the uncertain-manifest pause");
     }
 
-    // A runtime-only mount writes nothing, so it cannot leave the disk ambiguous: GC may run, and
-    // what it collects is decided by extra_live_manifests rather than by a divergence flag.
+    // Every mount is recorded, so memory and disk cannot diverge and GC never needs to pause
+    // for that reason. What a superseded release is worth is the caller's call, expressed by
+    // naming it in extra_live_manifests - which is what the first activate does here.
     {
-        const auto dir = root / "runtime_only";
+        const auto dir = root / "mounted";
         CasVfs rt({dir.string(), 4096, 0});
-        check(rt.init(), "Runtime-only setup failed");
-        check(rt.commit_downloaded_chunks({alive}), "Runtime-only data commit failed");
-        check(rt.activate_manifest(first, SyncFilter{}, true), "Runtime-only v1 commit failed");
-        check(rt.activate_manifest(second, SyncFilter{}, false), "Runtime-only v2 mount failed");
-        check(!fs::exists(dir / "rollback_manifest.bin"),
-              "a mount must never write a rollback manifest");
-        check(rt.run_gc().volumes_scanned != 0,
-              "a runtime-only mount must not pause GC");
+        check(rt.init(), "Mount setup failed");
+        check(rt.commit_downloaded_chunks({alive}), "Mount data commit failed");
+        check(rt.activate_manifest(first, SyncFilter{}), "v1 mount failed");
         Manifest persisted_rt{};
         check(load_manifest_file((dir / "current_manifest.bin").string(), persisted_rt) &&
                   persisted_rt.version == 1,
-              "a runtime-only mount changed current_manifest.bin");
+              "a mount must be recorded in current_manifest.bin");
+        std::vector<Manifest> keep{second};
+        check(rt.activate_manifest(second, SyncFilter{}), "v2 mount failed");
+        check(!fs::exists(dir / "rollback_manifest.bin"),
+              "a mount must never write a rollback manifest");
+        check(rt.run_gc(0.35, 3, SyncFilter{}, keep).volumes_scanned != 0,
+              "GC must run after a mount");
+        check(load_manifest_file((dir / "current_manifest.bin").string(), persisted_rt) &&
+                  persisted_rt.version == 2,
+              "the second mount did not reach current_manifest.bin");
     }
 
     fs::remove_all(root);

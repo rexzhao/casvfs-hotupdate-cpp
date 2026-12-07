@@ -635,10 +635,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // number that only decorates a percentage, so the byte total is now optional: the
     // caller may pass sizes it already knows, and the front-end falls back to counting
     // files when it does not have them.
-    std::vector<uint64_t> file_bytes = opts.input_sizes;
+    // Validated before it is summed: a caller that passed a size per file in some other order
+    // would otherwise inflate the total with numbers that belong to no file in this run.
+    std::vector<uint64_t> file_bytes;
+    if (opts.input_sizes.size() == files.size()) {
+        file_bytes = opts.input_sizes;
+    }
     uint64_t bytes_total = 0;
     for (uint64_t sz : file_bytes) bytes_total += sz;
-    if (file_bytes.size() != files.size()) file_bytes.clear();
     uint64_t files_done = 0;
     uint64_t bytes_done = 0;
     auto publish_progress = [&](const std::string& current) {
@@ -791,20 +795,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // just released the slot raced the worker still writing into it.
     std::vector<std::pair<std::string, fs::path>> reads;
     std::vector<std::vector<std::string>> read_tags;
+    // Per-file sizes travel with `reads`, not with `files`: after filtering, an index into the
+    // old list would point at a different file (or past its end).
+    std::vector<uint64_t> read_bytes;
     reads.reserve(files.size());
     read_tags.reserve(files.size());
+    read_bytes.reserve(files.size());
     for (size_t fi = 0; fi < files.size(); ++fi) {
         std::vector<std::string> tags;
         if (opts.tag_resolver && !opts.tag_resolver(files[fi].first, tags)) {
             // Excluded by the packager. Count it as handled so the ratio stays honest.
             ++files_done;
-            if (!file_bytes.empty()) bytes_done += file_bytes[fi];
+            if (file_bytes.size() == files.size()) bytes_done += file_bytes[fi];
             publish_progress(files[fi].first);
             continue;
         }
         if (tags.empty()) tags.push_back(opts.default_tag);
         reads.push_back(files[fi]);
         read_tags.push_back(std::move(tags));
+        read_bytes.push_back(file_bytes.size() == files.size() ? file_bytes[fi] : 0);
     }
 
     FilePrefetcher prefetcher(reads, reader_count, &opts.content_transform);
@@ -963,7 +972,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         pending_files.push_back(PendingFile{key_id, std::move(fe)});
         out_report.total_files++;
         ++files_done;
-        if (!file_bytes.empty()) bytes_done += file_bytes[fi];
+        if (fi < read_bytes.size()) bytes_done += read_bytes[fi];
         publish_progress(vpath);
     }
     if (want_delta) {
@@ -1275,10 +1284,28 @@ bool read_base_version(const std::string& dir, uint32_t& out_version, bool* out_
 } // namespace
 
 
+namespace {
+// Ascending by version, deduplicated. Shared by both branches of load_previous_manifest_chain so
+// a caller that names the same release twice (its manifest and the directory holding it) ends up
+// with one entry, and the newest location still wins when the reuse lookup walks it backwards.
+void normalize_chain(std::vector<Manifest>& chain) {
+    std::stable_sort(chain.begin(), chain.end(),
+                     [](const Manifest& a, const Manifest& b) { return a.version < b.version; });
+    chain.erase(std::unique(chain.begin(), chain.end(),
+                            [](const Manifest& a, const Manifest& b) {
+                                return a.version == b.version;
+                            }),
+                chain.end());
+}
+} // namespace
+
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error) {
-    out_chain.clear();
+    // Appended, not replaced: the caller passes one --prev-manifest per call, and a function that
+    // cleared its output made every argument but the last disappear (while each call still spent
+    // the I/O to load it). Versions already in the chain are skipped so a directory and a file
+    // that names the same release do not produce it twice.
     std::error_code ec;
 
     // A single file is the common case (--prev-manifest manifest_v0100.bin). It still has to
@@ -1358,6 +1385,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         }
 
         // Ascending order: the reuse lookup walks it backwards so the newest location wins.
+        normalize_chain(out_chain);
         std::sort(out_chain.begin(), out_chain.end(),
                   [](const Manifest& a, const Manifest& b) { return a.version < b.version; });
         return true;
@@ -1437,6 +1465,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         }
         out_chain.push_back(std::move(m));
     }
+    normalize_chain(out_chain);
     return true;
 }
 

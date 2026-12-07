@@ -279,22 +279,21 @@ bool CasVfs::release_ready_locked(const Manifest& manifest, const SyncFilter& fi
             for (const auto& c : fe.chunks) required.insert(c.chunk_id);
         }
     }
-    // A manifest with no chunks to fetch has nothing to be short of. Checked after the envelope
-    // loop, not before it: an empty plan used to return early and skip the authentication check
-    // above, so a damaged manifest with an empty plan mounted silently.
-    if (manifest.download_plan.empty()) return true;
-
-    // Three distinct situations, three different answers:
+    // Three distinct situations, three different answers - decided before the empty-plan
+    // shortcut, because "no chunks to fetch" says nothing about whether the manifest could be
+    // read: a manifest whose envelopes are all locked has nothing to be short of either, and
+    // mounting it publishes an empty file table that looks like a store which lost its data.
     //
     //  * some envelope opened - this is the normal case; every wanted chunk must be present.
-    //  * envelopes exist but none opened (no usable key at all) - refused. Mounting would publish
-    //    an empty file table, which is indistinguishable from a store that lost its data; a host
-    //    that has not delivered any key yet gets told so instead of debugging its own store.
+    //  * envelopes exist but none opened (no usable key at all) - refused, so a host that has not
+    //    delivered any key yet is told that instead of debugging its own store.
     //  * no envelopes at all (a hand-built or chunk-only manifest) - nothing to authenticate.
     if (!manifest.envelopes.empty() && !saw_openable_envelope) {
         return fail("no usable envelope key: none of the manifest's key ids (" +
                     describe_key_ids(manifest) + ") is in the keyring");
     }
+    // A manifest with no chunks to fetch has nothing to be short of.
+    if (manifest.download_plan.empty()) return true;
     if (!saw_openable_envelope) return true;
 
     for (const auto& id : required) {
@@ -304,7 +303,7 @@ bool CasVfs::release_ready_locked(const Manifest& manifest, const SyncFilter& fi
 }
 
 bool CasVfs::activate_manifest_locked(const Manifest& release, const SyncFilter& filter,
-                                      bool persist_atomic, std::string* why) {
+                                      std::string* why) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     // Switching to a manifest whose wanted chunks are not here would publish a version that
     // reads back as truncated: open() succeeds and read_at() returns -1, which is
@@ -315,14 +314,12 @@ bool CasVfs::activate_manifest_locked(const Manifest& release, const SyncFilter&
         if (why && why->empty()) *why = "the files this filter wants still have missing chunks";
         return false;
     }
-    if (persist_atomic) {
-        // One file records the mount. A failed rename or directory fsync leaves the on-disk state
-        // unknown, so GC must wait for the next init() to re-read it rather than guess.
-        if (!save_release_file(current_manifest_path(cfg_.storage_dir), release)) {
-            manifest_persistence_uncertain_ = true;
-            if (why) *why = "current_manifest.bin could not be written";
-            return false;
-        }
+    // One file records the mount. A failed rename or directory fsync leaves the on-disk state
+    // unknown, so GC must wait for the next init() to re-read it rather than guess.
+    if (!save_release_file(current_manifest_path(cfg_.storage_dir), release)) {
+        manifest_persistence_uncertain_ = true;
+        if (why) *why = "current_manifest.bin could not be written";
+        return false;
     }
 
     current_manifest_    = release;
@@ -338,9 +335,9 @@ bool CasVfs::activate_manifest_locked(const Manifest& release, const SyncFilter&
 }
 
 bool CasVfs::activate_manifest(const Manifest& manifest, const SyncFilter& filter,
-                               bool persist_atomic, std::string* why) {
+                               std::string* why) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    return activate_manifest_locked(manifest, filter, persist_atomic, why);
+    return activate_manifest_locked(manifest, filter, why);
 }
 
 bool CasVfs::save_release_file(const std::string& path, const Manifest& manifest) {
@@ -520,6 +517,7 @@ bool CasVfs::apply_patch(const PatchManifest& patch, const SyncFilter& filter,
         // computed without that key would let the swap below publish files whose chunks were
         // never downloaded.
         std::unordered_set<Hash32, Hash32Hash> required;
+        bool saw_openable_envelope = false;
         {
             const CompiledFilter compiled(filter);
             for (const auto& env : patch.manifest.envelopes) {
@@ -533,11 +531,18 @@ bool CasVfs::apply_patch(const PatchManifest& patch, const SyncFilter& filter,
                     return fail("the patch has an envelope that failed to authenticate (damaged "
                                 "or built for another release)");
                 }
+                saw_openable_envelope = true;
                 for (const auto& fe : entries) {
                     if (!compiled.matches(fe)) continue;
                     for (const auto& c : fe.chunks) required.insert(c.chunk_id);
                 }
             }
+        }
+        // Same rule as activation: a patch that carries envelopes this keyring cannot open at all
+        // would apply its tombstones while every file it adds stays invisible. A pure-deletion
+        // patch has no envelopes and is unaffected.
+        if (!patch.manifest.envelopes.empty() && !saw_openable_envelope) {
+            return fail("no usable envelope key: none of the patch's key ids is in the keyring");
         }
         std::vector<Hash32> absent;
         for (const auto& id : required) {
@@ -654,7 +659,7 @@ bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChun
     }
     // Phase 3: atomic rename of current_manifest.bin (when activating)
     if (manifest_to_activate != nullptr) {
-        return activate_manifest_locked(*manifest_to_activate, activation_filter, true);
+        return activate_manifest_locked(*manifest_to_activate, activation_filter);
     }
     return true;
 }
