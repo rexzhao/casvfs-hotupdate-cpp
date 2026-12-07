@@ -103,17 +103,17 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
  * a divergence a later casvfs_run_gc settles by deleting one side's chunks). A temporary overlay
  * is casvfs_apply_patch_bytes, which is runtime-only by definition.
  *
- * tags_nl / files_nl / include_all_when_empty decide which files must already be present before
- * the switch is allowed - the same filter that drives planning and GC, so the three cannot
- * disagree about which files this operation is responsible for. NULL files_nl means "none"; with
- * both selectors empty, include_all_when_empty = 0 requires nothing beyond what is stored. */
+ * The mount is all-or-nothing: every envelope the engine can open is authenticated and every chunk
+ * of every file in them must already be committed, or the call is refused. There is no filter
+ * parameter - "which tags must be downloaded before switching" is the host's policy, decided with
+ * casvfs_plan_ranges before it calls this (a partial mount is not something a reader could act on).
+ *
+ * A manifest with envelopes but no usable key is refused too: mounting it would publish an empty
+ * file table that looks like a store which lost its data. */
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
-    size_t manifest_len,
-    const char* tags_nl,
-    const char* files_nl,
-    int32_t include_all_when_empty);
+    size_t manifest_len);
 
 /* Sync planning & 3-phase crash-safe chunk commit.
  *
@@ -242,14 +242,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_patch_ranges_bytes(
 /* Applies a patch on top of the mounted release. Refused (CASVFS_ERR_INVALID_ARG) when the
  * patch targets another release or when a file the filter wants still has missing chunks; the
  * engine is then left exactly as it was. CASVFS_ERR_CORRUPT means the bytes are not a valid
- * patch. The filter has the same meaning as in casvfs_activate_manifest. */
+ * patch. Like a mount it authenticates every envelope the engine can open and requires every
+ * chunk of the files it carries to be present; a locked layer may still be missing. */
 CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(
     casvfs_engine_t* engine,
     const uint8_t* patch_bytes,
-    size_t patch_len,
-    const char* tags_nl,
-    const char* files_nl,
-    int32_t include_all_when_empty);
+    size_t patch_len);
 
 /* Drops the applied patch, returning the mounted release's own file table. */
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);

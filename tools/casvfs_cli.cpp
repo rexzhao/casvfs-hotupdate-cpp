@@ -184,6 +184,7 @@ void print_usage(const char* prog) {
         << "  " << prog << " pack ... --in ./tree --delta-out ./cdn --version 261110 --key 0:<hex>\n"
         << "  " << prog << " make-patch --from ./cdn/m100.bin --to ./cdn/m101.bin --key 0:<hex>\n"
         << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin\n"
+        << "  " << prog << " activate --store ./s --manifest ./cdn/manifest_v0100.bin --key 0:<hex>\n"
         << "  " << prog << " retain  --cdn ./cdn [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
@@ -985,8 +986,7 @@ int cmd_plan(int argc, char** argv) {
 // manifest operation, so "sync a patch" is exactly "fetch the chunks it names, then apply it".
 // Returns 0 on success, a command exit code otherwise.
 int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::string& path,
-                   const casvfs::SyncFilter& filter, const casvfs::SyncPlanOptions& plan_opts,
-                   bool activate_now) {
+                   const casvfs::SyncFilter& filter, const casvfs::SyncPlanOptions& plan_opts) {
     casvfs::PatchManifest patch{};
     if (!casvfs::load_patch_manifest_file(path, patch)) {
         std::cerr << "Cannot read patch " << path << char(10);
@@ -1019,21 +1019,19 @@ int sync_one_patch(casvfs::CasVfs& vfs, const std::string& cdn_dir, const std::s
         std::cerr << "Failed to commit the patch chunks" << char(10);
         return 1;
     }
-    // Nothing was recorded before the download: a patch is not persisted, so there is no state
-    // to protect between "chunks committed" and "applied". A crash in that window costs the
-    // caller one re-apply, not a corrupt store.
+    // Nothing was recorded before the download: a patch is not persisted, so there is no state to
+    // protect between "chunks committed" and "applied". A crash in that window costs the caller one
+    // re-apply, not a corrupt store.
+    //
+    // Applying is part of syncing a patch, not a separate activation: a patch is not a release, it
+    // is an overlay on the one already mounted, and `activate` has nothing to switch to.
     std::string why;
-    if (activate_now) {
-        if (!vfs.apply_patch(patch, filter, &why)) {
-            std::cerr << "Cannot apply the patch: " << why << char(10);
-            return 1;
-        }
-        std::cout << "Patch p" << patch.patch_id << " applied on base v" << patch.base_version
-                  << " (" << fetched << " B fetched)" << char(10);
-    } else {
-        std::cout << "Patch p" << patch.patch_id << " chunks fetched (" << fetched
-                  << " B); run with --activate to apply it" << char(10);
+    if (!vfs.apply_patch(patch, &why)) {
+        std::cerr << "Cannot apply the patch: " << why << char(10);
+        return 1;
     }
+    std::cout << "Patch p" << patch.patch_id << " applied on base v" << patch.base_version
+              << " (" << fetched << " B fetched)" << char(10);
     return 0;
 }
 
@@ -1043,13 +1041,8 @@ int cmd_sync(int argc, char** argv) {
     std::string manifest_path;
     casvfs::SyncPlanOptions plan_opts{};
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
-    // Downloading and switching are separate steps by default: sync only lands
-    // chunks (registered as a pending manifest so GC protects them), and the host
-    // calls `activate` when it is ready. --activate restores the one-shot form.
-    bool activate_now = false;
-    // Set by an explicit --activate, so the summary can tell a switch the operator
-    // asked for from one this run added on its own for a first install.
-    bool explicit_activate = false;
+    // sync downloads and never mounts: `activate` is the command that does that. Keeping the two
+    // apart is what lets a caller fetch one tag at a time, or fetch ahead of time and switch later.
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
     // exercised against a local pack file.
     uint32_t delay_ms = 0;
@@ -1088,9 +1081,6 @@ int cmd_sync(int argc, char** argv) {
             uint32_t kid = 0; casvfs::Key32 k{};
             if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
             keys.emplace_back(kid, k);
-        } else if (a == "--activate") {
-            activate_now = true;
-            explicit_activate = true;
         } else if (a == "--max-gap") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u64(v, plan_opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
@@ -1119,15 +1109,14 @@ int cmd_sync(int argc, char** argv) {
         (manifest_path.empty() && !patch_only)) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>]... "
-                     "[--key id:64hex...] [--activate] "
+                     "[--key id:64hex...] "
                      "[--tag T...] [--file PATH...] "
                      "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
                      "  --tag/--file narrow the download to matching files (union); without them\n"
                      "  the whole download plan is synced.\n"
-                     "  Without --activate the chunks land in the store uncommitted to any\n"
-                     "  version: pass the manifest to `gc --keep-manifest` until you activate,\n"
-                     "  or the next gc reclaims them. A first install (no active version yet)\n"
-                     "  does switch, since there is nothing to protect.\n";
+                     "  sync never mounts: run `activate --manifest <path>` to switch versions.\n"
+                     "  Until then the chunks are unreferenced, so pass the manifest to\n"
+                     "  `gc --keep-manifest` if a collection may run first.\n";
         return 1;
     }
 
@@ -1148,7 +1137,7 @@ int cmd_sync(int argc, char** argv) {
             return 1;
         }
         for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts);
     }
 
     ReleaseTarget release{};
@@ -1171,13 +1160,12 @@ int cmd_sync(int argc, char** argv) {
     // download before committing meant peak RSS equal to the release size.
     ChunkBatchCommitter batcher(vfs, "the downloaded chunks", size_t(64) << 20);
 
-    // A store with no active version has nothing to protect, so a first install activates by
-    // default: leaving it on v0 would download every chunk and then serve an empty file table,
-    // which looks exactly like a broken install.
+    // sync downloads; it does not mount. Mounting is all-or-nothing in the library, so an implicit
+    // switch here could only ever succeed for a client that fetched the whole release - and for
+    // anyone downloading a tag at a time it would look like a failure of the download. `--activate`
+    // asks for it explicitly, and even then a refusal is reported as "not ready yet", not as an
+    // error, because the bytes really are on disk.
     const bool first_install = vfs.current_version() == 0;
-    if (first_install) {
-        activate_now = true;
-    }
     const std::vector<casvfs::MergedRangeRequest> ranges =
         vfs.build_range_sync_plan(target, filter, plan_opts);
     uint64_t bytes_fetched_from_cdn = 0;
@@ -1238,53 +1226,28 @@ int cmd_sync(int argc, char** argv) {
         }
     }
 
-    // Step 1: land whatever is still buffered. Only a real commit failure is reported as
-    // such; refusing to activate afterwards is a different, explainable outcome.
+    // Step 1: land whatever is still buffered. Only a real commit failure is reported as such.
     if (!batcher.flush()) return 1;
 
-    // Step 3: switch, when this run was supposed to. The filter goes with it: the readiness
-    // check must ask about the same files this run downloaded, or a version filtered down to one
-    // tag would be refused for chunks of a tag nobody asked for.
-    bool activated = false;
-    if (activate_now) {
-        const bool switched = vfs.activate_manifest(target, filter);
-        if (switched) {
-            activated = true;
-        } else if (explicit_activate) {
-            std::cerr << "Chunks are committed, but v" << release.version()
-                      << " cannot be activated yet: the files this filter wants still have"
-                         " missing chunks.\n"
-                      << "  Sync the remaining chunks of this manifest, then activate again.\n";
-            return 1;
-        }
-        // An implicit first-install activation that the readiness check refuses is not an error:
-        // the chunks are on disk and the next sync completes the picture. Report it as pending
-        // instead of failing the run.
-    }
-
-    // Step 4: the patch, on top of the release that just landed (or the one already mounted when
-    // no --manifest was given). It edits a release, so one has to be there. --mode was resolved
-    // against the release above, so `filter` already carries the profile's tags down here.
+    // Step 2: the patch, on top of the release this run's chunks belong to. A patch is an overlay
+    // on whatever is already mounted, not a version of its own, so it is applied here; mounting the
+    // release itself is `activate`'s job.
     if (!patch_paths.empty()) {
         if (patch_paths.size() > 1) {
             std::cerr << "--patch takes one patch: a patch already carries everything since its "
                          "base release\n";
             return 1;
         }
-        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts, activate_now);
+        return sync_one_patch(vfs, cdn_dir, patch_paths.front(), filter, plan_opts);
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - sync_started).count();
 
-    std::string mode;
-    if (activated) {
-        mode = (first_install && !explicit_activate) ? "activated (first install)" : "activated";
-    } else if (activate_now) {
-        mode = "pending (subscribed tag(s) still missing chunks; sync them, then activate)";
-    } else {
-        mode = "pending (pre-download; run activate to switch)";
-    }
+    // Said explicitly, because "Sync succeeded" alone suggests the new version is being served.
+    const std::string mode =
+        first_install ? "downloaded (nothing is mounted yet; run activate to switch)"
+                      : "downloaded (the mounted version is unchanged until you activate)";
 
     std::cout << "Sync succeeded (manifest v"
               << release.version() << ")\n"
@@ -1510,8 +1473,20 @@ int cmd_activate(int argc, char** argv) {
     ReleaseTarget release{};
     if (!load_release_target(manifest_path, release)) return 1;
     casvfs::Manifest m = release.manifest;
+    // The core has no filter: "which tags must be present first" is this command's policy, so it
+    // is checked here before asking the library to mount.
+    if (!filter.tags.empty() || !filter.virtual_paths.empty()) {
+        const auto missing = vfs.compute_missing_chunks(m, filter);
+        if (!missing.empty()) {
+            std::cerr << "Cannot activate v" << m.version << ": " << missing.size()
+                      << " chunk(s) of the files this filter wants are missing."
+                      << "\n  Nothing was changed; re-run sync for this manifest to finish the"
+                         " download.\n";
+            return 1;
+        }
+    }
     std::string why;
-    if (!vfs.activate_manifest(m, filter, &why)) {
+    if (!vfs.activate_manifest(m, &why)) {
         const auto missing = vfs.compute_missing_chunks(m, filter);
         std::cerr << "Cannot activate v" << m.version << ": " << why;
         if (!missing.empty()) {
@@ -1894,7 +1869,12 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
         auto& need = out.packs[dp.remote_pack_id];
         ++need.chunks;
         need.first = std::min<uint64_t>(need.first, dp.remote_offset);
-        need.end   = std::max<uint64_t>(need.end, dp.remote_offset + dp.comp_len);
+        // A crafted or corrupted plan can carry an offset whose end wraps; saturating here means
+        // `verify` reports the pack as too short instead of computing an end that fits.
+        const uint64_t end = (dp.remote_offset > std::numeric_limits<uint64_t>::max() - dp.comp_len)
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : dp.remote_offset + dp.comp_len;
+        need.end   = std::max<uint64_t>(need.end, end);
     }
     // The caller checks whether those packs exist: `verify` reports each one by name and
     // `retain` treats a missing pack as its own failure, and doing it here as well would turn
@@ -1986,7 +1966,10 @@ int cmd_retain(int argc, char** argv) {
             std::cerr << "base.json names an unacceptable manifest path: '" << anchor_name << "'\n";
             return 1;
         }
-        const fs::path base_manifest = casvfs::fsutf8::path_from_utf8(cdn_dir) / anchor_name;
+        // Both sides converted explicitly: appending a UTF-8 std::string to a path decodes it with
+        // the ANSI code page on Windows, which mangles a non-ASCII CDN directory.
+        const fs::path base_manifest =
+            casvfs::fsutf8::path_from_utf8(cdn_dir) / casvfs::fsutf8::path_from_utf8(anchor_name);
         if (anchor_name.empty() || !fs::exists(base_manifest, ec) || ec) {
             std::cerr << "base.json records v" << base.base_version << " (" << anchor_name
                       << "), but that file is not in " << cdn_dir

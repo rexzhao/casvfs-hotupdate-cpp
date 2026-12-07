@@ -967,8 +967,28 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         const auto& entries = by_vol[cand.vid];
         std::vector<std::pair<Hash32, IndexRecord>> relocated;
         std::unordered_set<uint32_t> touched_vols;
+        // Where each target volume stood before this relocation. A chunk that cannot be read or
+        // written leaves every frame already appended to the new volumes unindexed - a dirty tail
+        // that wastes the very space GC is trying to reclaim, and that the next start would either
+        // silently drop or rescan. Rolled back below instead of left behind.
+        std::map<uint32_t, uint64_t> volume_start_size;
         uint64_t cand_relocated_bytes = 0;
         bool ok = true;
+
+        auto roll_back_appends = [&]() {
+            close_write_stream_locked();
+            for (const auto& kv : volume_start_size) {
+                std::error_code ec;
+                if (kv.second == 0) {
+                    // This batch created the volume; an empty file left behind would be a volume
+                    // the index never describes.
+                    fs::remove(fsutf8::path_from_utf8(volume_path(kv.first)), ec);
+                } else {
+                    fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
+                }
+                if (kv.first == active_vol_id_) active_vol_size_ = kv.second;
+            }
+        };
 
         for (const auto& e : entries) {
             if (!e.alive) continue;
@@ -983,11 +1003,15 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                 ok = false;
                 break;
             }
+            volume_start_size.emplace(new_rec.vol_id, new_rec.offset);
             touched_vols.insert(new_rec.vol_id);
             relocated.emplace_back(e.chunk_id, new_rec);
             cand_relocated_bytes += kVolumeFrameHeaderSize + cipher.size();
         }
-        if (!ok) continue;
+        if (!ok) {
+            roll_back_appends();
+            continue;
+        }
 
         bool fsync_ok = true;
         // Same rule as the rotation path: our append handle is still open for the volume the
@@ -999,7 +1023,12 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
                 break;
             }
         }
-        if (!fsync_ok) continue;
+        if (!fsync_ok) {
+            std::map<uint32_t, uint64_t> restore = volume_start_size;
+            volume_start_size = std::move(restore);
+            roll_back_appends();
+            continue;
+        }
 
         // Atomically update index: remove dead entries from old volume, point live entries to new locations
         for (const auto& e : entries) {

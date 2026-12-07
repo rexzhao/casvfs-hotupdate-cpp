@@ -7,6 +7,7 @@
 #include "casvfs/volume_store.hpp"
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -82,16 +83,15 @@ public:
     // settles by deleting one side's chunks. A temporary overlay is apply_patch(), which is
     // already runtime-only and says so.
     //
-    // `filter` decides which files must already be present before the switch is allowed: mounting
-    // a version whose wanted chunks are missing publishes files that read back as truncation, so
-    // the switch is refused instead. With the default filter every visible file counts, and a
-    // filter with both selectors empty and include_all_when_empty = false requires nothing beyond
-    // what the store already holds.
+    // Mounting is all-or-nothing: every envelope this keyring can open is authenticated and every
+    // chunk of every file in them must already be here, or the switch is refused. There is no
+    // filter parameter, because a partial mount is not something a reader could act on - "which
+    // tags must be present first" is the host's policy, decided with compute_missing_chunks()
+    // before it calls this.
+    //
     // `why`, when given, says which check refused the mount: missing chunks (a download that has
     // not finished) or an envelope that would not authenticate (a damaged manifest).
-    bool activate_manifest(const Manifest& manifest,
-                           const SyncFilter& filter = SyncFilter{},
-                           std::string* why = nullptr);
+    bool activate_manifest(const Manifest& manifest, std::string* why = nullptr);
 
     // ---- Manifest patch (docs/casvfs_patch_design.md) ----
     //
@@ -113,8 +113,7 @@ public:
     // On success the merged table is live for this process. `why`, when given, says which check
     // failed. A patch whose envelopes this keyring cannot open still applies - the entries it
     // hides are simply not visible yet, exactly as content behind a locked envelope behaves.
-    bool apply_patch(const PatchManifest& patch, const SyncFilter& filter = SyncFilter{},
-                     std::string* why = nullptr);
+    bool apply_patch(const PatchManifest& patch, std::string* why = nullptr);
 
     // Drops the applied patch, returning the mounted release's own file table.
     bool revert_patch();
@@ -170,15 +169,13 @@ public:
     // them unless the caller protects them: pass the manifest to `run_gc`'s
     // extra_live_manifests, or activate it to make it the mounted release.
     //
-    // `activation_filter` is the readiness filter for phase 3.
     // out_error (optional) says why a false return happened, except when the chunks committed and
     // the subsequent activation was refused - that is reported only by the return value, because
     // the data really is on disk.
     bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                   const Manifest* manifest_to_activate = nullptr,
                                   bool verify_hash = true,
-                                  VolumeStore::CommitError* out_error = nullptr,
-                                  const SyncFilter& activation_filter = SyncFilter{});
+                                  VolumeStore::CommitError* out_error = nullptr);
 
     // Runtime VFS read API (thread-safe, suitable for Unity background loading threads)
     std::shared_ptr<VirtualFileHandle> open(const std::string& virtual_path) const;
@@ -219,23 +216,25 @@ public:
 
 private:
     // Requires update_mu_; acquires state_mu_ internally.
-    bool activate_manifest_locked(const Manifest& manifest, const SyncFilter& filter,
-                                  std::string* why = nullptr);
+    bool activate_manifest_locked(const Manifest& manifest, std::string* why = nullptr);
     // Reads a persisted manifest back. A release is one file, so this is just a load.
     bool save_release_file(const std::string& path, const Manifest& manifest);
     void rebuild_file_table_locked();
+    // Publishes already-decrypted release entries into file_table_, then layers the applied patch
+    // on top. Requires state_mu_. The caller is responsible for having authenticated the envelopes
+    // (open_envelope), which is what `opened` holds.
+    void apply_opened_entries_locked(const std::map<uint32_t, std::vector<FileEntry>>& opened);
     // `content_key` comes from the FileEntry: it is derived from the envelope key that
     // opened that entry, so the chunk itself carries no key.
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
                                                                      const Key32& content_key) const;
 
-    // Activation preflight: every chunk of a file the filter wants in an envelope the keyring can
-    // open must already be here. Files outside the filter and chunks behind still-locked envelopes
-    // are allowed to be missing.
-    // `why`, when given, distinguishes "chunks are missing" from "an envelope did not open" -
-    // the second is a damaged or spliced manifest, not a download that has not finished.
-    bool release_ready_locked(const Manifest& manifest, const SyncFilter& filter,
-                              std::string* why = nullptr) const;
+    // Activation preflight. Authenticates every envelope the keyring can open - once - and hands
+    // the entries back, so the caller builds the file table from them instead of decrypting the
+    // same envelopes a second time. Chunks behind a locked envelope may be missing.
+    // `why` distinguishes "chunks are missing" from "an envelope did not open".
+    bool release_ready_locked(const Manifest& manifest, std::string* why,
+                              std::map<uint32_t, std::vector<FileEntry>>& opened) const;
     std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
                                                      const SyncFilter& filter) const;
     // Same, for a patch. Separate from the public overload so a caller that already holds
@@ -243,6 +242,10 @@ private:
     // without releasing the lock.
     std::vector<DownloadPlanEntry> patch_missing_chunks_locked(const PatchManifest& patch,
                                                              const SyncFilter& filter) const;
+    // Every patch envelope this keyring can open, or false with `why` when one it CAN open fails
+    // to authenticate (a damaged or spliced patch).
+    bool open_patch_entries_locked(const PatchManifest& patch, std::string* why,
+                                   std::map<uint32_t, std::vector<FileEntry>>& opened) const;
 
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.

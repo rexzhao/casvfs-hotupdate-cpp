@@ -14,6 +14,14 @@ namespace casvfs {
 // (an event key) simply keeps the engine alive.
 class Keyring {
 public:
+    Keyring() = default;
+    // Wipes every remaining key on the way out. An engine holds the release key for its whole
+    // life, so destroying it is the last moment the caller has to have those bytes forgotten -
+    // and a destructor that only frees the map leaves them in the freed node.
+    ~Keyring();
+    Keyring(const Keyring&)            = default;
+    Keyring& operator=(const Keyring&) = default;
+
     void set_key(uint32_t key_id, const Key32& key);
     bool has_key(uint32_t key_id) const;
     bool get_key(uint32_t key_id, Key32& out) const;

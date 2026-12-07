@@ -85,7 +85,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "cdn", "patch",
     };
     static const std::vector<std::string> sync = {
-        "store", "cdn", "manifest", "key", "activate",
+        "store", "cdn", "manifest", "key",
         "max-gap", "max-range", "max-vol", "delay", "tag", "file", "patch",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};

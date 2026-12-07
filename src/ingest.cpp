@@ -627,20 +627,36 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     " (check the path, the --file-list contents, and any filters)";
         return false;
     }
-    std::sort(files.begin(), files.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-
     // No per-file stat for the progress total either. On a user-mode file system that is
     // one round trip per file (0.4 ms x 250k = over two minutes per release) to feed a
-    // number that only decorates a percentage, so the byte total is now optional: the
-    // caller may pass sizes it already knows, and the front-end falls back to counting
-    // files when it does not have them.
-    // Validated before it is summed: a caller that passed a size per file in some other order
-    // would otherwise inflate the total with numbers that belong to no file in this run.
+    // number that only decorates a percentage, so the byte total is optional: the caller may
+    // pass sizes it already knows, and the front-end falls back to counting files otherwise.
     std::vector<uint64_t> file_bytes;
     if (opts.input_sizes.size() == files.size()) {
         file_bytes = opts.input_sizes;
     }
+
+    // The sort moves `files`, so the sizes have to move with it. Keeping them as a parallel
+    // vector indexed by the *sorted* position silently reported another file's size whenever the
+    // caller's enumeration order differed from virtual-path order - which it does for a directory
+    // walk. A zip keeps the two together for as long as they are separate.
+    std::vector<size_t> order(files.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return files[a].first < files[b].first; });
+    {
+        std::vector<std::pair<std::string, fs::path>> sorted_files;
+        std::vector<uint64_t> sorted_bytes;
+        sorted_files.reserve(files.size());
+        if (!file_bytes.empty()) sorted_bytes.reserve(file_bytes.size());
+        for (size_t i : order) {
+            sorted_files.push_back(std::move(files[i]));
+            if (!file_bytes.empty()) sorted_bytes.push_back(file_bytes[i]);
+        }
+        files      = std::move(sorted_files);
+        file_bytes = std::move(sorted_bytes);
+    }
+
     uint64_t bytes_total = 0;
     for (uint64_t sz : file_bytes) bytes_total += sz;
     uint64_t files_done = 0;

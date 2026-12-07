@@ -349,7 +349,7 @@ void test_end_to_end_lifecycle() {
         if (activate) {
             // Committing and mounting are separate calls: the mount needs the filter that says
             // which files must already be present, and commit has no way to guess it.
-            check(casvfs_activate_manifest(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, 1) == CASVFS_OK,
+            check(casvfs_activate_manifest(eng, mbytes.data(), mbytes.size()) == CASVFS_OK,
                   "casvfs_activate_manifest failed");
         }
     };
@@ -418,12 +418,12 @@ void test_end_to_end_lifecycle() {
     // Keys are memory-only, so the re-created engine has none at all. Activating in that state
     // is refused rather than mounting an empty file table - that would look like a store that
     // lost its data instead of a host that has not delivered any key yet.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1) != CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) != CASVFS_OK,
           "activation with no usable key must be refused");
     check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "re-add public key failed");
 
     // With the public key back, v2 mounts; the event envelope stays locked until its key arrives.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1) == CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
           "activate v2 with the public key failed");
     check(casvfs_open(eng, "event/boss_201.ab") == nullptr,
           "Locked event file should NOT be openable before release key");
@@ -499,7 +499,7 @@ void test_end_to_end_lifecycle() {
         std::cerr << m << "\n";
     }
     // Activate v2, then run GC to reclaim dead v1 chunks.
-    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size(), nullptr, nullptr, 1) == CASVFS_OK,
+    check(casvfs_activate_manifest(eng, m2_bytes.data(), m2_bytes.size()) == CASVFS_OK,
           "re-activate v2 failed");
     casvfs_gc_stats_t gc2{};
     check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0, &gc2) ==
@@ -660,7 +660,7 @@ void test_security_and_crash_hardening() {
         // key IS held for that envelope and it still will not authenticate, which is a damaged
         // manifest rather than content waiting for a future key.
         std::string why;
-        check(!vfs.activate_manifest(forged_v200, casvfs::SyncFilter{}, &why),
+        check(!vfs.activate_manifest(forged_v200, &why),
               "a cross-version replayed envelope must not mount");
         check(why.find("failed to authenticate") != std::string::npos,
               ("the refusal should name the envelope, not just fail: " + why).c_str());
@@ -1783,17 +1783,41 @@ void test_tag_filtered_sync_and_readiness() {
     check(vfs.commit_downloaded_chunks(core_chunks),
           "core-only commit failed");
 
-    // Activation is allowed even though the voice file's chunks are missing, because the filter
-    // handed to it is the same one the download used: that is what a per-tag first install looks
-    // like. The default filter would refuse - it asks for every visible file.
-    check(!vfs.activate_manifest(m, casvfs::SyncFilter{}),
-          "an unfiltered activation must refuse while a visible file is still missing");
+    // The mount is all-or-nothing, so it refuses while the voice file's chunks are missing: a
+    // partial mount would publish a file that reads back as truncation, which is indistinguishable
+    // from a corrupt store. A per-tag first install therefore decides with the *planner* (the
+    // filter) and syncs before it mounts - the library has no filter of its own to be told about.
+    check(!vfs.activate_manifest(m),
+          "activation must refuse while a visible file is still missing");
     check(vfs.current_version() == 0, "a refused activation must not switch the version");
-    check(vfs.activate_manifest(m, core_only),
-          "a core-filtered activation must accept the unselected tag being absent");
-    check(vfs.is_file_ready("ab/core.ab"), "subscribed file should be ready");
-    check(!vfs.is_file_ready("audio/vo_jp.ab"), "unsubscribed file must not report ready");
-    check(vfs.file_missing_bytes("audio/vo_jp.ab") > 0, "missing bytes should be reported");
+    // The plan reports exactly what the caller must fetch first; fetching it makes the same call
+    // succeed. This is the per-tag first install, written the way the API now requires it.
+    check(vfs.compute_missing_chunks(m, core_only).empty(),
+          "the planner must report nothing missing for the tag that was downloaded");
+    {
+        std::vector<VolumeStore::PendingChunk> voice_chunks;
+        const auto voice_ranges = vfs.build_range_sync_plan(m, SyncFilter{});
+        const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
+        for (const auto& r : voice_ranges) {
+            for (const auto& c : r.chunks) {
+                voice_chunks.push_back({c.chunk_id,
+                                        std::vector<uint8_t>(
+                                            pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                            pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+            }
+        }
+        check(vfs.commit_downloaded_chunks(voice_chunks), "completing the install failed");
+    }
+    check(vfs.compute_missing_chunks(m).empty(),
+          "after the fetch the unfiltered planner must report nothing missing");
+    check(vfs.activate_manifest(m),
+          "activation must succeed once every file is present");
+    // Everything was fetched before mounting, so both files are readable now. "Ready" is a fact
+    // about this store, not about what the caller wanted - that distinction lives in the filter,
+    // which the planner above already applied.
+    check(vfs.is_file_ready("ab/core.ab"), "the core file should be ready");
+    check(vfs.is_file_ready("audio/vo_jp.ab"), "the fetched voice file should be ready");
+    check(vfs.file_missing_bytes("audio/vo_jp.ab") == 0, "a ready file reports no missing bytes");
     check(vfs.file_tags("ab/core.ab") == std::vector<std::string>({"core"}), "file_tags mismatch");
     check(vfs.list_files_by_tag("voice_jp") == std::vector<std::string>({"audio/vo_jp.ab"}),
           "list_files_by_tag mismatch");
@@ -1803,35 +1827,29 @@ void test_tag_filtered_sync_and_readiness() {
     check(vfs.read_at(*handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
           got == core_bytes, "the synced core file read back wrong");
 
-    // Single-file on-demand fill: no version switch, no new handle required afterwards.
-    casvfs::SyncFilter one_file{};
-    one_file.virtual_paths = {"audio/vo_jp.ab"};
-    const auto file_ranges = vfs.build_range_sync_plan(m, one_file);
-    check(file_ranges.size() == 1, "single-file plan should be a single range");
-    std::vector<VolumeStore::PendingChunk> file_chunks;
-    const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
-    for (const auto& r : file_ranges) {
-        for (const auto& c : r.chunks) {
-            file_chunks.push_back({c.chunk_id,
-                                   std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
-                                                        pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+    // A single-file plan is still expressible and still prices only that file - against a store
+    // that is missing it. This is how a host fetches one asset on demand without switching
+    // versions, which is why the planner takes a filter and the mount does not.
+    {
+        CasVfs fresh(VfsConfig{(root / "client2").string(), 0, 0});
+        check(fresh.init(), "second store init failed");
+        fresh.add_key(0, key0);
+        casvfs::SyncFilter one_file{};
+        one_file.virtual_paths = {"audio/vo_jp.ab"};
+        const auto file_ranges = fresh.build_range_sync_plan(m, one_file);
+        check(file_ranges.size() == 1, "single-file plan should be a single range");
+        std::vector<VolumeStore::PendingChunk> file_chunks;
+        const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
+        for (const auto& r : file_ranges) {
+            for (const auto& c : r.chunks) {
+                file_chunks.push_back({c.chunk_id,
+                                       std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                                            pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+            }
         }
+        check(fresh.commit_downloaded_chunks(file_chunks), "on-demand commit failed");
+        check(fresh.current_version() == 0, "an on-demand fill must not mount anything");
     }
-    check(vfs.commit_downloaded_chunks(file_chunks), "on-demand commit failed");
-    check(vfs.current_version() == 21, "on-demand fill must not switch versions");
-    check(vfs.is_file_ready("audio/vo_jp.ab"), "on-demand file should be ready now");
-    check(vfs.file_missing_bytes("audio/vo_jp.ab") == 0, "ready file still reports missing bytes");
-
-    auto voice = vfs.open("audio/vo_jp.ab");
-    check(voice != nullptr, "on-demand file should open");
-    std::vector<uint8_t> voice_got(voice_bytes.size());
-    check(vfs.read_at(*voice, 0, voice_got.data(), voice_got.size()) ==
-              static_cast<int64_t>(voice_got.size()) && voice_got == voice_bytes,
-          "on-demand file read back wrong");
-
-    // The unfiltered plan still reaches everything, which is what an explicit
-    // pre-download of a locked shard relies on.
-    check(vfs.compute_missing_chunks(m).empty(), "everything is local, the full plan should be empty");
 
     fs::remove_all(root);
     std::cout << "[PASS] test_tag_filtered_sync_and_readiness\n";
@@ -1953,7 +1971,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         staged.push_back(std::move(pc));
     }
     check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
-    check(vfs.activate_manifest(m, casvfs::SyncFilter{}), "activate failed");
+    check(vfs.activate_manifest(m), "activate failed");
 
     // Every chunk is here, and only `kept.bin` is readable (the sealed envelope's files are not
     // in the table because its key is absent - that is the locked case, not the unreadable one).
@@ -2283,7 +2301,7 @@ void test_patch_review_regressions() {
             staged.push_back(std::move(pc));
         }
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
-        check(vfs.activate_manifest(m, casvfs::SyncFilter{}), "activate failed");
+        check(vfs.activate_manifest(m), "activate failed");
 
         // Reverting with nothing applied is a success, not an error: a host calls it on every
         // start without knowing whether a patch was ever there.
@@ -2295,7 +2313,7 @@ void test_patch_review_regressions() {
         foreign.base_version     = version + 1;
         foreign.patch_id         = 9;
         foreign.manifest.version = version + 1;
-        check(!vfs.apply_patch(foreign, casvfs::SyncFilter{}, &err), "a patch for another release must be refused");
+        check(!vfs.apply_patch(foreign, &err), "a patch for another release must be refused");
         check(vfs.current_patch().base_version == 0,
               "a refused patch must not be recorded as applied");
     }
@@ -2695,7 +2713,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         patch_chunks.push_back({dp.chunk_id, std::move(bytes)});
     }
     check(vfs.commit_downloaded_chunks(patch_chunks), "patch staging failed");
-    check(vfs.apply_patch(patch, SyncFilter{}, &err), ("apply failed: " + err).c_str());
+    check(vfs.apply_patch(patch, &err), ("apply failed: " + err).c_str());
     check(vfs.store().has_chunk(shared_id), "test setup: the shared chunk must be present");
 
     // The caller only wants the "core" tag, so other.txt is visible but unwanted. A GC that marks
@@ -2815,11 +2833,11 @@ void test_patch_equals_release() {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m), "A manifest");
         check(stage(a, m.download_plan), "A staging failed");
-        check(a.activate_manifest(m, casvfs::SyncFilter{}), "A activate failed");
+        check(a.activate_manifest(m), "A activate failed");
     }
     // The patch's own chunks, then apply.
     check(stage(a, patch.manifest.download_plan), "A patch staging failed");
-    check(a.apply_patch(patch, casvfs::SyncFilter{}, &err), ("A apply failed: " + err).c_str());
+    check(a.apply_patch(patch, &err), ("A apply failed: " + err).c_str());
     check(a.current_patch().patch_id == 1, "A must report the applied patch");
 
     // Client B: the new release directly.
@@ -2830,7 +2848,7 @@ void test_patch_equals_release() {
         Manifest m{};
         check(load_manifest_file((dir / "cdn" / "manifest_v0101.bin").string(), m), "B manifest");
         check(stage(b, m.download_plan), "B staging failed");
-        check(b.activate_manifest(m, casvfs::SyncFilter{}), "B activate failed");
+        check(b.activate_manifest(m), "B activate failed");
     }
 
     // The equivalence: identical file lists and identical bytes, file by file.
@@ -2878,7 +2896,7 @@ void test_patch_equals_release() {
     PatchManifest foreign = patch;
     foreign.base_version     = v_new;
     foreign.manifest.version = v_new;
-    check(!a.apply_patch(foreign, casvfs::SyncFilter{}, &err), "a patch for another release must be refused");
+    check(!a.apply_patch(foreign, &err), "a patch for another release must be refused");
 
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_patch_equals_release" << '\n';
@@ -3200,7 +3218,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
         }
         check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
     }
-    check(vfs.activate_manifest(manifest, casvfs::SyncFilter{}), "activate failed");
+    check(vfs.activate_manifest(manifest), "activate failed");
     auto h = vfs.open("big.bin");
     check(h != nullptr, "big.bin missing after activation");
     check(h->entry->raw_size == kBig + 1,
@@ -3349,12 +3367,17 @@ void test_cli_filtered_sync_end_to_end() {
                         "--file-list", (root / "files.txt").string()}, &out) == 0,
           ("cli pack failed: " + out).c_str());
 
-    // 1. A first install filtered to core still activates by itself.
+    // 1. A filtered first install downloads its tag and stops there: mounting is all-or-nothing,
+    //    so a sync that fetched one tag could not switch without lying about the rest.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
                         "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
           ("cli sync --tag core failed: " + out).c_str());
-    check(out.find("activated (first install)") != std::string::npos,
-          ("a filtered first install should still activate: " + out).c_str());
+    check(out.find("nothing is mounted yet") != std::string::npos,
+          ("a filtered sync must report that it did not mount: " + out).c_str());
+    check(run_cli(exe, {"ls", "--store", store, "--key", "0:" + key_hex}, &out) == 0,
+          ("ls after a filtered sync failed: " + out).c_str());
+    check(out.find("active v0") != std::string::npos,
+          ("a filtered sync must leave the store unmounted: " + out).c_str());
 
     // 2. A --file sync fetches exactly that file, and activating with the same filter accepts it
     //    even though the other tag's chunks were never downloaded.
@@ -3394,10 +3417,13 @@ void test_cli_filtered_sync_end_to_end() {
     check(run_cli(exe, {"ls", "--store", fresh}, &out) == 0, "fresh filtered ls failed");
     check(out.find("indexed chunks=1") != std::string::npos,
           ("gc reclaimed the only chunk of a protected filtered install: " + out).c_str());
-    // Completing the download activates it.
+    // Completing the download, then mounting, are two calls: sync never mounts on its own.
     check(run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn, "--manifest", manifest,
                         "--key", "0:" + key_hex}, &out) == 0,
           ("completing the filtered install failed: " + out).c_str());
+    check(run_cli(exe, {"activate", "--store", fresh, "--manifest", manifest,
+                        "--key", "0:" + key_hex}, &out) == 0,
+          ("activating the completed install failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", fresh, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
                         "--out", (root / "dumped_fresh.ab").string()}, &out) == 0,
@@ -3407,21 +3433,21 @@ void test_cli_filtered_sync_end_to_end() {
     //    activate it. An UNFILTERED activation is the one that still refuses, because it asks for
     //    every visible file - and it must say so instead of switching to a version that would read
     //    back as truncation.
+    // 5. `activate` is the only thing that mounts, and it refuses while any file is short of
+    //    chunks - the refusal names the reason and leaves the store unmounted.
     const std::string forced = (root / "store_forced").string();
     check(run_cli(exe, {"sync", "--store", forced, "--cdn", cdn, "--manifest", manifest,
                         "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
           ("base install for the refusal case failed: " + out).c_str());
-    const int forced_status = run_cli(exe, {"sync", "--store", forced, "--cdn", cdn,
-                                            "--manifest", manifest, "--key", "0:" + key_hex,
-                                            "--file", "ab/ch3.ab", "--activate"}, &out);
-    // The partial second pass downloaded only ch3.ab, and its own filter is satisfied, so this
-    // succeeds; what must never happen is an activation that publishes a file with missing chunks.
-    check(forced_status == 0 || out.find("cannot be activated yet") != std::string::npos,
-          ("activate must either succeed or explain itself: " + out).c_str());
-    if (forced_status != 0) {
-        check(out.find("cannot be activated yet") != std::string::npos,
-              ("a refused explicit activation should say why: " + out).c_str());
-    }
+    check(run_cli(exe, {"activate", "--store", forced, "--manifest", manifest,
+                        "--key", "0:" + key_hex}, &out) != 0,
+          "activate must refuse while a file is still missing");
+    check(out.find("missing chunks") != std::string::npos,
+          ("the refusal must say what is missing: " + out).c_str());
+    check(run_cli(exe, {"ls", "--store", forced, "--key", "0:" + key_hex}, &out) == 0,
+          "ls after a refused activate failed");
+    check(out.find("active v0") != std::string::npos,
+          ("a refused activation must leave the store unmounted: " + out).c_str());
 
     // 6. An old-format manifest is reported as a version mismatch, not as corruption.
     {
@@ -3501,10 +3527,17 @@ void test_cli_plan_follows_the_filter() {
     //
     // Counted rather than matched as text: the padded width of the "Missing Chunks:" line depends
     // on the number of digits, so a literal would silently stop matching.
+    // Parsed as "the number between the label and the following '('", not by a fixed offset: the
+    // column padding depends on the digit count, so a hardcoded offset silently reads past a
+    // two-digit count.
     const auto missing_count = [](const std::string& text, const char* what) {
         const auto at = text.find("Missing Chunks:");
         check(at != std::string::npos, what);
-        return std::stoul(text.substr(at + 15));
+        const auto open_paren = text.find('(', at);
+        check(open_paren != std::string::npos, what);
+        const std::string digits = text.substr(at + std::string("Missing Chunks:").size(),
+                                               open_paren - (at + std::string("Missing Chunks:").size()));
+        return std::stoul(digits);
     };
     check(plan({"--tag", "main"}, out) == 0, ("--tag main failed: " + out).c_str());
     check(missing_count(out, "plan --tag main printed no chunk count") == 1,
@@ -3527,7 +3560,7 @@ void test_cli_plan_follows_the_filter() {
 
     // 4. sync uses the same filter, and the store keeps nothing that could remember it.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--tag", "main", "--activate"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--tag", "main"}, &out) == 0,
           ("filtered sync failed: " + out).c_str());
     // One range and one chunk: the other two files stay unfetched. Asserted on the counts, not
     // on a byte total - the byte total depends on how FastCDC happens to cut a 48 KB file, which

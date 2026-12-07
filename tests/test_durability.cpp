@@ -250,13 +250,13 @@ int main() {
         CasVfs rt({dir.string(), 4096, 0});
         check(rt.init(), "Mount setup failed");
         check(rt.commit_downloaded_chunks({alive}), "Mount data commit failed");
-        check(rt.activate_manifest(first, SyncFilter{}), "v1 mount failed");
+        check(rt.activate_manifest(first), "v1 mount failed");
         Manifest persisted_rt{};
         check(load_manifest_file((dir / "current_manifest.bin").string(), persisted_rt) &&
                   persisted_rt.version == 1,
               "a mount must be recorded in current_manifest.bin");
         std::vector<Manifest> keep{second};
-        check(rt.activate_manifest(second, SyncFilter{}), "v2 mount failed");
+        check(rt.activate_manifest(second), "v2 mount failed");
         check(!fs::exists(dir / "rollback_manifest.bin"),
               "a mount must never write a rollback manifest");
         check(rt.run_gc(0.35, 3, SyncFilter{}, keep).volumes_scanned != 0,

@@ -172,10 +172,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
     casvfs_engine_t* engine,
     const uint8_t* manifest_bytes,
-    size_t manifest_len,
-    const char* tags_nl,
-    const char* files_nl,
-    int32_t include_all_when_empty) {
+    size_t manifest_len) {
     if (!engine || !engine->impl || !manifest_bytes || manifest_len == 0) {
         return CASVFS_ERR_INVALID_ARG;
     }
@@ -184,9 +181,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_manifest(
         if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, m)) {
             return CASVFS_ERR_CORRUPT;
         }
-        const casvfs::SyncFilter filter =
-            make_filter(tags_nl, files_nl, include_all_when_empty);
-        return engine->impl->activate_manifest(m, filter) ? CASVFS_OK : CASVFS_ERR_IO;
+        return engine->impl->activate_manifest(m) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -371,20 +366,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_patch_ranges_bytes(
 
 CASVFS_API int32_t CASVFS_CALL casvfs_apply_patch_bytes(casvfs_engine_t* engine,
                                                         const uint8_t* patch_bytes,
-                                                        size_t patch_len,
-                                                        const char* tags_nl,
-                                                        const char* files_nl,
-                                                        int32_t include_all_when_empty) {
+                                                        size_t patch_len) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
         casvfs::PatchManifest patch{};
         const int32_t loaded = load_one_patch(patch_bytes, patch_len, patch);
         if (loaded != CASVFS_OK) return loaded;
 
-        const casvfs::SyncFilter filter =
-            make_filter(tags_nl, files_nl, include_all_when_empty);
         std::string why;
-        if (!engine->impl->apply_patch(patch, filter, &why)) {
+        if (!engine->impl->apply_patch(patch, &why)) {
             // A patch for another release, or one whose wanted chunks are absent, is a
             // caller-side state problem and retrying the same call cannot fix it.
             return CASVFS_ERR_INVALID_ARG;
