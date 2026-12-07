@@ -158,30 +158,68 @@ bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
 
 } // namespace
 
+// Closes whatever the handle owns. Runs when the last reader lets go, which may be long after
+// the cache dropped it - see the comment on ReadHandle in the header.
+VolumeStore::ReadHandle::~ReadHandle() {
+#if defined(_WIN32)
+    if (handle != nullptr) CloseHandle(static_cast<HANDLE>(handle));
+#else
+    if (fd >= 0) ::close(fd);
+#endif
+}
+
+// Opens a volume for reading. FILE_SHARE_DELETE matters: GC may delete a volume while a reader is
+// between chunks, and refusing the open would turn that into a read error.
+std::shared_ptr<VolumeStore::ReadHandle> VolumeStore::open_read_handle(const std::string& path) {
+    std::shared_ptr<ReadHandle> h(new ReadHandle());
+#if defined(_WIN32)
+    const std::wstring wide = fsutf8::wide_from_utf8(path);
+    if (wide.empty()) return nullptr;
+    HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    h->handle = file;
+#else
+    h->fd = ::open(path.c_str(), O_RDONLY);
+    if (h->fd < 0) return nullptr;
+#endif
+    return h;
+}
+
 bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
                                size_t len) const {
     if (len == 0) return true;
     const uint32_t generation = volume_generation_.load(std::memory_order_acquire);
 
-    std::lock_guard<std::mutex> guard(read_handles_mu_);
-#if defined(_WIN32)
-    CachedReadHandle& slot = read_handles_[vol_id];
-    if (slot.handle == nullptr || slot.generation != generation) {
-        if (slot.handle != nullptr) CloseHandle(static_cast<HANDLE>(slot.handle));
-        slot.handle = nullptr;
-        // FILE_SHARE_DELETE matters: GC may delete a volume while a reader is between
-        // chunks, and refusing the open would turn that into a read error.
-        const std::wstring wide = fsutf8::wide_from_utf8(volume_path(vol_id));
-        if (wide.empty()) return false;
-        HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        slot.handle = h;
-        slot.generation = generation;
+    // Lookup (and open, if needed) under the lock; everything after it is lock-free. The
+    // shared_ptr copy is what makes the release safe: invalidate_read_handles() may clear the
+    // map the instant this block ends, but the descriptor stays open until `slot` goes away.
+    std::shared_ptr<ReadHandle> slot;
+    {
+        std::lock_guard<std::mutex> guard(read_handles_mu_);
+        auto it = read_handles_.find(vol_id);
+        if (it != read_handles_.end() && it->second->generation == generation) {
+            slot = it->second;
+        } else {
+            // A stale entry is replaced rather than closed here: another reader may still be
+            // inside a pread that uses it, and closing under them would be a use-after-free of
+            // the descriptor. Refcount decides when it actually closes.
+            std::shared_ptr<ReadHandle> fresh = open_read_handle(volume_path(vol_id));
+            if (!fresh) {
+                read_handles_.erase(vol_id);
+                return false;
+            }
+            fresh->generation = generation;
+            read_handles_[vol_id] = fresh;
+            slot                  = std::move(fresh);
+        }
     }
-    HANDLE h = static_cast<HANDLE>(slot.handle);
+
+#if defined(_WIN32)
+    HANDLE h = static_cast<HANDLE>(slot->handle);
     size_t done = 0;
+    bool   failed = false;
     while (done < len) {
         OVERLAPPED ov{};
         const uint64_t cur = offset + done;
@@ -189,77 +227,75 @@ bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
         ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFull);
         DWORD to_read = static_cast<DWORD>(std::min<size_t>(len - done, 0x40000000u));
         DWORD got = 0;
+        // A read with an explicit OVERLAPPED offset does not touch the file pointer, which is
+        // what makes one HANDLE safe for concurrent readers.
         if (!ReadFile(h, dst + done, to_read, &got, &ov) || got == 0) {
-            // Drop the handle so the next attempt reopens; a stale one would keep failing.
-            CloseHandle(h);
-            slot.handle = nullptr;
-            return false;
+            failed = true;
+            break;
         }
         done += got;
     }
+    if (failed) {
+        // Drop it from the cache so the next attempt reopens; this reader's reference keeps the
+        // handle alive only until it returns, and a stale one would keep failing anyway.
+        std::lock_guard<std::mutex> guard(read_handles_mu_);
+        auto it = read_handles_.find(vol_id);
+        if (it != read_handles_.end() && it->second == slot) read_handles_.erase(it);
+        return false;
+    }
     return true;
 #else
-    CachedReadHandle& slot = read_handles_[vol_id];
-    if (slot.fd < 0 || slot.generation != generation) {
-        if (slot.fd >= 0) ::close(slot.fd);
-        slot.fd = ::open(volume_path(vol_id).c_str(), O_RDONLY);
-        if (slot.fd < 0) return false;
-        slot.generation = generation;
-    }
+    const int fd = slot->fd;
     size_t done = 0;
+    bool   failed = false;
     while (done < len) {
         const uint64_t position = offset + done;
 #if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
-        ssize_t n = ::pread64(slot.fd, dst + done, len - done, static_cast<off64_t>(position));
+        ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
 #else
-        ssize_t n = ::pread(slot.fd, dst + done, len - done, static_cast<off_t>(position));
+        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(position));
 #endif
         if (n < 0) {
             if (errno == EINTR) continue;
-            ::close(slot.fd);
-            slot.fd = -1;
-            return false;
+            failed = true;
+            break;
         }
-        if (n == 0) return false;
+        if (n == 0) {
+            failed = true;
+            break;
+        }
         done += static_cast<size_t>(n);
+    }
+    if (failed) {
+        std::lock_guard<std::mutex> guard(read_handles_mu_);
+        auto it = read_handles_.find(vol_id);
+        if (it != read_handles_.end() && it->second == slot) read_handles_.erase(it);
+        return false;
     }
     return true;
 #endif
 }
 
 void VolumeStore::invalidate_read_handles() const {
-    // Close, do not merely bump the generation: a volume that is deleted or compacted is
-    // never read again, so a handle left for "the next read to notice" would leak for the
-    // lifetime of the store. On POSIX the fd also keeps the unlinked file's blocks, so
-    // bytes_reclaimed would be a lie; on Windows the file stays in DELETE_PENDING and a
-    // later reopen of the same volume id fails with ERROR_ACCESS_DENIED.
+    // Bumping the generation is what makes every cached handle stale; clearing the map drops the
+    // cache's references. Neither closes a descriptor that a reader still holds: ReadHandle's
+    // destructor does that when the last reference goes, which is the whole point of caching
+    // shared_ptrs. A handle that stayed open would leak for the store's lifetime, and on POSIX
+    // the fd keeps the unlinked file's blocks, so bytes_reclaimed would be a lie.
+    //
+    // Windows needs one thing this does not give: the file cannot be deleted while a HANDLE is
+    // still open, so the reader must let go promptly. Readers hold the handle only for the
+    // duration of one pread, and GC excludes them with mu_ (readers take it shared, GC
+    // exclusive), so no handle outlives the delete.
     volume_generation_.fetch_add(1, std::memory_order_release);
-    // read_handles_mu_ is a leaf lock also taken from the shared read path, so taking it
-    // here while mu_ is held exclusively cannot invert an order.
+    // read_handles_mu_ is a leaf lock also taken from the shared read path, so taking it here
+    // while mu_ is held exclusively cannot invert an order.
     std::lock_guard<std::mutex> guard(read_handles_mu_);
-    for (auto& kv : read_handles_) {
-#if defined(_WIN32)
-        if (kv.second.handle != nullptr) CloseHandle(static_cast<HANDLE>(kv.second.handle));
-        kv.second.handle = nullptr;
-#else
-        if (kv.second.fd >= 0) ::close(kv.second.fd);
-        kv.second.fd = -1;
-#endif
-    }
     read_handles_.clear();
 }
 
 void VolumeStore::close_read_handles() {
     std::lock_guard<std::mutex> guard(read_handles_mu_);
-    for (auto& kv : read_handles_) {
-#if defined(_WIN32)
-        if (kv.second.handle != nullptr) CloseHandle(static_cast<HANDLE>(kv.second.handle));
-        kv.second.handle = nullptr;
-#else
-        if (kv.second.fd >= 0) ::close(kv.second.fd);
-        kv.second.fd = -1;
-#endif
-    }
     read_handles_.clear();
 }
 

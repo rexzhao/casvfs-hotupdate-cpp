@@ -1008,6 +1008,83 @@ void test_gc_preserves_open_file_snapshots() {
     std::cout << "[PASS] test_gc_preserves_open_file_snapshots\n";
 }
 
+// Concurrent reads of several volumes must not corrupt each other.
+//
+// The read path used to hold one mutex for the whole pread, so every reader in the process
+// serialised on it. Taking the handle out under the lock and doing the I/O after releasing it
+// removes that, and this is the test that says the result is still correct: many threads, many
+// volumes, every byte compared against what was written.
+void test_concurrent_reads_across_volumes() {
+    const fs::path root = test_temp_root() / "casvfs_concurrent_reads";
+    fs::remove_all(root);
+    // Small volumes so the fixture actually spans several files, and a reader on volume N is a
+    // different file from one on volume M.
+    VolumeStore store({root.string(), 4096});
+    check(store.init(), "concurrent-read init failed");
+
+    struct Chunk {
+        Hash32                id{};
+        std::vector<uint8_t>  cipher;
+    };
+    std::vector<Chunk> chunks;
+    // 24 x 1000 bytes over a 4 KiB volume size: enough volumes that the handle cache holds
+    // several entries at once, which is the case the single-mutex read path made slow.
+    for (uint8_t i = 1; i <= 24; ++i) {
+        auto c = make_test_chunk(1000, i);
+        chunks.push_back(Chunk{c.chunk_id, c.ciphertext});
+        check(store.append_and_commit_chunks({c}), "concurrent-read append failed");
+    }
+    check(store.chunk_count() == chunks.size(),
+          "the fixture must have committed every chunk");
+
+    std::atomic<bool>     stop{false};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<uint64_t> errors{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 8; ++t) {
+        readers.emplace_back([&, t] {
+            std::vector<uint8_t> got;
+            // Each thread starts at a different chunk so the first requests already hit different
+            // volume handles instead of warming one entry and sharing it.
+            size_t i = static_cast<size_t>(t) % chunks.size();
+            while (!stop.load(std::memory_order_relaxed)) {
+                const Chunk& want = chunks[i];
+                if (!store.read_chunk_ciphertext(want.id, got) || got != want.cipher)
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                reads.fetch_add(1, std::memory_order_relaxed);
+                i = (i + 1) % chunks.size();
+            }
+        });
+    }
+    // Let it run long enough for the cache to settle, then stop. No sleep in the loop on purpose:
+    // the point is contention, not pacing.
+    while (reads.load() < 20000) std::this_thread::yield();
+    stop = true;
+    for (auto& reader : readers) reader.join();
+
+    check(errors.load() == 0,
+          ("concurrent reads returned wrong bytes " + std::to_string(errors.load()) +
+           " time(s)").c_str());
+
+    // And the handles still work after GC invalidated all of them - the shared_ptr lifetime doing
+    // the work, not the mutex. Half the chunks stay live so the survivors are actually read: an
+    // empty live set would collect everything and prove nothing.
+    std::unordered_set<Hash32, Hash32Hash> keep;
+    for (size_t i = 0; i < chunks.size(); i += 2) keep.insert(chunks[i].id);
+    store.run_gc(keep, 0.35, 32);
+    std::vector<uint8_t> got;
+    size_t after = 0;
+    for (size_t i = 0; i < chunks.size(); i += 2) {
+        check(store.read_chunk_ciphertext(chunks[i].id, got),
+              "a chunk GC was told to keep is gone");
+        check(got == chunks[i].cipher, "a read after GC returned the wrong bytes");
+        ++after;
+    }
+    check(after == keep.size(), "the kept chunks did not all read back");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_concurrent_reads_across_volumes (reads=" << reads.load() << ")\n";
+}
 void test_reads_during_gc_compaction() {
     const fs::path root = test_temp_root() / "casvfs_test_gc_reads";
     fs::remove_all(root);
@@ -5260,6 +5337,7 @@ int main() {
     test_gc_concurrent_commits();
     test_restart_recovers_tail_with_valid_index();
     test_gc_preserves_open_file_snapshots();
+    test_concurrent_reads_across_volumes();
     test_reads_during_gc_compaction();
     test_review_regressions();
     test_reinit_and_gc_do_not_deadlock();

@@ -112,6 +112,14 @@ private:
     // Reads through a cached per-volume read handle. The handle is invalidated by
     // volume_generation_, which any operation that deletes, compacts or truncates a volume
     // must bump first: on Windows a deleted file keeps serving bytes through an open handle.
+    //
+    // The handle is taken out of the cache under read_handles_mu_ and the I/O itself happens
+    // after that lock is released, so concurrent reads of different volumes do not serialise on
+    // one mutex. Safety does not rest on the callers' mu_ (which happens to be held shared here
+    // and exclusive in GC): the cached handle is a shared_ptr, so a reader that already has one
+    // keeps the descriptor alive even if invalidate_read_handles() drops the last reference to it
+    // meanwhile. Without that, the fd number could be closed and reused by an unrelated open()
+    // between the lookup and the pread.
     bool pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const;
     void invalidate_read_handles() const;
     void close_read_handles();
@@ -134,18 +142,29 @@ private:
 
     VolumeStoreConfig cfg_;
     mutable std::shared_mutex mu_;
-    // Read path only. Its own mutex because the read path holds mu_ shared, and this is a
-    // leaf lock: nothing else is acquired while it is held.
-    struct CachedReadHandle {
+    // Owns a read handle for as long as anything might still be using it.
+    //
+    // Closing in the destructor rather than at the point of invalidation is what lets
+    // pread_volume() do its I/O outside read_handles_mu_: invalidate_read_handles() drops the
+    // cache's reference, and a reader that already copied the shared_ptr keeps the descriptor
+    // (or HANDLE) valid until its own read finishes. On POSIX that also keeps the unlinked
+    // file's blocks alive for the duration, which is the honest answer - the bytes are in use.
+    struct ReadHandle {
 #if defined(_WIN32)
-        void* handle = nullptr; // HANDLE, INVALID_HANDLE_VALUE when closed
+        void* handle = nullptr; // HANDLE
 #else
         int fd = -1;
 #endif
         uint32_t generation = 0;
+        ~ReadHandle();
     };
+    // Opens a fresh handle, or returns nullptr. Static so the .cpp can build one without the
+    // reader path having to know the platform detail.
+    static std::shared_ptr<ReadHandle> open_read_handle(const std::string& path);
+    // Leaf lock, and now held only for the lookup: nothing else is acquired while it is held,
+    // and no I/O happens under it.
     mutable std::mutex read_handles_mu_;
-    mutable std::unordered_map<uint32_t, CachedReadHandle> read_handles_;
+    mutable std::unordered_map<uint32_t, std::shared_ptr<ReadHandle>> read_handles_;
     mutable std::atomic<uint32_t> volume_generation_{0};
     std::unordered_map<Hash32, IndexRecord, Hash32Hash> index_;
     uint32_t active_vol_id_   = 0;
