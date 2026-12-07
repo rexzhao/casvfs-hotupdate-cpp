@@ -21,7 +21,7 @@
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封**判定：解开的按过滤条件，未解锁或认证失败的整封保活（只限该封，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
 | **Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | 两个版本之间文件表的差量：变了的文件带新块，删掉的文件进墓碑列表。内存覆盖层，重启即消失，因此绝不会与磁盘状态分叉。读/应用在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 24 个 `CASVFS_API` 入口。任何语言可以直接对接 |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 27 个 `CASVFS_API` 入口。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **Unity AB 重写** | `tools/ab_bundle.*`, `tools/ab_rewrite.*`, `third_party/unityfs-codecs/` | 判定 UnityFS 压缩类型并解压。`ab_rewrite_memory()` 供 `pack --ab-rewrite` 在内存内解压——小改动不该让整个 bundle 重新压缩、失去块级复用。解码器来自 Unity 2019.4.25f1 源码树 |
 
@@ -32,7 +32,7 @@
 | `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
 | `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 导出的符号与 `casvfs_c.h` 里 24 个 `CASVFS_API` 一一对应，零个离线符号。
+客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 27 个入口，零个离线符号。
 
 ## 构建
 
@@ -131,15 +131,39 @@ $CLI sync --store ./store --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin --key 
 
 ## C ABI
 
+读取：
+
 ```c
 casvfs_engine_t* e = casvfs_create(store_dir, max_volume_bytes, cache_bytes);
 casvfs_add_key(e, 0, public_key32);
 casvfs_activate_manifest(e, manifest_bytes, manifest_len);
 
-casvfs_file_handle_t* h = casvfs_open(e, "ab/scene_01.ab");
+casvfs_file_t* h = casvfs_open(e, "ab/scene_01.ab");
 casvfs_read_at(e, h, offset, buf, len);
 casvfs_close(h);
 ```
+
+下载：
+
+```c
+casvfs_plan_t* plan = casvfs_plan_create(e, manifest_bytes, manifest_len,
+                                         NULL, NULL, NULL, 0, 1,
+                                         64 << 20, 8 << 20);
+for (size_t i = 0, n = casvfs_plan_range_count(plan); i < n; ++i) {
+    uint32_t pack; uint64_t start, end;
+    casvfs_plan_get_range(plan, i, &pack, &start, &end);
+
+    uint8_t* buf; size_t len;
+    http_get_range(pack, start, end, &buf, &len);      /* 宿主的 HTTP */
+
+    casvfs_plan_commit_range(e, plan, i, buf, len);    /* 切片 + BLAKE3 + 落盘 */
+}
+casvfs_plan_destroy(plan);                             /* 剩余缓冲在这里落盘 */
+```
+
+调用方不需要知道 chunk 的存在：没有嵌套指针数组、没有偏移换算、没有三次遍历。`commit_range` 要求缓冲区**正好**是 `end - start + 1` 字节（截断的响应会被拒绝，而不是切出错位的块），校验失败返回 `CASVFS_ERR_CRYPTO`，重下该 Range 即可。
+
+下载按 32 MiB 攒批落盘（`CASVFS_PLAN_FLUSH_BYTES`，可用 `-D` 覆盖）——实测比每 Range 提交省 11%，代价是崩溃时最多重下这么多。
 
 完整入口见 [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h)。字符串参数是 UTF-8 `char*`；`.NET Standard 2.0` 没有 `UnmanagedType.LPUTF8Str`，绑定时按 `byte[]` 传。
 

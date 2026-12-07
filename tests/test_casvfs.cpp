@@ -270,86 +270,44 @@ void test_end_to_end_lifecycle() {
     check(run_ingest(opt2, rep2, err), "Ingest v2 failed");
     check(rep2.reused_chunks > 0, "v2 should reuse chunks from v1");
 
-    // Helper: simulate CDN HTTP Range fetch and commit to client VFS
+    // Helper: simulate a host's HTTP-Range download loop over the C ABI. This is the whole
+    // integration: ask for ranges, fetch each one, hand it back. No chunk arithmetic, no
+    // per-chunk marshal, and the manifest is parsed once for the entire sync.
     auto sync_manifest_to_vfs = [&](casvfs_engine_t* eng, const std::string& man_path, bool activate) {
         auto mbytes = read_file(man_path);
-        Manifest m{};
-        check(deserialize_manifest(mbytes.data(), mbytes.size(), m), "Deserialize manifest failed");
+        casvfs_plan_t* plan = casvfs_plan_create(eng, mbytes.data(), mbytes.size(), nullptr,
+                                                 nullptr, nullptr, 0, 1, 64 * 1024,
+                                                 4 * 1024 * 1024);
+        check(plan != nullptr, "casvfs_plan_create failed");
 
-        size_t total_ranges = 0;
-        size_t total_chunks = 0;
-        check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, nullptr, 0, 1,
-                                 64 * 1024, 4 * 1024 * 1024, nullptr, 0, &total_ranges,
-                                 &total_chunks) ==
-                  CASVFS_OK,
-              "casvfs_plan_ranges count failed");
-        std::vector<casvfs_range_request_t> reqs(total_ranges);
-        // Two passes over the same protocol a host has to use: the native side writes each
-        // range's chunks at *that range's* pointer, so the buffer must be sliced by the
-        // per-range counts first. Handing every range the same base (which this test used to
-        // do) hides the bug it is meant to catch, because range 0 then reads range N's data.
-        if (total_ranges > 0) {
-            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, nullptr, 0, 1,
-                                     64 * 1024, 4 * 1024 * 1024, reqs.data(), reqs.size(),
-                                     &total_ranges, &total_chunks) == CASVFS_OK,
-                  "casvfs_plan_ranges header pass failed");
-            std::vector<casvfs_range_chunk_t> chunks(total_chunks);
-            size_t offset = 0;
-            for (auto& r : reqs) {
-                const size_t fit = std::min<size_t>(r.chunk_count, total_chunks - offset);
-                r.chunks          = fit > 0 ? chunks.data() + offset : nullptr;
-                r.chunks_capacity = static_cast<uint32_t>(fit);
-                offset           += fit;
-            }
-            check(offset == total_chunks, "the per-range counts do not add up");
-            check(casvfs_plan_ranges(eng, mbytes.data(), mbytes.size(), nullptr, nullptr, nullptr, 0, 1,
-                                     64 * 1024, 4 * 1024 * 1024, reqs.data(), reqs.size(),
-                                     &total_ranges, &total_chunks) == CASVFS_OK,
-                  "casvfs_plan_ranges fill failed");
-            for (const auto& r : reqs) {
-                check(r.chunk_count > 0 && r.chunks != nullptr,
-                      "a planned range carries no chunk detail");
-            }
-            // Every reported chunk must belong to its own range and lie inside it. That is
-            // what the aliased-buffer version could not satisfy.
-            for (const auto& r : reqs) {
-                for (uint32_t c = 0; c < r.chunk_count; ++c) {
-                    const auto& ch = r.chunks[c];
-                    check(ch.remote_pack_id == r.remote_pack_id,
-                          "a chunk is reported under a foreign pack id");
-                    check(ch.remote_offset >= r.start_offset &&
-                              ch.remote_offset + ch.comp_len - 1 <= r.end_offset,
-                          "a chunk lies outside the range that reports it");
-                }
-            }
-        }
+        const size_t ranges = casvfs_plan_range_count(plan);
+        for (size_t i = 0; i < ranges; ++i) {
+            uint32_t pack_id = 0;
+            uint64_t start = 0, end = 0;
+            check(casvfs_plan_get_range(plan, i, &pack_id, &start, &end) == CASVFS_OK,
+                  "casvfs_plan_get_range failed");
+            check(end >= start, "a planned range ends before it starts");
 
-        // Pull missing chunks from simulated CDN packs
-        std::vector<std::vector<uint8_t>> chunk_storage;
-        std::vector<casvfs_chunk_input_t> inputs;
-        // fmt 9 keeps locations inside each envelope; this fixture wants the release's whole plan.
-        std::vector<DownloadPlanEntry> all_plan;
-        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) { all_plan.push_back(dp); });
-        for (const auto& dp : all_plan) {
+            // What a host does with those three numbers: one HTTP GET. Here the "CDN" is a pack
+            // file on disk.
             std::ostringstream pname;
-            pname << (tmp_root / "cdn").string() << "/cdn_pack_v"
-                  << std::setw(4) << std::setfill('0') << dp.remote_pack_id << ".bin";
+            pname << (tmp_root / "cdn").string() << "/cdn_pack_v" << std::setw(4)
+                  << std::setfill('0') << pack_id << ".bin";
+            std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
             std::ifstream pfs(pname.str(), std::ios::binary);
-            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
-            std::vector<uint8_t> buf(dp.comp_len);
-            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(dp.comp_len));
-            chunk_storage.push_back(std::move(buf));
-        }
-        for (size_t i = 0; i < all_plan.size(); ++i) {
-            casvfs_chunk_input_t ci{};
-            std::memcpy(ci.chunk_id, all_plan[i].chunk_id.data(), 32);
-            ci.ciphertext = chunk_storage[i].data();
-            ci.comp_len   = static_cast<uint32_t>(chunk_storage[i].size());
-            inputs.push_back(ci);
-        }
+            check(static_cast<bool>(pfs), "cannot open the pack a range names");
+            pfs.seekg(static_cast<std::streamoff>(start));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(pfs.gcount() == static_cast<std::streamsize>(buf.size()),
+                  "the simulated CDN returned a truncated range");
 
-        check(casvfs_commit_chunks(eng, inputs.data(), inputs.size()) == CASVFS_OK,
-              "casvfs_commit_chunks failed");
+            const int32_t rc = casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size());
+            check(rc == CASVFS_OK, ("casvfs_plan_commit_range failed: " +
+                                    std::to_string(rc)).c_str());
+        }
+        // No flush call: the handle writes anything still buffered when it is destroyed.
+        casvfs_plan_destroy(plan);
+
         if (activate) {
             // Committing and mounting are separate calls: the mount needs the filter that says
             // which files must already be present, and commit has no way to guess it.
@@ -5079,6 +5037,117 @@ void test_carry_over_never_runs_in_base_mode() {
     std::cout << "[PASS] test_carry_over_never_runs_in_base_mode\n";
 }
 
+// The plan handle is the whole download protocol, so its contract has to be pinned: a truncated
+// response must be refused before any byte is interpreted, and a plan must not be usable against
+// an engine it did not come from.
+void test_plan_handle_rejects_bad_range_bytes() {
+    const fs::path dir = test_temp_root() / "casvfs_plan_contract";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PlanSalt"), 8);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PlanKey0"), 8);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    write_file(dir / "in" / "ab/a.bin", std::vector<uint8_t>(40 * 1024, 0x31));
+
+    IngestOptions o{};
+    o.input_dir        = (dir / "in").string();
+    o.output_dir       = (dir / "cdn").string();
+    o.version          = 900;
+    o.pack_id          = 900;
+    o.pack_mode        = PackMode::Base;
+    o.global_salt      = salt;
+    o.salt_id          = 1;
+    o.envelope_keys[0] = key0;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("plan fixture pack failed: " + err).c_str());
+
+    const auto mbytes = read_file(rep.manifest_path);
+    casvfs_engine_t* eng = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+    check(eng != nullptr, "engine create failed");
+    check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
+
+    casvfs_plan_t* plan = casvfs_plan_create(eng, mbytes.data(), mbytes.size(), nullptr, nullptr,
+                                             nullptr, 0, 1, 64 * 1024, 4u << 20);
+    check(plan != nullptr, "casvfs_plan_create failed");
+    check(casvfs_plan_range_count(plan) > 0, "the fixture must produce at least one range");
+
+    uint32_t pack_id = 0;
+    uint64_t start = 0, end = 0;
+    check(casvfs_plan_get_range(plan, 0, &pack_id, &start, &end) == CASVFS_OK, "get_range failed");
+    const size_t want = static_cast<size_t>(end - start + 1);
+    check(want > 0, "the range must not be empty");
+
+    // Read the real bytes so a valid commit is possible later.
+    std::ostringstream pname;
+    pname << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+          << pack_id << ".bin";
+    std::vector<uint8_t> good(want);
+    {
+        std::ifstream pfs(pname.str(), std::ios::binary);
+        check(static_cast<bool>(pfs), "cannot open the pack");
+        pfs.seekg(static_cast<std::streamoff>(start));
+        pfs.read(reinterpret_cast<char*>(good.data()), static_cast<std::streamsize>(want));
+    }
+
+    // A short buffer is a truncated response. It must be refused outright - slicing it would
+    // produce chunks that fail verification and blame the CDN for what was a local read bug.
+    check(casvfs_plan_commit_range(eng, plan, 0, good.data(), want - 1) == CASVFS_ERR_INVALID_ARG,
+          "a truncated range must be refused as an argument error");
+    check(casvfs_plan_commit_range(eng, plan, 0, good.data(), want + 1) == CASVFS_ERR_INVALID_ARG,
+          "an oversized buffer must be refused as an argument error");
+    // ...and none of those refusals may have left anything behind.
+    check(casvfs_plan_commit_range(eng, plan, 0, good.data(), want) == CASVFS_OK,
+          "the exact range must be accepted");
+
+    // Corrupted payload: same length, wrong bytes.
+    {
+        std::vector<uint8_t> bad = good;
+        bad[bad.size() / 2] ^= 0xFF;
+        casvfs_plan_t* p2 = casvfs_plan_create(eng, mbytes.data(), mbytes.size(), nullptr, nullptr,
+                                               nullptr, 0, 1, 64 * 1024, 4u << 20);
+        check(p2 != nullptr, "second plan failed");
+        check(casvfs_plan_commit_range(eng, p2, 0, bad.data(), bad.size()) == CASVFS_ERR_CRYPTO,
+              "a corrupted payload must be reported as a crypto failure");
+        casvfs_plan_destroy(p2);
+    }
+
+    // A plan made by one engine must not be usable against another: its chunk ids were resolved
+    // against the first one's keyring and store.
+    {
+        casvfs_engine_t* other = casvfs_create((dir / "store2").string().c_str(), 1u << 20, 4u << 20);
+        check(other != nullptr, "second engine create failed");
+        check(casvfs_plan_commit_range(other, plan, 0, good.data(), good.size()) ==
+                  CASVFS_ERR_INVALID_ARG,
+              "a plan must not commit into an engine it did not come from");
+        casvfs_destroy(other);
+    }
+
+    // Out-of-range index is an argument error, not a crash.
+    check(casvfs_plan_commit_range(eng, plan, 9999, good.data(), good.size()) ==
+              CASVFS_ERR_INVALID_ARG,
+          "an out-of-range index must be refused");
+    check(casvfs_plan_get_range(plan, 9999, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "get_range must refuse an out-of-range index");
+    // NULL outputs are allowed: a host may want only one of the three fields.
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_OK,
+          "get_range must accept NULL outputs");
+
+    casvfs_plan_destroy(plan);
+    check(casvfs_plan_range_count(nullptr) == 0, "a NULL plan must report zero ranges");
+    casvfs_plan_destroy(nullptr); // must not crash
+
+    casvfs_destroy(eng);
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_plan_handle_rejects_bad_range_bytes\n";
+}
+
 void test_unchanged_files_are_carried_over() {
     const fs::path dir = test_temp_root() / "casvfs_carry_over";
     std::error_code ec;
@@ -5663,6 +5732,7 @@ int main() {
     test_base_and_delta_modes();
     test_carry_over_refuses_cross_envelope_reuse();
     test_carry_over_never_runs_in_base_mode();
+    test_plan_handle_rejects_bad_range_bytes();
     test_unchanged_files_are_carried_over();
     test_chain_stops_at_the_base();
     test_cli_retain_and_verify();
