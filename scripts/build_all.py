@@ -37,21 +37,19 @@ def build_linux(args):
     build_dir = ROOT / "build" / "linux"
     dist_dir = ROOT / "dist" / "linux"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    zstd_flag = "ON" if args.use_zstd else "OFF"
     if shutil.which("cmake"):
         run([
             "cmake", "-S", ".", "-B", str(build_dir),
             "-DCMAKE_BUILD_TYPE=Release",
-            f"-DCASVFS_USE_ZSTD={zstd_flag}",
         ])
         run(["cmake", "--build", str(build_dir), "--parallel"])
-        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_ingest", "casvfs_cli"]:
+        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_cli"]:
             src = build_dir / f
             if src.exists():
                 shutil.copy2(src, dist_dir / f)
     else:
         run(["make", "all"])
-        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_ingest", "casvfs_cli"]:
+        for f in ["libcasvfs.so", "libcasvfs.a", "casvfs_cli"]:
             src = ROOT / "build" / "make" / f
             if src.exists():
                 shutil.copy2(src, dist_dir / f)
@@ -69,7 +67,6 @@ def build_android(args):
 
     abis = args.abis.split(",")
     dist_dir = ROOT / "dist" / "android"
-    zstd_flag = "ON" if args.use_zstd else "OFF"
 
     for abi in abis:
         abi = abi.strip()
@@ -85,7 +82,6 @@ def build_android(args):
             "-DCASVFS_BUILD_STATIC=OFF",
             "-DCASVFS_BUILD_TOOLS=OFF",
             "-DCASVFS_BUILD_TESTS=OFF",
-            f"-DCASVFS_USE_ZSTD={zstd_flag}",
         ])
         run(["cmake", "--build", str(build_dir), "--parallel"])
         out_abi = dist_dir / "jniLibs" / abi
@@ -100,11 +96,9 @@ def build_windows(args):
     build_dir = ROOT / "build" / f"windows-{args.arch}"
     dist_dir = ROOT / "dist" / f"windows-{args.arch}"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    zstd_flag = "ON" if args.use_zstd else "OFF"
 
     cfg_cmd = [
         "cmake", "-S", ".", "-B", str(build_dir),
-        f"-DCASVFS_USE_ZSTD={zstd_flag}",
     ]
     if platform.system() == "Windows":
         cfg_cmd += ["-A", "x64" if args.arch == "x64" else "Win32"]
@@ -126,7 +120,7 @@ def build_windows(args):
         run(["cmake", "--build", str(build_dir), "--parallel"])
         rel = build_dir
 
-    for name in ["casvfs.dll", "libcasvfs.dll", "casvfs.lib", "libcasvfs.dll.a", "casvfs_ingest.exe", "casvfs_cli.exe"]:
+    for name in ["casvfs.dll", "libcasvfs.dll", "casvfs.lib", "libcasvfs.dll.a", "casvfs_cli.exe"]:
         p = rel / name
         if p.exists():
             shutil.copy2(p, dist_dir / p.name)
@@ -138,15 +132,13 @@ def build_macos(args):
     build_dir = ROOT / "build" / "macos"
     dist_dir = ROOT / "dist" / "macos"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    zstd_flag = "ON" if args.use_zstd else "OFF"
     run([
         "cmake", "-S", ".", "-B", str(build_dir),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
-        f"-DCASVFS_USE_ZSTD={zstd_flag}",
     ])
     run(["cmake", "--build", str(build_dir), "--parallel"])
-    for f in ["libcasvfs.dylib", "libcasvfs.a", "casvfs_ingest", "casvfs_cli"]:
+    for f in ["libcasvfs.dylib", "libcasvfs.a", "casvfs_cli"]:
         src = build_dir / f
         if src.exists():
             shutil.copy2(src, dist_dir / f)
@@ -157,7 +149,6 @@ def build_macos(args):
 def build_ios(args):
     dist_dir = ROOT / "dist" / "ios"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    zstd_flag = "ON" if args.use_zstd else "OFF"
 
     dev_dir = ROOT / "build" / "ios-device"
     sim_dir = ROOT / "build" / "ios-sim"
@@ -170,7 +161,6 @@ def build_ios(args):
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCASVFS_BUILD_SHARED=OFF", "-DCASVFS_BUILD_STATIC=ON",
         "-DCASVFS_BUILD_TOOLS=OFF", "-DCASVFS_BUILD_TESTS=OFF",
-        f"-DCASVFS_USE_ZSTD={zstd_flag}",
     ])
     run(["cmake", "--build", str(dev_dir), "--parallel"])
 
@@ -183,7 +173,6 @@ def build_ios(args):
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCASVFS_BUILD_SHARED=OFF", "-DCASVFS_BUILD_STATIC=ON",
         "-DCASVFS_BUILD_TOOLS=OFF", "-DCASVFS_BUILD_TESTS=OFF",
-        f"-DCASVFS_USE_ZSTD={zstd_flag}",
     ])
     run(["cmake", "--build", str(sim_dir), "--parallel"])
 
@@ -207,7 +196,10 @@ def main():
     p.add_argument("--abis", default="arm64-v8a,armeabi-v7a,x86_64", help="Comma-separated Android ABIs")
     p.add_argument("--api-level", default="21", help="Android minSdkVersion (default: 21)")
     p.add_argument("--arch", default="x64", choices=["x64", "x86"], help="Windows target architecture")
-    p.add_argument("--use-zstd", action="store_true", help="Link system libzstd instead of built-in LZ77")
+    # zstd is a hard dependency now (it is the only compression the wire format has), so there
+    # is nothing to switch. The flag is accepted and ignored so existing invocations keep
+    # working.
+    p.add_argument("--use-zstd", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
 
     dispatch = {
