@@ -197,18 +197,31 @@ void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
     for (const auto& del : applied_patch_.deleted_paths) {
         file_table_.erase(del);
     }
-    std::vector<FileEntry> patch_opened;
-    uint32_t bad_key_id = 0;
-    if (!open_patch_entries_locked(applied_patch_, nullptr, patch_opened, &bad_key_id)) {
-        applied_patch_unreadable_keys_.insert(bad_key_id);
-        return;
-    }
+    // Envelope by envelope, deliberately not through open_patch_entries_locked(): that one stops
+    // at the first damaged envelope, and stopping here would drop the *readable* ones on the
+    // floor. A patch may span several key_ids - the public one plus an event key - so one event
+    // envelope failing to authenticate must not also unpublish the public entries, which are the
+    // only ones most clients will ever read.
     applied_patch_unreadable_keys_.clear();
-    for (auto& fe : patch_opened) {
-        std::string path = fe.virtual_path;
-        auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
-        file_snapshots_.emplace_back(snapshot);
-        file_table_[std::move(path)] = std::move(snapshot);
+    for (const auto& env : applied_patch_.manifest.envelopes) {
+        Key32 key{};
+        if (!keyring_.get_key(env.key_id, key)) continue;
+        std::vector<FileEntry> entries;
+        if (!open_envelope(env, key,
+                           patch_envelope_aad(applied_patch_.base_version,
+                                              applied_patch_.patch_id, env.key_id),
+                           entries)) {
+            // Recorded per key_id, which is what keeps that envelope's plan alive in GC while its
+            // neighbours are still collected by the filter.
+            applied_patch_unreadable_keys_.insert(env.key_id);
+            continue;
+        }
+        for (auto& fe : entries) {
+            std::string path = fe.virtual_path;
+            auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
+            file_snapshots_.emplace_back(snapshot);
+            file_table_[std::move(path)] = std::move(snapshot);
+        }
     }
 }
 
@@ -519,10 +532,8 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const PatchManifes
 }
 
 bool CasVfs::open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                       std::vector<FileEntry>& opened,
-                                       uint32_t* out_bad_key_id) const {
+                                       std::vector<FileEntry>& opened) const {
     opened.clear();
-    if (out_bad_key_id) *out_bad_key_id = 0;
     for (const auto& env : patch.manifest.envelopes) {
         Key32 key{};
         if (!keyring_.get_key(env.key_id, key)) continue;
@@ -536,9 +547,6 @@ bool CasVfs::open_patch_entries_locked(const PatchManifest& patch, std::string* 
                 *why = "the patch has an envelope that failed to authenticate (damaged or built "
                        "for another release)";
             }
-            // Reported so the caller can record exactly which envelope is unknown: GC then keeps
-            // that one's plan and nothing else.
-            if (out_bad_key_id) *out_bad_key_id = env.key_id;
             return false;
         }
         for (auto& fe : entries) opened.push_back(std::move(fe));

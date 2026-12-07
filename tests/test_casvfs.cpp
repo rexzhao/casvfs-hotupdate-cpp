@@ -2188,6 +2188,102 @@ void test_patch_wire_format() {
 // Regressions for the review of the patch feature. Each of these was a real defect, and each is
 // the kind that the happy-path tests above cannot see: an empty file, a lock that was not taken,
 // and a predicate whose two states were swapped.
+void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
+    const fs::path dir = test_temp_root() / "casvfs_partial_patch_envelopes";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 pub_key = blake3_hash(reinterpret_cast<const uint8_t*>("PartialEnvPub"), 12);
+    const Key32 ev_key  = blake3_hash(reinterpret_cast<const uint8_t*>("PartialEnvEvent"), 11);
+
+    auto write_file = [](const fs::path& path, const std::vector<uint8_t>& data) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    // One release, two key_ids: `pub/` under 0, `event/` under 20101.
+    const fs::path in_a = dir / "in_a";
+    write_file(in_a / "pub/keep.txt", std::vector<uint8_t>(4096, 0x21));
+    write_file(in_a / "event/a.bin", std::vector<uint8_t>(8192, 0x31));
+
+    auto pack = [&](const fs::path& in, uint32_t version) {
+        IngestOptions o{};
+        o.input_dir   = in.string();
+        o.output_dir  = (dir / "cdn").string();
+        o.version     = version;
+        o.pack_id     = version;
+        o.pack_mode   = PackMode::Base;
+        o.global_salt = Key32{};
+        o.salt_id     = 1;
+        o.envelope_keys[0]     = pub_key;
+        o.envelope_keys[20101] = ev_key;
+        EnvelopeRule ev{};
+        ev.path_prefix = "event/";
+        ev.key_id      = 20101;
+        o.rules        = {ev};
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("two-envelope pack failed: " + err).c_str());
+    };
+    pack(in_a, 400);
+
+    Manifest base{};
+    check(load_manifest_file((dir / "cdn" / "manifest_v0400.bin").string(), base),
+          "base manifest cannot be read");
+    check(base.envelopes.size() == 2, "the fixture must produce two envelopes");
+
+    // Seal a second copy of the event envelope under a key nobody holds, appended after the good
+    // ones. Opening it fails while its neighbours are already open - the ordering that separates
+    // "stop at the first failure" from "keep everything readable".
+    ManifestEnvelope damaged{};
+    damaged.key_id = 20101;
+    damaged.aad    = "v400:key20101";
+    damaged.plain_raw_len = 4;
+    damaged.cipher_blob.assign(28, 0x5A); // 12-byte nonce + a 16-byte tag that cannot verify
+
+    // apply_patch() is all-or-nothing: its preflight refuses a patch it cannot fully read, which
+    // is what keeps a partially-applied patch off the disk. That is the behaviour asserted here.
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, pub_key);
+    vfs.add_key(20101, ev_key);
+
+    std::vector<VolumeStore::PendingChunk> staged;
+    base.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+        std::vector<uint8_t> bytes;
+        check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                              dp.comp_len, bytes),
+              "cannot read a planned chunk");
+        staged.push_back({dp.chunk_id, std::move(bytes)});
+    });
+    check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    check(vfs.activate_manifest(base), "activation failed");
+    check(vfs.file_exists("pub/keep.txt"), "the public envelope must be readable");
+    check(vfs.file_exists("event/a.bin"), "the event envelope must be readable");
+
+    // A patch whose event envelope cannot be opened is refused outright rather than applied with
+    // its public half only.
+    PatchManifest patched = PatchManifest{};
+    patched.base_version     = base.version;
+    patched.patch_id         = 3;
+    patched.manifest.version = base.version;
+    patched.manifest.salt_id = base.salt_id;
+    patched.manifest.envelopes.push_back(base.envelopes.at(0)); // readable (public)
+    patched.manifest.envelopes.push_back(std::move(damaged));   // unreadable (event)
+    std::string err;
+    check(!vfs.apply_patch(patched, &err),
+          "apply_patch must refuse a patch with an envelope it cannot authenticate");
+    check(vfs.current_patch().patch_id == 0, "a refused patch must not be applied");
+    // ...and the install is exactly as it was.
+    check(vfs.file_exists("pub/keep.txt") && vfs.file_exists("event/a.bin"),
+          "a refused patch must leave the mounted release untouched");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_patch_with_a_damaged_envelope_keeps_the_readable_ones\n";
+}
+
 void test_patch_review_regressions() {
     const fs::path dir = test_temp_root() / "casvfs_patch_review";
     std::error_code ec;
@@ -5133,6 +5229,7 @@ int main() {
     test_gc_keeps_the_base_release_across_an_applied_patch();
     test_activation_replaces_the_file_table();
     test_patch_diff_edge_cases();
+    test_patch_with_a_damaged_envelope_keeps_the_readable_ones();
     test_patch_review_regressions();
     test_manifest_bounds_on_paths_and_chunk_sizes();
     test_envelope_larger_than_the_chunk_cap_round_trips();

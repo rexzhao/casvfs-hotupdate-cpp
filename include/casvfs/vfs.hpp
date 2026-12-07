@@ -259,11 +259,12 @@ private:
     std::vector<DownloadPlanEntry> patch_missing_chunks_locked(const PatchManifest& patch,
                                                              const SyncFilter& filter) const;
     // Every patch envelope this keyring can open, or false with `why` when one it CAN open fails
-    // to authenticate (a damaged or spliced patch). In that case `out_bad_key_id` names the
-    // envelope, so the caller can record exactly which one is unknown to GC.
+    // to authenticate (a damaged or spliced patch). All-or-nothing: the caller for this is
+    // apply_patch()'s readiness preflight, where a partial table must not be published at all.
+    // apply_opened_entries_locked() opens the same envelopes itself, one at a time, because there
+    // a damaged one has to leave its neighbours in the table.
     bool open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                   std::vector<FileEntry>& opened,
-                                   uint32_t* out_bad_key_id = nullptr) const;
+                                   std::vector<FileEntry>& opened) const;
 
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
