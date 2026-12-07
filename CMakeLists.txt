@@ -21,17 +21,30 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(CASVFS_SOURCES
+# Everything a client needs at runtime: read chunks, open manifests and patches, mount, collect.
+#
+# This is what the shared library is built from, so it is deliberately narrow - a player links it
+# on Android and iOS, where every megabyte and every exported symbol costs. Nothing here packs.
+set(CASVFS_RUNTIME_SOURCES
     src/crypto.cpp
-    src/fastcdc.cpp
     src/codec.cpp
     src/manifest.cpp
     src/patch.cpp
     src/volume_store.cpp
     src/vfs.cpp
-    src/ingest.cpp
     src/casvfs_c.cpp
 )
+
+# Offline authoring: chunking a tree into a release, and deriving a patch between two of them.
+# Only the CLI, the tests and the static library need these; FASTCDC is the chunker, and
+# ingest.cpp is the packer that drives it.
+set(CASVFS_OFFLINE_SOURCES
+    src/fastcdc.cpp
+    src/ingest.cpp
+    src/patch_build.cpp
+)
+
+set(CASVFS_SOURCES ${CASVFS_RUNTIME_SOURCES} ${CASVFS_OFFLINE_SOURCES})
 
 find_package(Threads REQUIRED)
 
@@ -93,7 +106,11 @@ set(CASVFS_EXTRA_DEFS "")
 
 # Shared library (.so on Linux/Android, .dll on Windows, .dylib on macOS)
 if(CASVFS_BUILD_SHARED AND NOT IOS)
-    add_library(casvfs_shared SHARED ${CASVFS_SOURCES})
+    # Runtime sources only. The offline half (run_ingest, build_patch_between, FastCDC) is not
+    # linked in: a game client never packs, and shipping the packer in the .so/.dll would carry
+    # the chunker plus the whole ingest pipeline on every phone. Anything that needs both links
+    # casvfs_static (or casvfs_offline) instead.
+    add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES})
     set_target_properties(casvfs_shared PROPERTIES OUTPUT_NAME "casvfs")
     # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.1 and create symlinks.
     # Android loads the file straight from jniLibs by its exact name, so a versioned soname

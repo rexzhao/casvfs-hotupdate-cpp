@@ -227,8 +227,15 @@ bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
         ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFull);
         DWORD to_read = static_cast<DWORD>(std::min<size_t>(len - done, 0x40000000u));
         DWORD got = 0;
-        // A read with an explicit OVERLAPPED offset does not touch the file pointer, which is
-        // what makes one HANDLE safe for concurrent readers.
+        // A read with an explicit OVERLAPPED offset addresses that offset, so two readers never
+        // resolve to the wrong position. This is a *synchronous* HANDLE (no
+        // FILE_FLAG_OVERLAPPED), and the NT kernel serialises concurrent ReadFile calls on one
+        // file object internally, so the requests are safe rather than parallel.
+        //
+        // Do not "fix" that by adding FILE_FLAG_OVERLAPPED: an asynchronous handle requires its
+        // own hEvent per operation, and reusing one without it makes a reader wake for
+        // somebody else's completion. The concurrency that matters is already here - different
+        // volumes use different handles, and the lock covers only the lookup.
         if (!ReadFile(h, dst + done, to_read, &got, &ov) || got == 0) {
             failed = true;
             break;

@@ -1,0 +1,222 @@
+// Building a patch from two published releases - offline only.
+//
+// Split out of patch.cpp so a client library does not have to carry it. Reading and applying a
+// patch is runtime work (patch.cpp); deriving one needs both releases' manifests, every envelope
+// key, and a pack writer, and nothing in a player ever calls it. Keeping the two in one
+// translation unit meant the packer's dependencies came along in every shared library build.
+#include "casvfs/patch.hpp"
+
+#include "casvfs/crypto.hpp"
+#include "casvfs/manifest.hpp"
+#include "fs_utf8.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <iomanip>
+#include <map>
+#include <set>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace casvfs {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// Two entries are the same file when a client would read the same bytes: same size, same tags,
+// and the same chunk sequence. Comparing chunk ids (not offsets) is what makes this independent
+// of where the blocks happen to live - a delta repack that moved a chunk keeps it unchanged.
+bool same_file(const FileEntry& a, const FileEntry& b) {
+    if (a.raw_size != b.raw_size) return false;
+    if (a.tags != b.tags) return false;
+    if (a.chunks.size() != b.chunks.size()) return false;
+    for (size_t i = 0; i < a.chunks.size(); ++i) {
+        if (a.chunks[i].chunk_id != b.chunks[i].chunk_id) return false;
+        if (a.chunks[i].raw_offset != b.chunks[i].raw_offset) return false;
+        if (a.chunks[i].raw_len != b.chunks[i].raw_len) return false;
+        if (a.chunks[i].flags != b.chunks[i].flags) return false;
+    }
+    return true;
+}
+
+std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint32_t id) {
+    std::ostringstream oss;
+    oss << out_dir << "/patch_v" << std::setw(4) << std::setfill('0') << base << "_p"
+        << std::setw(4) << std::setfill('0') << id << ".bin";
+    return oss.str();
+}
+
+} // namespace
+
+bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, std::string& err) {
+    out = PatchBuildReport{};
+
+    ReleaseSnapshot from{};
+    ReleaseSnapshot to{};
+    if (!load_release_snapshot(opts.from_manifest, opts.keys, from, err)) {
+        err = "from release: " + err;
+        return false;
+    }
+    if (!load_release_snapshot(opts.to_manifest, opts.keys, to, err)) {
+        err = "to release: " + err;
+        return false;
+    }
+    out.version_from = from.version;
+    out.version_to   = to.version;
+    if (from.version == to.version) {
+        // Same version twice would produce a patch whose base_version equals the release it
+        // targets, which no client can apply meaningfully. Comparing file counts as well would
+        // let a same-version pair through whenever the two happened to differ, and the default
+        // patch id (the target version) would then collide with its own base.
+        err = "the two releases are the same version (v" + std::to_string(from.version) + ")";
+        return false;
+    }
+
+    const uint32_t patch_id = opts.patch_id != 0 ? opts.patch_id : to.version;
+
+    // The diff. "changed" means "a client holding the from-release needs this entry from the
+    // patch"; everything else is already on its disk.
+    std::vector<ReleaseFile> changed;
+    std::vector<std::string> deleted;
+    for (const auto& kv : to.files) {
+        const auto it = from.files.find(kv.first);
+        if (it == from.files.end()) {
+            ++out.files_added;
+            changed.push_back(kv.second);
+            continue;
+        }
+        // key_id is part of "the same file": a file re-sealed under another key is served from a
+        // different envelope, so a client holding the old release must be given it again. It
+        // matters most for an empty file, where the chunk comparison has nothing to look at.
+        if (it->second.key_id != kv.second.key_id ||
+            !same_file(it->second.entry, kv.second.entry)) {
+            ++out.files_changed;
+            changed.push_back(kv.second);
+        } else {
+            ++out.files_unchanged;
+        }
+    }
+    for (const auto& kv : from.files) {
+        if (to.files.find(kv.first) == to.files.end()) {
+            ++out.files_deleted;
+            deleted.push_back(kv.first);
+        }
+    }
+    std::sort(deleted.begin(), deleted.end());
+
+    if (changed.empty() && deleted.empty()) {
+        out.skipped_reason = "the two releases have identical file tables";
+        return true;
+    }
+    if (opts.max_files > 0 && changed.size() + deleted.size() > opts.max_files) {
+        out.skipped_reason = std::to_string(changed.size() + deleted.size()) +
+                             " file(s) differ, over the --max-files limit of " +
+                             std::to_string(opts.max_files) +
+                             "; this is a release, not a hotfix";
+        return true;
+    }
+
+    // The plan. Every chunk the changed entries reference is located where the TO release says
+    // it lives - in this release's own pack or in a historical one - so the patch adds no bytes
+    // and no new pack.
+    PatchManifest patch{};
+    patch.base_version     = from.version;
+    patch.patch_id         = patch_id;
+    patch.deleted_paths    = deleted;
+    patch.manifest.version = from.version;
+    patch.manifest.salt_id = to.salt_id;
+
+    // The target release's own plan is the authority for where a chunk lives. It came out of the
+    // snapshot read above, so this does not touch the packs a second time.
+    //
+    // fmt 9: the plan is per envelope, so each chunk is routed back to the key_id whose envelope
+    // carries it. The chunk itself does not publish that, but ReleaseFile does - `locate()` is
+    // always called for a chunk of a known file, so the key_id travels with the entry instead of
+    // needing a separate chunk -> key_id index.
+
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> to_locations;
+    to_locations.reserve(to.download_plan.size());
+    for (const auto& dp : to.download_plan) to_locations[dp.chunk_id] = dp;
+
+    // Per-key_id plan and index: plan_pos is an index into the payload envelope's own plan now,
+    // so one shared vector would make every envelope's indices ambiguous.
+    std::map<uint32_t, std::vector<DownloadPlanEntry>> plan_by_key;
+    std::map<uint32_t, std::unordered_map<Hash32, size_t, Hash32Hash>> index_by_key;
+    // What a client holding the from-release already has on disk. Reusing a chunk it already
+    // stores costs no download, so it must not be counted in new_bytes - that field is what the
+    // release script quotes as "this hotfix costs N bytes", and counting shared chunks inflated
+    // it by everything the two releases have in common.
+    std::unordered_set<Hash32, Hash32Hash> from_chunks;
+    from_chunks.reserve(from.download_plan.size());
+    for (const auto& dp : from.download_plan) from_chunks.insert(dp.chunk_id);
+
+    auto locate = [&](const Hash32& id, uint32_t key_id) -> bool {
+        auto& plan  = plan_by_key[key_id];
+        auto& index = index_by_key[key_id];
+        if (index.find(id) != index.end()) return true;
+        const auto it = to_locations.find(id);
+        if (it == to_locations.end()) return false;
+        index[id] = plan.size();
+        plan.push_back(it->second);
+        if (from_chunks.find(id) == from_chunks.end()) out.new_bytes += it->second.comp_len;
+        return true;
+    };
+
+    std::map<uint32_t, std::vector<FileEntry>> by_key;
+    for (auto& rf : changed) {
+        for (const auto& c : rf.entry.chunks) {
+            // Owned by the envelope the entry came out of, not inferred from the chunk.
+            if (!locate(c.chunk_id, rf.key_id)) {
+                err = "chunk " + std::string("of ") + rf.entry.virtual_path +
+                      " is not described by the target release's plan";
+                return false;
+            }
+        }
+        by_key[rf.key_id].push_back(std::move(rf.entry));
+    }
+    for (const auto& kv : plan_by_key) out.chunk_count += kv.second.size();
+
+    // Seal one envelope per key_id, under the patch AAD so it cannot be moved into a manifest.
+    for (auto& kv : by_key) {
+        const auto kit = opts.keys.find(kv.first);
+        if (kit == opts.keys.end()) {
+            err = "no --key for key_id=" + std::to_string(kv.first);
+            return false;
+        }
+        ManifestEnvelope env = seal_envelope(
+            kv.first, patch_envelope_aad(from.version, patch_id, kv.first), kit->second, kv.second,
+            plan_by_key[kv.first], opts.compression_level);
+        if (env.cipher_blob.empty()) {
+            err = "failed to seal the patch envelope for key_id=" + std::to_string(kv.first);
+            return false;
+        }
+        patch.manifest.envelopes.push_back(std::move(env));
+    }
+
+    // Default to the directory the target manifest lives in: a release script that names
+    // --to but not --out means "put the patch next to it", not "write to the current
+    // directory" (and definitely not to an empty path).
+    std::string out_dir = opts.output_dir;
+    if (out_dir.empty()) {
+        out_dir = fsutf8::utf8_from_path(fsutf8::path_from_utf8(opts.to_manifest).parent_path());
+        if (out_dir.empty()) out_dir = ".";
+    }
+    std::error_code dir_ec;
+    fs::create_directories(fsutf8::path_from_utf8(out_dir), dir_ec);
+    if (dir_ec) {
+        err = "cannot create " + out_dir + ": " + dir_ec.message();
+        return false;
+    }
+    const std::string path = patch_file_path_for(out_dir, from.version, patch_id);
+    if (!save_patch_manifest_file(path, patch)) {
+        err = "cannot write " + path;
+        return false;
+    }
+    out.patch_path = path;
+    return true;
+}
+
+} // namespace casvfs

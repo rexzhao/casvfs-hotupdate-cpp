@@ -78,7 +78,9 @@ bool open_envelope(const ManifestEnvelope& env,
                    const std::string& expected_aad,
                    std::vector<FileEntry>& out_entries);
 
-// Serialize / deserialize full Manifest binary representation (fmt_ver 3 only)
+// Serialize / deserialize a full Manifest image. The reader accepts exactly kManifestFmtVer and
+// reports anything else as unreadable; use peek_manifest_fmt_ver() to tell "another version" apart
+// from "corrupt" before blaming the file.
 std::vector<uint8_t> serialize_manifest(const Manifest& manifest);
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out);
 

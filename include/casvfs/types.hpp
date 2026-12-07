@@ -68,12 +68,14 @@ constexpr uint32_t kManifestFmtVer = 9u;
 // wants to include it, since "no tag" must not silently mean "never downloaded".
 inline constexpr const char* kDefaultTag = "core";
 
-// Ser-invariant physical size of one ChunkRef on the wire: plan_index(4) +
-// enc_key(32) + raw_len(4) + flags(1). chunk_id/comp_len/raw_offset are no longer
-// stored: they are rehydrated from the manifest's download_plan and the
-// within-file chunk order when the envelope is opened.
-// plan_pos(4) + raw_len(4) + flags(1): fmt 5 dropped the per-chunk key, so the synthetic
-// nonce rides at the front of the chunk blob instead of in the manifest.
+// Ser-invariant physical size of one ChunkRef on the wire: plan_pos(4) + raw_len(4) + flags(1).
+//
+// chunk_id, comp_len and raw_offset are not stored. They are rehydrated when the envelope is
+// opened - the first two from that envelope's own download_plan at plan_pos, the third from the
+// within-file chunk order - so a manifest describes the same file in 9 bytes per chunk.
+//
+// The synthetic per-chunk nonce rides at the front of the chunk blob rather than in the manifest;
+// it has since fmt 5, when the per-chunk content key was dropped.
 constexpr size_t kChunkRefWireBytes = 4 + 4 + 1;
 
 // Upper bound on one chunk's *plaintext* size. FastCDC's max chunk (512 KB by default) is what a

@@ -154,8 +154,8 @@ void print_usage(const char* prog) {
         << "  pack          Package an input directory into CDN pack + version manifest\n"
         << "  make-patch    Derive a hotfix layer from two published releases\n"
         << "  plan          Compare local CAS store against a manifest and print download plan\n"
-        << "  sync          Download missing chunks from local CDN pack files (simulated HTTP Range) & commit\n"
-        << "  dump          Extract/dump a virtual file from local CAS store (with BLAKE3 verification)\n"
+        << "  sync          Download missing chunks from local CDN pack files (simulated HTTP Range)\n"
+        << "  dump          Extract/dump a virtual file from the local CAS store\n"
         << "  ls            List unlocked virtual files in the local CAS store\n"
         << "  activate      Activate a manifest on the local CAS store\n"
         << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
@@ -194,9 +194,7 @@ void print_usage(const char* prog) {
 // only churn the diff.
 std::string pack_name_for(uint32_t pack_id);
 bool pack_id_from_name(const std::string& name, uint32_t& out_id);
-bool manifest_version_from_name(const std::string& name, uint32_t& out_version,
-                                bool* out_is_root = nullptr);
-std::string human_size(uint64_t bytes);
+bool manifest_version_from_name(const std::string& name, uint32_t& out_version);
 
 // One pack a release still needs, and what it claims from it.
 struct PackNeed {
@@ -805,7 +803,7 @@ int cmd_plan(int argc, char** argv) {
     // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
     if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
         std::cerr << "Usage: casvfs_cli plan --store <dir> [--manifest <path>] [--patch <path>]... "
-                     "[--mode NAME] [--tag T...] [--file P...]\n"
+                     "[--tag T...] [--file P...] [--locked-key-id N...] [--key id:64hex...]\n"
                      "        [--key id:64hex...] [--max-gap N] [--max-range N] [--verbose] [--json]\n"
                      "  --tag/--file need --key (or a populated keyring): a locked envelope has no\n"
                      "  readable file table, so its files cannot be matched by tag or path.\n";
@@ -868,8 +866,8 @@ int cmd_plan(int argc, char** argv) {
         for (const auto& d : patch.deleted_paths) std::cout << d << ' ';
         std::cout << "\n"
                   << "  missing chunks:  " << patch_missing.size() << "\n"
-                  << "  data payload:    " << human_size(payload) << "\n"
-                  << "  CDN read:        " << human_size(read_bytes) << "  in "
+                  << "  data payload:    " << cli_progress::human_bytes(payload) << "\n"
+                  << "  CDN read:        " << cli_progress::human_bytes(read_bytes) << "  in "
                   << patch_ranges.size() << " range(s)\n";
         return 0;
     }
@@ -1335,7 +1333,6 @@ int cmd_dump(int argc, char** argv) {
 #endif
         constexpr size_t kBuf = 128 * 1024;
         std::vector<uint8_t> buf(kBuf);
-        casvfs::Blake3Hasher hasher;
         uint64_t pos = 0;
         const uint64_t total = h->entry->raw_size;
         while (pos < total) {
@@ -1345,7 +1342,6 @@ int cmd_dump(int argc, char** argv) {
                 return 1;
             }
             if (n == 0) break;
-            hasher.update(buf.data(), static_cast<size_t>(n));
             std::cout.write(reinterpret_cast<const char*>(buf.data()), n);
             pos += static_cast<uint64_t>(n);
         }
@@ -1812,27 +1808,19 @@ bool pack_id_from_name(const std::string& name, uint32_t& out_id) {
     return true;
 }
 
-bool manifest_version_from_name(const std::string& name, uint32_t& out_version,
-                               bool* out_is_root) {
+bool manifest_version_from_name(const std::string& name, uint32_t& out_version) {
+    // One manifest per release since fmt 6, so a version name has exactly one spelling:
+    // "manifest_vNNNN.bin". The former ".root.bin" split is gone and is not accepted - a
+    // directory still holding one would otherwise be read as a release whose plan says
+    // something different from what the packs contain.
     constexpr const char* kPrefix = "manifest_v";
     constexpr const char* kExt    = ".bin";
-    constexpr const char* kRoot   = ".root";
     const size_t prefix_len = std::strlen(kPrefix);
     const size_t ext_len    = std::strlen(kExt);
     if (name.size() <= prefix_len + ext_len) return false;
     if (name.compare(0, prefix_len, kPrefix) != 0) return false;
     if (name.compare(name.size() - ext_len, ext_len, kExt) != 0) return false;
-    // "manifest_vNNNN.root.bin" is the Step 3 form. It has to be recognised here or the
-    // directory scan below would skip it while the packs it references still looked
-    // unreferenced.
-    bool is_root = false;
-    size_t digits_end = name.size() - ext_len;
-    const size_t root_len = std::strlen(kRoot);
-    if (digits_end >= prefix_len + root_len &&
-        name.compare(digits_end - root_len, root_len, kRoot) == 0) {
-        is_root = true;
-        digits_end -= root_len;
-    }
+    const size_t digits_end = name.size() - ext_len;
     uint64_t parsed = 0;
     for (size_t i = prefix_len; i < digits_end; ++i) {
         if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
@@ -1841,26 +1829,7 @@ bool manifest_version_from_name(const std::string& name, uint32_t& out_version,
     }
     if (digits_end <= prefix_len) return false;
     out_version = static_cast<uint32_t>(parsed);
-    if (out_is_root != nullptr) *out_is_root = is_root;
     return true;
-}
-
-std::string human_size(uint64_t bytes) {
-    static const char* kUnits[] = {"B", "KB", "MB", "GB", "TB"};
-    double value = static_cast<double>(bytes);
-    size_t unit = 0;
-    while (value >= 1024.0 && unit + 1 < sizeof(kUnits) / sizeof(kUnits[0])) {
-        value /= 1024.0;
-        ++unit;
-    }
-    char buf[64];
-    if (unit == 0) {
-        std::snprintf(buf, sizeof(buf), "%llu %s", static_cast<unsigned long long>(bytes),
-                      kUnits[unit]);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%.1f %s", value, kUnits[unit]);
-    }
-    return std::string(buf);
 }
 
 bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
@@ -2160,7 +2129,7 @@ int cmd_retain(int argc, char** argv) {
         for (const auto& name : missing) std::cerr << "  " << name << "\n";
     }
 
-    std::cout << "Must keep (" << kept.size() << ", " << human_size(keep_bytes) << "):\n";
+    std::cout << "Must keep (" << kept.size() << ", " << cli_progress::human_bytes(keep_bytes) << "):\n";
     for (const auto& file : kept) {
         std::cout << "  " << file.name;
         if (has_base && file.name == base.pack) std::cout << "   (base pack)";
@@ -2171,15 +2140,15 @@ int cmd_retain(int argc, char** argv) {
             users.erase(std::unique(users.begin(), users.end()), users.end());
             for (uint32_t v : users) std::cout << " v" << v;
         }
-        std::cout << "  " << human_size(file.bytes) << "\n";
+        std::cout << "  " << cli_progress::human_bytes(file.bytes) << "\n";
     }
 
     std::cout << "\nDeletable, nothing references them (" << droppable.size() << ", "
-              << human_size(drop_bytes) << "):\n";
+              << cli_progress::human_bytes(drop_bytes) << "):\n";
     if (droppable.empty()) {
         std::cout << "  (none)\n";
     } else if (verbose) {
-        for (const auto& file : droppable) std::cout << "  " << file.name << "  " << human_size(file.bytes) << "\n";
+        for (const auto& file : droppable) std::cout << "  " << file.name << "  " << cli_progress::human_bytes(file.bytes) << "\n";
     } else {
         // Compress consecutive ids into ranges so a long history stays readable. droppable
         // is already in numeric order, so adjacency here is real adjacency.
@@ -2248,7 +2217,7 @@ int cmd_verify(int argc, char** argv) {
         std::cout.flush();
         if (!exists) {
             std::cerr << "  MISSING  " << pack_name_for(kv.first) << "  (" << kv.second.chunks
-                      << " chunks, needs " << human_size(kv.second.end) << ")\n";
+                      << " chunks, needs " << cli_progress::human_bytes(kv.second.end) << ")\n";
             ++problems;
             continue;
         }
@@ -2265,7 +2234,7 @@ int cmd_verify(int argc, char** argv) {
             continue;
         }
         std::cout << "  ok       " << pack_name_for(kv.first) << "  (" << kv.second.chunks
-                  << " chunks, " << human_size(size) << ")\n";
+                  << " chunks, " << cli_progress::human_bytes(size) << ")\n";
     }
 
     if (problems != 0) {

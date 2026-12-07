@@ -65,8 +65,13 @@ bool chacha20_poly1305_decrypt(
 
 // Salted MLE helpers:
 // K = BLAKE3_Keyed(salt, payload)
-// C = ChaCha20-Poly1305(K, nonce=0, aad="", P)
+// C = ChaCha20-Poly1305(K, nonce, aad = "", P)
 // ChunkID = BLAKE3(C)
+//
+// The nonce is synthetic and deterministic (derived from the key and the plaintext so offline
+// builds are reproducible), not a fixed zero: a constant nonce under one key would repeat the
+// keystream and leak the XOR of two payloads. It travels with the chunk as the first 12 bytes of
+// the blob, which is why the stored chunk is 12 bytes longer than plaintext + tag.
 struct MleEncryptedChunk {
     Hash32 chunk_id{};
     // nonce(12) || ciphertext || tag: the synthetic nonce travels with the chunk instead of
