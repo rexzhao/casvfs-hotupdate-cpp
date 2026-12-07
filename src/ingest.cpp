@@ -4,6 +4,8 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/volume_store.hpp"
+#include "ingest_inputs.hpp"
+#include "ingest_json.hpp"
 #include <algorithm>
 #include <condition_variable>
 #include <thread>
@@ -29,19 +31,6 @@ struct PendingFile {
     FileEntry entry;
 };
 
-
-std::string normalize_vpath(const fs::path& rel) {
-    // UTF-8, not path::generic_string(): on Windows that returns the ANSI code page, so a
-    // file named with non-ASCII characters would get a virtual path that no client, tag or
-    // whitelist entry can ever match. fsutf8::utf8_from_path() goes through UTF-16, and the
-    // backslashes it leaves are folded to '/' below.
-    std::string s = fsutf8::utf8_from_path(rel);
-    for (char& c : s) {
-        if (c == '\\') c = '/';
-    }
-    while (!s.empty() && s[0] == '/') s.erase(s.begin());
-    return s;
-}
 
 const EnvelopeRule* match_rule(const std::string& vpath, const std::vector<EnvelopeRule>& rules) {
     const EnvelopeRule* best = nullptr;
@@ -109,124 +98,6 @@ std::string release_index_path(const std::string& output_dir, uint32_t version) 
     return oss.str();
 }
 
-// Directory of `artifact` relative to the directory holding the release index, so a
-// host can resolve an artifact that lives on another CDN path or bucket. Generic
-// separators, "." when both live in the same directory.
-std::string index_relative_dir(const std::string& index_dir, const std::string& artifact) {
-    std::error_code ec;
-    auto rel = fs::relative(fsutf8::path_from_utf8(artifact).parent_path(), fsutf8::path_from_utf8(index_dir), ec);
-    if (ec) return fsutf8::utf8_from_path(fsutf8::path_from_utf8(artifact).parent_path());
-    std::string text = fsutf8::utf8_from_path(rel);
-    return text.empty() ? "." : text;
-}
-
-std::string file_name_of(const std::string& path) {
-    return fsutf8::utf8_from_path(fsutf8::path_from_utf8(path).filename());
-}
-
-std::string json_escape(const std::string& in) {
-    std::string out;
-    out.reserve(in.size() + 8);
-    for (char c : in) {
-        switch (c) {
-            case '\\': out += "\\\\"; break;
-            case '"':  out += "\\\""; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:   out += c; break;
-        }
-    }
-    return out;
-}
-
-// Release index: the authoritative "go live" switch that tells a host which manifest and
-// pack to consume. A release publishes exactly one pair, so the index describes it directly
-// instead of a full/delta split.
-std::string build_release_index(const IngestOptions& opts,
-                                const IngestReport& report,
-                                const std::string& index_dir) {
-    const bool base = opts.pack_mode == PackMode::Base;
-    std::ostringstream js;
-    js << "{\n"
-       << "  \"version\": " << opts.version << ",\n"
-       << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
-       << "  \"salt_id\": " << opts.salt_id << ",\n"
-       << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
-       << ", \"avg\": " << opts.cdc_config.avg_size
-       << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-       << "  \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path))
-       << "\",\n"
-       << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
-       << "  \"pack_id\": " << opts.pack_id << ",\n"
-       << "  \"pack\": \"" << json_escape(file_name_of(report.pack_path)) << "\",\n"
-       << "  \"pack_bytes\": " << report.new_pack_bytes << ",\n"
-       << "  \"chunks\": " << report.new_unique_chunks;
-    if (!base) {
-        // Which historical packs this manifest still references: the retention contract,
-        // and the answer to "can a client that skipped these versions still update".
-        js << ",\n  \"base_versions\": [";
-        bool first_base = true;
-        // The list is de-duplicated: a caller that passed the same manifest twice would
-        // otherwise publish a version twice, which tells a reader nothing.
-        std::set<uint32_t> emitted_versions;
-        for (const auto& pm : opts.previous_manifests) {
-            // Re-packing a version must not list itself as its own base.
-            if (pm.version == opts.version) continue;
-            if (!emitted_versions.insert(pm.version).second) continue;
-            if (!first_base) js << ", ";
-            first_base = false;
-            js << pm.version;
-        }
-        js << "]";
-    }
-    js << "\n}\n";
-    return js.str();
-}
-
-bool parse_manifest_filename(const std::string& name, uint32_t& version, bool& full) {
-    static const std::string kPrefix = "manifest_v";
-    if (name.rfind(kPrefix, 0) != 0) return false;
-    size_t i = kPrefix.size();
-    if (i >= name.size() || !std::isdigit(static_cast<unsigned char>(name[i]))) return false;
-    uint64_t parsed = 0;
-    while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
-        parsed = parsed * 10 + static_cast<uint64_t>(name[i] - '0');
-        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
-        ++i;
-    }
-    version = static_cast<uint32_t>(parsed);
-    const std::string rest = name.substr(i);
-    if (rest == ".bin") { full = false; return true; }
-    if (rest == ".full.bin") { full = true; return true; }
-    return false;
-}
-
-// Minimal reader for the base_versions array of a release index we wrote ourselves.
-bool read_index_base_versions(const std::string& index_path, std::vector<uint32_t>& out) {
-    std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
-    if (!ifs) return false;
-    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    const auto key_pos = text.find("\"base_versions\"");
-    if (key_pos == std::string::npos) return true; // no delta section
-    const auto open_pos = text.find('[', key_pos);
-    const auto close_pos = open_pos == std::string::npos ? std::string::npos : text.find(']', open_pos);
-    if (close_pos == std::string::npos) return false;
-    size_t i = open_pos + 1;
-    while (i < close_pos) {
-        if (!std::isdigit(static_cast<unsigned char>(text[i]))) { ++i; continue; }
-        uint64_t parsed = 0;
-        while (i < close_pos && std::isdigit(static_cast<unsigned char>(text[i]))) {
-            parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
-            if (parsed > std::numeric_limits<uint32_t>::max()) return false;
-            ++i;
-        }
-        out.push_back(static_cast<uint32_t>(parsed));
-    }
-    return true;
-}
-
-
 // Reads the next inputs on a few threads while the main thread chunks, hashes and writes
 // the current one.
 //
@@ -245,7 +116,7 @@ public:
     using Transform = std::function<bool(const std::string&, std::vector<uint8_t>&,
                                         std::string&)>;
 
-    FilePrefetcher(const std::vector<std::pair<std::string, fs::path>>& files, size_t readers,
+    FilePrefetcher(const std::vector<detail::InputFile>& files, size_t readers,
                    const Transform* transform = nullptr)
         : files_(files), transform_(transform) {
         if (files_.size() < 2) return; // nothing to overlap
@@ -315,7 +186,7 @@ private:
     // transform (an asset bundle, say) overlaps the main thread's chunking instead of
     // serialising in front of it.
     bool read_file(size_t index, std::vector<uint8_t>& data, bool& too_large, std::string& err) {
-        const fs::path& path = files_[index].second;
+        const fs::path& path = files_[index].path;
         bool ok = read_raw(path, data, too_large, err);
         // An empty std::function is not a null pointer: calling one throws bad_function_call,
         // which is exactly what a run without a transform hit.
@@ -371,7 +242,7 @@ private:
     bool apply_transform(size_t index, std::vector<uint8_t>& data, std::string& err) {
         if (transform_ == nullptr || !*transform_) return true;
         std::string transform_error;
-        if (!(*transform_)(files_[index].first, data, transform_error)) {
+        if (!(*transform_)(files_[index].vpath, data, transform_error)) {
             err = transform_error.empty() ? "content transform failed" : transform_error;
             data.clear();
             return false;
@@ -382,7 +253,7 @@ private:
     // Reads a file without the prefetch cap, then transforms it. Used by the inline path for
     // files the workers refused as too large.
     bool read_file_uncapped(size_t index, std::vector<uint8_t>& data, std::string& err) {
-        std::ifstream in(files_[index].second, std::ios::binary | std::ios::ate);
+        std::ifstream in(files_[index].path, std::ios::binary | std::ios::ate);
         if (!in) {
             err = "cannot open";
             return false;
@@ -451,7 +322,7 @@ private:
         readers_ = 0;
     }
 
-    const std::vector<std::pair<std::string, fs::path>>& files_;
+    const std::vector<detail::InputFile>& files_;
     const Transform*             transform_ = nullptr;
     size_t                       readers_ = 0;
     std::vector<Slot>            slots_;
@@ -522,141 +393,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Collect the input files. A whitelist replaces the recursive scan: it is the only
-    // way to pack a subset of a tree that also holds build junk, and "strictly these
-    // files" is easier to audit than any include/exclude pattern.
-    std::vector<std::pair<std::string, fs::path>> files;
-    if (!opts.include_files.empty()) {
-        std::set<std::string> seen;
-        for (const auto& raw : opts.include_files) {
-            if (raw.empty()) {
-                out_error = "Whitelist entry is empty";
-                return false;
-            }
-            // Validate the path as written, before normalize_vpath() strips a leading
-            // '/': doing it afterwards would turn "/etc/passwd" into the harmless
-            // relative "etc/passwd" and pack a file the release never meant to ship.
-            const fs::path as_path = fsutf8::path_from_utf8(raw);
-            // is_absolute() alone is not enough on Windows: "C:secret.txt" has a root name
-            // and "/Windows/win.ini" a root directory, and either one makes the join below
-            // drop the input directory. std::filesystem::operator/ treats both as replacing
-            // the left-hand side, so the file outside --in would be packed as if inside it.
-            if (as_path.is_absolute() || as_path.has_root_name() ||
-                as_path.has_root_directory()) {
-                out_error = "Whitelist entry escapes the input directory: " + raw;
-                return false;
-            }
-            // Two spellings of one file ("a/./b" and "a/b") must not slip past the
-            // duplicate check only to produce a non-canonical virtual path, so the entry is
-            // normalized below. The ".." check still runs on the raw parts: normalizing
-            // first would turn "a/../b" into "b" and let a path the whitelist policy
-            // rejects become acceptable.
-            for (const auto& part : as_path) {
-                if (part == "..") {
-                    out_error = "Whitelist entry escapes the input directory: " + raw;
-                    return false;
-                }
-            }
-            const fs::path normalized_path = as_path.lexically_normal();
-            const std::string vpath = normalize_vpath(normalized_path);
-            if (vpath.empty()) {
-                out_error = "Whitelist entry is empty: " + raw;
-                return false;
-            }
-            if (!seen.insert(vpath).second) {
-                out_error = "Whitelist lists the same path twice: " + vpath;
-                return false;
-            }
-            // No stat here on purpose. The source is often a user-mode file system where
-            // every stat is a round trip, and the chunk pass has to open the file anyway -
-            // checking existence twice per file costs more than reporting the failure when
-            // it actually happens (see the open error below).
-            const fs::path full = fsutf8::path_from_utf8(opts.input_dir) / normalized_path;
-            files.emplace_back(vpath, full);
-        }
-    } else {
-        // The input root, normalized lexically (no filesystem access). fs::relative()
-        // resolves volume information, which fails on a WinFsp/FUSE-style mount with
-        // ERROR_UNRECOGNIZED_VOLUME and made every scanned file drop out; the virtual
-        // path only needs component arithmetic.
-        fs::path root = fsutf8::path_from_utf8(opts.input_dir).lexically_normal();
-        if (root.filename().empty()) root = root.parent_path();
+    detail::InputSet input{};
+    if (!detail::collect_inputs(opts, input, out_error)) return false;
+    const std::vector<detail::InputFile>& files = input.files;
+    const uint64_t bytes_total = input.total_bytes;
 
-        // Bind the iterator and check every step. A virtual or network filesystem can fail
-        // mid-enumeration, and the range-for form would either throw or, when the error is
-        // ignored, quietly produce zero files: the pack then succeeds with an empty release
-        // that only shows up as "Files: 0" in the summary. Each step gets its own
-        // error_code so one failure cannot be mistaken for a successful stat.
-        fs::recursive_directory_iterator it(fsutf8::path_from_utf8(opts.input_dir), ec), end;
-        if (ec) {
-            out_error = "Cannot scan input directory " + opts.input_dir + ": " + ec.message();
-            return false;
-        }
-        for (; it != end; it.increment(ec)) {
-            if (ec) {
-                out_error = "Cannot scan input directory " + opts.input_dir + ": " +
-                            ec.message();
-                return false;
-            }
-            const auto& entry = *it;
-            std::error_code stat_ec;
-            if (!entry.is_regular_file(stat_ec)) {
-                if (stat_ec) {
-                    out_error = "Cannot stat " + fsutf8::utf8_from_path(entry.path()) + ": " + stat_ec.message();
-                    return false;
-                }
-                continue;
-            }
-            fs::path rel = entry.path().lexically_normal().lexically_relative(root);
-            if (rel.empty() || *rel.begin() == "..") {
-                out_error = "Cannot derive a virtual path for " + fsutf8::utf8_from_path(entry.path()) +
-                            " under " + fsutf8::utf8_from_path(root);
-                return false;
-            }
-            files.emplace_back(normalize_vpath(rel), entry.path());
-        }
-    }
-
-    // An empty candidate set almost always means the input path is wrong or the
-    // enumeration silently failed; publishing a release with no files is worse than
-    // stopping.
-    if (files.empty()) {
-        out_error = "No files found under " + opts.input_dir +
-                    " (check the path, the --file-list contents, and any filters)";
-        return false;
-    }
-    // No per-file stat for the progress total either. On a user-mode file system that is
-    // one round trip per file (0.4 ms x 250k = over two minutes per release) to feed a
-    // number that only decorates a percentage, so the byte total is optional: the caller may
-    // pass sizes it already knows, and the front-end falls back to counting files otherwise.
-    std::vector<uint64_t> file_bytes;
-    if (opts.input_sizes.size() == files.size()) {
-        file_bytes = opts.input_sizes;
-    }
-
-    // The sort moves `files`, so the sizes have to move with it. Keeping them as a parallel
-    // vector indexed by the *sorted* position silently reported another file's size whenever the
-    // caller's enumeration order differed from virtual-path order - which it does for a directory
-    // walk. A zip keeps the two together for as long as they are separate.
-    std::vector<size_t> order(files.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(),
-              [&](size_t a, size_t b) { return files[a].first < files[b].first; });
-    {
-        std::vector<std::pair<std::string, fs::path>> sorted_files;
-        std::vector<uint64_t> sorted_bytes;
-        sorted_files.reserve(files.size());
-        if (!file_bytes.empty()) sorted_bytes.reserve(file_bytes.size());
-        for (size_t i : order) {
-            sorted_files.push_back(std::move(files[i]));
-            if (!file_bytes.empty()) sorted_bytes.push_back(file_bytes[i]);
-        }
-        files      = std::move(sorted_files);
-        file_bytes = std::move(sorted_bytes);
-    }
-
-    uint64_t bytes_total = 0;
-    for (uint64_t sz : file_bytes) bytes_total += sz;
     uint64_t files_done = 0;
     uint64_t bytes_done = 0;
     auto publish_progress = [&](const std::string& current) {
@@ -682,9 +423,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                                                    : std::string{};
     const std::string full_pack_path  = want_base ? pack_file_path(opts.output_dir, opts.pack_id)
                                                   : std::string{};
-    // Written under ".tmp" and renamed at the end; see StagedArtifact.
-    StagedArtifact delta_pack{delta_pack_path, want_delta ? delta_pack_path + ".tmp" : std::string{}};
-    StagedArtifact full_pack{full_pack_path, want_base ? full_pack_path + ".tmp" : std::string{}};
+    // Staged under a per-writer name and renamed at the end; see StagedArtifact. The name comes
+    // from the store's helper rather than "<final>.tmp" so two packers targeting one output
+    // directory cannot write into each other's file.
+    StagedArtifact delta_pack;
+    StagedArtifact full_pack;
+    if (want_delta) {
+        delta_pack.final_path = delta_pack_path;
+        delta_pack.stage_path = casvfs::VolumeStore::staging_path_for(delta_pack_path);
+    }
+    if (want_base) {
+        full_pack.final_path = full_pack_path;
+        full_pack.stage_path = casvfs::VolumeStore::staging_path_for(full_pack_path);
+    }
     // The manifest or root that names this release; kept staged until the pack is published.
     StagedArtifact entry_artifact{};
     const std::string delta_stage = delta_pack.stage_path;
@@ -723,8 +474,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
     const bool tail_clustering = want_base && !prev_tip_chunks.empty();
-    const std::string full_tail_path = tail_clustering ? full_pack_path + ".tail.tmp"
-                                                      : std::string{};
+    // Staged through the same helper as every other artifact: a fixed suffix collides the moment
+    // two runs share an output directory.
+    const std::string full_tail_path =
+        tail_clustering ? casvfs::VolumeStore::staging_path_for(full_pack_path) : std::string{};
 
     // Removes the staging file on every exit path, including the early returns below.
     struct TailFileGuard {
@@ -807,34 +560,29 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // take() consumed", and a file the caller never takes leaves that count behind. One skipped
     // file made the window shrink; `readers` of them parked every worker - and a "skip()" that
     // just released the slot raced the worker still writing into it.
-    std::vector<std::pair<std::string, fs::path>> reads;
+    std::vector<detail::InputFile> reads;
     std::vector<std::vector<std::string>> read_tags;
-    // Per-file sizes travel with `reads`, not with `files`: after filtering, an index into the
-    // old list would point at a different file (or past its end).
-    std::vector<uint64_t> read_bytes;
     reads.reserve(files.size());
     read_tags.reserve(files.size());
-    read_bytes.reserve(files.size());
     for (size_t fi = 0; fi < files.size(); ++fi) {
         std::vector<std::string> tags;
-        if (opts.tag_resolver && !opts.tag_resolver(files[fi].first, tags)) {
+        if (opts.tag_resolver && !opts.tag_resolver(files[fi].vpath, tags)) {
             // Excluded by the packager. Count it as handled so the ratio stays honest.
             ++files_done;
-            if (file_bytes.size() == files.size()) bytes_done += file_bytes[fi];
-            publish_progress(files[fi].first);
+            bytes_done += files[fi].bytes;
+            publish_progress(files[fi].vpath);
             continue;
         }
         if (tags.empty()) tags.push_back(opts.default_tag);
         reads.push_back(files[fi]);
         read_tags.push_back(std::move(tags));
-        read_bytes.push_back(file_bytes.size() == files.size() ? file_bytes[fi] : 0);
     }
 
     FilePrefetcher prefetcher(reads, reader_count, &opts.content_transform);
 
     for (size_t fi = 0; fi < reads.size(); ++fi) {
-        const std::string& vpath = reads[fi].first;
-        const fs::path& full_path = reads[fi].second;
+        const std::string& vpath = reads[fi].vpath;
+        const fs::path& full_path = reads[fi].path;
         std::vector<std::string> tags = std::move(read_tags[fi]);
         for (const auto& tag : tags) {
             if (tag.empty()) {
@@ -986,7 +734,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         pending_files.push_back(PendingFile{key_id, std::move(fe)});
         out_report.total_files++;
         ++files_done;
-        if (fi < read_bytes.size()) bytes_done += read_bytes[fi];
+        bytes_done += reads[fi].bytes;
         publish_progress(vpath);
     }
     if (want_delta) {
@@ -1183,9 +931,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
            << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
            << ", \"avg\": " << opts.cdc_config.avg_size
            << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-           << "  \"manifest\": \"" << json_escape(file_name_of(out_report.manifest_path)) << "\",\n"
+           << "  \"manifest\": \"" << detail::json_escape(detail::file_name_of(out_report.manifest_path)) << "\",\n"
            << "  \"pack_id\": " << opts.pack_id << ",\n"
-           << "  \"pack\": \"" << json_escape(file_name_of(out_report.pack_path)) << "\",\n"
+           << "  \"pack\": \"" << detail::json_escape(detail::file_name_of(out_report.pack_path)) << "\",\n"
            << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n";
         bj << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
            << "}\n";
@@ -1203,7 +951,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // The release index stays in --out (the release root) and records the relative
     // directory of each side, so hosts can resolve full artifacts from elsewhere.
     const std::string idx_path = release_index_path(opts.output_dir, opts.version);
-    const std::string idx_body = build_release_index(opts, out_report, opts.output_dir);
+    const std::string idx_body = detail::build_release_index(opts, out_report, opts.output_dir);
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {
@@ -1377,7 +1125,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         std::vector<uint32_t> visited{self_version};
         {
             std::vector<uint32_t> bases;
-            if (read_index_base_versions(index_of(self_version), bases)) {
+            if (detail::read_index_base_versions(index_of(self_version), bases)) {
                 for (uint32_t v : bases) pending.push_back(v);
             }
         }
@@ -1395,7 +1143,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             // dangling reference later.
             if (!load_manifest_file(manifest_of(version), ancestor)) continue;
             std::vector<uint32_t> ancestor_bases;
-            if (read_index_base_versions(index_of(version), ancestor_bases)) {
+            if (detail::read_index_base_versions(index_of(version), ancestor_bases)) {
                 for (uint32_t v : ancestor_bases) pending.push_back(v);
             }
             out_chain.push_back(std::move(ancestor));
@@ -1435,7 +1183,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         const std::string name = fsutf8::utf8_from_path(entry.path().filename());
         uint32_t version = 0;
         bool full = false;
-        if (!parse_manifest_filename(name, version, full)) continue;
+        if (!detail::parse_manifest_filename(name, version, full)) continue;
         auto it = manifests.find(version);
         if (it == manifests.end() || (manifest_is_full[version] && !full)) {
             manifests[version] = fsutf8::utf8_from_path(entry.path());
