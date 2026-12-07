@@ -2195,6 +2195,9 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
 
     const Key32 pub_key = blake3_hash(reinterpret_cast<const uint8_t*>("PartialEnvPub"), 12);
     const Key32 ev_key  = blake3_hash(reinterpret_cast<const uint8_t*>("PartialEnvEvent"), 11);
+    // Handed over *after* the patch is applied, which is the sequence that reaches the rebuild
+    // path with a good envelope next to a bad one.
+    const Key32 wrong_ev_key = blake3_hash(reinterpret_cast<const uint8_t*>("PartialEnvWrong"), 12);
 
     auto write_file = [](const fs::path& path, const std::vector<uint8_t>& data) {
         fs::create_directories(path.parent_path());
@@ -2234,21 +2237,11 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
           "base manifest cannot be read");
     check(base.envelopes.size() == 2, "the fixture must produce two envelopes");
 
-    // Seal a second copy of the event envelope under a key nobody holds, appended after the good
-    // ones. Opening it fails while its neighbours are already open - the ordering that separates
-    // "stop at the first failure" from "keep everything readable".
-    ManifestEnvelope damaged{};
-    damaged.key_id = 20101;
-    damaged.aad    = "v400:key20101";
-    damaged.plain_raw_len = 4;
-    damaged.cipher_blob.assign(28, 0x5A); // 12-byte nonce + a 16-byte tag that cannot verify
-
-    // apply_patch() is all-or-nothing: its preflight refuses a patch it cannot fully read, which
-    // is what keeps a partially-applied patch off the disk. That is the behaviour asserted here.
     CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
     check(vfs.init(), "store init failed");
+    // The client holds the public key only: the event envelope is *locked*, which is the state the
+    // sequence below depends on (a locked envelope is skipped, not damaged).
     vfs.add_key(0, pub_key);
-    vfs.add_key(20101, ev_key);
 
     std::vector<VolumeStore::PendingChunk> staged;
     base.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
@@ -2261,24 +2254,88 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
     check(vfs.commit_downloaded_chunks(staged), "staging failed");
     check(vfs.activate_manifest(base), "activation failed");
     check(vfs.file_exists("pub/keep.txt"), "the public envelope must be readable");
-    check(vfs.file_exists("event/a.bin"), "the event envelope must be readable");
+    check(!vfs.file_exists("event/a.bin"), "the event envelope must be locked, not readable");
 
-    // A patch whose event envelope cannot be opened is refused outright rather than applied with
-    // its public half only.
-    PatchManifest patched = PatchManifest{};
+    // The reachable sequence, which is what this test is for:
+    //   1. mount a release whose public envelope is readable;
+    //   2. apply a patch carrying that public envelope *and* an event envelope the client has no
+    //      key for - apply_patch sees a locked (not damaged) envelope, skips it, and succeeds;
+    //   3. the host then hands over a key for that event id, and it is the wrong one.
+    //      add_key() -> rebuild_file_table_locked() -> apply_opened_entries_locked(), where the
+    //      public envelope opens and the event one does not.
+    //
+    // The old code stopped at the first failure and returned, so the public entries were dropped
+    // from the table even though they had opened, and GC then treated their chunks as garbage.
+    // Both envelopes are re-sealed under the patch AAD: a patch's envelopes are bound to
+    // (base_version, patch_id), so the release's own images cannot be reused verbatim.
+    const uint32_t kPatchId = 3;
+    // The public half carries a file the release does not have, so a rebuild that drops the patch
+    // entries loses something the release cannot put back. That is what makes the failure visible:
+    // a patch entry that merely restates a release file would be restored from the release table
+    // and hide the bug.
+    auto reseal = [&](const ManifestEnvelope& src, const Key32& key, bool add_new_file) {
+        std::vector<FileEntry> entries;
+        const std::string release_aad =
+            "v" + std::to_string(base.version) + ":key" + std::to_string(src.key_id);
+        check(open_envelope(src, key, release_aad, entries),
+              "the fixture must be able to open its own envelope");
+        std::vector<DownloadPlanEntry> plan = src.download_plan;
+        if (add_new_file) {
+            check(!entries.empty(), "the fixture envelope must carry an entry to build on");
+            // A copy of the first entry under a new path: same chunk, no new pack bytes, and a
+            // path that exists only in the patch.
+            FileEntry add = entries.front();
+            add.virtual_path = "pub/only_in_patch.txt";
+            entries.push_back(std::move(add));
+        }
+        return seal_envelope(src.key_id,
+                             patch_envelope_aad(base.version, kPatchId, src.key_id), key, entries,
+                             plan);
+    };
+
+    PatchManifest patched{};
     patched.base_version     = base.version;
-    patched.patch_id         = 3;
+    patched.patch_id         = kPatchId;
     patched.manifest.version = base.version;
     patched.manifest.salt_id = base.salt_id;
-    patched.manifest.envelopes.push_back(base.envelopes.at(0)); // readable (public)
-    patched.manifest.envelopes.push_back(std::move(damaged));   // unreadable (event)
+    patched.manifest.envelopes.push_back(
+        reseal(base.envelopes.at(0), pub_key, /*add_new_file=*/true)); // public: opens
+    patched.manifest.envelopes.push_back(
+        reseal(base.envelopes.at(1), ev_key, /*add_new_file=*/false)); // event: locked
     std::string err;
-    check(!vfs.apply_patch(patched, &err),
-          "apply_patch must refuse a patch with an envelope it cannot authenticate");
-    check(vfs.current_patch().patch_id == 0, "a refused patch must not be applied");
-    // ...and the install is exactly as it was.
-    check(vfs.file_exists("pub/keep.txt") && vfs.file_exists("event/a.bin"),
-          "a refused patch must leave the mounted release untouched");
+    check(vfs.apply_patch(patched, &err),
+          ("applying a patch with a still-locked envelope must succeed: " + err).c_str());
+    check(vfs.file_exists("pub/only_in_patch.txt"),
+          "the file the patch adds must be applied");
+
+    // Step 3: a key for the event id that does not authenticate its envelope.
+    vfs.add_key(20101, wrong_ev_key);
+
+    // The patch's own entry must still be there. Before the fix it vanished here, and no release
+    // table could restore it.
+    check(vfs.file_exists("pub/only_in_patch.txt"),
+          "a key that fails one envelope must not drop the entries of the envelopes that opened");
+    check(!vfs.file_exists("event/a.bin"),
+          "a file behind a still-unauthenticated envelope must stay absent");
+
+    // And GC must not treat their chunks as garbage. The filter keeps everything, so nothing may
+    // be collected at all.
+    SyncFilter keep_all{};
+    vfs.run_gc(0.0, 8, keep_all);
+    for (const auto& env : patched.manifest.envelopes) {
+        for (const auto& dp : env.download_plan) {
+            check(vfs.store().has_chunk(dp.chunk_id),
+                  "GC collected a chunk of a patch whose readable envelope is still mounted");
+        }
+    }
+    // The files are still readable, which is the user-visible half of the same statement.
+    auto h = vfs.open("pub/only_in_patch.txt");
+    check(h != nullptr, "the public patch file must still open after the failed key");
+    std::vector<uint8_t> got(h ? h->entry->raw_size : 0);
+    check(h && vfs.read_at(*h, 0, got.data(), got.size()) ==
+                   static_cast<int64_t>(got.size()) &&
+              got == std::vector<uint8_t>(4096, 0x21),
+          "the public patch file must still read back intact");
 
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_patch_with_a_damaged_envelope_keeps_the_readable_ones\n";
