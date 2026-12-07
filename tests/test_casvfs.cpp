@@ -5039,6 +5039,171 @@ void test_carry_over_failure_leaves_earlier_files_intact() {
 // The whole C surface, in the shape a host uses it: build a chain, plan the tip, download it,
 // switch. The pieces are covered individually elsewhere; this checks they compose - in particular
 // that the plan a target produces asks only for what the tip needs.
+// A chain's intermediate versions are garbage once the tip is live: their chunks are referenced
+// by no file the merged table exposes. This is what makes a chain cheaper than keeping every step.
+void test_chain_gc_collects_intermediate_versions() {
+    const fs::path dir = test_temp_root() / "casvfs_chain_gc";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("GcSalt"), 5);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("GcKey0"), 5);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    const std::vector<uint8_t> a1(36 * 1024, 0x61), a2(36 * 1024, 0x62), a3(36 * 1024, 0x63);
+    const std::vector<uint8_t> b1(20 * 1024, 0x64), keep(12 * 1024, 0x65);
+
+    auto pack = [&](uint32_t version, const std::map<std::string, std::vector<uint8_t>>& files) {
+        fs::remove_all(dir / "src", ec);
+        for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
+        IngestOptions o{};
+        o.input_dir        = (dir / "src").string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = PackMode::Base;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("gc chain pack failed: " + err).c_str());
+    };
+    pack(300, {{"ab/a.bin", a1}, {"ab/k.bin", keep}});
+    pack(301, {{"ab/a.bin", a2}, {"ab/k.bin", keep}, {"ab/b.bin", b1}});
+    pack(302, {{"ab/a.bin", a3}, {"ab/k.bin", keep}});
+
+    auto man = [&](uint32_t v) {
+        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+    };
+    auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
+        PatchBuildOptions po{};
+        po.from_manifest = man(from);
+        po.to_manifest   = man(to);
+        po.output_dir    = (dir / "cdn").string();
+        po.patch_id      = id;
+        po.keys[0]       = key0;
+        PatchBuildReport rep{};
+        std::string err;
+        check(build_patch_between(po, rep, err), ("gc chain patch failed: " + err).c_str());
+        PatchManifest pm{};
+        check(load_patch_manifest_file(rep.patch_path, pm), "gc chain patch unreadable");
+        return pm;
+    };
+    const PatchManifest p1 = make_patch(300, 301, 1);
+    const PatchManifest p2 = make_patch(301, 302, 2);
+
+    Manifest v300{}, v301{}, v302{};
+    check(load_manifest_file(man(300), v300), "v300 unreadable");
+    check(load_manifest_file(man(301), v301), "v301 unreadable");
+    check(load_manifest_file(man(302), v302), "v302 unreadable");
+
+    auto ids_of = [&](const Manifest& m, const std::string& path) {
+        std::set<Hash32> ids;
+        for (const auto& env : m.envelopes) {
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key0, "v" + std::to_string(m.version) + ":key0", entries))
+                continue;
+            for (const auto& fe : entries) {
+                if (fe.virtual_path != path) continue;
+                for (const auto& c : fe.chunks) ids.insert(c.chunk_id);
+            }
+        }
+        return ids;
+    };
+    const auto a1_ids = ids_of(v300, "ab/a.bin");
+    const auto a2_ids = ids_of(v301, "ab/a.bin");
+    const auto a3_ids = ids_of(v302, "ab/a.bin");
+    const auto b_ids  = ids_of(v301, "ab/b.bin");
+    const auto k_ids  = ids_of(v302, "ab/k.bin");
+    check(!a1_ids.empty() && !a2_ids.empty() && !a3_ids.empty() && !b_ids.empty() &&
+              !k_ids.empty(),
+          "the fixture must produce chunks for every version");
+
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "gc chain store init failed");
+    vfs.add_key(0, key0);
+
+    // Stage every version's chunks, then mount v300 and chain forward. Committing all three is
+    // what a host that pre-downloaded steps would look like.
+    auto stage = [&](const Manifest& m) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            std::ostringstream pn;
+            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+               << dp.remote_pack_id << ".bin";
+            std::vector<uint8_t> bytes(dp.comp_len);
+            std::ifstream pfs(pn.str(), std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open pack");
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            staged.push_back({dp.chunk_id, std::move(bytes)});
+        });
+        if (!staged.empty()) check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    };
+    stage(v300);
+    stage(v301);
+    stage(v302);
+
+    check(vfs.activate_manifest(v300), "v300 activation failed");
+
+    ReleaseTarget target = vfs.current_target();
+    target.patches.push_back(p1);
+    target.patches.push_back(p2);
+    check(vfs.activate_target(target), "chain activation failed");
+
+    // All three versions' chunks are on disk right now.
+    for (const auto& id : a1_ids) check(vfs.store().has_chunk(id), "v300's A must be present");
+    for (const auto& id : a2_ids) check(vfs.store().has_chunk(id), "v301's A must be present");
+    for (const auto& id : b_ids) check(vfs.store().has_chunk(id), "B must be present");
+
+    // GC with a filter that keeps everything: what survives is the tip's content. The intermediate
+    // A versions and B are referenced by no file the merged table exposes, so they go.
+    SyncFilter everything{};
+    vfs.run_gc(0.0, 8, everything);
+
+    for (const auto& id : a3_ids) {
+        check(vfs.store().has_chunk(id), "the tip's A must survive GC");
+    }
+    for (const auto& id : k_ids) {
+        check(vfs.store().has_chunk(id), "the untouched file must survive GC");
+    }
+    for (const auto& id : a2_ids) {
+        check(!vfs.store().has_chunk(id),
+              "patch1's version of A must be collected: patch2 overwrote it");
+    }
+    // v300's own version of A survives on purpose: a chain is runtime state, so a restart serves
+    // v300 again and those bytes are still needed. Collecting them would look like data loss on
+    // the next start.
+    for (const auto& id : a1_ids) {
+        check(vfs.store().has_chunk(id),
+              "the base release's version of A must survive: a restart serves v300 again");
+    }
+    for (const auto& id : b_ids) {
+        check(!vfs.store().has_chunk(id),
+              "B must be collected: patch1 added it and patch2 deleted it");
+    }
+
+    // The install still reads correctly after the collection.
+    {
+        auto h = vfs.open("ab/a.bin");
+        check(h != nullptr, "A must still open after GC");
+        std::vector<uint8_t> got(a3.size());
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+                  got == a3,
+              "A must still read as v302's content after GC");
+        check(!vfs.file_exists("ab/b.bin"), "B must stay gone");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_chain_gc_collects_intermediate_versions\n";
+}
+
 void test_c_abi_target_chain_end_to_end() {
     const fs::path dir = test_temp_root() / "casvfs_cabi_chain";
     std::error_code ec;
@@ -6426,6 +6591,7 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_chain_gc_collects_intermediate_versions();
     test_c_abi_target_chain_end_to_end();
     test_target_chain_plans_only_the_tip();
     test_patch_names_its_target_version();
