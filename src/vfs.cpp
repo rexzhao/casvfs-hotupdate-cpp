@@ -4,6 +4,7 @@
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
+#include <iostream>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -95,8 +96,8 @@ bool CasVfs::init() {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         current_manifest_    = std::move(next_release);
         has_current_release_ = has_next_release;
-        has_applied_patch_   = false;
-        applied_patch_       = PatchManifest{};
+        applied_patches_.clear();
+        applied_patch_unreadable_keys_.clear();
         rebuild_file_table_locked();
     }
     init_failed_ = false;
@@ -184,44 +185,51 @@ void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
         file_table_[std::move(path)] = std::move(snapshot);
     }
 
-    // The applied patch, if any, goes on top: tombstones first, then its entries. Delete before
-    // add so a patch that both hides a release file and provides its replacement ends up
-    // providing it - the order a reader would assume.
-    if (!has_applied_patch_) return;
+    // The applied patches go on top, in chain order: each one's tombstones first, then its own
+    // entries. Delete before add within a layer, so a patch that both hides a release file and
+    // provides its replacement ends up providing it - the order a reader would assume.
+    //
+    // Every layer runs, not just the last: a chain is sequential by definition, and a file patch1
+    // changed but patch2 did not touch has to come from patch1.
+    if (applied_patches_.empty()) return;
     // A patch for another release must not be merged. apply_patch() refuses that, but a release
     // switch can happen afterwards; merging then would show files belonging to a version this
     // install no longer has.
-    if (!has_current_release_ || applied_patch_.base_version != current_manifest_.version) {
+    if (!has_current_release_ || applied_patches_.front().base_version != current_manifest_.version) {
         return;
     }
-    for (const auto& del : applied_patch_.deleted_paths) {
-        file_table_.erase(del);
-    }
-    // Envelope by envelope, deliberately not through open_patch_entries_locked(): that one stops
-    // at the first damaged envelope, and stopping here would drop the *readable* ones on the
-    // floor. A patch may span several key_ids - the public one plus an event key - so one event
-    // envelope failing to authenticate must not also unpublish the public entries, which are the
-    // only ones most clients will ever read.
-    applied_patch_unreadable_keys_.clear();
-    for (const auto& env : applied_patch_.manifest.envelopes) {
-        Key32 key{};
-        if (!keyring_.get_key(env.key_id, key)) continue;
-        std::vector<FileEntry> entries;
-        if (!open_envelope(env, key,
-                           patch_envelope_aad(applied_patch_.base_version,
-                                              applied_patch_.target_version,
-                                              applied_patch_.patch_id, env.key_id),
-                           entries)) {
-            // Recorded per key_id, which is what keeps that envelope's plan alive in GC while its
-            // neighbours are still collected by the filter.
-            applied_patch_unreadable_keys_.insert(env.key_id);
-            continue;
+    applied_patch_unreadable_keys_.assign(applied_patches_.size(), {});
+
+    for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
+        const PatchManifest& patch = applied_patches_[layer];
+        for (const auto& del : patch.deleted_paths) {
+            file_table_.erase(del);
         }
-        for (auto& fe : entries) {
-            std::string path = fe.virtual_path;
-            auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
-            file_snapshots_.emplace_back(snapshot);
-            file_table_[std::move(path)] = std::move(snapshot);
+        // Envelope by envelope, deliberately not through open_patch_entries_locked(): that one
+        // stops at the first damaged envelope, and stopping here would drop the *readable* ones on
+        // the floor. A patch may span several key_ids - the public one plus an event key - so one
+        // event envelope failing to authenticate must not also unpublish the public entries, which
+        // are the only ones most clients will ever read.
+        auto& unreadable = applied_patch_unreadable_keys_[layer];
+        for (const auto& env : patch.manifest.envelopes) {
+            Key32 key{};
+            if (!keyring_.get_key(env.key_id, key)) continue;
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key,
+                               patch_envelope_aad(patch.base_version, patch.target_version,
+                                                  patch.patch_id, env.key_id),
+                               entries)) {
+                // Recorded per key_id, which is what keeps that envelope's plan alive in GC while
+                // its neighbours are still collected by the filter.
+                unreadable.insert(env.key_id);
+                continue;
+            }
+            for (auto& fe : entries) {
+                std::string path = fe.virtual_path;
+                auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
+                file_snapshots_.emplace_back(snapshot);
+                file_table_[std::move(path)] = std::move(snapshot);
+            }
         }
     }
 }
@@ -340,16 +348,107 @@ bool CasVfs::activate_manifest_locked(const Manifest& release, std::string* why)
 
     current_manifest_    = release;
     has_current_release_ = true;
-    // The patch was an edit to the release it named; that release is no longer the one being
-    // served, so it ends here.
-    has_applied_patch_        = false;
+    // Every applied patch was an edit to the release it named; that release is no longer the one
+    // being served, so the whole chain ends here.
+    applied_patches_.clear();
     applied_patch_unreadable_keys_.clear();
-    applied_patch_            = PatchManifest{};
     current_unreadable_keys_.clear();
 
     // The table comes from the entries the preflight already decrypted. Rebuilding here would
     // open every envelope a second time for the same bytes.
     apply_opened_entries_locked(std::move(opened));
+    return true;
+}
+
+bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+
+    const auto fail = [&](std::string message) {
+        if (why) *why = std::move(message);
+        return false;
+    };
+    if (target.base.version == 0) return fail("the target has no base release");
+    if (!target.is_contiguous()) {
+        uint32_t expected = target.base.version;
+        for (const auto& p : target.patches) {
+            if (p.base_version != expected) {
+                return fail("patch p" + std::to_string(p.patch_id) + " applies to v" +
+                            std::to_string(p.base_version) + " but the chain is at v" +
+                            std::to_string(expected));
+            }
+            expected = p.target_version;
+        }
+        return fail("the patch chain is not contiguous");
+    }
+
+    // Authenticate every envelope the keyring can open, for the base and each layer, before
+    // touching anything. One decryption pass whose result becomes the table, rather than opening
+    // the same envelopes again after the swap.
+    //
+    // The rule is the one mount uses: a locked envelope is skipped (its files are simply not
+    // visible yet), but an envelope whose key IS held and which still will not authenticate means
+    // the image is damaged or was sealed for another version - refuse rather than publish a table
+    // the plan disagrees with.
+    std::string auth_error;
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        for (const auto& env : target.base.envelopes) {
+            Key32 key{};
+            if (!keyring_.get_key(env.key_id, key)) continue;
+            std::vector<FileEntry> ignored;
+            if (!open_envelope(env, key, expected_envelope_aad(target.base.version, env.key_id),
+                               ignored)) {
+                auth_error = "the base release has an envelope for key " +
+                             std::to_string(env.key_id) + " that failed to authenticate";
+                break;
+            }
+        }
+        if (auth_error.empty()) {
+            for (const auto& p : target.patches) {
+                for (const auto& env : p.manifest.envelopes) {
+                    Key32 key{};
+                    if (!keyring_.get_key(env.key_id, key)) continue;
+                    std::vector<FileEntry> ignored;
+                    if (!open_envelope(env, key,
+                                       patch_envelope_aad(p.base_version, p.target_version,
+                                                          p.patch_id, env.key_id),
+                                       ignored)) {
+                        auth_error = "patch p" + std::to_string(p.patch_id) +
+                                     " has an envelope for key " + std::to_string(env.key_id) +
+                                     " that failed to authenticate";
+                        break;
+                    }
+                }
+                if (!auth_error.empty()) break;
+            }
+        }
+    }
+    if (!auth_error.empty()) return fail(std::move(auth_error));
+
+    // The mount record follows the base only. A chain is runtime state, like a single patch was:
+    // a restart returns to the release current_manifest.bin names, and the host re-assembles the
+    // target if it still wants the hotfix. Writing it would create a second source of truth that
+    // nothing else reads.
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        const bool same_base = has_current_release_ &&
+                               current_manifest_.version == target.base.version;
+        if (!same_base) {
+            if (!save_release_file(current_manifest_path(cfg_.storage_dir), target.base)) {
+                manifest_persistence_uncertain_ = true;
+                return fail("current_manifest.bin could not be written");
+            }
+            current_manifest_    = target.base;
+            has_current_release_ = true;
+            current_unreadable_keys_.clear();
+        }
+        applied_patches_                  = target.patches;
+        applied_patch_unreadable_keys_.clear();
+        // Rebuild from scratch rather than layering on top: the target may share its base with
+        // what is mounted but not its patches, and a table built by adding would keep entries the
+        // new chain deleted. Readers keep their handles; only the lookup changes.
+        rebuild_file_table_locked();
+    }
     return true;
 }
 
@@ -446,7 +545,202 @@ std::vector<DownloadPlanEntry> CasVfs::missing_chunks_for(const Manifest& target
 
 PatchManifest CasVfs::current_patch() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    return has_applied_patch_ ? applied_patch_ : PatchManifest{};
+    // The tip: with a chain applied, the last layer is the one that describes what changed most
+    // recently. Callers that need the whole chain use current_target().
+    return applied_patches_.empty() ? PatchManifest{} : applied_patches_.back();
+}
+
+// ============================================================================
+// Release target: base plus a chain of patches
+// ============================================================================
+
+bool CasVfs::merge_target(const ReleaseTarget& target, std::vector<TargetEntry>& out,
+                          std::string* why) const {
+    out.clear();
+    const auto fail = [&](std::string message) {
+        if (why) *why = std::move(message);
+        return false;
+    };
+    if (target.base.version == 0) return fail("the target has no base release");
+    // A gap in the chain means it describes a release that was never produced. Merging it anyway
+    // would apply a step to content it was not built against, which is worse than refusing: the
+    // result would look like a valid release.
+    if (!target.is_contiguous()) {
+        uint32_t expected = target.base.version;
+        for (const auto& p : target.patches) {
+            if (p.base_version != expected) {
+                return fail("patch p" + std::to_string(p.patch_id) + " applies to v" +
+                            std::to_string(p.base_version) + " but the chain is at v" +
+                            std::to_string(expected));
+            }
+            expected = p.target_version;
+        }
+        return fail("the patch chain is not contiguous");
+    }
+
+    // Path -> entry, folded in place. Ordered so the result is deterministic regardless of the
+    // order envelopes happen to be stored in.
+    std::map<std::string, TargetEntry> merged;
+
+    // One layer: an envelope set plus the tombstones that belong with it. A release has no
+    // tombstones; a patch's apply before its own entries, so a patch that both deletes and
+    // provides a path ends up providing it.
+    const auto absorb = [&](const std::vector<ManifestEnvelope>& envelopes, uint32_t version,
+                            const std::vector<std::string>* tombstones,
+                            bool is_patch, uint32_t target_version, uint32_t patch_id) -> bool {
+        if (tombstones != nullptr) {
+            for (const auto& path : *tombstones) merged.erase(path);
+        }
+        for (const auto& env : envelopes) {
+            Key32 key{};
+            // A locked envelope contributes nothing: there is no readable file table, and its
+            // bytes are planned wholesale instead of through tags/paths.
+            if (!keyring_.get_key(env.key_id, key)) continue;
+            const std::string aad =
+                is_patch ? patch_envelope_aad(version, target_version, patch_id, env.key_id)
+                         : expected_envelope_aad(version, env.key_id);
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key, aad, entries)) {
+                // The key is here and the envelope still would not open: damaged, or sealed for
+                // another version. Both mean this layer cannot be trusted to describe its files.
+                return false;
+            }
+            for (auto& fe : entries) {
+                std::string path = fe.virtual_path;
+                merged[std::move(path)] = TargetEntry{env.key_id, std::move(fe)};
+            }
+        }
+        return true;
+    };
+
+    if (!absorb(target.base.envelopes, target.base.version, nullptr, false, 0, 0)) {
+        return fail("the base release has an envelope that failed to authenticate");
+    }
+    for (const auto& p : target.patches) {
+        if (!absorb(p.manifest.envelopes, p.base_version, &p.deleted_paths, true,
+                    p.target_version, p.patch_id)) {
+            return fail("patch p" + std::to_string(p.patch_id) +
+                        " has an envelope that failed to authenticate");
+        }
+    }
+
+    out.reserve(merged.size());
+    for (auto& kv : merged) out.push_back(std::move(kv.second));
+    return true;
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarget& target,
+                                                              const SyncFilter& filter) const {
+    std::vector<DownloadPlanEntry> missing;
+    std::unordered_set<Hash32, Hash32Hash> seen;
+
+    // Where every chunk the merged view references lives. Each layer's own plan is consulted, so
+    // a file the chain left untouched keeps pointing at the pack that originally held it.
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> locations;
+    const auto index_layer = [&](const Manifest& m) {
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) { locations.emplace(dp.chunk_id, dp); });
+    };
+    index_layer(target.base);
+    for (const auto& p : target.patches) index_layer(p.manifest);
+
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+
+    // Unfiltered: everything the tip actually references. Not "every chunk any layer mentions" -
+    // in a chain that would re-download what a later patch overwrote or deleted, which is exactly
+    // the waste merging exists to avoid. Locked envelopes are added below, since their content is
+    // unknown rather than absent and the silent pre-download path needs no key for it either.
+    //
+    // When the merged view cannot be built at all (a damaged envelope with a key), fall back to
+    // the whole set: downloading more than necessary is recoverable, downloading less is not.
+    if (!filter.has_selector()) {
+        if (!filter.include_all_when_empty) return missing;
+        std::vector<TargetEntry> all;
+        if (merge_target(target, all, nullptr)) {
+            for (const auto& te : all) {
+                for (const auto& c : te.entry.chunks) {
+                    if (!seen.insert(c.chunk_id).second) continue;
+                    const auto it = locations.find(c.chunk_id);
+                    if (it == locations.end()) continue;
+                    if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
+                }
+            }
+        } else {
+            for (const auto& kv : locations) {
+                if (!seen.insert(kv.first).second) continue;
+                if (!store_.has_chunk(kv.first)) missing.push_back(kv.second);
+            }
+        }
+        // Locked envelopes contribute wholesale: their file table is unreadable, so the merged
+        // view above has nothing to say about them.
+        const auto add_locked_all = [&](const Manifest& m) {
+            for (const auto& env : m.envelopes) {
+                Key32 key{};
+                if (keyring_.get_key(env.key_id, key)) continue;
+                for (const auto& dp : env.download_plan) {
+                    if (!seen.insert(dp.chunk_id).second) continue;
+                    if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+                }
+            }
+        };
+        add_locked_all(target.base);
+        for (const auto& p : target.patches) add_locked_all(p.manifest);
+        return missing;
+    }
+
+    // Filtered. The merged view answers "which files does the tip have" - a file patch2 deleted
+    // is absent, so its chunks are never planned even though patch1 published them. That is the
+    // saving a chain buys over downloading each step.
+    const CompiledFilter compiled(filter);
+    std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
+                                               filter.locked_key_ids.end());
+
+    std::vector<TargetEntry> view;
+    if (merge_target(target, view, nullptr)) {
+        for (const auto& te : view) {
+            if (!compiled.matches(te.entry)) continue;
+            for (const auto& c : te.entry.chunks) {
+                if (!seen.insert(c.chunk_id).second) continue;
+                const auto it = locations.find(c.chunk_id);
+                // The merged view can only name chunks some layer's plan describes, so a miss
+                // means an internally inconsistent target; skipping leaves a file incomplete
+                // after a "successful" sync, which is the failure this path must not have.
+                if (it == locations.end()) continue;
+                if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
+            }
+        }
+    }
+
+    // Locked envelopes are planned wholesale, from every layer: a key_id named here means "take
+    // this content", and with no readable table there is nothing finer to ask for.
+    const auto add_locked = [&](const Manifest& m) {
+        for (const auto& env : m.envelopes) {
+            Key32 key{};
+            if (keyring_.get_key(env.key_id, key)) continue; // readable: tags/paths decided above
+            if (locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
+            for (const auto& dp : env.download_plan) {
+                if (!seen.insert(dp.chunk_id).second) continue;
+                if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+            }
+        }
+    };
+    add_locked(target.base);
+    for (const auto& p : target.patches) add_locked(p.manifest);
+
+    return missing;
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const ReleaseTarget& target,
+                                                              const SyncFilter& filter,
+                                                              const SyncPlanOptions& opts) const {
+    return merge_missing_into_ranges(compute_missing_chunks(target, filter), opts);
+}
+
+ReleaseTarget CasVfs::current_target() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    ReleaseTarget t{};
+    if (has_current_release_) t.base = current_manifest_;
+    t.patches = applied_patches_;
+    return t;
 }
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifest& patch) const {
@@ -602,8 +896,9 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
 
         // Swap in the new state only after every check passed, so a refusal leaves the install
         // exactly as it was.
-        applied_patch_     = patch;
-        has_applied_patch_ = true;
+        // Appended to the chain: applying v101->v102 on top of v100->v101 is how a target is
+        // assembled one step at a time. The contiguity check above is what keeps the order honest.
+        applied_patches_.push_back(patch);
         rebuild_file_table_locked();
     }
     return true;
@@ -612,9 +907,8 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
 bool CasVfs::revert_patch() {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     std::unique_lock<std::shared_mutex> lock(state_mu_);
-    if (!has_applied_patch_) return true;
-    applied_patch_         = PatchManifest{};
-    has_applied_patch_     = false;
+    if (applied_patches_.empty()) return true;
+    applied_patches_.clear();
     applied_patch_unreadable_keys_.clear();
     rebuild_file_table_locked();
     return true;
@@ -986,7 +1280,10 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             // referenced by an unwanted one, and marking only the merged view would then collect
             // bytes the next start needs. Skipped when no patch is applied, where the merged view
             // already is the release and the extra decrypt pass buys nothing.
-            if (has_applied_patch_ && applied_patch_.base_version == current_manifest_.version) {
+            const bool chain_on_release =
+                !applied_patches_.empty() &&
+                applied_patches_.front().base_version == current_manifest_.version;
+            if (chain_on_release) {
                 for (const auto& env : current_manifest_.envelopes) {
                     Key32 key{};
                     if (!keyring_.get_key(env.key_id, key)) continue;
@@ -1003,19 +1300,22 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 }
             }
 
-            // The applied patch follows the same rule: what the merged table cannot explain is
-            // kept, so a sealed patch envelope's chunks survive and a merely unwanted one's do
-            // not. Only while it still belongs to the mounted release.
-            if (has_applied_patch_ && applied_patch_.base_version == current_manifest_.version) {
-                // Same per-envelope rule, from the patch's own recorded state.
-                for (const auto& env : applied_patch_.manifest.envelopes) {
-                    Key32 key{};
-                    const bool locked = !keyring_.get_key(env.key_id, key);
-                    if (!locked && applied_patch_unreadable_keys_.find(env.key_id) ==
-                                       applied_patch_unreadable_keys_.end()) {
-                        continue;
+            // Each applied patch follows the same rule, layer by layer and from its own recorded
+            // state: a sealed envelope keeps its whole plan, a readable one is decided above from
+            // the merged table, and a damaged one pins only itself. Layers that a later patch
+            // overwrote are still marked here - their unreadable envelopes are unknown content,
+            // not garbage - while their readable files have already been collected by the filter.
+            if (chain_on_release) {
+                for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
+                    for (const auto& env : applied_patches_[layer].manifest.envelopes) {
+                        Key32 key{};
+                        const bool locked = !keyring_.get_key(env.key_id, key);
+                        if (!locked && applied_patch_unreadable_keys_[layer].find(env.key_id) ==
+                                           applied_patch_unreadable_keys_[layer].end()) {
+                            continue;
+                        }
+                        for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
                     }
-                    for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
                 }
             }
 

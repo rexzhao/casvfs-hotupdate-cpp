@@ -62,6 +62,40 @@ struct SyncFilter {
     }
 };
 
+// A release plus the patches that lead away from it, as one downloadable/publishable unit.
+//
+// A patch is a step: it edits one release into another. Two of them chain when the first's target
+// equals the second's base, which is what makes "v100 -> v101 -> v102" expressible without
+// shipping a v102 release. `patches` is stored in that order - the one touching `base` first - and
+// every operation here assumes it: merging is sequential, and an out-of-order list would produce a
+// file table no release ever had.
+//
+// Nothing is expanded here. Building a target is cheap, so a host can assemble one for a version
+// it is not serving, plan what that version still needs, download it, and only then switch. The
+// file table is materialised once, at activation.
+struct ReleaseTarget {
+    // version == 0 means "nothing": an unmounted store, or a handle that was never given a base.
+    Manifest                  base;
+    std::vector<PatchManifest> patches;
+
+    uint32_t tip_version() const {
+        return patches.empty() ? base.version : patches.back().target_version;
+    }
+
+    // True when each patch starts where the previous one ended, and the first starts at `base`.
+    // Checked before merging or activating: a gap means the chain describes a release that was
+    // never produced, and merging it would silently apply a step to the wrong content.
+    bool is_contiguous() const {
+        uint32_t expected = base.version;
+        for (const auto& p : patches) {
+            if (p.base_version != expected) return false;
+            if (p.target_version == p.base_version) return false;
+            expected = p.target_version;
+        }
+        return true;
+    }
+};
+
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
 // Handles may be destroyed after the VFS, but reads require a live originating VFS.
 struct VirtualFileHandle {
@@ -166,6 +200,53 @@ public:
         const Manifest& target_manifest,
         const SyncFilter& filter,
         const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+
+    // ---- Release target: a base plus the patches that lead away from it ----
+    //
+    // Planning and activating against a ReleaseTarget is what lets a host assemble "v100 plus the
+    // two patches that make it v102", download only what v102 still needs, and switch once - all
+    // while readers keep seeing v100. Nothing below touches the mounted state.
+
+    // One file of the merged view, with the envelope it will be published under.
+    struct TargetEntry {
+        uint32_t  key_id = 0;
+        FileEntry entry;
+    };
+
+    // Folds `target.base` and every patch in order into the file view `tip_version` describes.
+    //
+    // Sequentially and unconditionally: each patch first hides its tombstones, then overwrites
+    // what it carries, so a file changed twice ends up as the last patch left it and a file added
+    // then deleted is simply absent. That is why a chain costs no more than its last step - the
+    // intermediate versions never exist as files.
+    //
+    // Only envelopes this keyring can open contribute. A locked one has no readable file table, so
+    // its files are absent here and are planned wholesale instead (see compute_missing_chunks).
+    // Returns false when a chain is not contiguous or an envelope that had a key fails to
+    // authenticate; `why` says which.
+    bool merge_target(const ReleaseTarget& target, std::vector<TargetEntry>& out,
+                      std::string* why = nullptr) const;
+
+    // What `target` still needs from the network. Files the chain's later patches overwrite or
+    // delete contribute nothing, which is the whole point of merging first.
+    std::vector<DownloadPlanEntry> compute_missing_chunks(const ReleaseTarget& target,
+                                                          const SyncFilter& filter) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan(
+        const ReleaseTarget& target,
+        const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+
+    // Publishes a target: the base becomes the mounted release and the patches become its overlay.
+    // Atomic from a reader's point of view - the table is built from the merged view and swapped
+    // in once, so an open handle keeps the bytes it opened.
+    //
+    // Like activation, this does not audit the store: whether every chunk is present is the host's
+    // decision, made with build_range_sync_plan first. It does authenticate: a chain that is not
+    // contiguous, or an envelope that had a key and still would not open, is refused.
+    bool activate_target(const ReleaseTarget& target, std::string* why = nullptr);
+
+    // The mounted release plus its applied patches, as a target.
+    ReleaseTarget current_target() const;
 
     // Readiness of one virtual file, answered from memory (no disk I/O).
     // Only files whose envelope is currently unlocked are visible: a locked file
@@ -315,13 +396,18 @@ private:
     // releasable release. A merely locked envelope appears in neither set - its files are simply
     // absent from file_table_, and GC decides it by the ordinary per-envelope rule.
     std::unordered_set<uint32_t> current_unreadable_keys_;
-    // The patch applied on top of current_manifest_, if any. Guarded by state_mu_. Runtime only:
-    // the merged file table is rebuilt by rebuild_file_table_locked() from this plus the release,
-    // and nothing about it is persisted.
-    PatchManifest applied_patch_;
-    bool          has_applied_patch_ = false;
-    // Same rule as current_unreadable_keys_, for the applied patch's own envelopes.
-    std::unordered_set<uint32_t> applied_patch_unreadable_keys_;
+    // The patches applied on top of current_manifest_, in chain order (the one touching the
+    // release first). Guarded by state_mu_. Runtime only: the merged file table is rebuilt from
+    // this plus the release, and nothing about it is persisted - a restart returns to the release
+    // current_manifest.bin names.
+    //
+    // A stack rather than one patch because a target is a chain: v100 plus two steps is v102, and
+    // the intermediate versions never have to exist as releases.
+    std::vector<PatchManifest> applied_patches_;
+    // Envelope key_ids of each applied patch whose envelope had a key and still would not
+    // authenticate, one set per patch, parallel to applied_patches_. GC protects exactly those
+    // envelopes' plans, and only that patch's - a damaged layer must not pin the others.
+    std::vector<std::unordered_set<uint32_t>> applied_patch_unreadable_keys_;
     // Weak references do not prolong handle lifetimes or require callbacks into
     // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
     std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;

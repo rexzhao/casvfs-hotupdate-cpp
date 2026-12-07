@@ -5014,6 +5014,219 @@ void test_carry_over_failure_leaves_earlier_files_intact() {
 // A patch now names the version it produces, and that endpoint is part of what it authenticates.
 // The point is chaining: v100 -> v101 -> v102 is two patches whose endpoints meet, and a patch
 // offered to the wrong step must be refused before anything is merged.
+// The point of a chain: v100 plus two patches must need only what v102 needs. A file patch1
+// changed but patch2 changed again contributes nothing from patch1; a file patch1 added and patch2
+// deleted contributes nothing at all. Downloading each step in turn would fetch both.
+void test_target_chain_plans_only_the_tip() {
+    const fs::path dir = test_temp_root() / "casvfs_target_chain";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ChainSalt2"), 9);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ChainKey2"), 9);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    // v100: A(v1), K.  v101: A(v2), K, B(new).  v102: A(v3), K  (B deleted, A changed again).
+    const std::vector<uint8_t> a1(48 * 1024, 0x11), a2(48 * 1024, 0x22), a3(48 * 1024, 0x33);
+    const std::vector<uint8_t> keep(32 * 1024, 0x44), b1(40 * 1024, 0x55);
+
+    auto pack = [&](uint32_t version, const std::map<std::string, std::vector<uint8_t>>& files) {
+        fs::remove_all(dir / "src", ec);
+        for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
+        IngestOptions o{};
+        o.input_dir        = (dir / "src").string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = PackMode::Base;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("chain pack v" + std::to_string(version) + " failed: " +
+                                        err).c_str());
+    };
+
+    pack(100, {{"ab/a.bin", a1}, {"ab/k.bin", keep}});
+    pack(101, {{"ab/a.bin", a2}, {"ab/k.bin", keep}, {"ab/b.bin", b1}});
+    pack(102, {{"ab/a.bin", a3}, {"ab/k.bin", keep}});
+
+    auto man = [&](uint32_t v) {
+        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+    };
+    auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
+        PatchBuildOptions po{};
+        po.from_manifest = man(from);
+        po.to_manifest   = man(to);
+        po.output_dir    = (dir / "cdn").string();
+        po.patch_id      = id;
+        po.keys[0]       = key0;
+        PatchBuildReport rep{};
+        std::string err;
+        check(build_patch_between(po, rep, err), ("chain patch failed: " + err).c_str());
+        PatchManifest pm{};
+        check(load_patch_manifest_file(rep.patch_path, pm), "chain patch unreadable");
+        return pm;
+    };
+
+    const PatchManifest p1 = make_patch(100, 101, 1);
+    const PatchManifest p2 = make_patch(101, 102, 2);
+    check(p1.base_version == 100 && p1.target_version == 101, "p1 must be v100 -> v101");
+    check(p2.base_version == 101 && p2.target_version == 102, "p2 must be v101 -> v102");
+
+    Manifest v100{}, v101{}, v102{};
+    check(load_manifest_file(man(100), v100), "v100 manifest unreadable");
+    check(load_manifest_file(man(101), v101), "v101");
+    check(load_manifest_file(man(102), v102), "v102");
+
+    auto chunk_ids_of = [&](const Manifest& m, const std::string& path) {
+        std::set<std::string> ids;
+        for (const auto& env : m.envelopes) {
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key0, "v" + std::to_string(m.version) + ":key0", entries))
+                continue;
+            for (const auto& fe : entries) {
+                if (fe.virtual_path != path) continue;
+                for (const auto& c : fe.chunks) ids.insert(to_hex(c.chunk_id));
+            }
+        }
+        return ids;
+    };
+    const auto a1_ids = chunk_ids_of(v100, "ab/a.bin");
+    const auto a2_ids = chunk_ids_of(v101, "ab/a.bin");
+    const auto a3_ids = chunk_ids_of(v102, "ab/a.bin");
+    const auto b_ids  = chunk_ids_of(v101, "ab/b.bin");
+    check(!a1_ids.empty() && !a2_ids.empty() && !a3_ids.empty() && !b_ids.empty(),
+          "the fixture must produce distinct chunks for every A version and for B");
+
+    // Stage a manifest's chunks into a store the way a host would, by reading the packs.
+    auto stage_all = [&](CasVfs& vfs, const Manifest& m) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            std::ostringstream pname;
+            pname << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4)
+                  << std::setfill('0') << dp.remote_pack_id << ".bin";
+            std::vector<uint8_t> bytes(dp.comp_len);
+            std::ifstream pfs(pname.str(), std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open a pack");
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+            staged.push_back({dp.chunk_id, std::move(bytes)});
+        });
+        check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    };
+
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "chain store init failed");
+    vfs.add_key(0, key0);
+    stage_all(vfs, v100);
+    check(vfs.activate_manifest(v100), "v100 activation failed");
+
+    // v100 is what readers see right now.
+    {
+        auto h = vfs.open("ab/a.bin");
+        check(h != nullptr, "A must be readable on v100");
+        std::vector<uint8_t> got(a1.size());
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+                  got == a1,
+              "A must still read as v100's content before the switch");
+    }
+
+    // Build the chain: the mounted base plus both patches.
+    ReleaseTarget target = vfs.current_target();
+    check(target.base.version == 100, "the mounted target must start at v100");
+    check(target.patches.empty(), "nothing should be applied yet");
+    target.patches.push_back(p1);
+    target.patches.push_back(p2);
+    check(target.tip_version() == 102, "the chain must tip at v102");
+    check(target.is_contiguous(), "v100 -> v101 -> v102 must be contiguous");
+
+    // Planning must ask only for what v102 needs.
+    {
+        SyncFilter everything{};
+        const auto missing = vfs.compute_missing_chunks(target, everything);
+        std::set<std::string> wanted;
+        for (const auto& dp : missing) wanted.insert(to_hex(dp.chunk_id));
+
+        for (const auto& id : a3_ids) {
+            check(wanted.count(id) == 1, "v102's A must be planned");
+        }
+        for (const auto& id : a2_ids) {
+            check(wanted.count(id) == 0,
+                  "A's patch1 version must not be planned: patch2 overwrote it");
+        }
+        for (const auto& id : a1_ids) {
+            check(wanted.count(id) == 0, "A's v100 version must not be planned");
+        }
+        for (const auto& id : b_ids) {
+            check(wanted.count(id) == 0,
+                  "B must not be planned: patch1 added it and patch2 deleted it");
+        }
+    }
+
+    // A broken chain is refused rather than merged.
+    {
+        ReleaseTarget broken{};
+        broken.base = v100;
+        broken.patches.push_back(p2); // v101 -> v102 offered on top of v100
+        check(!broken.is_contiguous(), "the fixture must be a broken chain");
+        SyncFilter everything{};
+        (void)vfs.compute_missing_chunks(broken, everything);
+        std::string why;
+        check(!vfs.activate_target(broken, &why), "a broken chain must be refused");
+        check(!why.empty(), "the refusal must say why");
+    }
+
+    // Switch, and confirm the result is byte-identical to a fresh v102 install.
+    stage_all(vfs, v102);
+    check(vfs.activate_target(target), "activate_target failed");
+    check(vfs.current_version() == 100,
+          "the persisted base stays v100; the chain is runtime state");
+    {
+        auto h = vfs.open("ab/a.bin");
+        check(h != nullptr, "A must be readable after the switch");
+        std::vector<uint8_t> got(a3.size());
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+                  got == a3,
+              "A must read as v102's content after activate_target");
+        check(!vfs.file_exists("ab/b.bin"), "B was deleted by patch2 and must be gone");
+        check(vfs.file_exists("ab/k.bin"), "the untouched file must still be there");
+    }
+
+    // The same files, byte for byte, as installing v102 directly.
+    {
+        CasVfs fresh(VfsConfig{(dir / "store2").string(), 64u * 1024u * 1024u, 0});
+        check(fresh.init(), "fresh store init failed");
+        fresh.add_key(0, key0);
+        stage_all(fresh, v102);
+        check(fresh.activate_manifest(v102), "v102 activation failed");
+        check(fresh.list_files() == vfs.list_files(),
+              "a chained v102 must expose exactly the files a fresh v102 does");
+        for (const auto& path : fresh.list_files()) {
+            auto hf = fresh.open(path);
+            auto hc = vfs.open(path);
+            check(hf && hc, "both installs must open every file");
+            std::vector<uint8_t> bf(hf->entry->raw_size), bc(hc->entry->raw_size);
+            check(fresh.read_at(*hf, 0, bf.data(), bf.size()) ==
+                      static_cast<int64_t>(bf.size()),
+                  "fresh read failed");
+            check(vfs.read_at(*hc, 0, bc.data(), bc.size()) == static_cast<int64_t>(bc.size()),
+                  "chained read failed");
+            check(bf == bc, "the chained content must equal a fresh install's");
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_target_chain_plans_only_the_tip\n";
+}
+
 void test_patch_names_its_target_version() {
     const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("ChainKey"), 8);
 
@@ -5950,6 +6163,7 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_target_chain_plans_only_the_tip();
     test_patch_names_its_target_version();
     test_carry_over_refuses_cross_envelope_reuse();
     test_carry_over_never_runs_in_base_mode();
