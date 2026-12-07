@@ -50,7 +50,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"min", true},             {"avg", true},             {"max", true},
         {"level", true},           {"max-gap", true},         {"max-range", true},
         {"max-vol", true},         {"threshold", true},       {"max-volumes", true},
-        {"allow-salt-change", false}, {"no-activate", false},
+        {"allow-salt-change", false},
         {"read-threads", true},   {"ab-rewrite", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
@@ -58,12 +58,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"to", true},              {"max-files", true},
         {"delay", true},
         {"keep-manifest", true},   {"verbose", false},        {"json", false},
-        // Both are flags of a single command, but a config file is parsed before the command
-        // is known, so they must be listed here or "list = 1" / "clear = 1" is rejected as
-        // an unknown option.
-        {"list", false},           {"clear", false},
         {"activate", false},
-        {"key-id", true},
     };
     return options;
 }
@@ -79,8 +74,10 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.
+    // No --cdn: a patch is derived from two manifest files, and every chunk it names already
+    // lives in the packs those manifests describe.
     static const std::vector<std::string> make_patch = {
-        "from", "to", "cdn", "out", "patch", "max-files", "level", "key",
+        "from", "to", "out", "patch", "max-files", "level", "key",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
@@ -97,7 +94,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     // --version any more, because the store keeps no pending list to resolve it against.
     static const std::vector<std::string> activate = {"store", "manifest", "tag", "file", "key"};
     static const std::vector<std::string> gc = {
-        "store", "threshold", "max-volumes", "tag", "file", "keep-manifest",
+        "store", "threshold", "max-volumes", "tag", "file", "keep-manifest", "key",
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
@@ -310,9 +307,14 @@ inline bool is_path_option(const std::string& command, const std::string& key) {
         return key == "in" || key == "out" || key == "delta-out" || key == "file-list" ||
                key == "prev-manifest";
     }
+    // A path written in a config file is relative to that file, so every option that names one has
+    // to be listed here or the value silently stays relative to the caller's working directory.
     if (key == "store" || key == "cdn") return true;
     if (key == "manifest") return true;      // activate / inspect / plan / sync / verify
     if (key == "out") return true;           // dump destination, retain/verify alias of --cdn
+    if (key == "keep-manifest") return true; // gc: a release to protect
+    if (key == "patch") return true;         // plan / sync: the hotfix to apply
+    if (command == "make-patch") return key == "from" || key == "to";
     if (command == "diff-dedup") return key == "old" || key == "new";
     return false;                             // --file is a virtual asset path
 }

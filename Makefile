@@ -54,6 +54,8 @@ UNITYFS_HDRS  := tools/ab_bundle.hpp tools/ab_rewrite.hpp
 
 # CLI option-table / config-file tests: includes tools/cli_config.hpp, needs no library.
 CLI_TEST_BIN := $(BUILD_DIR)/casvfs_cli_config_tests
+# UnityFS reader/writer tests: link the rewriter objects, not libcasvfs.
+AB_TEST_BIN := $(BUILD_DIR)/casvfs_ab_bundle_tests
 
 # tests/test_durability.cpp links with GNU ld --wrap to fault-inject fsync/rename,
 # so it exists only on Linux (CMake gates it the same way).
@@ -155,6 +157,10 @@ $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
 		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
+$(AB_TEST_BIN): tests/test_ab_bundle.cpp $(UNITYFS_HDRS) $(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS)
+	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -I$(UNITYFS_TP) $< $(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS) \
+		-o $@ $(LDFLAGS)
+
 $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.hpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -Itools -DCASVFS_STATIC $< $(STATIC_LIB) \
 		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
@@ -170,9 +176,10 @@ endif
 # which does not understand an MSYS '/f/work/...' path, so hand it a native one.
 CLI_BIN_ABS := $(shell cygpath -w "$(CURDIR)/$(CLI_BIN)" 2>/dev/null || echo "$(CURDIR)/$(CLI_BIN)")
 
-test: $(TEST_BINS) $(CLI_TEST_BIN) $(CLI_BIN)
+test: $(TEST_BINS) $(CLI_TEST_BIN) $(AB_TEST_BIN) $(CLI_BIN)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(TEST_BIN)
 	$(RUN_ENV)./$(CLI_TEST_BIN)
+	$(RUN_ENV)./$(AB_TEST_BIN)
 ifneq ($(DURABILITY_TEST_BIN),)
 	$(RUN_ENV)./$(DURABILITY_TEST_BIN)
 endif

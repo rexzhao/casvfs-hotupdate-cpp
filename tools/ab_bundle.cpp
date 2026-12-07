@@ -123,11 +123,28 @@ bool DecodeInto(const uint8_t* in, size_t len, const Bundle& b, uint8_t* dst, si
         err = "data offset beyond end of buffer";
         return false;
     }
-    const bool solid = !b.blocks.empty() && b.blocks[0].Compression() == kCompressLzma;
+    // "Solid" means every block is LZMA in one stream. Looking at blocks[0] alone accepted a
+    // bundle that starts with LZMA and then asks for some other codec, and handed the whole
+    // payload to the LZMA decoder.
+    bool solid = !b.blocks.empty();
+    for (const auto& blk : b.blocks) {
+        if (blk.Compression() != kCompressLzma) {
+            solid = false;
+            break;
+        }
+    }
     if (solid) {
         size_t totalComp = 0;
-        for (const auto& blk : b.blocks) totalComp += blk.compressedSize;
-        if (b.dataOffset + totalComp > len) {
+        for (const auto& blk : b.blocks) {
+            // Subtraction, not addition: `totalComp + size` wraps for a crafted pair of sizes and
+            // the check then passes while the sum is tiny.
+            if (blk.compressedSize > len || totalComp > len - blk.compressedSize) {
+                err = "truncated LZMA stream";
+                return false;
+            }
+            totalComp += blk.compressedSize;
+        }
+        if (b.dataOffset > len || totalComp > len - size_t(b.dataOffset)) {
             err = "truncated LZMA stream";
             return false;
         }
@@ -142,18 +159,36 @@ bool DecodeInto(const uint8_t* in, size_t len, const Bundle& b, uint8_t* dst, si
     size_t out = 0;
     for (size_t i = 0; i < b.blocks.size(); ++i) {
         const Block& blk = b.blocks[i];
-        if (blk.compressedSize > len || src + blk.compressedSize > len) {
+        // All four bounds are written as subtractions on the remaining room. `src + size > len`
+        // wraps when the size is near SIZE_MAX, and a wrapped comparison is how a crafted header
+        // turns a "too big" into a "fits".
+        if (src > len || blk.compressedSize > len - src) {
             err = "truncated block data at index " + std::to_string(i);
             return false;
         }
-        if (blk.uncompressedSize > dstLen || out + blk.uncompressedSize > dstLen) {
+        if (out > dstLen || blk.uncompressedSize > dstLen - out) {
             err = "block " + std::to_string(i) + " overruns the payload";
             return false;
         }
         const uint32_t type = blk.Compression();
-        if (type == kCompressNone || blk.compressedSize == blk.uncompressedSize) {
+        if (type == kCompressNone) {
+            // Stored blocks must be stored verbatim: compressedSize == uncompressedSize. The old
+            // code also took this branch whenever the two sizes merely matched, which silently
+            // skipped decompressing an LZ4 block whose output happened to be the same size - and
+            // for kCompressNone with a larger compressedSize it memcpy'd past dst.
+            if (blk.compressedSize != blk.uncompressedSize) {
+                err = "stored block size mismatch at index " + std::to_string(i);
+                return false;
+            }
             memcpy(dst + out, in + src, blk.compressedSize);
         } else if (type == kCompressLz4 || type == kCompressLz4HC) {
+            // LZ4_decompress_safe takes an int; a size above INT_MAX would wrap to a negative
+            // length. LZ4_MAX_INPUT_SIZE is the library's own bound.
+            if (blk.compressedSize > LZ4_MAX_INPUT_SIZE ||
+                blk.uncompressedSize > LZ4_MAX_INPUT_SIZE) {
+                err = "block " + std::to_string(i) + " is too large for LZ4";
+                return false;
+            }
             const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(in + src),
                                               reinterpret_cast<char*>(dst + out),
                                               int(blk.compressedSize), int(blk.uncompressedSize));
@@ -221,7 +256,9 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
     p += 4;
     if (!readCStr(b.webVersion)) return false;
     if (!readCStr(b.minRevision)) return false;
-    if (p + 8 + 4 + 4 + 4 > len) {
+    // Written as a remaining-bytes check: p is already <= len here, so the subtraction cannot
+    // wrap, while `p + 20` can.
+    if (len - p < 8 + 4 + 4 + 4) {
         err = "truncated structured header";
         return false;
     }
@@ -255,7 +292,13 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
         err = "empty blocksInfo";
         return false;
     }
-    if (b.blocksInfoOffset + b.compressedBlocksInfoSize > len) {
+    // A bound on the decompressed blocksInfo, which is a node array: without one, a 4-byte header
+    // field is a request for up to 4 GiB, and `info.resize()` below obeys it.
+    if (b.uncompressedBlocksInfoSize > kMaxBlocksInfoBytes) {
+        err = "blocksInfo larger than any real bundle";
+        return false;
+    }
+    if (b.blocksInfoOffset > len || b.compressedBlocksInfoSize > len - b.blocksInfoOffset) {
         err = "blocksInfo beyond end of buffer";
         return false;
     }
@@ -331,6 +374,12 @@ bool Parse(const uint8_t* in, size_t len, Bundle& b, std::string& err, bool* uns
         }
         const uint32_t nnodes = RdBE32(ip + q);
         q += 4;
+        // reserve() before the bytes are known is the allocation half of a bomb: a 4-byte count
+        // can ask for 20 bytes per node that were never sent.
+        if (static_cast<size_t>(nnodes) > (info.size() - q) / kNodeWireBytes) {
+            err = "node count exceeds the blocksInfo payload";
+            return false;
+        }
         b.nodes.reserve(nnodes);
         for (uint32_t i = 0; i < nnodes; ++i) {
             if (!need(20)) {
@@ -426,7 +475,14 @@ bool SerializeUncompressed(const uint8_t* in, size_t len, const Bundle& b, bool 
     // bundle unreadable (and the round-trip harness caught it).
     WrBE32(p + h, uint32_t(info.size()));
     h += 4;
-    WrBE32(p + h, (b.flags & ~kArchiveCompressionTypeMask) | packed.compression);
+    // Two flag fields have to be rewritten, not one. Clearing only the compression bits leaves
+    // kArchiveBlocksInfoAtTheEnd set, which tells the reader the blocksInfo sits after the data -
+    // but SerializeUncompressed writes it first. Unity then reads a block header out of payload
+    // bytes: the bundle looks structurally fine and fails to load.
+    const uint32_t rewritten_flags = (b.flags & ~(kArchiveCompressionTypeMask |
+                                                  kArchiveBlocksInfoAtTheEnd)) |
+                                     packed.compression;
+    WrBE32(p + h, rewritten_flags);
     h += 4;
     if (h > b.headerSize) {
         err = "header does not fit in the aligned header size";

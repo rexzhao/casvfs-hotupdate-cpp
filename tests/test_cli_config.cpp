@@ -395,13 +395,16 @@ int main() {
         write_file(conf, "key = " + literal + "\nkey = 5:" + literal + "\n");
         std::vector<std::string> out, trace;
         std::string err;
-        check(expand_args({"casvfs_cli", "gc", "--store", "s", "--config", conf.string()},
+        // `verify` takes no --key, so both entries are skipped for it. (gc used to serve this
+        // purpose, but it takes --key now, which is the point of that change.)
+        check(expand_args({"casvfs_cli", "verify", "--manifest", "m.bin",
+                           "--config", conf.string()},
                           out, trace, err),
               (std::string("skipped-secret expansion failed: ") + err).c_str());
         check(trace.size() == 2, "trace should describe both skipped keys");
         for (const auto& line : trace) {
             check(line.find("skipped") != std::string::npos,
-                  ("key is not a gc option and should be skipped: " + line).c_str());
+                  ("key is not a verify option and should be skipped: " + line).c_str());
             check(line.find(literal) == std::string::npos,
                   ("skipped entry leaked a secret: " + line).c_str());
         }

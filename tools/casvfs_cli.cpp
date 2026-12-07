@@ -407,8 +407,10 @@ int cmd_pack(int argc, char** argv) {
             const char* v = need_val(); if (!v) return 1;
             file_list_path = v;
         } else if (a == "--tags") {
+            // Appended, like --tag-prefix and --exclude-tags beside it: a repeatable option that
+            // replaced its earlier values silently packed fewer files than the command line said.
             const char* v = need_val(); if (!v) return 1;
-            tag_filter.tags = file_list::detail::split_csv(v);
+            for (auto& tag : file_list::detail::split_csv(v)) tag_filter.tags.push_back(tag);
         } else if (a == "--tag-prefix") {
             const char* v = need_val(); if (!v) return 1;
             for (auto& p : file_list::detail::split_csv(v)) tag_filter.prefixes.push_back(p);
@@ -831,9 +833,16 @@ int cmd_plan(int argc, char** argv) {
                          "base release, so asking for two is ambiguous\n";
             return 1;
         }
-        if (manifest_path.empty() && vfs.current_version() == 0) {
-            std::cerr << "plan --patch needs either --manifest naming the base release, or a store "
-                         "with a mounted version\n";
+        // Saying both is not "price both": this branch prices the patch and returns, so a
+        // --manifest passed alongside would be dropped without a word and the caller would read
+        // the patch's numbers as the release's.
+        if (!manifest_path.empty()) {
+            std::cerr << "plan takes --manifest or --patch, not both: a patch is priced against "
+                         "what the store already has mounted\n";
+            return 1;
+        }
+        if (vfs.current_version() == 0) {
+            std::cerr << "plan --patch needs a store with a mounted version\n";
             return 1;
         }
         casvfs::PatchManifest patch{};
@@ -1508,6 +1517,7 @@ int cmd_gc(int argc, char** argv) {
     uint32_t max_vols = 3;
     casvfs::SyncFilter keep_filter{};
     std::vector<std::string> keep_manifest_paths;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -1522,6 +1532,14 @@ int cmd_gc(int argc, char** argv) {
             keep_filter.virtual_paths.emplace_back(argv[++i]);
         } else if (a == "--keep-manifest" && i + 1 < argc) {
             keep_manifest_paths.emplace_back(argv[++i]);
+        } else if (a == "--key" && i + 1 < argc) {
+            uint32_t kid = 0;
+            casvfs::Key32 k{};
+            if (!parse_key_arg(argv[++i], kid, k)) {
+                std::cerr << "Invalid --key (expected id:64hex)\n";
+                return 1;
+            }
+            keys.emplace_back(kid, k);
         } else {
             std::cerr << "Unknown option for gc: " << a << "\n";
             return 1;
@@ -1530,9 +1548,13 @@ int cmd_gc(int argc, char** argv) {
     if (store_dir.empty()) {
         std::cerr << "Usage: casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3]\n"
                      "                    [--tag T...] [--file P...] [--keep-manifest <path>...]\n"
+                     "                    [--key id:64hex...]\n"
                      "  --tag/--file say which of the mounted release's files to keep; without\n"
                      "  them every visible file is kept. Chunks of a locked envelope are always\n"
                      "  kept.\n"
+                     "  --key is required for --tag/--file to mean anything: keys live in this\n"
+                     "  process only, so without it every envelope is locked, no file is\n"
+                     "  visible, and a selective pass degenerates to keeping everything.\n"
                      "  --keep-manifest protects a manifest the store does not have mounted, such\n"
                      "  as a release pre-downloaded ahead of time or one kept for rollback.\n";
         return 1;
@@ -1558,6 +1580,15 @@ int cmd_gc(int argc, char** argv) {
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
         return 1;
+    }
+    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+
+    // Say it out loud rather than quietly keeping everything: a selective GC whose key is missing
+    // looks like it worked (nothing is reclaimed, which is "safe") while actually reclaiming
+    // nothing at all.
+    if (keys.empty() && (!keep_filter.tags.empty() || !keep_filter.virtual_paths.empty())) {
+        std::cerr << "warning: --tag/--file without --key keeps every visible file, because no\n"
+                     "  envelope can be opened. Pass --key (or --keep-manifest instead).\n";
     }
 
     const auto s = vfs.run_gc(threshold, max_vols, keep_filter, extra);

@@ -303,6 +303,32 @@ public:
         return read_inline(index, out, err);
     }
 
+    // Marks files[index] as consumed without reading it.
+    //
+    // The prefetcher's backpressure is "at most readers_ files ahead of what take() has consumed",
+    // counted by taken_. A caller that decides not to take a file at all - a tag_resolver that
+    // excludes it - has to say so: skipping the take() call leaves taken_ behind, so the worker
+    // for that index keeps a slot assigned forever. With one skipped file the next worker then
+    // refills a slot the main thread is still waiting on; with readers_ of them every worker
+    // parks on "assigned_ < taken_ + readers_" and the main thread waits for a slot that will
+    // never be filled - a hang, not a slowdown.
+    void skip(size_t index) {
+        if (readers_ == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            // A slot may already hold this index (a worker may have read it before the caller
+            // decided to skip). Releasing it here keeps take() from later blocking on it, and
+            // keeps the read-ahead window the same size as a normal take.
+            Slot& slot = slots_[index % readers_];
+            if (slot.index == index) {
+                slot.index = static_cast<size_t>(-1);
+                slot.ready = false;
+            }
+            ++taken_;
+        }
+        cv_work_.notify_all();
+    }
+
 private:
     struct Slot {
         size_t               index  = static_cast<size_t>(-1);
@@ -794,6 +820,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             ++files_done;
             if (!file_bytes.empty()) bytes_done += file_bytes[fi];
             publish_progress(vpath);
+            // Tell the prefetcher too, or its read-ahead window shrinks by one per excluded file
+            // and eventually deadlocks (see FilePrefetcher::skip).
+            prefetcher.skip(fi);
             continue;
         }
         if (tags.empty()) tags.push_back(opts.default_tag);

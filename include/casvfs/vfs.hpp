@@ -90,9 +90,12 @@ public:
     // the switch is refused instead. With the default filter every visible file counts, and a
     // filter with both selectors empty and include_all_when_empty = false requires nothing beyond
     // what the store already holds.
+    // `why`, when given, says which check refused the mount: missing chunks (a download that has
+    // not finished) or an envelope that would not authenticate (a damaged manifest).
     bool activate_manifest(const Manifest& manifest,
                            const SyncFilter& filter = SyncFilter{},
-                           bool persist_atomic = true);
+                           bool persist_atomic = true,
+                           std::string* why = nullptr);
 
     // ---- Manifest patch (docs/casvfs_patch_design.md) ----
     //
@@ -221,7 +224,7 @@ public:
 private:
     // Requires update_mu_; acquires state_mu_ internally.
     bool activate_manifest_locked(const Manifest& manifest, const SyncFilter& filter,
-                                  bool persist_atomic);
+                                  bool persist_atomic, std::string* why = nullptr);
     // Reads a persisted manifest back. A release is one file, so this is just a load.
     bool save_release_file(const std::string& path, const Manifest& manifest);
     void rebuild_file_table_locked();
@@ -233,7 +236,10 @@ private:
     // Activation preflight: every chunk of a file the filter wants in an envelope the keyring can
     // open must already be here. Files outside the filter and chunks behind still-locked envelopes
     // are allowed to be missing.
-    bool release_ready_locked(const Manifest& manifest, const SyncFilter& filter) const;
+    // `why`, when given, distinguishes "chunks are missing" from "an envelope did not open" -
+    // the second is a damaged or spliced manifest, not a download that has not finished.
+    bool release_ready_locked(const Manifest& manifest, const SyncFilter& filter,
+                              std::string* why = nullptr) const;
     std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
                                                      const SyncFilter& filter) const;
     // Same, for a patch. Separate from the public overload so a caller that already holds

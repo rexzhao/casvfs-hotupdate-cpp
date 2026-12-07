@@ -135,7 +135,10 @@ bool FastCdcChunker::chunk_file(
         if (!eof && valid < cfg_.max_size) {
             ifs.read(reinterpret_cast<char*>(buf.data() + valid),
                      static_cast<std::streamsize>(window_cap - valid));
-            if (ifs.bad()) {
+            // bad() alone misses a read that failed without setting it: a short read that is not
+            // at EOF sets failbit only. Treating that as EOF would hand the caller a silently
+            // truncated file as its last chunk, so check for "failed and not at the end".
+            if (ifs.bad() || (ifs.fail() && !ifs.eof())) {
                 return false;
             }
             const std::streamsize got = ifs.gcount();

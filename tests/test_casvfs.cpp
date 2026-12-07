@@ -652,9 +652,17 @@ void test_security_and_crash_hardening() {
         // check this case is about is even reached.
         check(vfs.commit_downloaded_chunks({{enc.chunk_id, enc.ciphertext}}, nullptr),
               "Replay test chunk commit failed");
-        check(vfs.activate_manifest(forged_v200, casvfs::SyncFilter{}, false), "Activate forged manifest failed");
+        // The replay is refused at the mount now, not silently mounted with the file hidden: a
+        // key IS held for that envelope and it still will not authenticate, which is a damaged
+        // manifest rather than content waiting for a future key.
+        std::string why;
+        check(!vfs.activate_manifest(forged_v200, casvfs::SyncFilter{}, false, &why),
+              "a cross-version replayed envelope must not mount");
+        check(why.find("failed to authenticate") != std::string::npos,
+              ("the refusal should name the envelope, not just fail: " + why).c_str());
         check(!vfs.file_exists("cfg/old.json"),
               "Cross-version replayed envelope with mismatched AAD MUST be rejected");
+        check(vfs.current_version() == 0, "a refused replay must not switch the mount");
     }
 
     // 4c. Corrupt/truncated volume tail recovery + subsequent append remains scannable
@@ -1663,6 +1671,43 @@ void test_tag_whitelist_packing() {
         check(rep2.total_files == 2, "a file the resolver rejected was packed");
     }
 
+    // A resolver that excludes files must not stall the prefetcher.
+    //
+    // The prefetcher keeps at most `readers` files in flight, counted by what take() consumed.
+    // A file the resolver drops used to skip take() entirely, so the consumed count never caught
+    // up: the workers parked on "assigned < taken + readers" and the main thread waited for a slot
+    // that could never be filled. One excluded file was already a data race; `readers` of them was
+    // a guaranteed hang - with the default 4-6 readers, a handful of excluded files in a 3-file
+    // fixture could never reach it, so this needs a wide input.
+    {
+        const fs::path wide = root / "src_wide";
+        for (int i = 0; i < 24; ++i) {
+            write_file(wide / ("f" + std::to_string(i) + ".ab"),
+                       std::vector<uint8_t>(8 * 1024, static_cast<uint8_t>(0x60 + i)));
+        }
+        IngestOptions w{};
+        w.input_dir   = wide.string();
+        w.output_dir  = (root / "cdn_wide").string();
+        w.version     = 14;
+        w.pack_id     = 14;
+        w.pack_mode   = PackMode::Delta;
+        w.global_salt = salt;
+        w.salt_id     = 1;
+        w.envelope_keys[0] = key0;
+        // Every third file excluded: more than any reader count, and interleaved so the window
+        // shrinks and grows rather than only shrinking at the end.
+        w.tag_resolver = [](const std::string& vpath, std::vector<std::string>& tags) {
+            const int n = std::atoi(vpath.c_str() + 1); // "f<digits>.ab"
+            if (n % 3 == 0) return false;
+            tags = {"core"};
+            return true;
+        };
+        IngestReport wide_rep{};
+        std::string wide_err;
+        check(run_ingest(w, wide_rep, wide_err), ("wide excluding ingest failed: " + wide_err).c_str());
+        check(wide_rep.total_files == 16, "excluded files were packed anyway");
+    }
+
     // Every malformed whitelist must fail the run instead of packing a partial release.
     auto expect_failure = [&](std::vector<std::string> whitelist, const char* what) {
         IngestOptions bad = opt;
@@ -2434,6 +2479,26 @@ std::vector<uint8_t> hand_built_envelope_plaintext(const std::string& path, uint
     return w.take();
 }
 
+// The same envelope with a caller-chosen tag table and chunk flag, for the cases the writer now
+// refuses to produce and only a hand-built image can test.
+std::vector<uint8_t> hand_built_with_tags(const std::vector<std::string>& tag_table,
+                                          const std::vector<uint16_t>& entry_tags,
+                                          uint8_t chunk_flags) {
+    binio::BinWriter w;
+    w.write_u16(static_cast<uint16_t>(tag_table.size()));
+    for (const auto& tag : tag_table) w.write_string(tag);
+    w.write_u32(1);          // one file entry
+    w.write_string("a.bin");
+    w.write_u64(4);
+    w.write_u16(static_cast<uint16_t>(entry_tags.size()));
+    for (uint16_t idx : entry_tags) w.write_u16(idx);
+    w.write_u32(1);          // one chunk
+    w.write_u32(0);          // plan_index
+    w.write_u32(4);          // raw_len
+    w.write_u8(chunk_flags);
+    return w.take();
+}
+
 } // namespace
 
 // Two things a reader takes straight off the wire and hands to something that trusts them: the
@@ -2451,7 +2516,36 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
     plan[0].remote_pack_id = 1;
     plan[0].remote_offset = 0;
 
-    // 1. The decompression bomb. raw_len sizes the output buffer before the payload is looked at,
+    // 1a. Tag-table shaping. An empty tag costs no characters but still a slot, so a table of
+    //     them used to let a tiny image declare unbounded tag references for free; the other
+    //     shapes below are what the writer refuses to emit, so only a hand-built image reaches
+    //     the reader's checks.
+    {
+        std::vector<FileEntry> entries;
+
+        auto accepted = [&](const std::vector<std::string>& table,
+                            const std::vector<uint16_t>& refs, uint8_t flags) {
+            auto plain = hand_built_with_tags(table, refs, flags);
+            entries.clear();
+            return casvfs::deserialize_file_entries(plain.data(), plain.size(), plan, entries);
+        };
+
+        check(accepted({"core"}, {0}, 0), "a well-formed tag reference must still deserialize");
+        check(!accepted({"", "core"}, {0}, 0), "an empty tag must be refused");
+        const std::string newline_tag = std::string("co") + static_cast<char>(10) + "re";
+        check(!accepted({newline_tag}, {}, 0), "a tag containing a newline must be refused");
+        check(!accepted({std::string("co\0re", 5)}, {}, 0), "a tag containing a NUL must be refused");
+        check(!accepted({"core", "core"}, {}, 0), "a duplicated tag table entry must be refused");
+        check(!accepted({"core"}, {0, 0}, 0),
+              "the same tag referenced twice by one entry must be refused");
+        check(!accepted({"core"}, {1}, 0), "a tag index past the table must be refused");
+        // Reserved flag bits: only the compressed bit and the codec field are defined.
+        check(!accepted({"core"}, {0}, 0x08), "a reserved chunk flag bit must be refused");
+        check(accepted({"core"}, {0}, 0x01),
+              "the compressed bit itself is legal and must not be rejected");
+    }
+
+    // 1b. The decompression bomb. raw_len sizes the output buffer before the payload is looked at,
     //    and this envelope is the public key_id 0 one, so no key is needed to try it.
     {
         std::vector<uint8_t> plain;
@@ -2509,6 +2603,20 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
         "dir/",                // trailing separator
         std::string("a\0b", 3), // truncates at the C ABI boundary
         std::string(5000, 'a'), // larger than any real path
+        // The wire is UTF-8 by contract, so a byte string that is not UTF-8 has no meaning here.
+        // Rotting this through fs::path made it worse than meaningless on Windows: the conversion
+        // fails, yields an empty path, every component check passes trivially and the traversal
+        // below is accepted. Checked as raw strings so the answer is the same everywhere.
+        std::string("../../") + static_cast<char>(0xFF) + "/boot.ini",
+        std::string("C:/") + static_cast<char>(0xFF) + "/evil",
+        std::string("ok/") + static_cast<char>(0xC3),              // truncated 2-byte sequence
+        std::string("ok/") + static_cast<char>(0xC0) + static_cast<char>(0xAF), // overlong '/'
+        std::string("ok/") + static_cast<char>(0xED) + static_cast<char>(0xA0) +
+            static_cast<char>(0x80),                               // UTF-16 surrogate half
+        "C:/Windows/win.ini",  // drive-qualified: has no root name on POSIX
+        "C:evil",              // the same, drive-relative
+        std::string("a") + static_cast<char>(1) + "b",   // control character
+        std::string("a") + static_cast<char>(0x7F) + "b" // DEL
     };
     for (const auto& bad : bad_paths) {
         check(!casvfs::is_valid_virtual_path(bad),
@@ -2521,7 +2629,10 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
         check(!casvfs::deserialize_file_entries(plain.data(), plain.size(), plan, entries),
               std::string("deserialize must reject the path '").append(bad.c_str()).append("'").c_str());
     }
-    for (const char* good : {"a.bin", "lua/sys/x.lua.bytes", "StreamingAssets", "a/b/c-d_e.f"}) {
+    for (const char* good : {"a.bin", "lua/sys/x.lua.bytes", "StreamingAssets", "a/b/c-d_e.f",
+                             "\xe6\x97\xa5\xe6\x9c\xac/x.bin", // valid multi-byte UTF-8
+                             "dir/a:b",     // a ':' that is not a drive prefix
+                             "a.b/c.d"}) {
         check(casvfs::is_valid_virtual_path(good),
               std::string("this path must be accepted: ").append(good).c_str());
         check(casvfs::is_valid_patch_delete_path(good),
@@ -2609,6 +2720,164 @@ void test_envelope_larger_than_the_chunk_cap_round_trips() {
 // exactly what installing the target release produces. Both clients run in one process because a
 // patch is not persisted - a restart goes back to the release current_root.bin names - so the
 // comparison has to happen while both are mounted.
+// A patch is runtime only: a restart drops it and serves current_manifest.bin's own table again.
+//
+// So a GC that marks only the *merged* table can collect bytes the next start needs. The case that
+// makes this concrete: the patch deletes a file, the release's copy of that file shares a chunk
+// with another release file the caller does not want, and the unwanted file puts the chunk in
+// `visible` without putting it in the live set. Marking the release on its own as well is what
+// keeps it.
+void test_gc_keeps_the_base_release_across_an_applied_patch() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_gc_base";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PatchGcBaseKey"), 7);
+
+    auto write_file = [](const fs::path& path, const std::vector<uint8_t>& data) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    // `shared.txt` and `other.txt` hold identical bytes, so they share one CAS chunk. The patch
+    // deletes `shared.txt`; `other.txt` stays in the release with a tag the caller does not want.
+    const std::vector<uint8_t> shared(64 * 1024, 0x5A);
+    const fs::path in_a = dir / "in_a";
+    write_file(in_a / "shared.txt", shared);
+    write_file(in_a / "other.txt", shared);
+    write_file(in_a / "keep.txt", std::vector<uint8_t>(4096, 0x11));
+
+    IngestOptions a{};
+    a.input_dir    = in_a.string();
+    a.output_dir   = (dir / "cdn_a").string();
+    a.version      = 300;
+    a.pack_id      = 300;
+    a.pack_mode    = PackMode::Base;
+    a.global_salt  = Key32{};
+    a.salt_id      = 1;
+    a.envelope_keys[0] = key0;
+    a.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
+        tags = {path == "other.txt" ? std::string("hd") : std::string("core")};
+        return true;
+    };
+    IngestReport arep{};
+    std::string err;
+    check(run_ingest(a, arep, err), ("base pack failed: " + err).c_str());
+
+    // The next release drops shared.txt entirely, and the patch carries that deletion.
+    const fs::path in_b = dir / "in_b";
+    write_file(in_b / "other.txt", shared);
+    write_file(in_b / "keep.txt", std::vector<uint8_t>(4096, 0x11));
+    IngestOptions b{};
+    b.input_dir    = in_b.string();
+    b.output_dir   = (dir / "cdn_b").string();
+    b.version      = 301;
+    b.pack_id      = 301;
+    b.pack_mode    = PackMode::Base;
+    b.global_salt  = Key32{};
+    b.salt_id      = 1;
+    b.envelope_keys[0] = key0;
+    b.tag_resolver = [](const std::string& path, std::vector<std::string>& tags) {
+        tags = {path == "other.txt" ? std::string("hd") : std::string("core")};
+        return true;
+    };
+    IngestReport brep{};
+    check(run_ingest(b, brep, err), ("next pack failed: " + err).c_str());
+
+    PatchBuildOptions po{};
+    po.from_manifest = (dir / "cdn_a" / "manifest_v0300.bin").string();
+    po.to_manifest   = (dir / "cdn_b" / "manifest_v0301.bin").string();
+    po.output_dir    = (dir / "cdn_b").string();
+    po.patch_id      = 1;
+    po.keys[0]       = key0;
+    PatchBuildReport prep{};
+    check(build_patch_between(po, prep, err), ("make-patch failed: " + err).c_str());
+
+    PatchManifest patch{};
+    check(load_patch_manifest_file(prep.patch_path, patch), "the patch must load back");
+
+    Manifest base{};
+    check(load_manifest_file((dir / "cdn_a" / "manifest_v0300.bin").string(), base),
+          "base manifest cannot be read");
+
+    // The chunk both release files share.
+    Hash32 shared_id{};
+    {
+        bool found = false;
+        for (const auto& env : base.envelopes) {
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, key0, "v300:key0", base.download_plan, entries)) continue;
+            for (const auto& fe : entries) {
+                if (fe.virtual_path == "shared.txt" && !fe.chunks.empty()) {
+                    shared_id = fe.chunks[0].chunk_id;
+                    found = true;
+                }
+            }
+        }
+        check(found, "the fixture must produce a chunk for shared.txt");
+    }
+
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "store init failed");
+    vfs.add_key(0, key0);
+
+    auto stage = [&](const Manifest& m) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        for (const auto& dp : m.download_plan) {
+            std::vector<uint8_t> bytes;
+            if (!read_pack_range(dir / "cdn_a" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                                 dp.comp_len, bytes)) {
+                check(false, "cannot read a planned chunk");
+            }
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id   = dp.chunk_id;
+            pc.ciphertext = std::move(bytes);
+            staged.push_back(std::move(pc));
+        }
+        return staged;
+    };
+
+    check(vfs.commit_downloaded_chunks(stage(base)), "base staging failed");
+    check(vfs.activate_manifest(base), "base activation failed");
+
+    std::vector<VolumeStore::PendingChunk> patch_chunks;
+    for (const auto& dp : patch.manifest.download_plan) {
+        std::vector<uint8_t> bytes;
+        if (!read_pack_range(dir / "cdn_b" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+                             dp.comp_len, bytes)) {
+            check(false, "cannot read a patch chunk");
+        }
+        patch_chunks.push_back({dp.chunk_id, std::move(bytes)});
+    }
+    check(vfs.commit_downloaded_chunks(patch_chunks), "patch staging failed");
+    check(vfs.apply_patch(patch, SyncFilter{}, &err), ("apply failed: " + err).c_str());
+    check(vfs.store().has_chunk(shared_id), "test setup: the shared chunk must be present");
+
+    // The caller only wants the "core" tag, so other.txt is visible but unwanted. A GC that marks
+    // the merged table alone would collect the shared chunk - and shared.txt comes back on the
+    // next restart, because the release is what current_manifest.bin still describes.
+    SyncFilter core_only{};
+    core_only.tags = {"core"};
+    vfs.run_gc(0.0, 8, core_only);
+    check(vfs.store().has_chunk(shared_id),
+          "GC collected a chunk the on-disk release still needs while a patch was applied");
+
+    // Dropping the patch proves the release really is what gets served again: shared.txt must be
+    // readable, not merely present in the index.
+    check(vfs.revert_patch(), "revert failed");
+    auto h = vfs.open("shared.txt");
+    check(h != nullptr, "shared.txt must come back when the patch is dropped");
+    std::vector<uint8_t> got(shared.size());
+    check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == shared,
+          "the release's own copy of shared.txt must read back intact after the GC");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_gc_keeps_the_base_release_across_an_applied_patch\n";
+}
+
 void test_patch_equals_release() {
     const fs::path dir = test_temp_root() / "casvfs_patch_equals";
     std::error_code ec;
@@ -4531,6 +4800,7 @@ int main() {
     test_patch_wire_format();
     test_patch_ingest_end_to_end();
     test_patch_equals_release();
+    test_gc_keeps_the_base_release_across_an_applied_patch();
     test_patch_diff_edge_cases();
     test_patch_review_regressions();
     test_manifest_bounds_on_paths_and_chunk_sizes();

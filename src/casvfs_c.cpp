@@ -82,21 +82,21 @@ void apply_range_options(uint64_t max_gap_bytes, uint64_t max_range_bytes,
 
 casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
                                int32_t include_all_when_empty) {
+    // A caller that builds the list with a Windows newline leaves a '\r' on every entry but the
+    // last. getline() splits on '\n' only, so "core\r" would be appended verbatim and then match
+    // no tag at all - the filter looks applied and quietly selects nothing.
+    auto split = [](const char* list, std::vector<std::string>& out) {
+        if (list == nullptr || list[0] == '\0') return;
+        std::stringstream ss(list);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) out.push_back(line);
+        }
+    };
     casvfs::SyncFilter filter{};
-    if (tags_nl != nullptr && tags_nl[0] != '\0') {
-        std::stringstream ss(tags_nl);
-        std::string line;
-        while (std::getline(ss, line)) {
-            if (!line.empty()) filter.tags.push_back(line);
-        }
-    }
-    if (files_nl != nullptr && files_nl[0] != '\0') {
-        std::stringstream ss(files_nl);
-        std::string line;
-        while (std::getline(ss, line)) {
-            if (!line.empty()) filter.virtual_paths.push_back(line);
-        }
-    }
+    split(tags_nl, filter.tags);
+    split(files_nl, filter.virtual_paths);
     filter.include_all_when_empty = include_all_when_empty != 0;
     return filter;
 }

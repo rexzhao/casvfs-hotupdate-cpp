@@ -19,6 +19,11 @@ constexpr uint8_t kAlign = 16;
 // Sanity caps. A UnityFS block is normally 128 KB (chunk-based) or one solid stream; these
 // only exist so a corrupt u32 length field cannot turn into a 4 GB allocation.
 constexpr uint32_t kMaxBlockPlain = 256u * 1024u * 1024u;
+// The decompressed blocksInfo is a node array; a real one is a few MB at most. Bounding it keeps
+// a four-byte header field from becoming a four-gigabyte allocation.
+constexpr uint32_t kMaxBlocksInfoBytes = 64u * 1024u * 1024u;
+// Each node costs 20 bytes on the wire, so the count is bounded by the bytes actually present.
+constexpr size_t   kNodeWireBytes = 20;
 
 enum CompressionType : uint32_t {
     kCompressNone = 0,

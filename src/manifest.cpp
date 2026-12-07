@@ -4,6 +4,7 @@
 #include "virtual_path.hpp"
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
+#include "casvfs/volume_store.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -187,6 +188,25 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
     std::vector<std::string> tags(tag_count);
     for (auto& tag : tags) {
         if (!r.read_string(tag)) return false;
+        // An empty tag used to be accepted and cost nothing in the budget below, so a table of
+        // "" entries let a tiny ciphertext declare millions of tag references for free. A tag is
+        // a name the packer chose; an empty one is a mistake or an attempt, never data.
+        if (tag.empty()) return false;
+        // A tag with a newline would split any list the host exchanges (tags_nl in the C ABI
+        // is newline-separated), and a NUL would truncate at the same boundary as a path.
+        if (tag.find('\n') != std::string::npos || tag.find('\0') != std::string::npos ||
+            tag.find('\r') != std::string::npos) {
+            return false;
+        }
+    }
+    // A duplicate in the table is not fatal (nothing references it twice), but it makes two
+    // images describe the same entries differently, so the writer never emits one.
+    {
+        std::vector<std::string> sorted_tags = tags;
+        std::sort(sorted_tags.begin(), sorted_tags.end());
+        if (std::adjacent_find(sorted_tags.begin(), sorted_tags.end()) != sorted_tags.end()) {
+            return false;
+        }
     }
 
     uint32_t fcount = 0;
@@ -199,9 +219,15 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
     // short tags, so a budget proportional to the payload keeps legitimate manifests while
     // making the amplification impossible. The AEAD on the wire already prevents an external
     // attacker, but this function is public API and also decodes key_id=0 envelopes.
+    //
+    // Charged as sizeof(std::string) + characters, not characters alone: an empty tag has no
+    // characters but still costs a vector slot, and a budget that counted nothing for it let the
+    // amplification through even with empty tags rejected above (a table of one-character tags
+    // has the same shape).
+    const uint64_t kPerTagOverhead = sizeof(std::string);
     const uint64_t tag_bytes_budget = static_cast<uint64_t>(len) * 4 + 65536;
     uint64_t tag_bytes_used = 0;
-    for (const auto& tag : tags) tag_bytes_used += tag.size();
+    for (const auto& tag : tags) tag_bytes_used += kPerTagOverhead + tag.size();
 
     std::vector<FileEntry> tmp;
     tmp.reserve(fcount);
@@ -226,7 +252,12 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             // An index outside the envelope's own table would otherwise read past the
             // vector, and a wrong table (spliced envelope) must not yield plausible tags.
             if (idx >= tags.size()) return false;
-            tag_bytes_used += tags[idx].size();
+            // The same index twice in one entry would make tags() report a file twice for one
+            // tag; the packer never emits it, and two equivalent entries must compare equal.
+            for (const auto& seen_tag : fe.tags) {
+                if (seen_tag == tags[idx]) return false;
+            }
+            tag_bytes_used += kPerTagOverhead + tags[idx].size();
             if (tag_bytes_used > tag_bytes_budget) return false;
             fe.tags.push_back(tags[idx]);
         }
@@ -254,6 +285,14 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
             // buffer size directly, and this envelope may be the public key_id 0 one, so an
             // absurd value here is a 4 GiB allocation for a 16-byte chunk.
             if (c.raw_len == 0 || c.raw_len > kMaxChunkRawBytes) return false;
+            // Only the compressed bit and the codec field are defined. A set bit in the reserved
+            // range means the byte came from a different encoder or was tampered with; accepting
+            // it would let a reader and a writer disagree about what the byte means.
+            if ((c.flags & static_cast<uint8_t>(~static_cast<uint8_t>(kChunkFlagCompressed |
+                                                                     kChunkFlagCodecMask))) !=
+                0) {
+                return false;
+            }
             const DownloadPlanEntry& dp = download_plan[plan_pos];
             c.chunk_id   = dp.chunk_id;
             c.comp_len   = dp.comp_len;
@@ -263,6 +302,11 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
         // FileEntry::raw_offset is re-derived, so a tampered plan_index chain that
         // no longer lines up with raw_size must not produce a readable file.
         if (raw_offset != fe.raw_size) return false;
+        // Two entries for one path inside the same envelope would make the last one silently win
+        // when the table is built, so which copy a client sees would depend on envelope order.
+        for (const auto& earlier : tmp) {
+            if (earlier.virtual_path == fe.virtual_path) return false;
+        }
         tmp.push_back(std::move(fe));
     }
     if (!r.at_end()) return false;
@@ -464,12 +508,10 @@ bool save_manifest_file(const std::string& path, const Manifest& manifest) {
     // An empty result means serialization refused (counts a u16 cannot hold): writing it
     // would publish a 0-byte manifest instead of failing.
     if (bytes.empty()) return false;
-    std::ofstream ofs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-    ofs.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
-    ofs.flush();
-    return static_cast<bool>(ofs);
+    // Through the store's atomic write, like a patch image: a manifest is what a reader uses to
+    // locate every chunk, so a truncated one (crash mid-write, full disk) is worse than none -
+    // and a plain ofstream truncates the destination before it knows whether the write will fit.
+    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
 }
 
 bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
