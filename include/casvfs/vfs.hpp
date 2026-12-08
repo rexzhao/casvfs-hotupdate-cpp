@@ -226,12 +226,20 @@ public:
 
     // What `target` still needs from the network. Files the chain's later patches overwrite or
     // delete contribute nothing, which is the whole point of merging first.
+    //
+    // `why`, when given, receives a reason when the target cannot be planned at all: a chain that
+    // is not contiguous, or an envelope whose key is held and which still will not authenticate.
+    // The empty vector is then not "nothing is missing" - it is "this question has no answer", and
+    // a caller that only looks at the size cannot tell the two apart. That is why the C ABI
+    // checks it: planning a damaged release must not hand back a plan that downloads nothing.
     std::vector<DownloadPlanEntry> compute_missing_chunks(const ReleaseTarget& target,
-                                                          const SyncFilter& filter) const;
+                                                          const SyncFilter& filter,
+                                                          std::string* why = nullptr) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const ReleaseTarget& target,
         const SyncFilter& filter,
-        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
+        const SyncPlanOptions& opts = SyncPlanOptions{},
+        std::string* why = nullptr) const;
 
     // Publishes a target: the base becomes the mounted release and the patches become its overlay.
     // Atomic from a reader's point of view - the table is built from the merged view and swapped

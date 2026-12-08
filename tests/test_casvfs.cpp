@@ -5086,6 +5086,549 @@ void test_carry_over_failure_leaves_earlier_files_intact() {
 // Before this was one lock, activation authenticated under one state_mu_ acquisition and rebuilt
 // the table under another. A remove_key/add_key landing in between could publish an empty table
 // for a target whose checks had just passed - the mount then looks like a store that lost its data.
+// The two-phase plan is a contract, not a convention: before build the range list does not exist,
+// after build it is frozen. Both halves have to be enforced, or a host that configures in the wrong
+// order gets a plan that silently disagrees with its settings.
+// A chain where both the base and a patch carry a locked envelope. This is the shape the release
+// actually has - a public layer plus an event layer - and it is the one path the other chain tests
+// never touched: planning has to fall back to "the whole plan" for envelopes it cannot read, and GC
+// has to keep those layers alive from their own recorded state.
+// "Same version number" is not "same release". A version can be re-packed - a rebuilt baseline, a
+// fix landed under the same number - and an activation that compares only the number skips the
+// write, so the next start serves the old manifest. The comparison has to be the image.
+// Planning a target whose envelope is damaged must fail, not return an empty plan. An empty plan
+// means "already up to date", so a host would go on to mount a version it downloaded nothing for,
+// and every read of those files would fail afterwards - far from the cause.
+//
+// The damage has to be a *sealed* envelope with a key present: a locked one is skipped by design,
+// and a manifest whose plan was edited fails its AAD before this path is reached.
+void test_planning_a_damaged_envelope_fails_loudly() {
+    const fs::path dir = test_temp_root() / "casvfs_damaged_plan";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("DmgSalt"), 2);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("DmgKey0"), 2);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    write_file(dir / "src" / "ab/a.bin", std::vector<uint8_t>(32 * 1024, 0x91));
+
+    IngestOptions o{};
+    o.input_dir        = (dir / "src").string();
+    o.output_dir       = (dir / "cdn").string();
+    o.version          = 980;
+    o.pack_id          = 980;
+    o.pack_mode        = PackMode::Base;
+    o.global_salt      = salt;
+    o.salt_id          = 1;
+    o.envelope_keys[0] = key0;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("damaged-plan fixture pack failed: " + err).c_str());
+
+    Manifest good{};
+    check(load_manifest_file(rep.manifest_path, good), "manifest unreadable");
+    check(!good.envelopes.empty(), "the fixture must have an envelope");
+
+    // Flip a byte in the ciphertext, keeping every length intact: the envelope still parses, still
+    // has the right AAD, and fails only when it is actually authenticated - which is the case that
+    // a length check cannot catch and that planning has to report.
+    Manifest damaged = good;
+    check(!damaged.envelopes[0].cipher_blob.empty(), "the envelope must carry a blob");
+    damaged.envelopes[0].cipher_blob[damaged.envelopes[0].cipher_blob.size() / 2] ^= 0xFF;
+
+    casvfs_engine_t* eng = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+    check(eng != nullptr, "engine create failed");
+    check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
+
+    auto plan_of = [&](const Manifest& m, const SyncFilter& f, int32_t& rc, size_t& ranges) {
+        const auto bytes = serialize_manifest(m);
+        casvfs_target_t* t = casvfs_target_create(bytes.data(), bytes.size());
+        check(t != nullptr, "target create failed");
+        casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+        check(plan != nullptr, "plan create failed");
+        if (!f.tags.empty()) {
+            for (const auto& tag : f.tags) casvfs_plan_add_tag(plan, tag.c_str());
+        }
+        if (!f.has_selector()) {
+            casvfs_plan_set_include_all_when_empty(plan, f.include_all_when_empty ? 1 : 0);
+        }
+        rc     = casvfs_plan_build(plan, &ranges, nullptr);
+        casvfs_plan_destroy(plan);
+        casvfs_target_destroy(t);
+    };
+
+    // A healthy manifest plans normally, in both filter shapes.
+    {
+        SyncFilter f{};
+        int32_t rc = CASVFS_OK;
+        size_t ranges = 0;
+        plan_of(good, f, rc, ranges);
+        check(rc == CASVFS_OK && ranges > 0, "a healthy release must plan");
+    }
+
+    // The damaged one must be reported, in both filter shapes. Filtered is the dangerous one: an
+    // empty plan there reads as "nothing to download".
+    {
+        SyncFilter f{};
+        int32_t rc = CASVFS_OK;
+        size_t ranges = 12345;
+        plan_of(damaged, f, rc, ranges);
+        check(rc == CASVFS_ERR_CORRUPT,
+              ("an unfiltered plan of a damaged release must be CORRUPT, got " +
+               std::to_string(rc)).c_str());
+    }
+    {
+        SyncFilter f{};
+        f.tags = {"core"};
+        int32_t rc = CASVFS_OK;
+        size_t ranges = 12345;
+        plan_of(damaged, f, rc, ranges);
+        check(rc == CASVFS_ERR_CORRUPT,
+              ("a filtered plan of a damaged release must be CORRUPT, got " +
+               std::to_string(rc)).c_str());
+    }
+
+    casvfs_destroy(eng);
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_planning_a_damaged_envelope_fails_loudly\n";
+}
+
+void test_reactivation_notices_a_repacked_same_version() {
+    const fs::path dir = test_temp_root() / "casvfs_same_version";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SameSalt"), 2);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("SameKey0"), 2);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    auto pack = [&](uint32_t version, uint32_t pack_id, const fs::path& out_dir,
+                    const std::vector<uint8_t>& bytes) {
+        write_file(dir / "src" / "ab/a.bin", bytes);
+        IngestOptions o{};
+        o.input_dir        = (dir / "src").string();
+        o.output_dir       = out_dir.string();
+        o.version          = version;
+        o.pack_id          = pack_id;
+        o.pack_mode        = PackMode::Base;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("same-version pack failed: " + err).c_str());
+        return rep;
+    };
+
+    const std::vector<uint8_t> first(32 * 1024, 0xA1);
+    const std::vector<uint8_t> second(32 * 1024, 0xA2);
+    // Both releases call themselves v100; only the content differs, which is what a re-pack is.
+    const IngestReport r1 = pack(100, 100, dir / "cdn1", first);
+    const IngestReport r2 = pack(100, 101, dir / "cdn2", second);
+
+    Manifest m1{}, m2{};
+    check(load_manifest_file(r1.manifest_path, m1), "first manifest unreadable");
+    check(load_manifest_file(r2.manifest_path, m2), "second manifest unreadable");
+    check(m1.version == m2.version, "the fixture must use one version number");
+    check(serialize_manifest(m1) != serialize_manifest(m2),
+          "the two images must differ despite the shared version");
+
+    auto stage = [&](CasVfs& vfs, const Manifest& m, const fs::path& cdn) {
+        std::vector<VolumeStore::PendingChunk> staged;
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            std::ostringstream pn;
+            pn << cdn.string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+               << dp.remote_pack_id << ".bin";
+            std::vector<uint8_t> bytes(dp.comp_len);
+            std::ifstream pfs(pn.str(), std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open a pack");
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            staged.push_back({dp.chunk_id, std::move(bytes)});
+        });
+        if (!staged.empty()) check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    };
+
+    const std::string store = (dir / "store").string();
+    {
+        CasVfs vfs(VfsConfig{store, 64u * 1024u * 1024u, 0});
+        check(vfs.init(), "same-version init failed");
+        vfs.add_key(0, key0);
+        stage(vfs, m1, dir / "cdn1");
+        check(vfs.activate_manifest(m1), "first activation failed");
+        {
+            auto h = vfs.open("ab/a.bin");
+            check(h != nullptr, "the first release's file must be readable");
+            std::vector<uint8_t> got(first.size());
+            check(vfs.read_at(*h, 0, got.data(), got.size()) ==
+                          static_cast<int64_t>(got.size()) && got == first,
+                  "the first release must serve its own bytes");
+        }
+
+        // Re-activate with the re-packed release under the same version.
+        stage(vfs, m2, dir / "cdn2");
+        check(vfs.activate_manifest(m2), "second activation failed");
+        {
+            auto h = vfs.open("ab/a.bin");
+            check(h != nullptr, "the re-packed file must be readable");
+            std::vector<uint8_t> got(second.size());
+            check(vfs.read_at(*h, 0, got.data(), got.size()) ==
+                          static_cast<int64_t>(got.size()) && got == second,
+                  "the re-packed release must supersede the first in this process");
+        }
+    }
+
+    // The point of the test: after a restart the re-packed release is what the disk names. An
+    // activation that compared version numbers would have left the first image behind.
+    {
+        CasVfs reopened(VfsConfig{store, 64u * 1024u * 1024u, 0});
+        check(reopened.init(), "reopen failed");
+        reopened.add_key(0, key0);
+        check(reopened.current_version() == 100, "the reopened store must still be v100");
+        auto h = reopened.open("ab/a.bin");
+        check(h != nullptr, "the re-packed file must be readable after a restart");
+        std::vector<uint8_t> got(second.size());
+        check(reopened.read_at(*h, 0, got.data(), got.size()) ==
+                      static_cast<int64_t>(got.size()) && got == second,
+              "a restart must serve the re-packed release, not the one it replaced");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_reactivation_notices_a_repacked_same_version\n";
+}
+
+void test_chain_plans_and_collects_with_locked_envelopes() {
+    const fs::path dir = test_temp_root() / "casvfs_chain_locked";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("LockSalt"), 3);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("LockKey0"), 3);
+    const Key32 keyE = blake3_hash(reinterpret_cast<const uint8_t*>("LockKeyE"), 3);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    const std::vector<uint8_t> public_v1(24 * 1024, 0x81), public_v2(24 * 1024, 0x82);
+    const std::vector<uint8_t> event_v1(20 * 1024, 0x83), event_v2(20 * 1024, 0x84);
+
+    auto pack = [&](uint32_t version, const std::map<std::string, std::vector<uint8_t>>& files) {
+        fs::remove_all(dir / "src", ec);
+        for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
+        IngestOptions o{};
+        o.input_dir   = (dir / "src").string();
+        o.output_dir  = (dir / "cdn").string();
+        o.version     = version;
+        o.pack_id     = version;
+        o.pack_mode   = PackMode::Base;
+        o.global_salt = salt;
+        o.salt_id     = 1;
+        o.envelope_keys[0] = key0;
+        o.envelope_keys[9] = keyE;
+        EnvelopeRule ev{};
+        ev.path_prefix = "event/";
+        ev.key_id      = 9;
+        o.rules        = {ev};
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("locked pack failed: " + err).c_str());
+    };
+    pack(970, {{"ab/pub.bin", public_v1}, {"event/e.bin", event_v1}});
+    // The event content changes too, so the patch carries an envelope for its key_id - otherwise
+    // the patch would be public-only and this test would say nothing about a locked layer in it.
+    pack(971, {{"ab/pub.bin", public_v2}, {"event/e.bin", event_v2}});
+
+    auto man = [&](uint32_t v) {
+        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+    };
+    PatchBuildOptions po{};
+    po.from_manifest = man(970);
+    po.to_manifest   = man(971);
+    po.output_dir    = (dir / "cdn").string();
+    po.patch_id      = 1;
+    po.keys[0]       = key0;
+    po.keys[9]       = keyE;
+    PatchBuildReport prep{};
+    std::string err;
+    check(build_patch_between(po, prep, err), ("locked patch failed: " + err).c_str());
+    PatchManifest patch{};
+    check(load_patch_manifest_file(prep.patch_path, patch), "locked patch unreadable");
+    check(patch.manifest.envelopes.size() == 2,
+          "the patch must carry both layers");
+
+    Manifest v970{};
+    check(load_manifest_file(man(970), v970), "v970 unreadable");
+
+    // The client holds the public key only: the event envelope stays locked in both layers.
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "locked store init failed");
+    vfs.add_key(0, key0);
+    check(vfs.activate_manifest(v970), "v970 activation failed");
+
+    ReleaseTarget target = vfs.current_target();
+    target.patches.push_back(patch);
+    check(target.tip_version() == 971, "the chain must tip at v971");
+
+    // Planning with a tag and the locked key id: the readable layer is narrowed by the tag, and the
+    // unreadable one contributes its whole plan because that is all there is to ask for.
+    {
+        SyncFilter f{};
+        f.tags           = {"core"};
+        f.locked_key_ids = {9};
+        const auto missing = vfs.compute_missing_chunks(target, f);
+        check(!missing.empty(), "the locked layer must be planned wholesale");
+
+        // Every chunk the plan names must belong to the event envelope: the public file did not
+        // change between v970 and v971, so its chunks are already here.
+        std::set<std::string> event_ids;
+        for (const auto& env : patch.manifest.envelopes) {
+            if (env.key_id != 9) continue;
+            for (const auto& dp : env.download_plan) event_ids.insert(to_hex(dp.chunk_id));
+        }
+        check(!event_ids.empty(), "the patch must carry an event envelope");
+        // Everything planned must come from some envelope of the chain - the point is that the
+        // locked layer is included, not that it is the only thing there (the public layer changed
+        // between v970 and v971, so its chunks are legitimately planned too).
+        std::set<std::string> all_known;
+        target.base.for_each_plan_entry(
+            [&](const DownloadPlanEntry& dp) { all_known.insert(to_hex(dp.chunk_id)); });
+        for (const auto& p : target.patches) {
+            p.manifest.for_each_plan_entry(
+                [&](const DownloadPlanEntry& dp) { all_known.insert(to_hex(dp.chunk_id)); });
+        }
+        bool saw_event = false;
+        for (const auto& dp : missing) {
+            check(all_known.count(to_hex(dp.chunk_id)) == 1,
+                  "a planned chunk must belong to some envelope of the chain");
+            if (event_ids.count(to_hex(dp.chunk_id)) != 0) saw_event = true;
+        }
+        check(saw_event, "the locked layer must be planned when it is named");
+    }
+
+    // ...and without the locked id, the locked layer is not planned at all.
+    {
+        SyncFilter f{};
+        f.tags = {"core"};
+        const auto missing = vfs.compute_missing_chunks(target, f);
+        for (const auto& env : patch.manifest.envelopes) {
+            if (env.key_id != 9) continue;
+            for (const auto& dp : env.download_plan) {
+                for (const auto& got : missing) {
+                    check(!(got.chunk_id == dp.chunk_id),
+                          "a locked envelope must not be planned unless it is named");
+                }
+            }
+        }
+    }
+
+    // Stage everything the chain needs, activate, then collect. The sealed event layer has no key,
+    // so GC must keep both layers' event plans alive - including the one in the patch.
+    {
+        std::vector<VolumeStore::PendingChunk> staged;
+        SyncFilter all_locked{};
+        all_locked.locked_key_ids = {9};
+        all_locked.include_all_when_empty = true;
+        const auto missing = vfs.compute_missing_chunks(target, all_locked);
+        std::set<std::string> want;
+        for (const auto& dp : missing) want.insert(to_hex(dp.chunk_id));
+        target.base.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            if (want.count(to_hex(dp.chunk_id)) == 0) return;
+            std::ostringstream pn;
+            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+               << dp.remote_pack_id << ".bin";
+            std::vector<uint8_t> bytes(dp.comp_len);
+            std::ifstream pfs(pn.str(), std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open a pack");
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            staged.push_back({dp.chunk_id, std::move(bytes)});
+        });
+        for (const auto& p : target.patches) {
+            p.manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+                if (want.count(to_hex(dp.chunk_id)) == 0) return;
+                std::ostringstream pn;
+                pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
+                   << dp.remote_pack_id << ".bin";
+                std::vector<uint8_t> bytes(dp.comp_len);
+                std::ifstream pfs(pn.str(), std::ios::binary);
+                if (!pfs) return;
+                pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+                pfs.read(reinterpret_cast<char*>(bytes.data()),
+                         static_cast<std::streamsize>(bytes.size()));
+                staged.push_back({dp.chunk_id, std::move(bytes)});
+            });
+        }
+        if (!staged.empty()) check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    }
+    check(vfs.activate_target(target), "chain activation with a locked layer failed");
+
+    // The public layer is live; the event file is still invisible.
+    check(vfs.file_exists("ab/pub.bin"), "the public file must be visible");
+    check(!vfs.file_exists("event/e.bin"), "the locked event file must stay invisible");
+
+    // GC with a keep-everything filter: both event plans must survive, because a sealed envelope's
+    // content is unknown rather than unwanted.
+    SyncFilter everything{};
+    vfs.run_gc(0.0, 8, everything);
+    for (const auto& env : patch.manifest.envelopes) {
+        if (env.key_id != 9) continue;
+        for (const auto& dp : env.download_plan) {
+            check(vfs.store().has_chunk(dp.chunk_id),
+                  "GC must keep a locked patch envelope's plan");
+        }
+    }
+    for (const auto& env : v970.envelopes) {
+        if (env.key_id != 9) continue;
+        for (const auto& dp : env.download_plan) {
+            check(vfs.store().has_chunk(dp.chunk_id),
+                  "GC must keep the base's locked envelope plan");
+        }
+    }
+
+    // Handing over the key makes the event layer readable, and the stored bytes are enough.
+    vfs.add_key(9, keyE);
+    check(vfs.file_exists("event/e.bin"), "the event file must appear once its key arrives");
+    {
+        auto h = vfs.open("event/e.bin");
+        check(h != nullptr, "the unlocked event file must open");
+        std::vector<uint8_t> got(event_v2.size());
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+                  got == event_v2,
+              "the unlocked event file must read back the patch's version of its bytes");
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_chain_plans_and_collects_with_locked_envelopes\n";
+}
+
+void test_plan_two_phase_state_machine() {
+    const fs::path dir = test_temp_root() / "casvfs_plan_states";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("StateSalt"), 4);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("StateKey0"), 4);
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    write_file(dir / "src" / "ab/a.bin", std::vector<uint8_t>(40 * 1024, 0x71));
+
+    IngestOptions o{};
+    o.input_dir        = (dir / "src").string();
+    o.output_dir       = (dir / "cdn").string();
+    o.version          = 950;
+    o.pack_id          = 950;
+    o.pack_mode        = PackMode::Base;
+    o.global_salt      = salt;
+    o.salt_id          = 1;
+    o.envelope_keys[0] = key0;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("state fixture pack failed: " + err).c_str());
+
+    const auto mbytes = read_file(rep.manifest_path);
+    casvfs_engine_t* eng = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+    check(eng != nullptr, "engine create failed");
+    check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
+    casvfs_target_t* target = casvfs_target_create(mbytes.data(), mbytes.size());
+    check(target != nullptr, "target create failed");
+
+    casvfs_plan_t* plan = casvfs_plan_create(eng, target);
+    check(plan != nullptr, "plan create failed");
+
+    // --- before build: the range list does not exist yet ---
+    check(casvfs_plan_range_count(plan) == 0, "an unbuilt plan must report zero ranges");
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "get_range before build must be refused");
+    check(casvfs_plan_commit_range(eng, plan, 0, nullptr, 0) == CASVFS_ERR_INVALID_ARG,
+          "commit_range before build must be refused");
+    check(casvfs_plan_flush(eng, plan) == CASVFS_OK,
+          "flush before build has nothing to do and must succeed");
+
+    // Empty identifiers are refused rather than stored: a tag of "" would match nothing and look
+    // applied, which is the failure mode the whole filter type exists to avoid.
+    check(casvfs_plan_add_tag(plan, "") == CASVFS_ERR_INVALID_ARG,
+          "an empty tag must be refused");
+    check(casvfs_plan_add_tag(plan, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "a NULL tag must be refused");
+    check(casvfs_plan_add_file(plan, "") == CASVFS_ERR_INVALID_ARG,
+          "an empty path must be refused");
+    check(casvfs_plan_add_tag(plan, "core") == CASVFS_OK, "a real tag must be accepted");
+
+    size_t n = 0;
+    check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_OK, "build failed");
+    check(n > 0, "the fixture must produce ranges");
+
+    // --- after build: frozen ---
+    check(casvfs_plan_build(plan, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "a second build must be refused");
+    check(casvfs_plan_add_tag(plan, "hd") == CASVFS_ERR_INVALID_ARG,
+          "add_tag after build must be refused");
+    check(casvfs_plan_add_file(plan, "ab/a.bin") == CASVFS_ERR_INVALID_ARG,
+          "add_file after build must be refused");
+    check(casvfs_plan_add_locked_key_id(plan, 7) == CASVFS_ERR_INVALID_ARG,
+          "add_locked_key_id after build must be refused");
+    check(casvfs_plan_set_include_all_when_empty(plan, 0) == CASVFS_ERR_INVALID_ARG,
+          "set_include_all_when_empty after build must be refused");
+    check(casvfs_plan_set_range_limits(plan, 1, 1) == CASVFS_ERR_INVALID_ARG,
+          "set_range_limits after build must be refused");
+
+    // The frozen list is still readable, and out-of-range is still an argument error.
+    check(casvfs_plan_range_count(plan) == n, "the built count must be stable");
+    check(casvfs_plan_get_range(plan, n, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "one past the end must be refused");
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_OK,
+          "a valid index must be accepted");
+
+    // A chain that does not join is refused where it is assembled, so a plan is never built from
+    // one in the first place. The fixture patch claims to start at 951 on a v950 target.
+    {
+        Manifest m{};
+        check(load_manifest_file(rep.manifest_path, m), "manifest reload failed");
+        PatchManifest stray{};
+        stray.base_version     = 951;
+        stray.target_version   = 952;
+        stray.patch_id         = 1;
+        stray.manifest.version = 951;
+        stray.manifest.salt_id = 1;
+        // No envelope: a pure tombstone patch is a valid image, which keeps this about the chain
+        // and not about sealing.
+        stray.deleted_paths.push_back("ab/gone.bin");
+        const auto stray_bytes = serialize_patch_manifest(stray);
+        check(!stray_bytes.empty(), "the stray patch must be a valid image");
+
+        casvfs_target_t* t = casvfs_target_create(mbytes.data(), mbytes.size());
+        check(t != nullptr, "stray target create failed");
+        check(casvfs_target_add_patch(t, stray_bytes.data(), stray_bytes.size()) ==
+                  CASVFS_ERR_INVALID_ARG,
+              "a patch that does not start at the tip must be refused");
+        check(casvfs_target_patch_count(t) == 0,
+              "a refused patch must not have been recorded");
+        casvfs_target_destroy(t);
+    }
+
+    casvfs_plan_destroy(plan);
+    casvfs_target_destroy(target);
+    casvfs_destroy(eng);
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_plan_two_phase_state_machine\n";
+}
+
 void test_activation_is_atomic_against_concurrent_key_changes() {
     const fs::path dir = test_temp_root() / "casvfs_activate_atomic";
     std::error_code ec;
@@ -6728,6 +7271,10 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_planning_a_damaged_envelope_fails_loudly();
+    test_reactivation_notices_a_repacked_same_version();
+    test_chain_plans_and_collects_with_locked_envelopes();
+    test_plan_two_phase_state_machine();
     test_activation_is_atomic_against_concurrent_key_changes();
     test_chain_gc_collects_intermediate_versions();
     test_c_abi_target_chain_end_to_end();

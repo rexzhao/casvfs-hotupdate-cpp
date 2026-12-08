@@ -171,18 +171,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
 
 namespace {
 
-// Parses one patch image. An argument mistake and bytes that arrived but failed to parse are
-// different answers: a host reacts to them differently (fix the call vs. re-download the patch).
-int32_t load_one_patch(const uint8_t* buf, size_t len, casvfs::PatchManifest& out) {
-    if (!buf || len == 0) return CASVFS_ERR_INVALID_ARG;
-    if (!casvfs::deserialize_patch_manifest(buf, len, out)) return CASVFS_ERR_CORRUPT;
-    return CASVFS_OK;
-}
-
-} // namespace
-
-namespace {
-
 } // namespace
 
 CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* manifest_bytes,
@@ -357,11 +345,19 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
     if (plan == nullptr || plan->built) return CASVFS_ERR_INVALID_ARG;
     if (plan->engine == nullptr || !plan->engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
-        // The merge happens here, once, against the whole chain. Planning is also where a chain
-        // is checked for contiguity: a target that describes a release nobody produced must not
-        // silently produce a download list for it.
-        plan->ranges = plan->engine->impl->build_range_sync_plan(plan->target, plan->filter,
-                                                                 plan->opts);
+        // The merge happens here, once, against the whole chain, and this is where a chain that
+        // cannot be planned is reported. Silently returning an empty range list for a target
+        // whose envelope is damaged reads as "already up to date" - a host would mount a version
+        // it never downloaded anything for.
+        std::string why;
+        auto ranges = plan->engine->impl->build_range_sync_plan(plan->target, plan->filter,
+                                                                plan->opts, &why);
+        if (!why.empty()) {
+            // A chain that does not join is the caller's mistake; an envelope that will not
+            // authenticate is a damaged image. Hosts react differently, so the codes differ.
+            return plan->target.is_contiguous() ? CASVFS_ERR_CORRUPT : CASVFS_ERR_INVALID_ARG;
+        }
+        plan->ranges = std::move(ranges);
         plan->built  = true;
         // The chain has been resolved into `ranges`, which is all the download loop needs. A
         // 200k-file release is 25-30 MB of parsed envelopes, and holding it for the length of a

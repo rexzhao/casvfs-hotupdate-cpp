@@ -251,8 +251,9 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 #define CASVFS_ERR_NOT_FOUND   -3
 #define CASVFS_ERR_CRYPTO      -4
 #define CASVFS_ERR_CORRUPT     -5
-#define CASVFS_ERR_OOM         -6
-#define CASVFS_ERR_INTERNAL    -7
+#define CASVFS_ERR_INTERNAL    -6
+// These values are part of the ABI: a host switches on them. -6 was internal and stays internal;
+// nothing may be inserted above without a documented version bump on the binding side.
 
 /* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */
 CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(

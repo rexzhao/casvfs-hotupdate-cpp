@@ -4,7 +4,6 @@
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
-#include <iostream>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -483,9 +482,15 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
 }
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarget& target,
-                                                              const SyncFilter& filter) const {
+                                                              const SyncFilter& filter,
+                                                              std::string* why) const {
     std::vector<DownloadPlanEntry> missing;
     std::unordered_set<Hash32, Hash32Hash> seen;
+
+    // Nothing to plan is not an error, and it is the one answer that costs nothing to give: an
+    // empty filter with include_all_when_empty = false means "no content wanted", which needs
+    // neither the keyring nor a scan of every layer's plan.
+    if (!filter.has_selector() && !filter.include_all_when_empty) return missing;
 
     // Where every chunk the merged view references lives. Each layer's own plan is consulted, so
     // a file the chain left untouched keeps pointing at the pack that originally held it.
@@ -508,24 +513,19 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
     // the waste merging exists to avoid. Locked envelopes are added below, since their content is
     // unknown rather than absent and the silent pre-download path needs no key for it either.
     //
-    // When the merged view cannot be built at all (a damaged envelope with a key), fall back to
-    // the whole set: downloading more than necessary is recoverable, downloading less is not.
+    // The merged view is the answer; there is no fallback. Returning "every chunk any layer
+    // mentions" when the merge fails would download a superset and call it a plan, hiding the
+    // damage behind a large number. A target that cannot be read cannot be planned, and saying so
+    // is the only honest answer.
     if (!filter.has_selector()) {
-        if (!filter.include_all_when_empty) return missing;
         std::vector<TargetEntry> all;
-        if (merge_target_locked(target, all, nullptr)) {
-            for (const auto& te : all) {
-                for (const auto& c : te.entry.chunks) {
-                    if (!seen.insert(c.chunk_id).second) continue;
-                    const auto it = locations.find(c.chunk_id);
-                    if (it == locations.end()) continue;
-                    if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
-                }
-            }
-        } else {
-            for (const auto& kv : locations) {
-                if (!seen.insert(kv.first).second) continue;
-                if (!store_.has_chunk(kv.first)) missing.push_back(kv.second);
+        if (!merge_target_locked(target, all, why)) return missing;
+        for (const auto& te : all) {
+            for (const auto& c : te.entry.chunks) {
+                if (!seen.insert(c.chunk_id).second) continue;
+                const auto it = locations.find(c.chunk_id);
+                if (it == locations.end()) continue;
+                if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
             }
         }
         // Locked envelopes contribute wholesale: their file table is unreadable, so the merged
@@ -553,18 +553,17 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
                                                filter.locked_key_ids.end());
 
     std::vector<TargetEntry> view;
-    if (merge_target_locked(target, view, nullptr)) {
-        for (const auto& te : view) {
-            if (!compiled.matches(te.entry)) continue;
-            for (const auto& c : te.entry.chunks) {
-                if (!seen.insert(c.chunk_id).second) continue;
-                const auto it = locations.find(c.chunk_id);
-                // The merged view can only name chunks some layer's plan describes, so a miss
-                // means an internally inconsistent target; skipping leaves a file incomplete
-                // after a "successful" sync, which is the failure this path must not have.
-                if (it == locations.end()) continue;
-                if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
-            }
+    if (!merge_target_locked(target, view, why)) return missing;
+    for (const auto& te : view) {
+        if (!compiled.matches(te.entry)) continue;
+        for (const auto& c : te.entry.chunks) {
+            if (!seen.insert(c.chunk_id).second) continue;
+            const auto it = locations.find(c.chunk_id);
+            // The merged view can only name chunks some layer's plan describes, so a miss means an
+            // internally inconsistent target; skipping leaves a file incomplete after a
+            // "successful" sync, which is the failure this path must not have.
+            if (it == locations.end()) continue;
+            if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
         }
     }
 
@@ -589,8 +588,12 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
 
 std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const ReleaseTarget& target,
                                                               const SyncFilter& filter,
-                                                              const SyncPlanOptions& opts) const {
-    return merge_missing_into_ranges(compute_missing_chunks(target, filter), opts);
+                                                              const SyncPlanOptions& opts,
+                                                              std::string* why) const {
+    auto missing = compute_missing_chunks(target, filter, why);
+    if (why != nullptr && !why->empty()) return {};
+    if (missing.empty()) return {};
+    return merge_missing_into_ranges(std::move(missing), opts);
 }
 
 ReleaseTarget CasVfs::current_target() const {
@@ -1033,11 +1036,18 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             // not garbage - while their readable files have already been collected by the filter.
             if (chain_on_release) {
                 for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
+                    // The per-layer unreadable sets are maintained alongside applied_patches_ by
+                    // whoever publishes the table. A length mismatch would mean that invariant
+                    // broke; treating the layer as unknown (keep its plan) is the safe reading.
+                    const std::unordered_set<uint32_t> kNoUnreadable{};
+                    const auto& unreadable =
+                        layer < applied_patch_unreadable_keys_.size()
+                            ? applied_patch_unreadable_keys_[layer]
+                            : kNoUnreadable;
                     for (const auto& env : applied_patches_[layer].manifest.envelopes) {
                         Key32 key{};
                         const bool locked = !keyring_.get_key(env.key_id, key);
-                        if (!locked && applied_patch_unreadable_keys_[layer].find(env.key_id) ==
-                                           applied_patch_unreadable_keys_[layer].end()) {
+                        if (!locked && unreadable.find(env.key_id) == unreadable.end()) {
                             continue;
                         }
                         for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
