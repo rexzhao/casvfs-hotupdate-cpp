@@ -83,7 +83,7 @@ PUB=$($CLI genkey "PublicEnvelopeKey_0")
 # 2. 打一个自包含的基线发布（可选 --max-pack-size 分卷阈值、--meta-dir 隔离 CI 元数据）
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --pack-id 100 --pack-mode base --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest_v0100.bin + pack_base_v0100_000.bin（超阈值自动滚 _001.bin ...）
+# ./cdn:  manifest_v0100.bin + pack_v0100_base_000.bin（超阈值自动滚 _001.bin ...）
 # ./meta: base.json + release_v0100.json + manifest_v0100.bin.md5.zst
 
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载
@@ -164,7 +164,7 @@ for (size_t i = 0; i < n; ++i) {
     casvfs_plan_get_range(plan, i, &pack, &vol, &kind, &start, &end);
 
     uint8_t* buf; size_t len;
-    /* kind: 0 = pack_delta_vNNNN_VVV.bin, 1 = pack_base_vNNNN_VVV.bin */
+    /* kind: 0 = pack_vNNNN_delta_VVV.bin, 1 = pack_vNNNN_base_VVV.bin */
     http_get_range(kind, pack, vol, start, end, &buf, &len);   /* 宿主的 HTTP */
 
     casvfs_plan_commit_range(e, plan, i, buf, len); /* 切片 + BLAKE3 + 落盘 */

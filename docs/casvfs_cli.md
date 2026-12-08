@@ -105,8 +105,8 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
 
 - CDN 目录（`--out`）：
   - 完整版本清单：`manifest_v0100.bin`
-  - 整包数据分卷：`pack_base_v0100_000.bin`、`pack_base_v0100_001.bin` ...
-  - 增量数据分卷：`pack_delta_v0101_000.bin`（超阈值自动滚 `_001.bin` ...）
+  - 整包数据分卷：`pack_v0100_base_000.bin`、`pack_v0100_base_001.bin` ...
+  - 增量数据分卷：`pack_v0101_delta_000.bin`（超阈值自动滚 `_001.bin` ...）
 - CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`，无需上传 CDN）：
   - 发布记录：`release_v0100.json`（含 `"pack_kind"` 与 `"packs": [...]` 全卷列表）
   - 基线锚点：`base.json`（仅 `base` 模式写入）
@@ -281,7 +281,7 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version N] [--verbose]
 ```
 
-扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_base_v*.bin` / `pack_delta_v*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。若打包时使用了 `--meta-dir`，`retain` 同样传 `--meta-dir` 读取 `base.json`。
+扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_v*_base_*.bin` / `pack_v*_delta_*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。若打包时使用了 `--meta-dir`，`retain` 同样传 `--meta-dir` 读取 `base.json`。
 
 ### 3.10 `verify` — 核对 CDN 目录完整性
 

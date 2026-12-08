@@ -12,8 +12,10 @@
 //
 // The version comes first so a plain `ls` groups a release's volumes together and orders them
 // chronologically: a directory holding several versions reads top to bottom in the order they were
-// published. Version and volume are both zero-padded to fixed widths for the same reason - without
-// that, v999 would sort after v1000 and volume 10 before volume 9.
+// published. Both fields are zero-padded to a *minimum* width for the same reason - without that,
+// v999 would sort after v1000 and volume 10 before volume 9. setw pads but never truncates, so a
+// run past the minimum simply gets a wider field (v261110, volume 1000) and still sorts correctly
+// because the digits before the field are all fixed.
 
 #include "casvfs/types.hpp"
 
@@ -27,8 +29,8 @@
 
 namespace casvfs {
 
-// Widths are fixed so the lexical order matches the numeric one and a name can be parses by
-// position rather than by scanning for a separator.
+// Minimum widths. Padding to these is what makes lexical order match numeric order; a value wider
+// than its field keeps sorting correctly because everything to its left is fixed width.
 constexpr int kPackVersionDigits = 4;
 constexpr int kPackVolumeDigits  = 3;
 
@@ -47,10 +49,10 @@ inline std::string pack_name_for(uint8_t pack_kind, uint32_t pack_id, uint16_t v
 // Strict bidirectional parser: accepts only canonical strings that round-trip through
 // pack_name_for(out_kind, out_pack_id, out_vol_id).
 //
-// The version is *at least* four digits, not exactly four: a real release number is six (261110),
-// and the writer's setw(4) pads but never truncates. The volume stays exactly three, because a
-// variable-width tail would make lexical order disagree with numeric order - which is the whole
-// reason the name is padded at all.
+// Both numeric fields are *at least* their minimum width, not exactly: a real release number is six
+// (261110) and a large pack can reach volume 1000, and setw() pads but never truncates. Accepting a
+// wider field costs nothing here because the regeneration check below rejects any spelling that
+// the writer would not have produced - so "001" and "0001" cannot both pass for the same id.
 inline bool parse_pack_name(const std::string& name, uint8_t& out_kind,
                             uint32_t& out_pack_id, uint16_t& out_vol_id) {
     constexpr const char kPrefix[] = "pack_v";
@@ -87,8 +89,12 @@ inline bool parse_pack_name(const std::string& name, uint8_t& out_kind,
     if (pos >= body_end || name[pos] != '_') return false;
     ++pos;
 
-    // Exactly three digits of volume, then the extension - which body_end already bounds.
-    if (body_end - pos != static_cast<size_t>(kPackVolumeDigits)) return false;
+    // At least kPackVolumeDigits digits, like the version. setw() pads but never truncates, so a
+    // run that needs its 1000th volume writes four digits - and a parser that insisted on exactly
+    // three would reject a name the writer itself produced. The canonical-form check below is what
+    // keeps the "at least" honest: "0001" and "001" both parse, but only the one pack_name_for
+    // regenerates is accepted, so wide and narrow spellings of the same id cannot both pass.
+    if (body_end - pos < static_cast<size_t>(kPackVolumeDigits)) return false;
 
     auto digits = [&](size_t at, size_t count, uint64_t& out) -> bool {
         uint64_t v = 0;
@@ -104,8 +110,9 @@ inline bool parse_pack_name(const std::string& name, uint8_t& out_kind,
     uint64_t version = 0;
     if (!digits(ver_begin, ver_len, version)) return false;
     if (version > 0xFFFFFFFFull) return false;
+    const size_t vol_len = body_end - pos;
     uint64_t vol = 0;
-    if (!digits(pos, kPackVolumeDigits, vol)) return false;
+    if (!digits(pos, vol_len, vol)) return false;
     if (vol > std::numeric_limits<uint16_t>::max()) return false;
 
     const uint32_t pid = static_cast<uint32_t>(version);

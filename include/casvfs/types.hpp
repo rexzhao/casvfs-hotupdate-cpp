@@ -32,7 +32,7 @@ constexpr size_t   kVolumeFrameHeaderSize = 44; // Magic(4) + ChunkID(32) + Comp
 constexpr uint64_t kDefaultMaxVolumeSize = 256ULL * 1024ULL * 1024ULL; // 256 MB
 
 // Pack kind carried explicitly by DownloadPlanEntry and MergedRangeRequest (fmt 10).
-// 0 = Delta (pack_delta_vNNNN_VVV.bin), 1 = Base (pack_base_vNNNN_VVV.bin).
+// 0 = Delta (pack_vNNNN_delta_VVV.bin), 1 = Base (pack_vNNNN_base_VVV.bin).
 constexpr uint8_t kPackKindDelta = 0;
 constexpr uint8_t kPackKindBase  = 1;
 

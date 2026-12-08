@@ -7794,6 +7794,58 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     std::cout << "[PASS] test_meta_dir_and_compressed_md5_sidecar\n";
 }
 
+// Pack volume names must survive their own parser.
+//
+// The writer pads with setw(), which pads but never truncates. A run that needs its 1000th volume
+// therefore writes four digits - and a parser that insisted on exactly three rejected a name the
+// writer had just produced, which `retain` then reported as "not a pack file name" and silently
+// left out of the live set. Fixed by parsing a minimum width plus the regeneration check.
+void test_pack_name_roundtrips_past_the_padded_width() {
+    struct Case {
+        uint8_t  kind;
+        uint32_t version;
+        uint16_t vol;
+    };
+    const Case cases[] = {
+        {kPackKindBase, 100, 0},     {kPackKindBase, 100, 9},
+        {kPackKindBase, 100, 10},    {kPackKindBase, 100, 999},
+        {kPackKindBase, 100, 1000},  {kPackKindBase, 100, 1234},
+        {kPackKindDelta, 261110, 0}, {kPackKindDelta, 261110, 1000},
+        {kPackKindBase, 1, 0},       {kPackKindDelta, 1, 65535},
+    };
+    for (const auto& c : cases) {
+        const std::string name = pack_name_for(c.kind, c.version, c.vol);
+        uint8_t kind = 0;
+        uint32_t version = 0;
+        uint16_t vol = 0;
+        check(parse_pack_name(name, kind, version, vol),
+              ("a generated name must parse back: " + name).c_str());
+        check(kind == c.kind && version == c.version && vol == c.vol,
+              ("a generated name must round-trip to its inputs: " + name).c_str());
+        check(pack_name_for(kind, version, vol) == name,
+              ("regenerating from a parsed name must reproduce it: " + name).c_str());
+    }
+
+    // Wide and narrow spellings of the same id must not both be accepted, or two names would
+    // denote one volume and the regeneration check would be doing nothing.
+    auto rejects = [](const char* name) {
+        uint8_t kind = 0;
+        uint32_t version = 0;
+        uint16_t vol = 0;
+        return !parse_pack_name(name, kind, version, vol);
+    };
+    check(rejects("pack_v0100_base_0001.bin"),
+          "a needlessly wide volume must be rejected: regeneration produces 001, not 0001");
+    check(rejects("pack_v0100_base_1.bin"), "a volume narrower than the padding must be rejected");
+    check(rejects("pack_v0100_base_01.bin"), "a volume narrower than the padding must be rejected");
+    check(rejects("pack_v100_base_000.bin"), "a version narrower than its padding must be rejected");
+    check(rejects("pack_v0100_base_65536.bin"), "a volume past uint16 must be rejected");
+    check(rejects("pack_v0100_base_000.bak.bin"), "a foreign extension must be rejected");
+    check(rejects("pack_base_v0100_000.bin"), "the pre-rename format must not parse");
+
+    std::cout << "[PASS] test_pack_name_roundtrips_past_the_padded_width\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -8307,6 +8359,7 @@ int main() {
     test_fmt10_varint_roundtrip_and_malformed_rejection();
     test_base_multi_volume_and_tail_clustering();
     test_meta_dir_and_compressed_md5_sidecar();
+    test_pack_name_roundtrips_past_the_padded_width();
     test_content_hash_normalisation_contract();
     test_canonical_content_hash_across_base_delta_and_patch_chain();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
