@@ -641,6 +641,14 @@ bool VolumeStore::pread_handle(const ReadHandle& handle, uint64_t offset, uint8_
 bool VolumeStore::load_seed_layer(std::string& err) {
     if (cfg_.seed_dir.empty()) return true;
 
+    // Loaded at most once. The map is immutable afterwards, which is what lets the seven read
+    // paths touch it without a lock; a second init() - which a host may call, and which
+    // test_reinit_and_gc_do_not_deadlock does - must not write it under readers.
+    //
+    // A seed directory is a shipped artifact, not something that changes while the process runs:
+    // if the installer replaced it, that is a new process.
+    if (seed_loaded_) return true;
+
     std::error_code ec;
     if (!fs::is_directory(fsutf8::path_from_utf8(cfg_.seed_dir), ec)) {
         err = "seed_dir is not a directory: " + cfg_.seed_dir;
@@ -659,6 +667,14 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     std::unordered_map<uint32_t, uint64_t> needs;
     for (const auto& kv : seed_index_) {
         const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(kv.second.comp_len);
+        // A crafted index could name an offset whose frame end wraps; saturating would then pass
+        // the truncation check below against a small file. Reject instead: this store is ours, and
+        // an offset that cannot be added to is corrupt, not merely unusual.
+        if (kv.second.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) {
+            err = "seed_dir index has an out-of-range offset for a chunk in volume " +
+                  std::to_string(kv.second.vol_id);
+            return false;
+        }
         auto& want = needs[kv.second.vol_id];
         want = std::max(want, kv.second.offset + frame_bytes);
     }
@@ -674,6 +690,7 @@ bool VolumeStore::load_seed_layer(std::string& err) {
             return false;
         }
     }
+    seed_loaded_ = true;
     return true;
 }
 

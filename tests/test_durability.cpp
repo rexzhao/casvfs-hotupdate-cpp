@@ -129,7 +129,7 @@ int main() {
     fs::create_directories(app_dir);
     fs::permissions(sandbox, fs::perms::owner_exec);
     events.clear();
-    VolumeStore sandbox_store({app_dir.string(), 4096});
+    VolumeStore sandbox_store({app_dir.string(), 4096, ""});
     const bool sandbox_ok = sandbox_store.init();
     fs::permissions(sandbox, fs::perms::owner_all);
     check(sandbox_ok, "Init required read access to an existing sandbox ancestor");
@@ -142,14 +142,14 @@ int main() {
     // A mkdir sync failure must not leave an unconfirmed directory that a retry
     // treats as durable merely because it already exists.
     const auto mkdir_parent = root / "failed_mkdir";
-    VolumeStore mkdir_store({(mkdir_parent / "store").string(), 4096});
+    VolumeStore mkdir_store({(mkdir_parent / "store").string(), 4096, ""});
     next_directory_error = EIO;
     check(!mkdir_store.init(), "Init ignored a new-directory sync failure");
     check(!fs::exists(mkdir_parent), "Failed mkdir left an unconfirmed directory");
     check(mkdir_store.init(), "Retry after mkdir sync failure failed");
 
     const auto store_dir = root / "new" / "store";
-    VolumeStore store({store_dir.string(), 4096});
+    VolumeStore store({store_dir.string(), 4096, ""});
     events.clear();
     check(store.init(), "Durable directory creation failed");
     event_index("dir-sync", store_dir);
@@ -202,7 +202,7 @@ int main() {
           "GC retry after sync failure lost live data");
 
     // A failed new-volume directory sync must stop before the index is published.
-    VolumeStore failed_append_store({(root / "failed_append").string(), 4096});
+    VolumeStore failed_append_store({(root / "failed_append").string(), 4096, ""});
     check(failed_append_store.init(), "Failed-append setup failed");
     events.clear();
     next_directory_error = EIO;
@@ -213,7 +213,7 @@ int main() {
     // A failed current_manifest.bin rename must not switch the version: the mount is recorded by
     // one atomic replace, and a half-done one is not a mount.
     const auto vfs_dir = root / "vfs";
-    CasVfs vfs({vfs_dir.string(), 4096, 0});
+    CasVfs vfs({vfs_dir.string(), 4096, 0, ""});
     check(vfs.init(), "Durability VFS init failed");
     Manifest first{};
     first.version = 1;
@@ -236,7 +236,7 @@ int main() {
     check(vfs.run_gc().volumes_scanned == 0,
           "GC ran while current_manifest.bin was in an unknown state");
     {
-        CasVfs reopened({vfs_dir.string(), 4096, 0});
+        CasVfs reopened({vfs_dir.string(), 4096, 0, ""});
         check(reopened.init(), "Reopen after an uncertain manifest write failed");
         check(reopened.run_gc().volumes_scanned != 0,
               "a fresh init() must clear the uncertain-manifest pause");
@@ -247,7 +247,7 @@ int main() {
     // naming it in extra_live_manifests - which is what the first activate does here.
     {
         const auto dir = root / "mounted";
-        CasVfs rt({dir.string(), 4096, 0});
+        CasVfs rt({dir.string(), 4096, 0, ""});
         check(rt.init(), "Mount setup failed");
         check(rt.commit_downloaded_chunks({alive}), "Mount data commit failed");
         check(rt.activate_manifest(first), "v1 mount failed");

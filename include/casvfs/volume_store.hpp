@@ -185,6 +185,7 @@ private:
     // the map is never mutated, so readers need no lock at all. Only the handle cache below needs
     // one, and it is a leaf like the writable side's.
     std::unordered_map<Hash32, IndexRecord, Hash32Hash> seed_index_;
+    bool seed_loaded_ = false;
     mutable std::mutex seed_read_handles_mu_;
     mutable std::unordered_map<uint32_t, std::shared_ptr<ReadHandle>> seed_read_handles_;
 

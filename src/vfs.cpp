@@ -82,6 +82,10 @@ bool CasVfs::init() {
     // starting empty: an empty mount would let GC reclaim everything the file still references.
     Manifest next_release{};
     bool has_next_release = false;
+    // Whether the mounted release failed to reach the disk. Carried to the end of init() rather
+    // than set on the member as it happens, because init() resets that member on success - and a
+    // seed adoption whose write failed is exactly the case where it must survive.
+    bool persistence_uncertain = false;
     {
         const ManifestLoad st = read_manifest_file(current_manifest_path(cfg_.storage_dir),
                                                    next_release);
@@ -115,7 +119,7 @@ bool CasVfs::init() {
             // agrees with what is mounted. A failure here leaves the mount correct in memory and
             // is reported through the usual uncertainty flag rather than refusing to start.
             if (!save_manifest_file(current_manifest_path(cfg_.storage_dir), next_release)) {
-                manifest_persistence_uncertain_ = true;
+                persistence_uncertain = true;
             }
         }
     }
@@ -131,7 +135,7 @@ bool CasVfs::init() {
         rebuild_file_table_locked();
     }
     init_failed_ = false;
-    manifest_persistence_uncertain_ = false;
+    manifest_persistence_uncertain_ = persistence_uncertain;
     return true;
 }
 
