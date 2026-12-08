@@ -69,33 +69,34 @@ inline std::string json_escape(const std::string& in) {
 // The authoritative "go live" switch that tells a host which manifest and pack to consume. A
 // release publishes exactly one pair, so the index describes it directly instead of a full/delta
 // split.
+// The client-facing release entry point.
+//
+// Deliberately small. A client deciding how to get from the version it has to the one being
+// announced needs three things: which manifest to fetch and how big it is, which patches bridge the
+// gap, and what the result should look like. File names and volume lists are the *packer's*
+// business - a client never addresses a pack directly, it asks the engine for ranges - so they are
+// not here. Neither is the chunking configuration, which describes a decision already baked into
+// the manifest.
+//
+// "base_versions" is retained because two readers depend on it: detail::read_index_base_versions()
+// and load_previous_manifest_chain() both decide which manifests a delta may reference by reading
+// it. Removing it would silently change how a later release is packed.
 inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report,
-                                       const std::string& index_dir) {
+                                       const std::string& /*index_dir*/) {
     const bool base = opts.pack_mode == PackMode::Base;
-    const char* kind_str = base ? "base" : "delta";
     std::ostringstream js;
     js << "{\n"
        << "  \"version\": " << opts.version << ",\n"
-       << "  \"mode\": \"" << kind_str << "\",\n"
+       << "  \"base_version\": " << report.base_version << ",\n"
+       << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
        << "  \"salt_id\": " << opts.salt_id << ",\n"
-       << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
-       << ", \"avg\": " << opts.cdc_config.avg_size
-       << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-       << "  \"dir\": \"" << json_escape(index_relative_dir(index_dir, report.manifest_path))
-       << "\",\n"
-       << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
-       << "  \"pack_id\": " << opts.pack_id << ",\n"
-       << "  \"pack_kind\": \"" << kind_str << "\",\n"
-       << "  \"pack\": \"" << json_escape(file_name_of(report.pack_path)) << "\",\n"
-       << "  \"packs\": [";
-    for (size_t i = 0; i < report.pack_paths.size(); ++i) {
-        if (i > 0) js << ", ";
-        js << "\"" << json_escape(file_name_of(report.pack_paths[i])) << "\"";
-    }
-    js << "],\n"
-       << "  \"pack_bytes\": " << report.new_pack_bytes << ",\n"
-       << "  \"chunks\": " << report.new_unique_chunks << ",\n"
+       // Size and digest travel together: a client that only has bytes has to decide whether to
+       // spend them, and a digest without a size (or the reverse) does not answer that.
+       << "  \"manifest\": {\n"
+       << "    \"bytes\": " << report.manifest_bytes << ",\n"
+       << "    \"blake3\": \"" << to_hex(report.manifest_hash) << "\"\n"
+       << "  },\n"
        << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
        << "  \"envelope_content_hashes\": {";
     // Keyed by key_id as a string: JSON object keys are strings anyway, and a numeric key here
@@ -108,9 +109,20 @@ inline std::string build_release_index(const IngestOptions& opts,
             js << "\"" << kv.first << "\": \"" << to_hex(kv.second) << "\"";
         }
     }
-    js << "}";
+    js << "},\n"
+       << "  \"patches\": [";
+    // Contiguous by construction (see run_ingest): every step starts where the previous ended and
+    // the last ends at this version. A client can therefore walk the array without checking.
+    for (size_t i = 0; i < report.release_patches.size(); ++i) {
+        const auto& p = report.release_patches[i];
+        js << (i == 0 ? "\n" : ",\n")
+           << "    { \"from\": " << p.from << ", \"to\": " << p.to
+           << ", \"patch_id\": " << p.patch_id << ", \"bytes\": " << p.bytes
+           << ", \"blake3\": \"" << to_hex(p.blake3) << "\" }";
+    }
+    js << (report.release_patches.empty() ? "]" : "\n  ]");
     if (!base) {
-        // Which historical packs this manifest still references: the retention contract, and the
+        // Which historical manifests this one still references: the retention contract, and the
         // answer to "can a client that skipped these versions still update".
         js << ",\n  \"base_versions\": [";
         bool first_base = true;
@@ -151,6 +163,30 @@ inline bool parse_manifest_filename(const std::string& name, uint32_t& version, 
 }
 
 // Minimal reader for the base_versions array of a release index we wrote ourselves.
+// Pulls "base_version": <n> out of base.json. Returns false when the file is missing or the field
+// is absent, which callers treat as "no recorded baseline" rather than as an error: a delta-only
+// build directory legitimately has no base.json.
+inline bool read_base_json_version(const std::string& path, uint32_t& out_version) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary);
+    if (!ifs) return false;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto key_pos = text.find("\"base_version\"");
+    if (key_pos == std::string::npos) return false;
+    const auto colon = text.find(':', key_pos);
+    if (colon == std::string::npos) return false;
+    size_t i = colon + 1;
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+    if (i >= text.size() || !std::isdigit(static_cast<unsigned char>(text[i]))) return false;
+    uint64_t parsed = 0;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+        parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
+        if (parsed > 0xFFFFFFFFull) return false;
+        ++i;
+    }
+    out_version = static_cast<uint32_t>(parsed);
+    return true;
+}
+
 inline bool read_index_base_versions(const std::string& index_path, std::vector<uint32_t>& out) {
     std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
     if (!ifs) return false;

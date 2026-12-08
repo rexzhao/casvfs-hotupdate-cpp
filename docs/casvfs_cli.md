@@ -108,11 +108,55 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
   - 整包数据分卷：`pack_v0100_base_000.bin`、`pack_v0100_base_001.bin` ...
   - 增量数据分卷：`pack_v0101_delta_000.bin`（超阈值自动滚 `_001.bin` ...）
 - CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`，无需上传 CDN）：
-  - 发布记录：`release_v0100.json`（含 `"pack_kind"` 与 `"packs": [...]` 全卷列表）
+  - 发布入口：`release_v0100.json`（面向客户端，见下方说明）
   - 基线锚点：`base.json`（仅 `base` 模式写入）
   - 增量加速侧车：`manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
 
 `--max-pack-size <bytes>` 控制单卷切分上限，默认 `2 GiB`（`2147483648`），设为 `0` 关闭分卷（全量写入 `_000.bin`）。单个大于阈值的块允许独占一卷。
+
+**`release_vNNNN.json` —— 客户端版本入口**
+
+只回答三个问题：拉哪份清单、怎么补到当前版本、补完应该是什么内容。**不含任何文件名**——
+客户端从不直接寻址 pack，它向引擎要 Range，所以分卷列表和 `dir` 在这里没有意义。
+
+```json
+{
+  "version": 103,
+  "base_version": 100,
+  "mode": "delta",
+  "salt_id": 1,
+  "manifest": { "bytes": 28412900, "blake3": "a1b2..." },
+  "content_hash": "d4e5...",
+  "envelope_content_hashes": { "0": "112233...", "9": "445566..." },
+  "patches": [
+    { "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
+    { "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
+    { "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
+  ],
+  "base_versions": [100, 101, 102]
+}
+```
+
+`patches` 是**保证连续**的尾链：每一项的 `to` 等于下一项的 `from`，最后一项的 `to` 等于
+`version`。中间某版用了 `--no-patch` 时，链会**截短**而不是留下空洞——客户端可以无脑顺序应用。
+
+`base_versions` 仍保留：`read_index_base_versions()` 与 `load_previous_manifest_chain()` 靠它决定
+后续 delta 可以引用哪些历史清单。
+
+**`--no-patch` 与 `--patch-id`**
+
+`delta` 模式默认会为**紧邻的上一版**自动生成 `manifest_patch_v<from>_to_v<to>_p<id>.bin`，让老客户端
+只下一个小补丁而不是整份清单。
+
+```bash
+# 本次不生成 patch（客户端将下载完整清单）
+casvfs_cli pack ... --no-patch
+
+# 指定 patch 编号而不是自动取「同 (from,to) 的最大编号 + 1」
+casvfs_cli pack ... --patch-id 7
+```
+
+内容完全没有变化时（新旧清单逐字节相同）不会生成 patch——一个零变更的补丁只会让客户端白下一次。
 
 **两种模式**
 

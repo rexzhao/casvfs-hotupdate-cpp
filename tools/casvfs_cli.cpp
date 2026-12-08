@@ -413,6 +413,14 @@ int cmd_pack(int argc, char** argv) {
             transform_path_override = v;
         } else if (a == "--no-transform") {
             no_transform = true;
+        } else if (a == "--no-patch") {
+            opts.auto_patch = false;
+        } else if (a == "--patch-id") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.patch_id)) {
+                std::cerr << "Invalid --patch-id (expected a number)\n";
+                return 1;
+            }
         } else if (a == "--read-threads") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.read_threads)) {
@@ -647,7 +655,19 @@ int cmd_pack(int argc, char** argv) {
               // The canonical digest of the content this release serves. Independent of how it was
               // delivered, so a base rebuild and a delta of the same files print the same value -
               // which is the quickest way to confirm a repack changed nothing a client can see.
-              << "  Content Hash:    " << casvfs::to_hex(rep.content_hash) << "\n";
+              << "  Content Hash:    " << casvfs::to_hex(rep.content_hash) << "\n"
+              << "  Manifest:        " << rep.manifest_bytes << " bytes, blake3 "
+              << casvfs::to_hex(rep.manifest_hash) << "\n";
+    if (!rep.patch_path.empty()) {
+        std::cout << "  Patch:           " << rep.patch_path << " (" << rep.patch_bytes
+                  << " bytes)\n";
+    } else if (opts.pack_mode == casvfs::PackMode::Delta) {
+        std::cout << "  Patch:           none\n";
+    }
+    if (!rep.release_patches.empty()) {
+        std::cout << "  Patch Chain:     " << rep.release_patches.size() << " step(s) from v"
+                  << rep.base_version << " to v" << rep.release_patches.back().to << "\n";
+    }
 
     // Operational aid: a release is only usable while the pack volumes its manifest still
     // references are on the CDN, so print that set. In Base mode it is just this release's volumes.
@@ -2087,6 +2107,13 @@ int cmd_retain(int argc, char** argv) {
                           << "; refusing to classify anything as deletable\n";
                 return 1;
             }
+            // A patch that ends at or below the baseline bridges two versions the baseline has
+            // already folded in. Its target manifest is pre-base history, so it cannot be what a
+            // current client applies - and counting its packs would keep deploy debris alive.
+            // (This is the common case after a new base release: the previous line's patches stay
+            // on disk until retention removes them.)
+            if (pm.target_version <= floor_version) continue;
+
             const std::string label = casvfs::fsutf8::utf8_from_path(path.filename()) +
                                       " (base v" + std::to_string(pm.base_version) + ", p" +
                                       std::to_string(pm.patch_id) + ")";

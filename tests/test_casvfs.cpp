@@ -4837,8 +4837,16 @@ void test_base_and_delta_modes() {
     const auto index_text = read_file(base_report.release_index_path);
     const std::string index(reinterpret_cast<const char*>(index_text.data()), index_text.size());
     check(index.find("\"mode\": \"base\"") != std::string::npos, "index should name the mode");
-    check(index.find("\"manifest\": \"manifest_v0081.bin\"") != std::string::npos,
-          "index should point at the plain manifest name");
+    // The index no longer names files: a client addresses packs through the engine, not by
+    // filename, so it gets the manifest's size and digest and nothing to reconstruct paths from.
+    check(index.find("\"manifest\": {") != std::string::npos,
+          "the manifest section must be an object, not a file-name string");
+    check(index.find("\"bytes\"") != std::string::npos, "the manifest must publish its size");
+    check(index.find("\"blake3\"") != std::string::npos, "the manifest must publish its digest");
+    check(index.find("\"patches\": []") != std::string::npos,
+          "a base release has no patch chain to announce");
+    check(index.find("\"packs\"") == std::string::npos,
+          "the index must not list pack file names");
     check(index.find("\"delta\"") == std::string::npos,
           "a base index must not advertise a delta side");
 
@@ -7846,6 +7854,287 @@ void test_pack_name_roundtrips_past_the_padded_width() {
     std::cout << "[PASS] test_pack_name_roundtrips_past_the_padded_width\n";
 }
 
+// A delta release has to produce the patch that lets the previous release update, and the release
+// index has to be enough for a client to decide what to fetch - without naming a single file, since
+// a client never addresses packs directly.
+//
+// The last part is the one that matters: the chain in the index is walked blindly by the client, so
+// this drives it through a real engine and requires the result to equal a fresh install.
+void test_pack_auto_patch_and_client_release_index() {
+    const fs::path dir = test_temp_root() / "casvfs_auto_patch";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+    fs::create_directories(dir / "cdn", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ApSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ApKey0"), 6);
+    const std::string cdn = (dir / "cdn").string();
+    const std::string src = (dir / "src").string();
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    auto read_text = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 31 + i * 7);
+        return v;
+    };
+
+    // Pack one version. `auto_patch` mirrors the CLI flag; everything else is fixed.
+    auto pack = [&](uint32_t version, PackMode mode, bool with_history, bool auto_patch,
+                    IngestReport& rep) {
+        IngestOptions o{};
+        o.input_dir        = src;
+        o.output_dir       = cdn;
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = mode;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        o.auto_patch       = auto_patch;
+        if (with_history) {
+            // Mirrors `--prev-manifest <cdn>`: every manifest in the directory.
+            std::error_code sec;
+            for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn), sec), end;
+                 !sec && it != end; it.increment(sec)) {
+                if (!it->is_regular_file(sec)) continue;
+                const std::string name = casvfs::fsutf8::utf8_from_path(it->path().filename());
+                if (name.rfind("manifest_v", 0) != 0) continue;
+                if (it->path().extension() != ".bin") continue;
+                Manifest m{};
+                if (casvfs::load_manifest_file(casvfs::fsutf8::utf8_from_path(it->path()), m)) {
+                    o.previous_manifests.push_back(std::move(m));
+                }
+            }
+        }
+        rep = IngestReport{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("pack v" + std::to_string(version) + " failed: " + err).c_str());
+    };
+
+    IngestReport r100{}, r101{}, r102{}, r103{};
+    write_file(dir / "src" / "ab" / "a.bin", shaped(1, 96 * 1024));
+    write_file(dir / "src" / "ab" / "keep.bin", shaped(2, 32 * 1024));
+    pack(100, PackMode::Base, false, true, r100);
+
+    write_file(dir / "src" / "ab" / "a.bin", shaped(3, 96 * 1024));
+    pack(101, PackMode::Delta, true, true, r101);
+
+    write_file(dir / "src" / "ab" / "b.bin", shaped(4, 48 * 1024));
+    pack(102, PackMode::Delta, true, true, r102);
+
+    write_file(dir / "src" / "ab" / "a.bin", shaped(5, 96 * 1024));
+    pack(103, PackMode::Delta, true, true, r103);
+
+    // ---- base writes no patch, and says so ----
+    check(r100.patch_path.empty(), "a base release must not produce a patch");
+    check(r100.release_patches.empty(), "a base release has an empty patch chain");
+    {
+        const std::string idx = read_text(dir / "cdn" / "release_v0100.json");
+        check(idx.find("\"patches\": []") != std::string::npos,
+              "a base index must publish an empty patches array");
+        // The index is a client entry point, not a packing manifest: no file names, no volumes.
+        check(idx.find("\"packs\"") == std::string::npos, "the index must not list pack volumes");
+        check(idx.find("\"pack\"") == std::string::npos, "the index must not name a pack file");
+        check(idx.find("\"dir\"") == std::string::npos, "the index must not carry a directory");
+        check(idx.find("\"pack_bytes\"") == std::string::npos, "the index must not carry pack bytes");
+        check(idx.find("\"chunking\"") == std::string::npos,
+              "the index must not republish the chunking config");
+    }
+
+    // ---- each delta writes the patch for its predecessor ----
+    auto patch_name = [](uint32_t f, uint32_t t) {
+        return std::string("manifest_patch_v") + [](uint32_t v) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%04u", v);
+            return std::string(b);
+        }(f) + "_to_v" + [](uint32_t v) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%04u", v);
+            return std::string(b);
+        }(t) + "_p0001.bin";
+    };
+    check(fs::exists(dir / "cdn" / patch_name(100, 101)), "v101 must produce v100->v101 patch");
+    check(fs::exists(dir / "cdn" / patch_name(101, 102)), "v102 must produce v101->v102 patch");
+    check(fs::exists(dir / "cdn" / patch_name(102, 103)), "v103 must produce v102->v103 patch");
+
+    // ---- the index's manifest block matches the file on disk ----
+    {
+        const std::string idx = read_text(dir / "cdn" / "release_v0103.json");
+        const std::string manifest_path = (dir / "cdn" / "manifest_v0103.bin").string();
+        std::ifstream mf(casvfs::fsutf8::path_from_utf8(manifest_path), std::ios::binary);
+        const std::vector<uint8_t> mb((std::istreambuf_iterator<char>(mf)),
+                                      std::istreambuf_iterator<char>());
+        check(!mb.empty(), "manifest_v0103.bin must exist");
+        const Hash32 want = blake3_hash(mb.data(), mb.size());
+
+        check(idx.find("\"bytes\": " + std::to_string(mb.size())) != std::string::npos,
+              ("the index must publish the manifest's exact size: " + idx.substr(0, 200)).c_str());
+        check(idx.find(to_hex(want)) != std::string::npos,
+              "the index must publish the manifest's exact digest");
+        check(r103.manifest_bytes == mb.size(), "the report must record the manifest size");
+        check(to_hex(r103.manifest_hash) == to_hex(want),
+              "the report must record the manifest digest");
+    }
+
+    // ---- the chain is three contiguous steps, each matching its file ----
+    check(r103.release_patches.size() == 3,
+          ("v103 must publish a three-step chain, got " +
+           std::to_string(r103.release_patches.size())).c_str());
+    if (r103.release_patches.size() == 3) {
+        const uint32_t want_from[] = {100, 101, 102};
+        const uint32_t want_to[]   = {101, 102, 103};
+        for (size_t i = 0; i < 3; ++i) {
+            const auto& e = r103.release_patches[i];
+            check(e.from == want_from[i] && e.to == want_to[i],
+                  ("chain step " + std::to_string(i) + " bridges the wrong pair").c_str());
+            check(e.patch_id == 1, "the first patch for a pair is numbered 1");
+            if (i > 0) {
+                check(r103.release_patches[i - 1].to == e.from,
+                      "consecutive chain steps must touch");
+            }
+            const fs::path p = dir / "cdn" / patch_name(e.from, e.to);
+            std::ifstream pf(casvfs::fsutf8::path_from_utf8(p.string()), std::ios::binary);
+            const std::vector<uint8_t> pb((std::istreambuf_iterator<char>(pf)),
+                                          std::istreambuf_iterator<char>());
+            check(!pb.empty(), "the chain must only name patches that exist");
+            check(e.bytes == pb.size(), "each chain entry must carry the real file size");
+            check(to_hex(e.blake3) == to_hex(blake3_hash(pb.data(), pb.size())),
+                  "each chain entry must carry the real file digest");
+        }
+        check(r103.base_version == 100,
+              ("a delta must record the baseline it descends from: got " +
+               std::to_string(r103.base_version)).c_str());
+    }
+
+    // ---- a client walking the index's chain lands exactly where a fresh install is ----
+    auto mount = [&](casvfs_engine_t* eng, const std::vector<uint8_t>& base_manifest,
+                     const std::vector<std::vector<uint8_t>>& patches) {
+        casvfs_target_t* t = casvfs_target_create(base_manifest.data(), base_manifest.size());
+        check(t != nullptr, "target create failed");
+        for (const auto& p : patches) {
+            check(casvfs_target_add_patch(t, p.data(), p.size()) == CASVFS_OK,
+                  "the chain's patches must apply in order");
+        }
+        casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+        check(plan != nullptr, "plan create failed");
+        size_t n = 0;
+        uint64_t bytes = 0;
+        check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "plan build failed");
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t pack_id = 0;
+            uint16_t vol_id = 0;
+            uint8_t  pack_kind = 0;
+            uint64_t start = 0, end = 0;
+            check(casvfs_plan_get_range(plan, i, &pack_id, &vol_id, &pack_kind, &start, &end) ==
+                      CASVFS_OK, "get_range failed");
+            std::ifstream pfs(dir / "cdn" / cdn_pack_name(pack_kind, pack_id, vol_id),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open a pack the plan named");
+            std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
+            pfs.seekg(static_cast<std::streamoff>(start));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                  "commit_range failed");
+        }
+        check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
+        casvfs_plan_destroy(plan);
+        check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate failed");
+        casvfs_target_destroy(t);
+    };
+
+    auto read_all = [](const fs::path& p) {
+        std::ifstream f(casvfs::fsutf8::path_from_utf8(p.string()), std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                    std::istreambuf_iterator<char>());
+    };
+
+    casvfs_engine_t* fresh = casvfs_create((dir / "store_fresh").string().c_str(), 1u << 20,
+                                           4u << 20);
+    check(fresh != nullptr, "engine create (fresh) failed");
+    check(casvfs_add_key(fresh, 0, key0.data()) == CASVFS_OK, "add key (fresh) failed");
+    mount(fresh, read_all(dir / "cdn" / "manifest_v0103.bin"), {});
+
+    Hash32 fresh_hash{};
+    check(casvfs_current_content_hash(fresh, fresh_hash.data()) == CASVFS_OK,
+          "a fresh v103 must expose its content hash");
+    check(to_hex(fresh_hash) == to_hex(r103.content_hash),
+          "the index's content_hash must match a fresh mount");
+
+    // Walk the published chain exactly as a client would: v100 plus the three patches in order.
+    casvfs_engine_t* chained = casvfs_create((dir / "store_chain").string().c_str(), 1u << 20,
+                                             4u << 20);
+    check(chained != nullptr, "engine create (chain) failed");
+    check(casvfs_add_key(chained, 0, key0.data()) == CASVFS_OK, "add key (chain) failed");
+    std::vector<std::vector<uint8_t>> chain;
+    for (const auto& e : r103.release_patches) {
+        chain.push_back(read_all(dir / "cdn" / patch_name(e.from, e.to)));
+    }
+    mount(chained, read_all(dir / "cdn" / "manifest_v0100.bin"), chain);
+
+    Hash32 chain_hash{};
+    check(casvfs_current_content_hash(chained, chain_hash.data()) == CASVFS_OK,
+          "the chained install must expose a content hash");
+    check(to_hex(chain_hash) == to_hex(fresh_hash),
+          ("v100 + the published chain must equal a fresh v103: " + to_hex(chain_hash) + " vs " +
+           to_hex(fresh_hash)).c_str());
+
+    // The bytes have to agree too, not just the digest.
+    {
+        casvfs_file_t* a = casvfs_open(chained, "ab/a.bin");
+        casvfs_file_t* b = casvfs_open(fresh, "ab/a.bin");
+        check(a != nullptr && b != nullptr, "both installs must serve ab/a.bin");
+        if (a != nullptr && b != nullptr) {
+            check(casvfs_file_size(a) == casvfs_file_size(b), "ab/a.bin must be the same size");
+            std::vector<uint8_t> ba(static_cast<size_t>(casvfs_file_size(a))), bb(ba.size());
+            check(casvfs_read_at(chained, a, 0, ba.data(), ba.size()) == static_cast<int64_t>(ba.size()),
+                  "read ab/a.bin from the chain");
+            check(casvfs_read_at(fresh, b, 0, bb.data(), bb.size()) == static_cast<int64_t>(bb.size()),
+                  "read ab/a.bin from the fresh install");
+            check(ba == bb, "ab/a.bin must be byte-identical on both installs");
+            casvfs_close(a);
+            casvfs_close(b);
+        }
+    }
+
+    // ---- --no-patch leaves a gap, and the next build publishes only the contiguous tail ----
+    IngestReport r104{};
+    write_file(dir / "src" / "ab" / "c.bin", shaped(6, 32 * 1024));
+    pack(104, PackMode::Delta, true, /*auto_patch=*/false, r104);
+    check(r104.patch_path.empty(), "--no-patch must not write a patch");
+    check(!fs::exists(dir / "cdn" / patch_name(103, 104)),
+          "--no-patch must leave no file behind for the skipped step");
+
+    IngestReport r105{};
+    write_file(dir / "src" / "ab" / "a.bin", shaped(7, 96 * 1024));
+    pack(105, PackMode::Delta, true, /*auto_patch=*/true, r105);
+    check(fs::exists(dir / "cdn" / patch_name(104, 105)),
+          "the build after --no-patch must produce its own step");
+
+    // 103->104 is missing, so the chain can only be 104->105: it is truncated, not spliced.
+    check(r105.release_patches.size() == 1,
+          ("the chain must stop at the first gap, got " +
+           std::to_string(r105.release_patches.size()) + " step(s)").c_str());
+    if (r105.release_patches.size() == 1) {
+        check(r105.release_patches[0].from == 104 && r105.release_patches[0].to == 105,
+              "the surviving step must be the one that reaches this release");
+    }
+
+    casvfs_destroy(fresh);
+    casvfs_destroy(chained);
+    std::cout << "[PASS] test_pack_auto_patch_and_client_release_index\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -8360,6 +8649,7 @@ int main() {
     test_base_multi_volume_and_tail_clustering();
     test_meta_dir_and_compressed_md5_sidecar();
     test_pack_name_roundtrips_past_the_padded_width();
+    test_pack_auto_patch_and_client_release_index();
     test_content_hash_normalisation_contract();
     test_canonical_content_hash_across_base_delta_and_patch_chain();
     std::cout << "ALL CASVFS TESTS PASSED!\n";

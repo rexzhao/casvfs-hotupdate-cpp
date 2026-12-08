@@ -147,6 +147,20 @@ struct IngestOptions {
     // once when sealing starts. When it is set, run_ingest() also pre-stats the inputs so
     // the totals are known; leaving it empty costs one branch per file and no extra I/O.
     std::function<void(const IngestProgress&)> on_progress;
+
+    // Emit a manifest patch from the newest previous manifest to this release, so a client that
+    // already has that version can fetch a small diff instead of the whole manifest. Delta mode
+    // only, and only when previous_manifests is non-empty: a Base release is by definition the
+    // thing a patch would target, and it has no predecessor to diff against.
+    //
+    // On by default because forgetting it produces a release that silently costs every client a
+    // full manifest download - a mistake that shows up as bandwidth, not as a failure.
+    bool auto_patch = true;
+    // Patch counter to use. 0 means "pick one": the highest patch_id already present in
+    // output_dir for the same (from, to) pair, plus one, or 1 when there is none. A caller that
+    // needs a specific number (an external scheduling system, say) sets it and the packer does
+    // not look.
+    uint32_t patch_id = 0;
 };
 
 struct IngestReport {
@@ -182,6 +196,33 @@ struct IngestReport {
     // patch that deletes an envelope's last file still agrees with a fresh release.
     casvfs::Hash32                     content_hash{};
     std::map<uint32_t, casvfs::Hash32> envelope_content_hashes;
+
+    // Size and digest of the manifest this run published, so a client can decide whether to spend
+    // the bytes before asking for it. Computed from the bytes on disk, not from the entry count:
+    // the number has to describe the file, not the model.
+    uint64_t manifest_bytes = 0;
+    casvfs::Hash32 manifest_hash{};
+
+    // The patch written by this run, if any. Empty when auto_patch is off, when the mode is Base,
+    // or when there was no previous manifest to diff against.
+    std::string patch_path;
+    uint64_t    patch_bytes = 0;
+    casvfs::Hash32 patch_hash{};
+
+    // One step of the client-facing patch chain, as published in release_vNNNN.json.
+    struct ReleasePatchEntry {
+        uint32_t       from     = 0;
+        uint32_t       to       = 0;
+        uint32_t       patch_id = 0;
+        uint64_t       bytes    = 0;
+        casvfs::Hash32 blake3{};
+    };
+    // The contiguous chain from base_version to this version, oldest step first. Always a valid
+    // chain: every entry's `to` equals the next entry's `from`, and the last one ends at this
+    // release. A gap in the middle truncates the chain rather than describing a broken one, so a
+    // client can walk it blindly.
+    std::vector<ReleasePatchEntry> release_patches;
+    uint32_t                       base_version = 0;
 };
 
 // The baseline record a Base release writes as <meta_dir>/base.json. Tooling that needs to

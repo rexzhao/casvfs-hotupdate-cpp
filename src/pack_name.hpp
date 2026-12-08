@@ -127,4 +127,86 @@ inline bool parse_pack_name(const std::string& name, uint8_t& out_kind,
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Patch manifest names: manifest_patch_v<from>_to_v<to>_p<id>.bin
+//
+// Same contract as the pack volumes above - one generator, one strict parser, and the parser
+// refuses anything the generator would not have produced. Kept beside the volume names because
+// they share the padding rule, and a caller that lists a CDN directory sees both kinds at once.
+//
+// The widths are minimums for the same reason: a release number of six digits (261110) and a patch
+// counter past 9999 both have to keep sorting correctly, which is what the padding is for.
+
+inline std::string patch_name_for(uint32_t from_version, uint32_t to_version, uint32_t patch_id) {
+    std::ostringstream oss;
+    oss << "manifest_patch_v" << std::setw(kPackVersionDigits) << std::setfill('0') << from_version
+        << "_to_v" << std::setw(kPackVersionDigits) << std::setfill('0') << to_version << "_p"
+        << std::setw(kPackVersionDigits) << std::setfill('0') << patch_id << ".bin";
+    return oss.str();
+}
+
+// Accepts only names patch_name_for regenerates.
+inline bool parse_patch_name(const std::string& name, uint32_t& out_from, uint32_t& out_to,
+                             uint32_t& out_patch_id) {
+    constexpr const char kPrefix[] = "manifest_patch_v";
+    constexpr const char kExt[]    = ".bin";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+    constexpr size_t kExtLen    = sizeof(kExt) - 1;
+
+    if (name.size() <= kPrefixLen + kExtLen) return false;
+    if (name.compare(0, kPrefixLen, kPrefix) != 0) return false;
+    if (name.compare(name.size() - kExtLen, kExtLen, kExt) != 0) return false;
+    const size_t body_end = name.size() - kExtLen;
+
+    auto digits = [&](size_t at, size_t count, uint64_t& out) -> bool {
+        uint64_t v = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const char c = name[at + i];
+            if (c < '0' || c > '9') return false;
+            v = v * 10 + static_cast<uint64_t>(c - '0');
+        }
+        out = v;
+        return true;
+    };
+
+    // from: digits, then "_to_v".
+    size_t pos = kPrefixLen;
+    const size_t from_begin = pos;
+    while (pos < body_end && name[pos] >= '0' && name[pos] <= '9') ++pos;
+    const size_t from_len = pos - from_begin;
+    if (from_len < static_cast<size_t>(kPackVersionDigits)) return false;
+    if (name.compare(pos, 5, "_to_v") != 0) return false;
+    pos += 5;
+
+    // to: digits, then "_p".
+    const size_t to_begin = pos;
+    while (pos < body_end && name[pos] >= '0' && name[pos] <= '9') ++pos;
+    const size_t to_len = pos - to_begin;
+    if (to_len < static_cast<size_t>(kPackVersionDigits)) return false;
+    if (pos >= body_end || name.compare(pos, 2, "_p") != 0) return false;
+    pos += 2;
+
+    // id: the rest, at least the padding width.
+    const size_t id_len = body_end - pos;
+    if (id_len < static_cast<size_t>(kPackVersionDigits)) return false;
+
+    uint64_t from_v = 0, to_v = 0, id = 0;
+    if (!digits(from_begin, from_len, from_v)) return false;
+    if (!digits(to_begin, to_len, to_v)) return false;
+    if (!digits(pos, id_len, id)) return false;
+    if (from_v > 0xFFFFFFFFull || to_v > 0xFFFFFFFFull || id > 0xFFFFFFFFull) return false;
+
+    const uint32_t f = static_cast<uint32_t>(from_v);
+    const uint32_t t = static_cast<uint32_t>(to_v);
+    const uint32_t p = static_cast<uint32_t>(id);
+    // Same safety net as the volume parser: only a spelling the generator reproduces is valid, so
+    // a wider or narrower rendering of the same number cannot slip through.
+    if (patch_name_for(f, t, p) != name) return false;
+
+    out_from     = f;
+    out_to       = t;
+    out_patch_id = p;
+    return true;
+}
+
 } // namespace casvfs

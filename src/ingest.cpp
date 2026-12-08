@@ -615,6 +615,76 @@ private:
 // public header stays free of them.
 } // namespace
 
+namespace {
+
+// Reads a whole file into memory; empty on failure (a manifest and a patch are both small).
+std::vector<uint8_t> slurp(const std::string& path) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!ifs) return {};
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0) return {};
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return {};
+    return buf;
+}
+
+// One candidate patch found in the output directory, keyed by the pair it bridges.
+struct PatchOnDisk {
+    uint32_t from     = 0;
+    uint32_t to       = 0;
+    uint32_t patch_id = 0;
+    std::string path;
+};
+
+// Every parseable patch in `dir`, keeping only the highest patch_id per (from, to). A re-pack that
+// reused an id leaves several files behind; the newest id is the one the release should name.
+std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> scan_patches(const std::string& dir) {
+    std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> out;
+    std::error_code ec;
+    const auto root = fsutf8::path_from_utf8(dir);
+    if (!fs::is_directory(root, ec)) return out;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string name = fsutf8::utf8_from_path(it->path().filename());
+        uint32_t f = 0, t = 0, pid = 0;
+        if (!parse_patch_name(name, f, t, pid)) continue;
+        auto key = std::make_pair(f, t);
+        auto existing = out.find(key);
+        if (existing == out.end() || pid > existing->second.patch_id) {
+            out[key] = PatchOnDisk{f, t, pid, fsutf8::utf8_from_path(it->path())};
+        }
+    }
+    return out;
+}
+
+// Builds the chain that ends at `version`, walking backwards through `available` and stopping at
+// the first gap. Descending order in, ascending out.
+//
+// Truncating rather than erroring is deliberate: a release whose predecessor skipped its patch is
+// still shippable, and the honest answer is a shorter chain. A chain that skipped a step would
+// leave the client applying patches to a version they do not have.
+std::vector<PatchOnDisk> collect_chain(const std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk>& available,
+                                       uint32_t base_version, uint32_t version) {
+    std::vector<PatchOnDisk> reversed;
+    uint32_t cursor = version;
+    while (cursor > base_version) {
+        bool found = false;
+        for (const auto& kv : available) {
+            if (kv.second.to != cursor || kv.second.from >= kv.second.to) continue;
+            reversed.push_back(kv.second);
+            cursor = kv.second.from;
+            found  = true;
+            break;
+        }
+        if (!found) break;
+    }
+    std::reverse(reversed.begin(), reversed.end());
+    return reversed;
+}
+
+} // namespace
+
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
     out_report = IngestReport{};
     std::error_code ec;
@@ -1304,6 +1374,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (want_base && !full_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
 
+    // Size and digest of what was just published, read back from disk. Both are published in the
+    // release index so a client can decide whether the manifest is worth its bytes before asking
+    // for it - which matters most for the releases where it is not.
+    {
+        const std::vector<uint8_t> published = slurp(out_report.manifest_path);
+        if (published.empty()) {
+            out_error = "cannot read back the manifest just published: " + out_report.manifest_path;
+            return false;
+        }
+        out_report.manifest_bytes = published.size();
+        out_report.manifest_hash  = blake3_hash(published.data(), published.size());
+    }
 
     // A base release records itself as the baseline in meta_dir so later "delta only" builds and
     // retention tooling have one place to read it from without uploading metadata to the CDN.
@@ -1347,6 +1429,126 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
         out_report.base_index_path = base_path;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Manifest patch from the newest previous release, then the chain the client will walk.
+    // ---------------------------------------------------------------------------------------
+    //
+    // The patch is built from the manifest that was just published, so it describes exactly what
+    // is on the CDN now rather than what this run intended to write.
+    if (want_delta && opts.auto_patch && !opts.previous_manifests.empty()) {
+        // The predecessor is the *newest* previous version below this one. Anything newer is a
+        // re-pack of a later release and diffing against it would produce a patch no client can
+        // apply in sequence.
+        const Manifest* prev_tip = nullptr;
+        for (const auto& pm : opts.previous_manifests) {
+            if (pm.version >= opts.version) continue;
+            if (prev_tip == nullptr || pm.version > prev_tip->version) prev_tip = &pm;
+        }
+
+        if (prev_tip != nullptr) {
+            const std::string prev_path =
+                manifest_file_path(opts.output_dir, prev_tip->version);
+            const std::string cur_path = out_report.manifest_path;
+
+            // An unchanged file table needs no patch: build_patch_between would happily emit one
+            // with zero files, and a client would download it to discover there is nothing to do.
+            // Skipping keeps the chain honest - the step simply does not exist, and the chain
+            // collector treats that gap the way it treats any other.
+            const std::vector<uint8_t> prev_bytes = slurp(prev_path);
+            const std::vector<uint8_t> cur_bytes  = slurp(cur_path);
+            const bool identical = !prev_bytes.empty() && prev_bytes == cur_bytes;
+
+            if (!identical) {
+                uint32_t pid = opts.patch_id;
+                if (pid == 0) {
+                    const auto existing = scan_patches(opts.output_dir);
+                    const auto it = existing.find({prev_tip->version, opts.version});
+                    pid = it == existing.end() ? 1u : it->second.patch_id + 1;
+                }
+
+                PatchBuildOptions po{};
+                po.from_manifest  = prev_path;
+                po.to_manifest    = cur_path;
+                po.output_dir     = opts.output_dir;
+                po.patch_id       = pid;
+                po.keys           = opts.envelope_keys;
+                po.compression_level = opts.compression_level;
+                PatchBuildReport prep{};
+                std::string patch_err;
+                const bool built = build_patch_between(po, prep, patch_err);
+                if (built && !prep.patch_path.empty()) {
+                    const std::vector<uint8_t> pb = slurp(prep.patch_path);
+                    if (!pb.empty()) {
+                        out_report.patch_path  = prep.patch_path;
+                        out_report.patch_bytes = pb.size();
+                        out_report.patch_hash  = blake3_hash(pb.data(), pb.size());
+                    }
+                } else if (!built) {
+                    // Not fatal: a release without a patch is a release whose clients fetch the
+                    // full manifest. Failing the pack over it would trade a bandwidth problem for
+                    // an availability one.
+                    out_error.clear();
+                    std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
+                                 patch_err.c_str());
+                }
+                // built but no path means build_patch_between decided there was nothing to do;
+                // its skipped_reason already says why and the chain simply has no step here.
+            }
+        }
+    }
+
+    // Which version a client should be able to start from. base.json is authoritative when it is
+    // there; the oldest manifest this run was given is the next best answer, and this release
+    // itself is the last resort (a delta built with no history is effectively its own base).
+    {
+        uint32_t base_version = 0;
+        if (!detail::read_base_json_version(meta_dir + "/base.json", base_version)) {
+            base_version = 0;
+        }
+        if (base_version == 0 && !opts.previous_manifests.empty()) {
+            base_version = opts.previous_manifests.front().version;
+            for (const auto& pm : opts.previous_manifests) {
+                if (pm.version < base_version) base_version = pm.version;
+            }
+        } else if (base_version == 0) {
+            base_version = opts.version;
+        }
+        if (base_version > opts.version) base_version = opts.version;
+        out_report.base_version = base_version;
+
+        if (base_mode) {
+            out_report.release_patches.clear();
+        } else {
+            const auto available = scan_patches(opts.output_dir);
+            const auto chain = collect_chain(available, base_version, opts.version);
+            for (const auto& step : chain) {
+                IngestReport::ReleasePatchEntry e{};
+                e.from     = step.from;
+                e.to       = step.to;
+                e.patch_id = step.patch_id;
+                const std::vector<uint8_t> bytes = slurp(step.path);
+                if (bytes.empty()) {
+                    // Listed in the directory but unreadable: mention it once and leave it out,
+                    // so the chain stays shorter rather than describing a file nobody can fetch.
+                    std::fprintf(stderr, "warning: cannot read %s, leaving it out of the chain\n",
+                                 step.path.c_str());
+                    continue;
+                }
+                e.bytes  = bytes.size();
+                e.blake3 = blake3_hash(bytes.data(), bytes.size());
+                out_report.release_patches.push_back(e);
+            }
+            // A truncated chain is still ordered, but assert the adjacency the client relies on:
+            // dropping a step above can only shorten the tail, never splice it.
+            for (size_t i = 1; i < out_report.release_patches.size(); ++i) {
+                if (out_report.release_patches[i - 1].to != out_report.release_patches[i].from) {
+                    out_report.release_patches.resize(i);
+                    break;
+                }
+            }
+        }
     }
 
     // The release index stays in meta_dir and records the relative directory of the CDN artifacts.

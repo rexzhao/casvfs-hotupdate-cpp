@@ -86,6 +86,13 @@ $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
 # ./cdn:  manifest_v0100.bin + pack_v0100_base_000.bin（超阈值自动滚 _001.bin ...）
 # ./meta: base.json + release_v0100.json + manifest_v0100.bin.md5.zst
 
+# 2b. 增量发布：只带新块，并自动为上一版生成 manifest patch
+$CLI pack --in ./assets_v101 --out ./cdn --version 101 --pack-mode delta \
+          --prev-manifest ./cdn --salt "$SALT" --key "0:$PUB"
+# ./cdn:  manifest_v0101.bin + pack_v0101_delta_000.bin
+#         + manifest_patch_v0100_to_v0101_p0001.bin（客户端只下这份小补丁）
+# 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
+
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载
 $CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin --cdn ./cdn
 $CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"

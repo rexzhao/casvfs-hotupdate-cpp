@@ -9,6 +9,7 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
 #include "fs_utf8.hpp"
+#include "pack_name.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -42,13 +43,11 @@ bool same_file(const FileEntry& a, const FileEntry& b) {
     return true;
 }
 
+// Naming lives in pack_name.hpp so the packer, the retention pass and the CLI's directory scan all
+// agree; this wrapper only joins it onto the output directory.
 std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint32_t target,
                                 uint32_t id) {
-    std::ostringstream oss;
-    oss << out_dir << "/manifest_patch_v" << std::setw(4) << std::setfill('0') << base
-        << "_to_v" << std::setw(4) << std::setfill('0') << target
-        << "_p" << std::setw(4) << std::setfill('0') << id << ".bin";
-    return oss.str();
+    return out_dir + "/" + patch_name_for(base, target, id);
 }
 
 } // namespace
