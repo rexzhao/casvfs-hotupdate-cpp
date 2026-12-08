@@ -91,7 +91,20 @@ casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
         }
     };
     casvfs::SyncFilter filter{};
+    // A leading '-' marks an exclusion, so one list can carry both. The signature stays the same:
+    // there is exactly one tag list, and a host that wants a denylist writes "-starter".
     split(tags_nl, filter.tags);
+    {
+        std::vector<std::string> included;
+        for (auto& tag : filter.tags) {
+            if (tag.size() > 1 && tag.front() == '-') {
+                filter.exclude_tags.push_back(tag.substr(1));
+            } else {
+                included.push_back(std::move(tag));
+            }
+        }
+        filter.tags = std::move(included);
+    }
     split(files_nl, filter.virtual_paths);
     if (locked_key_ids != nullptr) {
         filter.locked_key_ids.assign(locked_key_ids, locked_key_ids + locked_key_id_count);
@@ -281,6 +294,20 @@ namespace {
 bool configure_allowed(const casvfs_plan_t* plan) { return plan != nullptr && !plan->built; }
 
 } // namespace
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_exclude_tag(casvfs_plan_t* plan, const char* tag) {
+    if (!configure_allowed(plan) || tag == nullptr || tag[0] == '\0') {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    // The builder takes the bare name: the '-' is the CLI's shorthand for "the other list", and
+    // accepting it here too would give two spellings for one thing.
+    try {
+        plan->filter.exclude_tags.emplace_back(tag);
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const char* tag) {
     if (!configure_allowed(plan) || tag == nullptr || tag[0] == '\0') {

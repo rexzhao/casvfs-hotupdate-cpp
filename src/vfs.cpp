@@ -306,19 +306,34 @@ CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
     // planned in full alongside the event the caller actually asked for. An empty tags/paths set
     // then simply matches no entry, which is exactly the intent.
     tags.insert(filter.tags.begin(), filter.tags.end());
+    exclude.insert(filter.exclude_tags.begin(), filter.exclude_tags.end());
     paths.insert(filter.virtual_paths.begin(), filter.virtual_paths.end());
+
+    // Exclusions and nothing else: "everything I can read, minus these". Unlike the locked-only
+    // case above this does select public files - that is the whole point of a denylist - so it
+    // cannot rely on the empty-set fallthrough.
+    exclude_only = tags.empty() && paths.empty() && !exclude.empty();
 }
 
 bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     if (all) return true;
+    // A path the caller named is an explicit request and outranks any tag decision, exclusion
+    // included: naming a file says more than a tag list can.
     if (paths.find(entry.virtual_path) != paths.end()) return true;
+
     // An untagged entry answers for the default tag: that is the tag the packer assigns to
-    // unclassified files, so a caller asking for it means them too.
-    if (entry.tags.empty()) return tags.find(kDefaultTag) != tags.end();
-    for (const auto& tag : entry.tags) {
-        if (tags.find(tag) != tags.end()) return true;
-    }
-    return false;
+    // unclassified files, so a caller asking for - or excluding - that name means them too.
+    const auto tag_present = [&](const std::unordered_set<std::string>& set) {
+        if (entry.tags.empty()) return set.find(kDefaultTag) != set.end();
+        for (const auto& tag : entry.tags) {
+            if (set.find(tag) != set.end()) return true;
+        }
+        return false;
+    };
+
+    if (!exclude.empty() && tag_present(exclude)) return false;
+    if (!tags.empty()) return tag_present(tags);
+    return exclude_only;
 }
 
 namespace {

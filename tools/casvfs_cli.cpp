@@ -72,6 +72,50 @@ bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
     return false;
 }
 
+// Parses one --tag value into the filter's two lists.
+//
+// Accepted shapes, all equivalent where they overlap:
+//
+//   --tag main,-starter     comma-separated, '-' prefixes an exclusion
+//   --tag main --tag -starter
+//   --tag -starter           exclusions only: everything else this install can read
+//
+// An empty token (",,", a trailing comma, an empty string) is an error rather than a skip. A
+// silently dropped token turns "main,starter" into "main", and the operator sees a download that
+// finished without the content they asked for.
+bool parse_tag_filter_spec(const std::string& spec, casvfs::SyncFilter& out, std::string& err) {
+    size_t begin = 0;
+    while (begin <= spec.size()) {
+        const size_t comma = spec.find(',', begin);
+        const size_t end   = comma == std::string::npos ? spec.size() : comma;
+
+        std::string token = spec.substr(begin, end - begin);
+        const size_t first = token.find_first_not_of(" \t");
+        const size_t last  = token.find_last_not_of(" \t");
+        token = first == std::string::npos ? std::string() : token.substr(first, last - first + 1);
+
+        if (token.empty()) {
+            err = "empty tag in --tag \"" + spec + "\"";
+            return false;
+        }
+
+        if (token.front() == '-') {
+            const std::string name = token.substr(1);
+            if (name.empty()) {
+                err = "a bare '-' is not a tag name (write -starter to exclude)";
+                return false;
+            }
+            out.exclude_tags.push_back(name);
+        } else {
+            out.tags.push_back(std::move(token));
+        }
+
+        if (comma == std::string::npos) break;
+        begin = comma + 1;
+    }
+    return true;
+}
+
 bool parse_u32(const std::string& s, uint32_t& out) {
     if (s.empty() || s[0] == '-') return false;
     try {
@@ -866,8 +910,22 @@ enum class ArgOutcome {
 
 // Consumes argv[i] when it is one of the shared options, advancing `i` past its value.
 ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
-    const std::string a = argv[i];
+    std::string a = argv[i];
+    // "--tag=main,-starter" and "--tag main,-starter" mean the same thing. Only --tag is split:
+    // it is the one option whose value is a list, and a caller writing it inline expects the
+    // shell to keep the comma inside the word.
+    std::string inline_value;
+    bool has_inline = false;
+    if (a.rfind("--tag=", 0) == 0) {
+        inline_value.assign(a, 6, std::string::npos);
+        has_inline = true;
+        a = "--tag";
+    }
     auto value = [&]() -> const char* {
+        if (has_inline) {
+            has_inline = false;
+            return inline_value.c_str();
+        }
         if (i + 1 >= argc) {
             std::cerr << "Missing value for " << a << "\n";
             return nullptr;
@@ -888,7 +946,13 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
         out.patch_paths.emplace_back(v);
     } else if (a == "--tag") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
-        out.filter.tags.emplace_back(v);
+        std::string err;
+        if (!parse_tag_filter_spec(v, out.filter, err)) {
+            // Printed here rather than left to the caller: the caller only knows the option was
+            // rejected, not which token was wrong.
+            std::cerr << "Invalid --tag: " << err << "\n";
+            return ArgOutcome::bad_value;
+        }
     } else if (a == "--locked-key-id") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.filter.locked_key_ids.push_back(
@@ -1559,7 +1623,11 @@ int cmd_activate(int argc, char** argv) {
             }
             keys.emplace_back(kid, k);
         } else if (a == "--tag" && i + 1 < argc) {
-            filter.tags.emplace_back(argv[++i]);
+            std::string tag_err;
+            if (!parse_tag_filter_spec(argv[++i], filter, tag_err)) {
+                std::cerr << "Invalid --tag: " << tag_err << "\n";
+                return 1;
+            }
         } else if (a == "--file" && i + 1 < argc) {
             filter.virtual_paths.emplace_back(argv[++i]);
         } else {
@@ -1641,7 +1709,11 @@ int cmd_gc(int argc, char** argv) {
         } else if (a == "--max-volumes" && i + 1 < argc) {
             if (!parse_u32(argv[++i], max_vols)) { std::cerr << "Invalid --max-volumes\n"; return 1; }
         } else if (a == "--tag" && i + 1 < argc) {
-            keep_filter.tags.emplace_back(argv[++i]);
+            std::string tag_err;
+            if (!parse_tag_filter_spec(argv[++i], keep_filter, tag_err)) {
+                std::cerr << "Invalid --tag: " << tag_err << "\n";
+                return 1;
+            }
         } else if (a == "--file" && i + 1 < argc) {
             keep_filter.virtual_paths.emplace_back(argv[++i]);
         } else if (a == "--keep-manifest" && i + 1 < argc) {

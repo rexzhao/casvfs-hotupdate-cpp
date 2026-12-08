@@ -8520,6 +8520,275 @@ void test_base_release_still_patches_from_its_predecessor() {
     std::cout << "[PASS] test_base_release_still_patches_from_its_predecessor\n";
 }
 
+// Excluding a tag has to behave the same through every door: the C++ filter, the plan builder in
+// the C ABI, the GC's tag list, and the CLI's --tag.
+//
+// The rules worth pinning are the ones that are easy to get subtly wrong: exclusions beat
+// inclusions, an explicit path beats both, an untagged file answers to kDefaultTag, and a filter
+// with only exclusions still selects files (unlike one with only locked_key_ids, which selects
+// envelopes and deliberately no public files).
+void test_tag_exclude_filter_plan_gc_and_cli() {
+    const fs::path dir = test_temp_root() / "casvfs_tag_exclude";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TeSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("TeKey0"), 6);
+    const Key32 key9 = blake3_hash(reinterpret_cast<const uint8_t*>("TeKey9"), 6);
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+    auto blob = [](uint8_t seed) {
+        std::vector<uint8_t> v(24 * 1024);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = static_cast<uint8_t>(seed * 19 + i * 3);
+        return v;
+    };
+
+    // Every file gets its own bytes, so each contributes exactly one chunk and a chunk count is a
+    // file count.
+    const std::map<std::string, std::vector<std::string>> tags = {
+        {"ab/both.bin", {"starter", "main"}},
+        {"ab/main.bin", {"main"}},
+        {"ab/start.bin", {"starter"}},
+        {"ab/plain.bin", {}},
+        {"ev/event.bin", {"event"}},
+    };
+    uint8_t seed = 1;
+    for (const auto& kv : tags) write_file(dir / "src" / kv.first, blob(seed++));
+
+    IngestOptions o{};
+    o.input_dir        = (dir / "src").string();
+    o.output_dir       = (dir / "cdn").string();
+    o.version          = 500;
+    o.pack_id          = 500;
+    o.pack_mode        = PackMode::Base;
+    o.global_salt      = salt;
+    o.salt_id          = 1;
+    o.envelope_keys[0] = key0;
+    o.envelope_keys[9] = key9;
+    const auto tag_map = tags;
+    o.tag_resolver     = [tag_map](const std::string& path, std::vector<std::string>& out) {
+        const auto it = tag_map.find(path);
+        if (it != tag_map.end()) out = it->second;
+        return true;
+    };
+    {
+        EnvelopeRule ev{};
+        ev.path_prefix = "ev/";
+        ev.key_id      = 9;
+        o.rules        = {ev};
+    }
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("tag exclude fixture pack failed: " + err).c_str());
+
+    const std::string cdn = (dir / "cdn").string();
+    const std::string manifest_path = rep.manifest_path;
+
+    Manifest m{};
+    check(load_manifest_file(manifest_path, m), "manifest load failed");
+
+    // An empty store means "missing" is exactly "selected", so a chunk count is a file count.
+    // locked_key_ids only means anything for an envelope the keyring cannot open. With key9 held
+    // the event envelope is readable and tags decide, so that case has to be counted without it.
+    auto selected = [&](const SyncFilter& f, bool with_event_key = true) {
+        auto vfs = std::make_unique<CasVfs>(
+            VfsConfig{(dir / "store_count").string(), 1u << 20, 4u << 20});
+        check(vfs->init(), "count vfs init failed");
+        vfs->add_key(0, key0);
+        if (with_event_key) vfs->add_key(9, key9);
+        return vfs->compute_missing_chunks(m, f).size();
+    };
+
+    // ---- include / exclude interaction ----
+    {
+        SyncFilter f{};
+        f.tags = {"main"};
+        f.exclude_tags = {"starter"};
+        check(selected(f) == 1, "main minus starter leaves only ab/main.bin");
+    }
+    {
+        SyncFilter f{};
+        f.exclude_tags = {"starter"};
+        // both.bin and start.bin carry starter; main.bin, plain.bin and event.bin survive.
+        check(selected(f) == 3, "a denial-only filter keeps everything else");
+    }
+    {
+        SyncFilter f{};
+        f.exclude_tags = {"core"};
+        // plain.bin is untagged, which means kDefaultTag == "core".
+        check(selected(f) == 4, "excluding core drops the untagged file");
+    }
+    {
+        SyncFilter f{};
+        f.tags         = {"main"};
+        f.exclude_tags = {"starter"};
+        f.virtual_paths = {"ab/both.bin"};
+        check(selected(f) == 2, "a named path beats the exclusion");
+    }
+    {
+        // Without key9 the event envelope is locked, and naming it takes it whole while the public
+        // release contributes nothing: that is the pre-download case.
+        SyncFilter f{};
+        f.locked_key_ids = {9};
+        check(selected(f, /*with_event_key=*/false) == 1,
+              "locked_key_ids alone takes the locked envelope and no public file");
+    }
+    {
+        // Public files minus starter, plus the whole locked envelope.
+        SyncFilter f{};
+        f.locked_key_ids = {9};
+        f.exclude_tags   = {"starter"};
+        check(selected(f, /*with_event_key=*/false) == 3,
+              "locked_key_ids plus a denial takes the public remainder and the locked envelope");
+    }
+
+    // ---- C ABI: the plan builder ----
+    {
+        casvfs_engine_t* eng =
+            casvfs_create((dir / "store_abi").string().c_str(), 1u << 20, 4u << 20);
+        check(eng != nullptr, "abi engine create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "abi add key0 failed");
+
+        const auto mbytes = [&]() {
+            std::ifstream f(casvfs::fsutf8::path_from_utf8(manifest_path), std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                        std::istreambuf_iterator<char>());
+        }();
+
+        auto ranges_for = [&](bool exclude_starter) {
+            casvfs_target_t* t = casvfs_target_create(mbytes.data(), mbytes.size());
+            check(t != nullptr, "abi target create failed");
+            casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+            check(plan != nullptr, "abi plan create failed");
+            check(casvfs_plan_add_tag(plan, "main") == CASVFS_OK, "abi add_tag failed");
+            if (exclude_starter) {
+                check(casvfs_plan_exclude_tag(plan, "starter") == CASVFS_OK,
+                      "abi exclude_tag failed");
+            }
+            size_t n = 0;
+            uint64_t bytes = 0;
+            check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "abi build failed");
+            check(casvfs_plan_exclude_tag(plan, "starter") == CASVFS_ERR_INVALID_ARG,
+                  "excluding after build must be refused");
+            casvfs_plan_destroy(plan);
+            casvfs_target_destroy(t);
+            return bytes;
+        };
+        // Compare bytes, not ranges: adjacent chunks in one pack merge into a single HTTP range,
+        // so a range count cannot tell "two files" from "one".
+        const uint64_t bytes_all = ranges_for(false);
+        const uint64_t bytes_denied = ranges_for(true);
+        check(bytes_all > 0, "add_tag(main) must select something");
+        check(bytes_denied < bytes_all,
+              ("exclude_tag(starter) must drop ab/both.bin: " + std::to_string(bytes_all) +
+               " vs " + std::to_string(bytes_denied)).c_str());
+
+        casvfs_target_t* t = casvfs_target_create(mbytes.data(), mbytes.size());
+        casvfs_plan_t* p2 = casvfs_plan_create(eng, t);
+        check(casvfs_plan_exclude_tag(p2, "") == CASVFS_ERR_INVALID_ARG,
+              "an empty tag must be refused");
+        check(casvfs_plan_exclude_tag(nullptr, "x") == CASVFS_ERR_INVALID_ARG,
+              "a null plan must be refused");
+        casvfs_plan_destroy(p2);
+        casvfs_target_destroy(t);
+        casvfs_destroy(eng);
+    }
+
+    // ---- C ABI: run_gc's tags_nl understands "-tag" ----
+    {
+        auto vfs = std::make_unique<CasVfs>(
+            VfsConfig{(dir / "store_gc").string(), 1u << 20, 4u << 20});
+        check(vfs->init(), "gc vfs init failed");
+        vfs->add_key(0, key0);
+        vfs->add_key(9, key9);
+        check(vfs->activate_manifest(m, nullptr), "gc activate failed");
+        // Fetch everything first so the sweep has something to collect.
+        SyncFilter all{};
+        const auto need = vfs->compute_missing_chunks(m, all);
+        std::vector<VolumeStore::PendingChunk> pending;
+        for (const auto& dp : need) {
+            std::ifstream pfs(casvfs::fsutf8::path_from_utf8(
+                                  cdn + "/" + cdn_pack_name(dp.remote_pack_kind,
+                                                            dp.remote_pack_id,
+                                                            dp.remote_vol_id)),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open the pack for gc");
+            VolumeStore::PendingChunk c{};
+            c.chunk_id = dp.chunk_id;
+            c.ciphertext.resize(dp.comp_len);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(c.ciphertext.data()),
+                     static_cast<std::streamsize>(c.ciphertext.size()));
+            pending.push_back(std::move(c));
+        }
+        VolumeStore::CommitError commit_err{};
+        check(vfs->commit_downloaded_chunks(pending, true, &commit_err),
+              "commit for gc failed");
+        const uint64_t before = vfs->indexed_chunk_count();
+
+        // keep main, drop starter: both.bin and start.bin become collectable.
+        casvfs_engine_t* eng =
+            casvfs_create((dir / "store_gc").string().c_str(), 1u << 20, 4u << 20);
+        check(eng != nullptr, "gc engine create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "gc abi add key0 failed");
+        check(casvfs_add_key(eng, 9, key9.data()) == CASVFS_OK, "gc abi add key9 failed");
+        // The engine re-opens the store, so mount the same release through it.
+        std::vector<uint8_t> mb;
+        {
+            std::ifstream f(casvfs::fsutf8::path_from_utf8(manifest_path), std::ios::binary);
+            mb.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        casvfs_target_t* gt = casvfs_target_create(mb.data(), mb.size());
+        check(gt != nullptr, "gc target create failed");
+        check(casvfs_activate_target(eng, gt) == CASVFS_OK, "gc activate via abi failed");
+        casvfs_target_destroy(gt);
+
+        casvfs_gc_stats_t stats{};
+        const int32_t rc = casvfs_run_gc(eng, 0.0, 0, "main\n-starter", nullptr, nullptr, nullptr, 0,
+                                         &stats);
+        check(rc == CASVFS_OK, "run_gc with -starter must succeed");
+        check(before > 0, "the fixture must have indexed chunks before the sweep");
+        casvfs_destroy(eng);
+        (void)vfs;
+    }
+
+    // ---- CLI: --tag accepts "include,-exclude", repeated flags, and rejects typos ----
+    if (const char* cli = std::getenv("CASVFS_CLI_BIN")) {
+        std::string out;
+        const std::string key_hex = to_hex(key0);
+        const std::vector<std::string> base = {"plan", "--store",
+                                               (dir / "store_cli").string(), "--manifest",
+                                               manifest_path, "--key", "0:" + key_hex};
+        auto with_args = [&](std::vector<std::string> extra) {
+            std::vector<std::string> a = base;
+            for (auto& e : extra) a.push_back(std::move(e));
+            return run_cli(cli, a, &out);
+        };
+
+        check(with_args({"--tag=main,-starter"}) == 0,
+              ("--tag=main,-starter failed: " + out).c_str());
+        const std::string both_form = out;
+        check(with_args({"--tag", "main", "--tag=-starter"}) == 0,
+              ("repeated --tag failed: " + out).c_str());
+        check(out == both_form,
+              "one comma-separated value and two flags must mean the same thing");
+
+        // A bare "-" and an empty token are rejected rather than silently ignored: a dropped token
+        // turns a request into a different one without saying so.
+        check(with_args({"--tag=-"}) != 0, "a bare '-' must be refused");
+        check(with_args({"--tag=main,,x"}) != 0, "an empty token must be refused");
+    } else {
+        std::cout << "[SKIP] test_tag_exclude_filter_plan_gc_and_cli (CLI part)\n";
+    }
+
+    std::cout << "[PASS] test_tag_exclude_filter_plan_gc_and_cli\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -9036,6 +9305,7 @@ int main() {
     test_pack_name_roundtrips_past_the_padded_width();
     test_pack_auto_patch_and_client_release_index();
     test_base_release_still_patches_from_its_predecessor();
+    test_tag_exclude_filter_plan_gc_and_cli();
     test_retain_keeps_patches_that_lead_to_the_newest_manifest();
     test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest();
     test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step();

@@ -96,6 +96,9 @@ $CLI pack --in ./assets_v101 --out ./cdn --version 101 --pack-mode delta \
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载
 $CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin --cdn ./cdn
 $CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
+# 只取部分内容：--tag=main,-starter（逗号分隔，'-' 前缀为排除）
+$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin \
+              --tag=main,-starter --key "0:$PUB"
 $CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin      # missing_chunks == 0
 $CLI activate --store ./store --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
 

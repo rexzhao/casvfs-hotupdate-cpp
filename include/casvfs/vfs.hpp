@@ -42,6 +42,13 @@ struct SyncPlanOptions {
 // through locked_key_ids - which is how content behind a not-yet-delivered key gets pre-downloaded.
 struct SyncFilter {
     std::vector<std::string> tags;
+    // Tags to leave out. Exclusion beats inclusion, so a file carrying both "main" and "starter"
+    // is not selected by tags={"main"} + exclude_tags={"starter"}; naming its path still is.
+    //
+    // A filter with only exclusions is meaningful on its own: it means "everything I can read
+    // except these", which is how a host downloads a release without a chapter it has not
+    // unlocked yet. That is why it counts as a selector.
+    std::vector<std::string> exclude_tags;
     std::vector<std::string> virtual_paths;
     // Envelopes to take wholesale without holding their key: "pre-download this event before it
     // goes live". A locked envelope has no readable file table, so tags/paths cannot address it -
@@ -53,9 +60,10 @@ struct SyncFilter {
     // for as long as it kept passing the same argument.
     std::vector<uint32_t> locked_key_ids;
 
-    // A filter that names something, regardless of which of the three selectors did.
+    // A filter that names something, regardless of which selector did.
     bool has_selector() const {
-        return !tags.empty() || !virtual_paths.empty() || !locked_key_ids.empty();
+        return !tags.empty() || !exclude_tags.empty() || !virtual_paths.empty() ||
+               !locked_key_ids.empty();
     }
 };
 
@@ -377,10 +385,16 @@ private:
         explicit CompiledFilter(const SyncFilter& filter);
         // True when the entry is selected. Untagged entries answer for kDefaultTag: a filter
         // asking for that tag means the unclassified content too.
+        //
+        // Order is fixed and matters: an explicit path wins outright, then any excluded tag
+        // rejects, then inclusion decides. A path beating exclusion is deliberate - a caller that
+        // named the file has said what it wants more precisely than a tag list can.
         bool matches(const FileEntry& entry) const;
 
-        bool all = false; // empty selectors: matches everything
+        bool all = false;  // empty selectors: matches everything
+        bool exclude_only = false;  // exclusions but no inclusions: everything else is in
         std::unordered_set<std::string> tags;
+        std::unordered_set<std::string> exclude;
         std::unordered_set<std::string> paths;
     };
 

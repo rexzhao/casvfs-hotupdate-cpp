@@ -171,6 +171,14 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
 /* Include files carrying this tag. Tags and files are a union: a file matching either is taken. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const char* tag);
 
+/* Leave out files carrying this tag. Exclusion beats inclusion, so a file tagged both "main" and
+ * "starter" is not taken by add_tag("main") + exclude_tag("starter"); add_file() of its path still
+ * is, because naming a file says more than a tag list can.
+ *
+ * A plan with exclusions and no inclusions selects everything unlocked except them - the shape a
+ * host wants when it downloads a release minus a chapter that has not been released. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_exclude_tag(casvfs_plan_t* plan, const char* tag);
+
 /* Include this exact virtual path. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
                                                     const char* virtual_path);
@@ -323,6 +331,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
  *
  * The decision is per envelope. One damaged or spliced envelope protects its own plan and nothing
  * else, so a corrupt event lock cannot keep a whole releasable release alive.
+ *
+ * tags_nl is one tag per line. A line starting with '-' is an exclusion ("-starter"), so the same
+ * list can express "keep main but drop starter" without a second parameter.
  *
  * extra_manifests are marked wholesale. That is how a host protects something the VFS cannot see:
  * a release it pre-downloaded but has not mounted, or a version it keeps for rollback. Pass 0 for
