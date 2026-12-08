@@ -8336,6 +8336,159 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
     std::cout << "[PASS] test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest\n";
 }
 
+// Two ways a patch chain can be assembled wrongly, both of which look fine until a client on an
+// intermediate version tries to move.
+//
+//   * A shortcut patch (100->102) sitting beside the single steps. Taking it skips v101, so a
+//     client parked there has nothing to apply and the 101->102 patch looks unreachable to
+//     retention. The nearest predecessor has to win.
+//   * An unreadable step in the middle of the list. Dropping just that step splices the chain,
+//     leaving a head that no longer leads anywhere while the tail - the part a client actually
+//     needs - gets discarded.
+void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
+    const fs::path dir = test_temp_root() / "casvfs_patch_shortcut";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+    fs::create_directories(dir / "cdn", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ScSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ScKey0"), 6);
+    const std::string src = (dir / "src").string();
+    const std::string cdn = (dir / "cdn").string();
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 17 + i * 5);
+        return v;
+    };
+
+    auto pack = [&](uint32_t version, PackMode mode, IngestReport& rep) {
+        IngestOptions o{};
+        o.input_dir        = src;
+        o.output_dir       = cdn;
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = mode;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        std::error_code sec;
+        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn), sec), end;
+             !sec && it != end; it.increment(sec)) {
+            if (!it->is_regular_file(sec)) continue;
+            const std::string name = casvfs::fsutf8::utf8_from_path(it->path().filename());
+            if (name.rfind("manifest_v", 0) != 0 || it->path().extension() != ".bin") continue;
+            Manifest m{};
+            if (casvfs::load_manifest_file(casvfs::fsutf8::utf8_from_path(it->path()), m)) {
+                o.previous_manifests.push_back(std::move(m));
+            }
+        }
+        rep = IngestReport{};
+        std::string err;
+        check(run_ingest(o, rep, err),
+              ("pack v" + std::to_string(version) + " failed: " + err).c_str());
+    };
+
+    IngestReport r100{}, r101{}, r102{};
+    write_file(dir / "src" / "ab" / "a.bin", shaped(1, 64 * 1024));
+    pack(100, PackMode::Base, r100);
+    write_file(dir / "src" / "ab" / "a.bin", shaped(2, 64 * 1024));
+    pack(101, PackMode::Delta, r101);
+    write_file(dir / "src" / "ab" / "a.bin", shaped(3, 64 * 1024));
+    pack(102, PackMode::Delta, r102);
+
+    check(r102.release_patches.size() == 2,
+          ("the chain must use the single steps, got " +
+           std::to_string(r102.release_patches.size())).c_str());
+    if (r102.release_patches.size() == 2) {
+        check(r102.release_patches[0].from == 100 && r102.release_patches[0].to == 101,
+              "the first step must be 100->101");
+        check(r102.release_patches[1].from == 101 && r102.release_patches[1].to == 102,
+              "the second step must be 101->102, not a 100->102 shortcut");
+    }
+
+    // Now place a shortcut on disk beside the two real steps and re-pack v102. Nothing about the
+    // content changes; only the set of patches in the directory does.
+    {
+        PatchBuildOptions po{};
+        po.from_manifest = cdn + "/manifest_v0100.bin";
+        po.to_manifest   = cdn + "/manifest_v0102.bin";
+        po.output_dir    = cdn;
+        po.patch_id      = 77;
+        po.keys[0]       = key0;
+        PatchBuildReport prep{};
+        std::string err;
+        check(build_patch_between(po, prep, err), ("shortcut build failed: " + err).c_str());
+        check(fs::exists(dir / "cdn" / "manifest_patch_v0100_to_v0102_p0077.bin"),
+              "the shortcut patch must be on disk");
+    }
+
+    IngestReport r102b{};
+    pack(102, PackMode::Delta, r102b);
+    check(r102b.release_patches.size() == 2,
+          ("a shortcut on disk must not shorten the chain, got " +
+           std::to_string(r102b.release_patches.size())).c_str());
+    if (r102b.release_patches.size() == 2) {
+        check(r102b.release_patches[1].from == 101,
+              "the chain must still go through v101 when a shortcut exists");
+    }
+
+    // A step that cannot be read must take the head of the chain with it, leaving the tail.
+    //
+    // Build a genuinely three-step history for this: 100->101->102->103. Truncating the wrong end
+    // is invisible with only two steps, because whichever survives is contiguous either way.
+    IngestReport r103{};
+    write_file(dir / "src" / "ab" / "a.bin", shaped(4, 64 * 1024));
+    pack(103, PackMode::Delta, r103);
+    check(r103.release_patches.size() == 3,
+          ("the three-step history must be published in full, got " +
+           std::to_string(r103.release_patches.size())).c_str());
+
+    {
+        // Find the patch the chain actually names for the middle step, and truncate that one. The
+        // scan keeps the highest patch_id per pair, so a fresh build would simply route around a
+        // broken file; corrupting the chosen one is the case the code has to survive.
+        const auto& mid = r103.release_patches[1];
+        check(mid.from == 101 && mid.to == 102, "the middle step must be 101->102");
+        char idbuf[16];
+        std::snprintf(idbuf, sizeof(idbuf), "%04u", mid.patch_id);
+        const std::string bad_name =
+            std::string("manifest_patch_v0101_to_v0102_p") + idbuf + ".bin";
+        const fs::path bad = dir / "cdn" / bad_name;
+        check(fs::exists(bad), ("the named middle patch must exist: " + bad.string()).c_str());
+        std::ofstream out(bad, std::ios::binary | std::ios::trunc);
+        out.close();
+
+        // Re-pack v103. The middle patch is now unreadable, so the chain can only be 102->103.
+        IngestReport r103b{};
+        pack(103, PackMode::Delta, r103b);
+        check(r103b.release_patches.size() == 1,
+              ("an unreadable middle step must leave only the tail, got " +
+               std::to_string(r103b.release_patches.size())).c_str());
+        if (r103b.release_patches.size() == 1) {
+            check(r103b.release_patches[0].from == 102 && r103b.release_patches[0].to == 103,
+                  "the surviving step must be the one that reaches this release");
+        }
+        for (size_t i = 1; i < r103b.release_patches.size(); ++i) {
+            check(r103b.release_patches[i - 1].to == r103b.release_patches[i].from,
+                  "a surviving chain must still be contiguous");
+        }
+        if (!r103b.release_patches.empty()) {
+            check(r103b.release_patches.back().to == 103,
+                  "the surviving chain must end at this release, not somewhere behind it");
+        }
+    }
+
+    std::cout << "[PASS] test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -8853,6 +9006,7 @@ int main() {
     test_pack_auto_patch_and_client_release_index();
     test_retain_keeps_patches_that_lead_to_the_newest_manifest();
     test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest();
+    test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step();
     test_content_hash_normalisation_contract();
     test_canonical_content_hash_across_base_delta_and_patch_chain();
     std::cout << "ALL CASVFS TESTS PASSED!\n";

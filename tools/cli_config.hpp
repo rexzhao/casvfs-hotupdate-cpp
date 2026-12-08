@@ -55,6 +55,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"read-threads", true},
         {"assume-transform-unchanged", false},
         {"no-patch", false},       {"patch-id", true},
+        {"transform-options", true}, {"transform-dll", true}, {"no-transform", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
         {"patch", true},           {"base-version", true},  {"from", true},
@@ -76,6 +77,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads",
         "assume-transform-unchanged", "no-patch", "patch-id",
+        "transform-options", "transform-dll", "no-transform",
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.

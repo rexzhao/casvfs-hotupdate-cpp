@@ -659,25 +659,32 @@ std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> scan_patches(const std::str
 }
 
 // Builds the chain that ends at `version`, walking backwards through `available` and stopping at
-// the first gap. Descending order in, ascending out.
+// the first gap. Ascending order out.
 //
-// Truncating rather than erroring is deliberate: a release whose predecessor skipped its patch is
-// still shippable, and the honest answer is a shorter chain. A chain that skipped a step would
-// leave the client applying patches to a version they do not have.
+// Two choices, both load-bearing:
+//
+//   * The predecessor picked at each step is the *nearest* one - the largest `from` below the
+//     cursor. A directory may hold both 100->101, 101->102 and a shortcut 100->102; taking the
+//     shortcut would skip v101, so a client on v101 could no longer move at all, and 101->102
+//     would look unreachable to retention. Nearest-first keeps every intermediate version on the
+//     path.
+//   * Truncating rather than erroring is deliberate: a release whose predecessor skipped its patch
+//     is still shippable, and the honest answer is a shorter chain. A chain with a hole would have
+//     the client applying a patch to a version it does not have.
 std::vector<PatchOnDisk> collect_chain(const std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk>& available,
                                        uint32_t base_version, uint32_t version) {
     std::vector<PatchOnDisk> reversed;
     uint32_t cursor = version;
     while (cursor > base_version) {
-        bool found = false;
+        const PatchOnDisk* step = nullptr;
         for (const auto& kv : available) {
             if (kv.second.to != cursor || kv.second.from >= kv.second.to) continue;
-            reversed.push_back(kv.second);
-            cursor = kv.second.from;
-            found  = true;
-            break;
+            // Ascending iteration, so the last match is the nearest predecessor.
+            if (step == nullptr || kv.second.from > step->from) step = &kv.second;
         }
-        if (!found) break;
+        if (step == nullptr) break;
+        reversed.push_back(*step);
+        cursor = step->from;
     }
     std::reverse(reversed.begin(), reversed.end());
     return reversed;
@@ -1523,6 +1530,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         } else {
             const auto available = scan_patches(opts.output_dir);
             const auto chain = collect_chain(available, base_version, opts.version);
+            // The chain arrives oldest-first. An unreadable step therefore invalidates everything
+            // collected so far, not just itself: those earlier steps no longer connect to this
+            // release through anything. Dropping only the bad step would leave a spliced array
+            // whose head points at a version no client can reach.
+            //
+            // Clearing and continuing is what leaves a valid answer: the steps after the gap keep
+            // accumulating and form the contiguous tail that does end at this release.
             for (const auto& step : chain) {
                 IngestReport::ReleasePatchEntry e{};
                 e.from     = step.from;
@@ -1530,23 +1544,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 e.patch_id = step.patch_id;
                 const std::vector<uint8_t> bytes = slurp(step.path);
                 if (bytes.empty()) {
-                    // Listed in the directory but unreadable: mention it once and leave it out,
-                    // so the chain stays shorter rather than describing a file nobody can fetch.
-                    std::fprintf(stderr, "warning: cannot read %s, leaving it out of the chain\n",
+                    std::fprintf(stderr,
+                                 "warning: cannot read %s; the patch chain will stop there\n",
                                  step.path.c_str());
+                    out_report.release_patches.clear();
                     continue;
                 }
                 e.bytes  = bytes.size();
                 e.blake3 = blake3_hash(bytes.data(), bytes.size());
                 out_report.release_patches.push_back(e);
-            }
-            // A truncated chain is still ordered, but assert the adjacency the client relies on:
-            // dropping a step above can only shorten the tail, never splice it.
-            for (size_t i = 1; i < out_report.release_patches.size(); ++i) {
-                if (out_report.release_patches[i - 1].to != out_report.release_patches[i].from) {
-                    out_report.release_patches.resize(i);
-                    break;
-                }
             }
         }
     }

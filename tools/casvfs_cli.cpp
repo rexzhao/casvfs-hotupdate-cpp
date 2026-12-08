@@ -2158,6 +2158,10 @@ int cmd_retain(int argc, char** argv) {
         // of which side of the baseline a patch sits on: a client can be arbitrarily far behind,
         // and a patch that predates the baseline is exactly what such a client needs first.
         std::set<size_t> live;
+        // Why the walk stopped, so the per-patch report below can say something true. An empty
+        // string means "no stop" - the chain reached as far back as patches exist.
+        std::string stop_reason;
+        uint32_t    stop_at = 0;
         {
             std::error_code size_ec;
             const uint64_t manifest_bytes =
@@ -2171,30 +2175,42 @@ int cmd_retain(int argc, char** argv) {
             bool growing = true;
             while (growing) {
                 growing = false;
+
+                // Nearest predecessor wins: with both 100->101, 101->102 and a shortcut 100->102 on
+                // disk, taking the shortcut would strand a client on v101 and make 101->102 look
+                // unreachable. Ascending iteration means the last match is the nearest one.
+                size_t   step      = 0;
+                bool     have_step = false;
+                uint32_t step_from = 0;
                 for (const auto& kv : edges) {
                     if (kv.first.second != cursor || kv.first.first >= kv.first.second) continue;
+                    if (have_step && kv.first.first <= step_from) continue;
+                    step      = kv.second;
+                    step_from = kv.first.first;
+                    have_step = true;
+                }
+                if (!have_step) break;
 
-                    std::error_code psz_ec;
-                    const uint64_t sz =
-                        static_cast<uint64_t>(fs::file_size(patches[kv.second].path, psz_ec));
-                    if (psz_ec) break;  // cannot size it, so cannot justify it
+                std::error_code psz_ec;
+                const uint64_t sz =
+                    static_cast<uint64_t>(fs::file_size(patches[step].path, psz_ec));
+                if (psz_ec) break;  // cannot size it, so cannot justify it
 
-                    if (accumulated + sz > budget) {
-                        std::cerr << "note: stopping the patch chain at v" << cursor
-                                  << ": adding "
-                                  << casvfs::fsutf8::utf8_from_path(
-                                         patches[kv.second].path.filename())
-                                  << " (" << sz << " bytes) would exceed the " << budget
-                                  << "-byte manifest it replaces, so clients should fetch that\n";
-                        break;
-                    }
-
-                    live.insert(kv.second);
-                    accumulated += sz;
-                    cursor   = kv.first.first;
-                    growing  = true;
+                if (accumulated + sz > budget) {
+                    stop_reason = "budget";
+                    stop_at     = cursor;
+                    std::cerr << "note: stopping the patch chain at v" << cursor
+                              << ": adding "
+                              << casvfs::fsutf8::utf8_from_path(patches[step].path.filename())
+                              << " (" << sz << " bytes) would exceed the " << budget
+                              << "-byte manifest it replaces, so clients should fetch that\n";
                     break;
                 }
+
+                live.insert(step);
+                accumulated += sz;
+                cursor   = patches[step].from;
+                growing  = true;
             }
         }
 
@@ -2242,9 +2258,35 @@ int cmd_retain(int argc, char** argv) {
                 continue;
             }
             if (live.count(i) != 0) continue;
-            std::cerr << "warning: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
-                      << " does not lead to v" << newest
-                      << " (its target v" << pf.to << " has no patch onwards); nothing keeps it\n";
+            // Two different reasons, two different messages: a chain that got too expensive is a
+            // decision, one that has a hole is a problem. Saying "no patch onwards" for a budget
+            // cut would send an operator looking for a missing file that is right there.
+            // Three reasons, told apart because each sends an operator somewhere different.
+            bool superseded_by_nearer = false;
+            for (const auto& kv : edges) {
+                if (kv.first.second != pf.to || kv.first.first <= pf.from) continue;
+                if (kv.first.first < pf.to && live.count(kv.second) != 0) {
+                    superseded_by_nearer = true;
+                    break;
+                }
+            }
+
+            if (stop_reason == "budget" && pf.to >= stop_at) {
+                std::cerr << "note: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
+                          << " is not counted: the chain was cut at v" << stop_at
+                          << " because it already reached the manifest's size\n";
+            } else if (superseded_by_nearer) {
+                // A shortcut past versions that have their own patches. Keeping it would strand the
+                // clients sitting on those versions, so the nearest predecessor is preferred and
+                // this one is simply not needed.
+                std::cerr << "note: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
+                          << " shortcuts past v" << pf.to
+                          << ", which has its own patch onwards; the nearer steps are used\n";
+            } else {
+                std::cerr << "warning: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
+                          << " does not lead to v" << newest << " (its target v" << pf.to
+                          << " has no patch onwards); nothing keeps it\n";
+            }
         }
     }
 
