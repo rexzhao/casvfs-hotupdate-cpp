@@ -66,9 +66,9 @@ inline std::string json_escape(const std::string& in) {
 // not here. Neither is the chunking configuration, which describes a decision already baked into
 // the manifest.
 //
-// "base_versions" is retained because two readers depend on it: detail::read_index_base_versions()
-// and load_previous_manifest_chain() both decide which manifests a delta may reference by reading
-// it. Removing it would silently change how a later release is packed.
+// "base_versions" is a *packing* input, not a client contract: load_previous_manifest_chain()
+// follows it to find the ancestors a later delta may reuse chunks from. A client never reads it -
+// it finds its own version among `patches[].from` and fetches the manifest when it is not there.
 inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report) {
     const bool base = opts.pack_mode == PackMode::Base;

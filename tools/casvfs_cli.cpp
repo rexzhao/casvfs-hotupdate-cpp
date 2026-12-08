@@ -665,8 +665,11 @@ int cmd_pack(int argc, char** argv) {
         std::cout << "  Patch:           none\n";
     }
     if (!rep.release_patches.empty()) {
+        // The chain's own first step, not base_version: the chain deliberately reaches back past
+        // the baseline so older clients can use it.
         std::cout << "  Patch Chain:     " << rep.release_patches.size() << " step(s) from v"
-                  << rep.base_version << " to v" << rep.release_patches.back().to << "\n";
+                  << rep.release_patches.front().from << " to v"
+                  << rep.release_patches.back().to << "\n";
     }
 
     // Operational aid: a release is only usable while the pack volumes its manifest still

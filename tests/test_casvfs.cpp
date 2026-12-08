@@ -7811,9 +7811,9 @@ void test_pack_auto_patch_and_client_release_index() {
     write_file(dir / "src" / "ab" / "a.bin", shaped(5, 96 * 1024));
     pack(103, PackMode::Delta, true, true, r103);
 
-    // ---- base writes no patch, and says so ----
-    check(r100.patch_path.empty(), "a base release must not produce a patch");
-    check(r100.release_patches.empty(), "a base release has an empty patch chain");
+    // ---- the first release has no predecessor, so no patch and no chain ----
+    check(r100.patch_path.empty(), "the first release has nothing to patch from");
+    check(r100.release_patches.empty(), "the first release has an empty patch chain");
     {
         const std::string idx = read_text(dir / "cdn" / "release_v0100.json");
         check(idx.find("\"patches\": []") != std::string::npos,
@@ -8368,6 +8368,158 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
     std::cout << "[PASS] test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step\n";
 }
 
+// Packing a release as a *base* changes how the server stores it, not what a client on the
+// previous version needs. A base release must therefore still emit the patch from its predecessor,
+// and the chain published with it must reach back far enough for a client below the new baseline.
+//
+// Both were wrong until a base release in the middle of a line produced no patch at all, leaving
+// everyone on the version before it with only the full-manifest path.
+void test_base_release_still_patches_from_its_predecessor() {
+    const fs::path dir = test_temp_root() / "casvfs_base_release_patch";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+    fs::create_directories(dir / "cdn", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BrSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("BrKey0"), 6);
+    const std::string src = (dir / "src").string();
+    const std::string cdn = (dir / "cdn").string();
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 23 + i * 11);
+        return v;
+    };
+
+    auto pack = [&](uint32_t version, PackMode mode, IngestReport& rep) {
+        IngestOptions o{};
+        o.input_dir        = src;
+        o.output_dir       = cdn;
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = mode;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        std::error_code sec;
+        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn), sec), end;
+             !sec && it != end; it.increment(sec)) {
+            if (!it->is_regular_file(sec)) continue;
+            const std::string name = casvfs::fsutf8::utf8_from_path(it->path().filename());
+            if (name.rfind("manifest_v", 0) != 0 || it->path().extension() != ".bin") continue;
+            Manifest m{};
+            if (casvfs::load_manifest_file(casvfs::fsutf8::utf8_from_path(it->path()), m)) {
+                o.previous_manifests.push_back(std::move(m));
+            }
+        }
+        rep = IngestReport{};
+        std::string err;
+        check(run_ingest(o, rep, err),
+              ("pack v" + std::to_string(version) + " failed: " + err).c_str());
+    };
+
+    // v100 base -> v101 delta -> v200 base (a rebase) -> v201 delta.
+    IngestReport r100{}, r101{}, r200{}, r201{};
+    write_file(dir / "src" / "ab" / "a.bin", shaped(1, 80 * 1024));
+    pack(100, PackMode::Base, r100);
+    write_file(dir / "src" / "ab" / "a.bin", shaped(2, 80 * 1024));
+    pack(101, PackMode::Delta, r101);
+    write_file(dir / "src" / "ab" / "b.bin", shaped(3, 80 * 1024));
+    pack(200, PackMode::Base, r200);
+    write_file(dir / "src" / "ab" / "a.bin", shaped(4, 80 * 1024));
+    pack(201, PackMode::Delta, r201);
+
+    // The rebase is a base pack, and it still has to hand v101 a short path.
+    check(!r200.patch_path.empty(),
+          "a base release must still emit the patch from its predecessor");
+    check(fs::exists(dir / "cdn" / "manifest_patch_v0101_to_v0200_p0001.bin"),
+          "the v101->v200 patch must be on disk");
+
+    // v201's chain must reach back past the baseline v200: a client on v100 or v101 is exactly who
+    // the chain is for, and a chain starting at v200 would leave them with nothing.
+    check(!r201.release_patches.empty(), "v201 must publish a chain");
+    if (!r201.release_patches.empty()) {
+        check(r201.release_patches.front().from == 100,
+              ("the chain must reach back past the baseline, starts at v" +
+               std::to_string(r201.release_patches.front().from)).c_str());
+        check(r201.release_patches.back().to == 201, "the chain must end at this release");
+        for (size_t i = 1; i < r201.release_patches.size(); ++i) {
+            check(r201.release_patches[i - 1].to == r201.release_patches[i].from,
+                  "the chain must stay contiguous");
+        }
+    }
+
+    // And the published chain must actually work from a version below the baseline.
+    auto read_all = [](const fs::path& p) {
+        std::ifstream f(casvfs::fsutf8::path_from_utf8(p.string()), std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                    std::istreambuf_iterator<char>());
+    };
+    casvfs_engine_t* eng = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+    check(eng != nullptr, "engine create failed");
+    check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
+
+    casvfs_target_t* t = casvfs_target_create(
+        read_all(dir / "cdn" / "manifest_v0100.bin").data(), 0);
+    // The target takes a pointer and a length, so the buffer has to outlive it.
+    std::vector<uint8_t> base_manifest = read_all(dir / "cdn" / "manifest_v0100.bin");
+    casvfs_target_destroy(t);
+    t = casvfs_target_create(base_manifest.data(), base_manifest.size());
+    check(t != nullptr, "target create failed");
+
+    std::vector<std::vector<uint8_t>> chain;
+    for (const auto& e : r201.release_patches) {
+        char name[96];
+        std::snprintf(name, sizeof(name), "manifest_patch_v%04u_to_v%04u_p%04u.bin", e.from,
+                      e.to, e.patch_id);
+        chain.push_back(read_all(dir / "cdn" / name));
+        check(!chain.back().empty(), ("missing chain file " + std::string(name)).c_str());
+        check(casvfs_target_add_patch(t, chain.back().data(), chain.back().size()) == CASVFS_OK,
+              "every published chain step must apply in order");
+    }
+    check(casvfs_target_tip_version(t) == 201, "the chain must reach this release");
+
+    casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+    check(plan != nullptr, "plan create failed");
+    size_t n = 0;
+    uint64_t bytes = 0;
+    check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "plan build failed");
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t pack_id = 0;
+        uint16_t vol_id = 0;
+        uint8_t  kind = 0;
+        uint64_t start = 0, end = 0;
+        check(casvfs_plan_get_range(plan, i, &pack_id, &vol_id, &kind, &start, &end) == CASVFS_OK,
+              "get_range failed");
+        std::ifstream pfs(dir / "cdn" / cdn_pack_name(kind, pack_id, vol_id), std::ios::binary);
+        check(static_cast<bool>(pfs), "cannot open a pack the plan named");
+        std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
+        pfs.seekg(static_cast<std::streamoff>(start));
+        pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+              "commit_range failed");
+    }
+    check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
+    casvfs_plan_destroy(plan);
+    check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate failed");
+    casvfs_target_destroy(t);
+
+    Hash32 chained{};
+    check(casvfs_current_content_hash(eng, chained.data()) == CASVFS_OK, "chained hash");
+    check(to_hex(chained) == to_hex(r201.content_hash),
+          "a client on v100 walking the published chain must reach v201's content");
+    casvfs_destroy(eng);
+
+    std::cout << "[PASS] test_base_release_still_patches_from_its_predecessor\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -8883,6 +9035,7 @@ int main() {
     test_meta_dir_and_compressed_md5_sidecar();
     test_pack_name_roundtrips_past_the_padded_width();
     test_pack_auto_patch_and_client_release_index();
+    test_base_release_still_patches_from_its_predecessor();
     test_retain_keeps_patches_that_lead_to_the_newest_manifest();
     test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest();
     test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step();

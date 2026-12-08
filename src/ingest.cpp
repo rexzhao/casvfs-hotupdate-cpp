@@ -1444,7 +1444,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     //
     // The patch is built from the manifest that was just published, so it describes exactly what
     // is on the CDN now rather than what this run intended to write.
-    if (want_delta && opts.auto_patch && !opts.previous_manifests.empty()) {
+    //
+    // Built in Base mode too. Packing a release as a base describes how the *server* stores it; a
+    // client sitting on the previous version still wants the short path from where it is, and
+    // that path exists regardless of which side published it as what.
+    if (opts.auto_patch && !opts.previous_manifests.empty()) {
         // The predecessor is the *newest* previous version below this one. Anything newer is a
         // re-pack of a later release and diffing against it would produce a patch no client can
         // apply in sequence.
@@ -1525,11 +1529,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (base_version > opts.version) base_version = opts.version;
         out_report.base_version = base_version;
 
-        if (base_mode) {
-            out_report.release_patches.clear();
-        } else {
+        // The chain the release index publishes is not bounded by this release's base_version.
+        //
+        // A client walks it from wherever it happens to be, so a chain that starts at the base
+        // leaves every client older than the base with nowhere to go - which is exactly the
+        // population a hot-update system exists for. Walking back as far as the patches on disk
+        // allow costs nothing here (the steps are already published) and lets a client start
+        // anywhere its own version appears as a `from`.
+        {
             const auto available = scan_patches(opts.output_dir);
-            const auto chain = collect_chain(available, base_version, opts.version);
+            const auto chain = collect_chain(available, 0, opts.version);
             // The chain arrives oldest-first. An unreadable step therefore invalidates everything
             // collected so far, not just itself: those earlier steps no longer connect to this
             // release through anything. Dropping only the bad step would leave a spliced array
