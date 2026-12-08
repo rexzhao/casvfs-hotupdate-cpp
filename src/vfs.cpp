@@ -166,7 +166,7 @@ void CasVfs::rebuild_file_table_locked() {
 
 void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
     // This is the only place the table is published, so it is the only place it can be replaced.
-    // Clearing here rather than in the callers: activate_manifest_locked() publishes the entries
+    // Clearing here rather than in the callers: activate_target() publishes the entries
     // its preflight already decrypted and never goes through rebuild_file_table_locked(), so a
     // clear that lived there let a version switch keep the previous version's files - deleted
     // ones included - in the table until the next restart.
@@ -237,7 +237,7 @@ void CasVfs::apply_opened_entries_locked(std::vector<FileEntry> opened) {
 CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
     // No selector means "everything the caller did not exclude": the default filter
     // (include_all_when_empty = true) is what plan/sync/activate/gc use when the caller says
-    // nothing, and it has to agree with missing_chunks_for(), where the same filter means the
+    // nothing, and it has to agree with compute_missing_chunks(), where the same filter means the
     // whole plan. Reading it as "matches nothing" made an unfiltered GC collect every visible
     // file, which is the one outcome a mark pass must never produce.
     if (!filter.has_selector()) {
@@ -275,90 +275,6 @@ std::string describe_key_ids(const Manifest& manifest) {
     return out;
 }
 } // namespace
-
-bool CasVfs::release_ready_locked(const Manifest& manifest, std::string* why,
-                                  std::vector<FileEntry>& opened) const {
-    auto fail = [&](std::string message) {
-        if (why) *why = std::move(message);
-        return false;
-    };
-    // One decryption pass, and its result is kept: the caller mounts with these entries instead of
-    // opening the same envelopes again. On a real release (200k files) that halves the work done
-    // while holding the state lock.
-    opened.clear();
-    bool saw_openable_envelope = false;
-    for (const auto& env : manifest.envelopes) {
-        Key32 key{};
-        if (!keyring_.get_key(env.key_id, key)) continue;
-        std::vector<FileEntry> entries;
-        if (!open_envelope(env, key, expected_envelope_aad(manifest.version, env.key_id),
-                           entries)) {
-            // A locked envelope (no key) is skipped above; reaching here means the key IS held
-            // and the envelope still would not authenticate. That is a damaged or spliced
-            // manifest, not content waiting for a future key, and mounting it would publish a
-            // file table the plan disagrees with. Refuse, and say which envelope.
-            return fail("envelope for key " + std::to_string(env.key_id) +
-                        " failed to authenticate (the manifest is damaged or does not match "
-                        "this release)");
-        }
-        saw_openable_envelope = true;
-        // Appended in envelope order, not keyed by key_id: a manifest may seal several envelopes
-        // under one key, and a map would silently drop all but the first (and reorder them
-        // relative to the table a restart rebuilds).
-        for (auto& fe : entries) opened.push_back(std::move(fe));
-    }
-    // Three distinct situations, three different answers - decided before the empty-plan
-    // shortcut, because "no chunks to fetch" says nothing about whether the manifest could be
-    // read: a manifest whose envelopes are all locked has nothing to be short of either, and
-    // mounting it publishes an empty file table that looks like a store which lost its data.
-    //
-    //  * some envelope opened - the normal case; every chunk must be present.
-    //  * envelopes exist but none opened (no usable key at all) - refused, so a host that has not
-    //    delivered any key yet is told that instead of debugging its own store.
-    //  * no envelopes at all (a hand-built or chunk-only manifest) - nothing to authenticate.
-    if (!manifest.envelopes.empty() && !saw_openable_envelope) {
-        return fail("no usable envelope key: none of the manifest's key ids (" +
-                    describe_key_ids(manifest) + ") is in the keyring");
-    }
-    // Nothing about the store is checked here on purpose. Whether the bytes for the mounted
-    // release are all present is the host's policy: a client that downloaded one tag must be able
-    // to mount and let is_file_ready()/file_missing_bytes() drive the rest, which is why those
-    // queries exist at all. The library's job is the manifest and its envelopes - a mount that
-    // publishes files whose chunks are absent reads back as truncation, so the *host* decides what
-    // "ready to mount" means by asking the planner first.
-    return true;
-}
-
-bool CasVfs::activate_manifest_locked(const Manifest& release, std::string* why) {
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-    // Switching to a manifest whose chunks are not here would publish a version that reads back as
-    // truncated: open() succeeds and read_at() returns -1, which is indistinguishable from a
-    // corrupt store. That is exactly the state a failed or interrupted download leaves behind, so
-    // refuse the switch and keep the current version. update_mu_ is already held, so no commit or
-    // GC can add chunks underneath.
-    std::vector<FileEntry> opened;
-    if (!release_ready_locked(release, why, opened)) return false;
-    // One file records the mount. A failed rename or directory fsync leaves the on-disk state
-    // unknown, so GC must wait for the next init() to re-read it rather than guess.
-    if (!save_release_file(current_manifest_path(cfg_.storage_dir), release)) {
-        manifest_persistence_uncertain_ = true;
-        if (why) *why = "current_manifest.bin could not be written";
-        return false;
-    }
-
-    current_manifest_    = release;
-    has_current_release_ = true;
-    // Every applied patch was an edit to the release it named; that release is no longer the one
-    // being served, so the whole chain ends here.
-    applied_patches_.clear();
-    applied_patch_unreadable_keys_.clear();
-    current_unreadable_keys_.clear();
-
-    // The table comes from the entries the preflight already decrypted. Rebuilding here would
-    // open every envelope a second time for the same bytes.
-    apply_opened_entries_locked(std::move(opened));
-    return true;
-}
 
 bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
@@ -434,7 +350,10 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     // would publish an empty file table, which reads like a store that lost its data rather than a
     // host that has not sent any key yet.
     if (envelopes_seen > 0 && envelopes_opened == 0) {
-        return fail("no usable envelope key: none of the target's key ids is in the keyring");
+        // Name the ids: "none of the keys is here" is only actionable if the host can see which
+        // ones it was supposed to deliver.
+        return fail("no usable envelope key: none of the target's key ids (" +
+                    describe_key_ids(target.base) + ") is in the keyring");
     }
 
     // The mount record follows the base only. A chain is runtime state, like a single patch was:
@@ -465,101 +384,18 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
 }
 
 bool CasVfs::activate_manifest(const Manifest& manifest, std::string* why) {
-    std::lock_guard<std::mutex> update_lock(update_mu_);
-    return activate_manifest_locked(manifest, why);
+    // A single manifest is a target with no patches, so there is one activation path. Keeping a
+    // second implementation beside it is how the two drift: every guard added to one had to be
+    // added to the other, and aaaa7e9f's missing-envelope rule was written twice for that reason.
+    ReleaseTarget target{};
+    target.base = manifest;
+    return activate_target(target, why);
 }
 
 bool CasVfs::save_release_file(const std::string& path, const Manifest& manifest) {
     const auto bytes = serialize_manifest(manifest);
     if (bytes.empty()) return false;
     return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
-}
-
-std::vector<DownloadPlanEntry> CasVfs::missing_chunks_for(const Manifest& target_manifest,
-                                                           const SyncFilter& filter) const {
-    std::vector<DownloadPlanEntry> missing;
-    std::unordered_set<Hash32, Hash32Hash> seen;
-
-    // Unfiltered: the whole release, including chunks only a locked envelope can explain. This is
-    // the silent pre-download path, and it needs no key at all.
-    if (!filter.has_selector()) {
-        if (!filter.include_all_when_empty) return missing;
-        target_manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (!seen.insert(dp.chunk_id).second) return;
-            if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
-        });
-        return missing;
-    }
-
-    // Filtered, envelope by envelope. Since fmt 9 each envelope owns its plan, so every decision
-    // here is local: a locked envelope contributes exactly the rows the caller named it by, and an
-    // unlocked one exactly the rows its matching files reference.
-    const CompiledFilter compiled(filter);
-    std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
-                                               filter.locked_key_ids.end());
-
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    for (const auto& env : target_manifest.envelopes) {
-        Key32 key{};
-        const bool have_key = keyring_.get_key(env.key_id, key);
-
-        if (!have_key) {
-            // No key: tags and paths cannot address this envelope (its file table is unreadable),
-            // so the only way to ask for it is by key_id - and then the answer is its whole plan.
-            if (locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
-            for (const auto& dp : env.download_plan) {
-                if (!seen.insert(dp.chunk_id).second) continue;
-                if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
-            }
-            continue;
-        }
-
-        // Key held: the envelope is readable, so tags/paths decide and locked_key_ids is ignored.
-        // Pulling a whole event after unlocking it would drag in the very files the caller
-        // excluded by tag, and it would keep doing so for as long as the argument were passed.
-        std::vector<FileEntry> entries;
-        if (!open_envelope(env, key, expected_envelope_aad(target_manifest.version, env.key_id),
-                           entries)) {
-            continue;
-        }
-        // An index into this envelope's plan only. A chunk_id lookup across the whole release
-        // would be ambiguous: the same plaintext under two key_ids yields two different chunk
-        // ids, but nothing forbids an id appearing in two plans, and resolving it from the wrong
-        // one yields a location holding somebody else's bytes.
-        std::unordered_map<Hash32, const DownloadPlanEntry*, Hash32Hash> by_chunk;
-        by_chunk.reserve(env.download_plan.size());
-        for (const auto& dp : env.download_plan) by_chunk.emplace(dp.chunk_id, &dp);
-
-        for (const auto& fe : entries) {
-            if (!compiled.matches(fe)) continue;
-            for (const auto& c : fe.chunks) {
-                if (!seen.insert(c.chunk_id).second) continue;
-                const auto it = by_chunk.find(c.chunk_id);
-                // Every chunk of an entry came from this envelope's plan, so a miss means the
-                // manifest is internally inconsistent; skipping would silently leave a file
-                // incomplete after a "successful" sync.
-                if (it == by_chunk.end()) continue;
-                if (!store_.has_chunk(c.chunk_id)) missing.push_back(*it->second);
-            }
-        }
-    }
-
-    return missing;
-}
-
-// ============================================================================
-// Manifest patch
-// ============================================================================
-//
-// A patch is the file-table delta between two releases, so applying one is a manifest operation:
-// merge the entries into the file table and remember the patch so a rebuild can do it again.
-// Nothing is written to disk, which is what keeps the model free of the state a stack needs.
-
-PatchManifest CasVfs::current_patch() const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    // The tip: with a chain applied, the last layer is the one that describes what changed most
-    // recently. Callers that need the whole chain use current_target().
-    return applied_patches_.empty() ? PatchManifest{} : applied_patches_.back();
 }
 
 // ============================================================================
@@ -766,169 +602,40 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifes
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifest& patch,
                                                               const SyncFilter& filter) const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    return patch_missing_chunks_locked(patch, filter);
-}
-
-// Requires state_mu_. Facts only: the keyring is read under the caller's lock, which is what makes
-// apply_patch's readiness check atomic with the swap that follows it.
-std::vector<DownloadPlanEntry> CasVfs::patch_missing_chunks_locked(const PatchManifest& patch,
-                                                                 const SyncFilter& filter) const {
-    std::vector<DownloadPlanEntry> missing;
-    // Deduplicated like the manifest path: a patch whose plan names one chunk twice would
-    // otherwise report (and so download and price) it twice.
-    std::unordered_set<Hash32, Hash32Hash> seen;
-    if (!filter.has_selector()) {
-        // Unfiltered: everything the patch describes, including chunks behind envelopes this
-        // client cannot open. Same rule as a manifest - it is the pre-download path.
-        if (!filter.include_all_when_empty) return missing;
-        patch.manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (!seen.insert(dp.chunk_id).second) return;
-            if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
-        });
-        return missing;
-    }
-
-    // Same per-envelope rule as the release path: a locked envelope is planned in full when it is
-    // named by key_id, and an unlocked one by tags/paths. A patch carries the delta only, so each
-    // envelope's plan stays small and needs no access to the release.
-    const CompiledFilter compiled(filter);
-    std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
-                                               filter.locked_key_ids.end());
-    for (const auto& env : patch.manifest.envelopes) {
-        Key32 key{};
-        const bool have_key = keyring_.get_key(env.key_id, key);
-
-        if (!have_key) {
-            if (locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
-            for (const auto& dp : env.download_plan) {
-                if (!seen.insert(dp.chunk_id).second) continue;
-                if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
-            }
-            continue;
-        }
-
-        std::vector<FileEntry> entries;
-        if (!open_envelope(env, key,
-                           patch_envelope_aad(patch.base_version, patch.target_version, patch.patch_id,
-                                       env.key_id),
-                           entries)) {
-            continue;
-        }
-        std::unordered_map<Hash32, const DownloadPlanEntry*, Hash32Hash> by_chunk;
-        by_chunk.reserve(env.download_plan.size());
-        for (const auto& dp : env.download_plan) by_chunk.emplace(dp.chunk_id, &dp);
-
-        for (const auto& fe : entries) {
-            if (!compiled.matches(fe)) continue;
-            for (const auto& c : fe.chunks) {
-                if (!seen.insert(c.chunk_id).second) continue;
-                const auto it = by_chunk.find(c.chunk_id);
-                if (it == by_chunk.end()) continue;
-                if (!store_.has_chunk(c.chunk_id)) missing.push_back(*it->second);
-            }
-        }
-    }
-
-    return missing;
-}
-
-std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const PatchManifest& patch,
-                                                              const SyncPlanOptions& opts) const {
-    return build_range_sync_plan(patch, SyncFilter{}, opts);
-}
-
-std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const PatchManifest& patch,
-                                                              const SyncFilter& filter,
-                                                              const SyncPlanOptions& opts) const {
-    return merge_missing_into_ranges(compute_missing_chunks(patch, filter), opts);
-}
-
-bool CasVfs::open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                       std::vector<FileEntry>& opened) const {
-    opened.clear();
-    for (const auto& env : patch.manifest.envelopes) {
-        Key32 key{};
-        if (!keyring_.get_key(env.key_id, key)) continue;
-        std::vector<FileEntry> entries;
-        // The AAD binds the envelope to (base_version, patch_id), so a patch sealed as one id
-        // cannot be opened as another.
-        if (!open_envelope(env, key,
-                           patch_envelope_aad(patch.base_version, patch.target_version, patch.patch_id,
-                                       env.key_id),
-                           entries)) {
-            if (why) {
-                *why = "the patch has an envelope that failed to authenticate (damaged or built "
-                       "for another release)";
-            }
-            return false;
-        }
-        for (auto& fe : entries) opened.push_back(std::move(fe));
-    }
-    return true;
+    // One patch on top of what is mounted is a target like any other, so the answer comes from the
+    // same merge the chain path uses. A separate implementation here meant a patch's plan and a
+    // chain's plan were computed by different code that had to be kept in agreement.
+    ReleaseTarget target = current_target();
+    target.patches.push_back(patch);
+    return compute_missing_chunks(target, filter);
 }
 
 bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
-    std::lock_guard<std::mutex> update_lock(update_mu_);
-    auto fail = [&](std::string message) {
-        if (why) *why = std::move(message);
+    // One step onto the mounted chain. activate_target owns every check - identity, contiguity,
+    // envelope authentication, the "no usable key" refusal - so this is the whole implementation.
+    ReleaseTarget target = current_target();
+    if (target.base.version == 0) {
+        if (why) *why = "no release is mounted to patch";
         return false;
-    };
-    if (patch.base_version == 0 || patch.target_version == 0 || patch.patch_id == 0) {
-        return fail("the patch has no identity (base_version, target_version or patch_id is 0)");
     }
-    if (patch.target_version == patch.base_version) {
-        return fail("the patch does not change the version (base and target are both v" +
-                    std::to_string(patch.base_version) + ")");
-    }
-    if (patch.manifest.version != patch.base_version) {
-        return fail("the patch's manifest version disagrees with its base_version");
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> lock(state_mu_);
-        if (!has_current_release_) return fail("no release is mounted to patch");
-        if (patch.base_version != current_manifest_.version) {
-            return fail("the patch applies to v" + std::to_string(patch.base_version) +
-                        " but v" + std::to_string(current_manifest_.version) + " is mounted");
+    if (patch.base_version != target.tip_version()) {
+        if (why) {
+            *why = "the patch applies to v" + std::to_string(patch.base_version) +
+                   " but the chain is at v" + std::to_string(target.tip_version());
         }
-        // Authenticate the patch's envelopes once, and keep the entries: the swap below builds the
-        // table from them, so the same envelopes are not decrypted twice under this lock.
-        //
-        // A locked envelope contributes nothing (there is no file table to ask) and GC protects it
-        // wholesale, so applying a patch whose sealed layer has not arrived yet is fine - those
-        // entries appear once the key does.
-        std::vector<FileEntry> opened;
-        if (!open_patch_entries_locked(patch, why, opened)) return false;
-        // A patch that carries envelopes this keyring cannot open at all would apply its
-        // tombstones while every file it adds stays invisible. A pure-deletion patch has no
-        // envelopes and is unaffected.
-        if (!patch.manifest.envelopes.empty() && opened.empty()) {
-            return fail("no usable envelope key: none of the patch's key ids is in the keyring");
-        }
-        // No has_chunk pass here, for the same reason activation has none: whether a patch's
-        // bytes are all present is the host's policy (it decides with plan_patch_ranges), and a
-        // client that fetched part of a patch may still want the files it did fetch. The library
-        // guarantees the manifest and its envelopes, not the store's completeness.
-
-        // Swap in the new state only after every check passed, so a refusal leaves the install
-        // exactly as it was.
-        // Appended to the chain: applying v101->v102 on top of v100->v101 is how a target is
-        // assembled one step at a time. The contiguity check above is what keeps the order honest.
-        applied_patches_.push_back(patch);
-        rebuild_file_table_locked();
+        return false;
     }
-    return true;
+    target.patches.push_back(patch);
+    return activate_target(target, why);
 }
 
 bool CasVfs::revert_patch() {
-    std::lock_guard<std::mutex> update_lock(update_mu_);
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-    if (applied_patches_.empty()) return true;
-    applied_patches_.clear();
-    applied_patch_unreadable_keys_.clear();
-    rebuild_file_table_locked();
-    return true;
+    // Back to the release alone. Same path, so the table is rebuilt by the one implementation
+    // rather than by a second block of state cleanup that has to remember every field.
+    ReleaseTarget target = current_target();
+    if (target.base.version == 0) return true;
+    target.patches.clear();
+    return activate_target(target, nullptr);
 }
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& target_manifest) const {
@@ -937,7 +644,9 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& ta
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& target_manifest,
                                                               const SyncFilter& filter) const {
-    return missing_chunks_for(target_manifest, filter);
+    ReleaseTarget target{};
+    target.base = target_manifest;
+    return compute_missing_chunks(target, filter);
 }
 
 std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
@@ -950,7 +659,9 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     const Manifest& target_manifest,
     const SyncFilter& filter,
     const SyncPlanOptions& opts) const {
-    auto missing = missing_chunks_for(target_manifest, filter);
+    ReleaseTarget target{};
+    target.base = target_manifest;
+    auto missing = compute_missing_chunks(target, filter);
     if (missing.empty()) return {};
     return merge_missing_into_ranges(missing, opts);
 }
@@ -1006,19 +717,13 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
 }
 
 bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
-                                      const Manifest* manifest_to_activate,
                                       bool verify_hash,
                                       VolumeStore::CommitError* out_error) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    // Phase 1 & 2: append chunks + fsync + persist index
-    if (!store_.append_and_commit_chunks(chunks, verify_hash, out_error)) {
-        return false;
-    }
-    // Phase 3: atomic rename of current_manifest.bin (when activating)
-    if (manifest_to_activate != nullptr) {
-        return activate_manifest_locked(*manifest_to_activate, nullptr);
-    }
-    return true;
+    // Append + fsync + persist index. Nothing else: mounting is a separate decision with its own
+    // filter, and folding it in here would mean reporting "the bytes are on disk" and "the version
+    // did not switch" through one return value.
+    return store_.append_and_commit_chunks(chunks, verify_hash, out_error);
 }
 
 std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path) const {

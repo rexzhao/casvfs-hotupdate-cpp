@@ -251,6 +251,10 @@ CASVFS_API uint32_t CASVFS_CALL casvfs_target_tip_version(const casvfs_target_t*
     return target == nullptr ? 0 : target->value.tip_version();
 }
 
+CASVFS_API size_t CASVFS_CALL casvfs_target_patch_count(const casvfs_target_t* target) {
+    return target == nullptr ? 0 : target->value.patches.size();
+}
+
 CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target) { delete target; }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
@@ -406,7 +410,7 @@ namespace {
 // with it. Retrying or destroying both keep the data accounted for.
 bool flush_pending(casvfs_engine_t* engine, casvfs_plan& plan) {
     if (plan.pending.empty()) return true;
-    if (!engine->impl->commit_downloaded_chunks(plan.pending, nullptr, false)) return false;
+    if (!engine->impl->commit_downloaded_chunks(plan.pending, false)) return false;
     plan.pending.clear();
     plan.pending_bytes = 0;
     return true;
@@ -572,22 +576,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine) {
     if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
     try {
         return engine->impl->revert_patch() ? CASVFS_OK : CASVFS_ERR_INTERNAL;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_current_patch_info(casvfs_engine_t* engine,
-                                                         uint32_t* out_base_version,
-                                                         uint32_t* out_patch_id) {
-    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
-    try {
-        const auto patch = engine->impl->current_patch();
-        // No patch is reported as 0/0 rather than as an error: "there is none" is a normal
-        // answer a host asks for on every start.
-        if (out_base_version) *out_base_version = patch.base_version;
-        if (out_patch_id) *out_patch_id = patch.patch_id;
-        return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }

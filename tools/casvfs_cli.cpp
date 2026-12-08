@@ -271,7 +271,7 @@ public:
     bool flush() {
         if (pending_.empty()) return true;
         casvfs::VolumeStore::CommitError why{};
-        if (!vfs_.commit_downloaded_chunks(pending_, nullptr, true, &why)) {
+        if (!vfs_.commit_downloaded_chunks(pending_, true, &why)) {
             explain_commit_failure(why, what_);
             return false;
         }
@@ -796,60 +796,95 @@ bool read_cdn_slice(const std::string& cdn_dir, uint32_t pack_id, uint64_t offse
     return true;
 }
 
+// The options `plan` and `sync` share: what to plan against, how to narrow it, and where the keys
+// come from. Each command used to have its own copy of this loop, so every new selector - the
+// --locked-key-id addition is the most recent - had to be written twice and kept in step by hand.
+struct TargetArgs {
+    std::string                                     store_dir;
+    std::string                                     cdn_dir;
+    std::string                                     manifest_path;
+    std::vector<std::string>                        patch_paths;
+    casvfs::SyncFilter                              filter{};
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+    casvfs::SyncPlanOptions                         plan_opts{};
+};
+
+enum class ArgOutcome {
+    consumed,  // one of the shared options, handled
+    not_mine,  // the caller's own option
+    bad_value, // shared, but unusable - the reason has already been printed
+};
+
+// Consumes argv[i] when it is one of the shared options, advancing `i` past its value.
+ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
+    const std::string a = argv[i];
+    auto value = [&]() -> const char* {
+        if (i + 1 >= argc) {
+            std::cerr << "Missing value for " << a << "\n";
+            return nullptr;
+        }
+        return argv[++i];
+    };
+    if (a == "--store") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.store_dir = v;
+    } else if (a == "--cdn") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.cdn_dir = v;
+    } else if (a == "--manifest") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.manifest_path = v;
+    } else if (a == "--patch") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.patch_paths.emplace_back(v);
+    } else if (a == "--tag") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.filter.tags.emplace_back(v);
+    } else if (a == "--locked-key-id") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.filter.locked_key_ids.push_back(
+            static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
+    } else if (a == "--file") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.filter.virtual_paths.emplace_back(v);
+    } else if (a == "--key") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        uint32_t kid = 0;
+        casvfs::Key32 k{};
+        if (!parse_key_arg(v, kid, k)) {
+            std::cerr << "Invalid --key (expected id:64hex)\n";
+            return ArgOutcome::bad_value;
+        }
+        out.keys.emplace_back(kid, k);
+    } else if (a == "--max-gap") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        if (!parse_u64(v, out.plan_opts.max_gap_bytes)) {
+            std::cerr << "Invalid --max-gap\n";
+            return ArgOutcome::bad_value;
+        }
+    } else if (a == "--max-range") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        if (!parse_u64(v, out.plan_opts.max_range_bytes)) {
+            std::cerr << "Invalid --max-range\n";
+            return ArgOutcome::bad_value;
+        }
+    } else {
+        return ArgOutcome::not_mine;
+    }
+    return ArgOutcome::consumed;
+}
+
 int cmd_plan(int argc, char** argv) {
-    std::string store_dir;
-    std::string manifest_path;
-    std::string cdn_dir;
-    casvfs::SyncPlanOptions opts{};
-    casvfs::SyncFilter filter{};
+    TargetArgs targs{};
     bool verbose = false;
     bool json_out = false;
-    // Hotfix layers, priced like any other download: what a stack still needs on top of the
-    // release that is already mounted.
-    std::vector<std::string> patch_paths;
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
 
     for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need_val = [&]() -> const char* {
-            if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
-            return argv[++i];
-        };
-        if (a == "--patch") {
-            const char* v = need_val(); if (!v) return 1;
-            patch_paths.emplace_back(v);
-        } else if (a == "--store") {
-            const char* v = need_val(); if (!v) return 1;
-            store_dir = v;
-        } else if (a == "--manifest") {
-            const char* v = need_val(); if (!v) return 1;
-            manifest_path = v;
-        } else if (a == "--cdn") {
-            const char* v = need_val(); if (!v) return 1;
-            cdn_dir = v;
-        } else if (a == "--tag") {
-            const char* v = need_val(); if (!v) return 1;
-            filter.tags.emplace_back(v);
-        } else if (a == "--locked-key-id") {
-            const char* v = need_val(); if (!v) return 1;
-            filter.locked_key_ids.push_back(static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
-        } else if (a == "--file") {
-            const char* v = need_val(); if (!v) return 1;
-            filter.virtual_paths.emplace_back(v);
-        } else if (a == "--key") {
-            // Needed for --tag/--file: a locked envelope has no readable file table, so
-            // its files cannot be matched by tag or path.
-            const char* v = need_val(); if (!v) return 1;
-            uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
-            keys.emplace_back(kid, k);
-        } else if (a == "--max-gap") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u64(v, opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
-        } else if (a == "--max-range") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u64(v, opts.max_range_bytes)) { std::cerr << "Invalid --max-range\n"; return 1; }
-        } else if (a == "--verbose" || a == "-v") {
+        const std::string a = argv[i];
+        const ArgOutcome outcome = parse_target_option(argc, argv, i, targs);
+        if (outcome == ArgOutcome::bad_value) return 1;
+        if (outcome == ArgOutcome::consumed) continue;
+        if (a == "--verbose" || a == "-v") {
             verbose = true;
         } else if (a == "--json") {
             json_out = true;
@@ -858,6 +893,15 @@ int cmd_plan(int argc, char** argv) {
             return 1;
         }
     }
+    const std::string& store_dir     = targs.store_dir;
+    const std::string& manifest_path = targs.manifest_path;
+    const auto&        patch_paths   = targs.patch_paths;
+    const auto&        filter        = targs.filter;
+    const auto&        keys          = targs.keys;
+    const auto&        opts          = targs.plan_opts;
+    // --cdn is accepted and ignored: a plan reads the manifest's own plans and never touches a
+    // pack, so the flag survives only so an existing command line keeps working.
+    (void)targs.cdn_dir;
 
     // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
     if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
@@ -1084,7 +1128,7 @@ int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
             chunks.push_back(std::move(pc));
         }
     }
-    if (!chunks.empty() && !vfs.commit_downloaded_chunks(chunks, nullptr, true)) {
+    if (!chunks.empty() && !vfs.commit_downloaded_chunks(chunks, true)) {
         std::cerr << "Failed to commit the patch chunks" << char(10);
         return 1;
     }
@@ -1106,94 +1150,42 @@ int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
 }
 
 int cmd_sync(int argc, char** argv) {
-    std::string store_dir;
-    std::string cdn_dir;
-    std::string manifest_path;
-    casvfs::SyncPlanOptions plan_opts{};
+    TargetArgs targs{};
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
-    // sync downloads and never mounts: `activate` is the command that does that. Keeping the two
-    // apart is what lets a caller fetch one tag at a time, or fetch ahead of time and switch later.
-    // Artificial per-Range latency, so slow-link and crash/resume behaviour can be
-    // exercised against a local pack file.
+    // Artificial per-Range latency, so slow-link and crash/resume behaviour can be exercised
+    // against a local pack file.
     uint32_t delay_ms = 0;
-    casvfs::SyncFilter filter{};
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
-    // Hotfix layers, in coverage order. Kept separate from --manifest on purpose: --manifest
-    // names the official release, --patch names edits to it, and one run may do both.
-    std::vector<std::string> patch_paths;
 
     for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        auto need_val = [&]() -> const char* {
-            if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
-            return argv[++i];
-        };
-        if (a == "--patch") {
-            const char* v = need_val(); if (!v) return 1;
-            patch_paths.emplace_back(v);
-        } else if (a == "--store") {
-            const char* v = need_val(); if (!v) return 1;
-            store_dir = v;
-        } else if (a == "--cdn") {
-            const char* v = need_val(); if (!v) return 1;
-            cdn_dir = v;
-        } else if (a == "--manifest") {
-            const char* v = need_val(); if (!v) return 1;
-            manifest_path = v;
-        } else if (a == "--tag") {
-            const char* v = need_val(); if (!v) return 1;
-            filter.tags.emplace_back(v);
-        } else if (a == "--locked-key-id") {
-            const char* v = need_val(); if (!v) return 1;
-            filter.locked_key_ids.push_back(static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
-        } else if (a == "--file") {
-            const char* v = need_val(); if (!v) return 1;
-            filter.virtual_paths.emplace_back(v);
-        } else if (a == "--key") {
-            const char* v = need_val(); if (!v) return 1;
-            uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
-            keys.emplace_back(kid, k);
-        } else if (a == "--max-gap") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u64(v, plan_opts.max_gap_bytes)) { std::cerr << "Invalid --max-gap\n"; return 1; }
-        } else if (a == "--max-range") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u64(v, plan_opts.max_range_bytes)) { std::cerr << "Invalid --max-range\n"; return 1; }
-        } else if (a == "--max-vol") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u64(v, max_volume_size)) { std::cerr << "Invalid --max-vol\n"; return 1; }
+        const std::string a = argv[i];
+        const ArgOutcome outcome = parse_target_option(argc, argv, i, targs);
+        if (outcome == ArgOutcome::bad_value) return 1;
+        if (outcome == ArgOutcome::consumed) continue;
+        if (a == "--max-vol") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --max-vol\n"; return 1; }
+            if (!parse_u64(argv[++i], max_volume_size)) {
+                std::cerr << "Invalid --max-vol\n";
+                return 1;
+            }
         } else if (a == "--delay") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u32(v, delay_ms) || delay_ms > 600000u) {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --delay\n"; return 1; }
+            if (!parse_u32(argv[++i], delay_ms) || delay_ms > 600000u) {
                 std::cerr << "Invalid --delay (milliseconds per Range, 0..600000)\n";
                 return 1;
             }
         } else {
-            std::cerr << "Unknown option: " << a << "\n";
+            std::cerr << "Unknown option for sync: " << a << "\n";
             return 1;
         }
     }
-
-    // --manifest is optional when --patch is given: "download this hotfix onto what I have" is a
-    // complete request on its own. Everything else still needs a release to sync.
-    const bool patch_only = !patch_paths.empty() && manifest_path.empty();
-    if (store_dir.empty() || cdn_dir.empty() ||
-        (manifest_path.empty() && !patch_only)) {
-        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
-                     "[--patch <path>]... "
-                     "[--key id:64hex...] "
-                     "[--tag T...] [--file PATH...] [--locked-key-id N...] "
-                     "[--max-vol N] [--max-gap N] [--max-range N] [--delay ms]\n"
-                     "  --tag/--file narrow the download to matching files (union); without them\n"
-                     "  the whole download plan is synced.\n"
-                     "  --patch is repeatable and adds up: --patch p1 --patch p2 chains them on top\n"
-                     "  of the mounted release, and only what the tip needs is downloaded.\n"
-                     "  sync never mounts a release: run `activate --manifest <path>` to switch.\n"
-                     "  Until then the chunks are unreferenced, so pass the manifest to\n"
-                     "  `gc --keep-manifest` if a collection may run first.\n";
-        return 1;
-    }
+    const std::string& store_dir     = targs.store_dir;
+    const std::string& cdn_dir       = targs.cdn_dir;
+    const std::string& manifest_path = targs.manifest_path;
+    const auto&        patch_paths   = targs.patch_paths;
+    const auto&        filter        = targs.filter;
+    const auto&        keys          = targs.keys;
+    const auto&        plan_opts     = targs.plan_opts;
+    const bool         patch_only    = !patch_paths.empty() && manifest_path.empty();
 
     // Pure hotfix: no release to sync, just the patch on top of what is already mounted. Kept as
     // its own short path because everything below assumes a release was loaded.

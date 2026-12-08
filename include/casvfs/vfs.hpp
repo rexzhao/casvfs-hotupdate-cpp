@@ -155,21 +155,17 @@ public:
     // keep consistent between client and server. A client is either on a release or on
     // "that release plus the one patch it just applied".
 
-    // Applies `patch` on top of the mounted release. The patch must name that release
-    // (`base_version == current_version()`), and every chunk a file the `filter` wants must
-    // already be in the store: publishing a file whose bytes are missing reads back as truncation,
-    // which is indistinguishable from corruption.
+    // Appends one step to the mounted chain: a convenience for activate_target() with the current
+    // release plus this patch. `patch.base_version` must equal the chain's tip.
     //
     // On success the merged table is live for this process. `why`, when given, says which check
     // failed. A patch whose envelopes this keyring cannot open still applies - the entries it
     // hides are simply not visible yet, exactly as content behind a locked envelope behaves.
     bool apply_patch(const PatchManifest& patch, std::string* why = nullptr);
 
-    // Drops the applied patch, returning the mounted release's own file table.
+    // Drops every applied patch at once, returning the mounted release's own file table. Same as
+    // activate_target() with the release and no patches.
     bool revert_patch();
-
-    // The patch currently applied, if any. Empty base_version means none.
-    PatchManifest current_patch() const;
 
     // Chunks a patch still needs, computed against this store. The patch's own plan names where
     // every chunk lives, so this is settled without touching the network.
@@ -257,20 +253,17 @@ public:
     std::vector<std::string> file_tags(const std::string& virtual_path) const;
     std::vector<std::string> list_files_by_tag(const std::string& tag) const;
 
-    // 3-phase crash-safe commit:
-    // 1. Append verified ciphertext chunks to volume + fsync
-    // 2. Commit local index
-    // 3. Optionally atomically switch current_manifest.
+    // Writes verified ciphertext chunks: append to volume + fsync, then commit the index. One
+    // thing only.
     //
-    // A chunks-only commit (a pre-download) leaves them unreferenced, so a later GC would reclaim
-    // them unless the caller protects them: pass the manifest to `run_gc`'s
-    // extra_live_manifests, or activate it to make it the mounted release.
+    // Mounting is a separate decision with its own filter and its own refusals, so it is a
+    // separate call (activate_manifest / activate_target). A commit that also mounted would have
+    // to guess which files the caller wanted present, and a commit that failed to mount would have
+    // to report two different things through one return value.
     //
-    // out_error (optional) says why a false return happened, except when the chunks committed and
-    // the subsequent activation was refused - that is reported only by the return value, because
-    // the data really is on disk.
+    // The chunks land unreferenced, so a later GC would reclaim them unless the caller protects
+    // them: pass the manifest to `run_gc`'s extra_live_manifests, or activate it.
     bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
-                                  const Manifest* manifest_to_activate = nullptr,
                                   bool verify_hash = true,
                                   VolumeStore::CommitError* out_error = nullptr);
 
@@ -312,8 +305,6 @@ public:
     const ChunkLruCache& cache() const noexcept { return cache_; }
 
 private:
-    // Requires update_mu_; acquires state_mu_ internally.
-    bool activate_manifest_locked(const Manifest& manifest, std::string* why = nullptr);
     // Reads a persisted manifest back. A release is one file, so this is just a load.
     bool save_release_file(const std::string& path, const Manifest& manifest);
     void rebuild_file_table_locked();
@@ -326,27 +317,7 @@ private:
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
                                                                      const Key32& content_key) const;
 
-    // Activation preflight. Authenticates every envelope the keyring can open - once - and hands
-    // the entries back, so the caller builds the file table from them instead of decrypting the
-    // same envelopes a second time. Chunks behind a locked envelope may be missing.
-    // `why` distinguishes "chunks are missing" from "an envelope did not open".
-    bool release_ready_locked(const Manifest& manifest, std::string* why,
-                              std::vector<FileEntry>& opened) const;
-    std::vector<DownloadPlanEntry> missing_chunks_for(const Manifest& target_manifest,
-                                                     const SyncFilter& filter) const;
-    // Same, for a patch. Separate from the public overload so a caller that already holds
-    // state_mu_ (apply_patch, doing a readiness check before it swaps in the new table) can ask
-    // without releasing the lock.
-    std::vector<DownloadPlanEntry> patch_missing_chunks_locked(const PatchManifest& patch,
-                                                             const SyncFilter& filter) const;
     // Every patch envelope this keyring can open, or false with `why` when one it CAN open fails
-    // to authenticate (a damaged or spliced patch). All-or-nothing: the caller for this is
-    // apply_patch()'s readiness preflight, where a partial table must not be published at all.
-    // apply_opened_entries_locked() opens the same envelopes itself, one at a time, because there
-    // a damaged one has to leave its neighbours in the table.
-    bool open_patch_entries_locked(const PatchManifest& patch, std::string* why,
-                                   std::vector<FileEntry>& opened) const;
-
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(

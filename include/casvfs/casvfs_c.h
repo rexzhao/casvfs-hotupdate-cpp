@@ -94,6 +94,10 @@ CASVFS_API uint32_t CASVFS_CALL casvfs_target_base_version(const casvfs_target_t
  * target. This is what a plan describes and what activation serves. */
 CASVFS_API uint32_t CASVFS_CALL casvfs_target_tip_version(const casvfs_target_t* target);
 
+/* How many patches the chain carries. 0 means "the base release alone", which is what a host
+ * checks to decide whether an undo is worth offering. */
+CASVFS_API size_t CASVFS_CALL casvfs_target_patch_count(const casvfs_target_t* target);
+
 CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target);
 
 /* Publishes a target: its base becomes the mounted release and its patches become the overlay.
@@ -305,12 +309,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
 /* Drops every applied patch at once, returning the mounted release's own file table - the undo of
  * casvfs_activate_target, back to the base. */
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
-
-/* Reports the topmost applied patch. No patch writes 0 to both outputs, which is not an error - a
- * host asks this on every start. The ids are identifiers, not sequence numbers. For the whole
- * chain, use casvfs_target_from_mounted. */
-CASVFS_API int32_t CASVFS_CALL casvfs_current_patch_info(
-    casvfs_engine_t* engine, uint32_t* out_base_version, uint32_t* out_patch_id);
 
 /* Mark-Sweep-Compact Volume GC.
  *

@@ -636,7 +636,7 @@ void test_security_and_crash_hardening() {
         // Activation preflights every plan chunk, so the forged version's chunk has to
         // be in the store first; otherwise the switch would be refused before the AAD
         // check this case is about is even reached.
-        check(vfs.commit_downloaded_chunks({{enc.chunk_id, enc.ciphertext}}, nullptr),
+        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}),
               "Replay test chunk commit failed");
         // The replay is refused at the mount now, not silently mounted with the file hidden: a
         // key IS held for that envelope and it still will not authenticate, which is a damaged
@@ -733,7 +733,7 @@ void test_non_ascii_storage_path() {
         casvfs::CasVfs vfs(cfg);
         check(vfs.init(), "init() failed under a UTF-8 storage path");
         vfs.add_key(0, blake3_hash(reinterpret_cast<const uint8_t*>("k"), 1));
-        check(vfs.commit_downloaded_chunks({chunk}, nullptr, false),
+        check(vfs.commit_downloaded_chunks({chunk}, false),
               "committing a chunk under a UTF-8 path failed");
         check(vfs.store().has_chunk(chunk.chunk_id),
               "the committed chunk is not in the store right after the commit");
@@ -852,9 +852,20 @@ void test_gc_concurrent_commits() {
     vfs.add_key(0, Key32{});
     std::atomic<bool> stop{false};
     std::atomic<unsigned> gc_runs{0};
+    // Committing and mounting are now two calls, so between them the bytes are referenced by
+    // nothing and a GC in another thread may collect them. That is the documented contract, and the
+    // documented answer is to protect the manifest while it is being installed - which is what a
+    // real host does, and what this now exercises.
+    std::mutex pending_mu;
+    std::vector<Manifest> pending;
     std::thread gc([&] {
         while (!stop.load()) {
-            vfs.run_gc(0.35, 3);
+            std::vector<Manifest> protected_now;
+            {
+                std::lock_guard<std::mutex> guard(pending_mu);
+                protected_now = pending;
+            }
+            vfs.run_gc(0.35, 3, SyncFilter{}, protected_now);
             ++gc_runs;
             std::this_thread::yield();
         }
@@ -862,7 +873,18 @@ void test_gc_concurrent_commits() {
     unsigned missing = 0;
     for (uint32_t version = 1; version <= 64; ++version) {
         const auto data = make_test_version(version, static_cast<uint8_t>(version));
-        check(vfs.commit_downloaded_chunks({data.chunk}, &data.manifest), "Concurrent commit failed");
+        {
+            std::lock_guard<std::mutex> guard(pending_mu);
+            pending.push_back(data.manifest);
+        }
+        check(vfs.commit_downloaded_chunks({data.chunk}), "Concurrent commit failed");
+        check(vfs.activate_manifest(data.manifest), "Concurrent activation failed");
+        // The release is mounted now, so the table protects it and the extra root is no longer
+        // needed - dropping it here is what keeps the test honest about which one is doing the work.
+        {
+            std::lock_guard<std::mutex> guard(pending_mu);
+            pending.clear();
+        }
         // Let at least one GC finish after this successful activation.
         const unsigned before = gc_runs.load();
         while (gc_runs.load() == before) std::this_thread::yield();
@@ -937,7 +959,8 @@ void test_gc_preserves_open_file_snapshots() {
     const auto a = make_test_version(1, 1);
     const auto b = make_test_version(2, 2);
     const auto c = make_test_version(3, 3);
-    check(vfs.commit_downloaded_chunks({a.chunk}, &a.manifest), "Snapshot v1 commit failed");
+    check(vfs.commit_downloaded_chunks({a.chunk}), "Snapshot v1 commit failed");
+    check(vfs.activate_manifest(a.manifest), "Snapshot v1 activation failed");
     auto first = vfs.open("asset.bin");
     check(first != nullptr, "Snapshot first open failed");
     VirtualFileHandle copied = *first; // A copied FileEntry reference also pins the data.
@@ -945,8 +968,10 @@ void test_gc_preserves_open_file_snapshots() {
     vfs.add_key(0, Key32{}); // Rebuild the file table while the old snapshot is held.
     auto second = vfs.open("asset.bin");
     check(second != nullptr, "Snapshot second open failed");
-    check(vfs.commit_downloaded_chunks({b.chunk}, &b.manifest), "Snapshot v2 commit failed");
-    check(vfs.commit_downloaded_chunks({c.chunk}, &c.manifest), "Snapshot v3 commit failed");
+    check(vfs.commit_downloaded_chunks({b.chunk}), "Snapshot v2 commit failed");
+    check(vfs.activate_manifest(b.manifest), "Snapshot v2 activation failed");
+    check(vfs.commit_downloaded_chunks({c.chunk}), "Snapshot v3 commit failed");
+    check(vfs.activate_manifest(c.manifest), "Snapshot v3 activation failed");
     auto read_a = [&](const VirtualFileHandle& handle) {
         std::vector<uint8_t> got(a.plaintext.size());
         check(vfs.read_at(handle, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
@@ -1160,7 +1185,8 @@ void test_review_regressions() {
                                  pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
             chunks.push_back(std::move(pc));
         }
-        check(vfs.commit_downloaded_chunks(chunks, &m), "cache regression commit failed");
+        check(vfs.commit_downloaded_chunks(chunks), "cache regression commit failed");
+        check(vfs.activate_manifest(m), "cache regression activation failed");
 
         auto a = vfs.open("a");
         auto b = vfs.open("b");
@@ -1211,7 +1237,8 @@ void test_review_regressions() {
             CasVfs vfs({store});
             check(vfs.init(), "activation init failed");
             vfs.add_key(0, Key32{});
-            check(vfs.commit_downloaded_chunks({v1.chunk}, &v1.manifest), "v1 commit failed");
+            check(vfs.commit_downloaded_chunks({v1.chunk}), "v1 commit failed");
+            check(vfs.activate_manifest(v1.manifest), "v1 activation failed");
             check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "chunks commit failed");
             check(vfs.activate_manifest(v2.manifest), "v2 mount failed");
             check(vfs.activate_manifest(v3.manifest), "v3 mount failed");
@@ -1276,9 +1303,10 @@ void test_review_regressions() {
         CasVfs vfs({store});
         check(vfs.init(), "incomplete init failed");
         vfs.add_key(0, Key32{});
-        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc1.chunk_id, enc1.ciphertext}},
-                                           &v1),
+        check(vfs.commit_downloaded_chunks(
+                  {VolumeStore::PendingChunk{enc1.chunk_id, enc1.ciphertext}}),
               "incomplete v1 commit failed");
+        check(vfs.activate_manifest(v1), "incomplete v1 activation failed");
         check(vfs.compute_missing_chunks(v2).size() == 1, "test setup: v2 should miss one chunk");
 
         // The library mounts what the manifest describes; it does not audit the store. Whether
@@ -1339,7 +1367,8 @@ void test_reinit_and_gc_do_not_deadlock() {
         CasVfs vfs({store});
         check(vfs.init(), "reinit/gc setup init failed");
         vfs.add_key(0, Key32{});
-        check(vfs.commit_downloaded_chunks({chunk}, &m), "reinit/gc setup commit failed");
+        check(vfs.commit_downloaded_chunks({chunk}), "reinit/gc setup commit failed");
+        check(vfs.activate_manifest(m), "reinit/gc setup activation failed");
     }
 
     // Present but unparseable, and big enough that reading it takes a while.
@@ -2029,7 +2058,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         pc.ciphertext = std::move(bytes);
         staged.push_back(std::move(pc));
     });
-    check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
+    check(vfs.commit_downloaded_chunks(staged, true), "staging failed");
     check(vfs.activate_manifest(m), "activate failed");
 
     // Every chunk is here, and only `kept.bin` is readable (the sealed envelope's files are not
@@ -2511,13 +2540,13 @@ void test_patch_review_regressions() {
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
         });
-        check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging failed");
+        check(vfs.commit_downloaded_chunks(staged, true), "staging failed");
         check(vfs.activate_manifest(m), "activate failed");
 
         // Reverting with nothing applied is a success, not an error: a host calls it on every
         // start without knowing whether a patch was ever there.
         check(vfs.revert_patch(), "reverting with no patch applied must succeed");
-        check(vfs.current_patch().base_version == 0, "no patch means no reported patch");
+        check(vfs.current_target().patches.empty(), "no patch means no applied step");
 
         // A patch for another release is refused, and the refusal must leave the install alone.
         PatchManifest foreign{};
@@ -2525,7 +2554,7 @@ void test_patch_review_regressions() {
         foreign.patch_id         = 9;
         foreign.manifest.version = version + 1;
         check(!vfs.apply_patch(foreign, &err), "a patch for another release must be refused");
-        check(vfs.current_patch().base_version == 0,
+        check(vfs.current_target().patches.empty(),
               "a refused patch must not be recorded as applied");
     }
 
@@ -3194,7 +3223,7 @@ void test_patch_equals_release() {
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
         }
-        return staged.empty() || vfs.commit_downloaded_chunks(staged, nullptr, true);
+        return staged.empty() || vfs.commit_downloaded_chunks(staged, true);
     };
 
     // Client A: the old release, then the patch.
@@ -3210,7 +3239,9 @@ void test_patch_equals_release() {
     // The patch's own chunks, then apply.
     check(stage(a, patch.manifest), "A patch staging failed");
     check(a.apply_patch(patch, &err), ("A apply failed: " + err).c_str());
-    check(a.current_patch().patch_id == 1, "A must report the applied patch");
+    check(a.current_target().patches.size() == 1 &&
+              a.current_target().patches.front().patch_id == 1,
+          "A must report the applied step");
 
     // Client B: the new release directly.
     CasVfs b(VfsConfig{(dir / "store_b").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u});
@@ -3254,7 +3285,7 @@ void test_patch_equals_release() {
 
     // Reverting returns A to the old release exactly.
     check(a.revert_patch(), "revert failed");
-    check(a.current_patch().base_version == 0, "no patch after revert");
+    check(a.current_target().patches.empty(), "no patch after revert");
     check(a.list_files().size() == 4, "A must be back to its own four files after revert");
     auto ha = a.open("edited.txt");
     check(ha != nullptr, "the edited file must exist after revert");
@@ -3413,7 +3444,7 @@ void test_commit_failure_reasons() {
         pc.chunk_id   = key0;                       // deliberately not the hash of the bytes
         pc.ciphertext = {1, 2, 3, 4, 5};
         casvfs::VolumeStore::CommitError why{};
-        check(!vfs.commit_downloaded_chunks({pc}, nullptr, true, &why),
+        check(!vfs.commit_downloaded_chunks({pc}, true, &why),
               "a chunk with a wrong id must not commit");
         check(why.reason == casvfs::VolumeStore::CommitFailure::HashMismatch,
               "a wrong chunk id must be reported as a hash mismatch");
@@ -3435,7 +3466,7 @@ void test_commit_failure_reasons() {
         pc.ciphertext = {9, 8, 7, 6};
         pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
         casvfs::VolumeStore::CommitError why{};
-        check(!vfs.commit_downloaded_chunks({pc}, nullptr, true, &why),
+        check(!vfs.commit_downloaded_chunks({pc}, true, &why),
               "a chunk must not commit into an unwritable store");
         check(why.reason == casvfs::VolumeStore::CommitFailure::VolumeWrite,
               "an unwritable volume must be reported as a volume write failure");
@@ -3454,7 +3485,7 @@ void test_commit_failure_reasons() {
         pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
         casvfs::VolumeStore::CommitError why{};
         why.reason = casvfs::VolumeStore::CommitFailure::IndexPersist; // stale value
-        check(vfs.commit_downloaded_chunks({pc}, nullptr, true, &why), "a valid chunk must commit");
+        check(vfs.commit_downloaded_chunks({pc}, true, &why), "a valid chunk must commit");
         check(why.reason == casvfs::VolumeStore::CommitFailure::None,
               "a successful commit must reset the failure reason");
     }
@@ -3478,7 +3509,7 @@ void test_commit_failure_reasons() {
         fs::remove(dir / "store_index" / "local_index.bin", ec);
         fs::create_directories(dir / "store_index" / "local_index.bin", ec);
         casvfs::VolumeStore::CommitError why{};
-        const bool committed = vfs.commit_downloaded_chunks({pc}, nullptr, true, &why);
+        const bool committed = vfs.commit_downloaded_chunks({pc}, true, &why);
         if (!committed) {
             check(why.reason == casvfs::VolumeStore::CommitFailure::IndexPersist,
                   "a blocked index write must be reported as IndexPersist");
@@ -3588,7 +3619,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
         });
-        check(vfs.commit_downloaded_chunks(staged, nullptr, true), "staging chunks failed");
+        check(vfs.commit_downloaded_chunks(staged, true), "staging chunks failed");
     }
     check(vfs.activate_manifest(manifest), "activate failed");
     auto h = vfs.open("big.bin");
@@ -4650,7 +4681,8 @@ void test_full_pack_tail_clustering() {
                                std::vector<uint8_t>(v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                     v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
         });
-        check(vfs.commit_downloaded_chunks(v1_data, &v1_manifest), "tail-cluster v1 activation failed");
+        check(vfs.commit_downloaded_chunks(v1_data), "tail-cluster v1 commit failed");
+        check(vfs.activate_manifest(v1_manifest), "tail-cluster v1 activation failed");
 
         const auto ranges = vfs.build_range_sync_plan(v2_manifest);
         check(ranges.size() == 1,
@@ -4672,7 +4704,9 @@ void test_full_pack_tail_clustering() {
             }
         }
         check(!update.empty(), "the tail range carried no chunks");
-        check(vfs.commit_downloaded_chunks(update, &v2_manifest),
+        check(vfs.commit_downloaded_chunks(update),
+              "tail-cluster update commit failed");
+        check(vfs.activate_manifest(v2_manifest),
               "a v1 client could not apply the clustered update");
 
         std::vector<FileEntry> entries;
@@ -4702,7 +4736,8 @@ void test_full_pack_tail_clustering() {
                               std::vector<uint8_t>(pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                    pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
         });
-        check(vfs.commit_downloaded_chunks(chunks, &v2_manifest), "tail-cluster fresh commit failed");
+        check(vfs.commit_downloaded_chunks(chunks), "tail-cluster fresh commit failed");
+        check(vfs.activate_manifest(v2_manifest), "tail-cluster fresh activation failed");
 
         std::vector<FileEntry> entries;
         check(open_envelope(v2_manifest.envelopes[0], key0, "v72:key0", entries),
@@ -4865,7 +4900,8 @@ void test_base_and_delta_modes() {
                             std::vector<uint8_t>(base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                  base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
         });
-        check(vfs.commit_downloaded_chunks(boot, &base_manifest), "base install failed");
+        check(vfs.commit_downloaded_chunks(boot), "base install commit failed");
+        check(vfs.activate_manifest(base_manifest), "base install activation failed");
 
         const auto ranges = vfs.build_range_sync_plan(delta_manifest);
         check(!ranges.empty(), "the update should need at least one range");
@@ -4883,7 +4919,8 @@ void test_base_and_delta_modes() {
                                                        delta_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
             }
         }
-        check(vfs.commit_downloaded_chunks(update, &delta_manifest), "delta update failed");
+        check(vfs.commit_downloaded_chunks(update), "delta update commit failed");
+        check(vfs.activate_manifest(delta_manifest), "delta update activation failed");
 
         std::vector<FileEntry> entries;
         check(open_envelope(delta_manifest.envelopes[0], key0, "v82:key0", entries),
