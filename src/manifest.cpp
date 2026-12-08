@@ -7,6 +7,7 @@
 #include "casvfs/volume_store.hpp"
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <fstream>
 #include <limits>
 #include <set>
@@ -675,6 +676,109 @@ bool load_manifest_file(const std::string& path, Manifest& out) {
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
     return deserialize_manifest(buf.data(), buf.size(), out);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical content hash
+
+namespace {
+
+// Little-endian writers. Spelled out rather than reusing BinWriter because the hash has to be
+// stable across platforms and independent of the manifest's own framing: a reader that only ever
+// compares two hashes must not inherit any of the serialiser's layout decisions.
+void PutU8(std::vector<uint8_t>& buf, uint8_t v) {
+    buf.push_back(v);
+}
+
+void PutU32(std::vector<uint8_t>& buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+
+void PutU64(std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+
+void PutBytes(std::vector<uint8_t>& buf, const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    buf.insert(buf.end(), b, b + n);
+}
+
+// Length-prefixed so that ("ab","c") and ("a","bc") cannot collide.
+void PutString(std::vector<uint8_t>& buf, const std::string& s) {
+    PutU32(buf, static_cast<uint32_t>(s.size()));
+    PutBytes(buf, s.data(), s.size());
+}
+
+void PutDomain(std::vector<uint8_t>& buf, const char* domain) {
+    // Includes the terminator: the domain is a fixed literal, and hashing its NUL keeps the
+    // prefix unambiguous without a separate length.
+    PutBytes(buf, domain, std::strlen(domain) + 1);
+}
+
+} // namespace
+
+Hash32 compute_envelope_content_hash(uint32_t key_id,
+                                     const std::vector<const FileEntry*>& entries) {
+    // Sort pointers, not entries: the caller's order is theirs to keep, and binning by key_id
+    // usually hands us a vector built in file-table order.
+    std::vector<const FileEntry*> sorted;
+    sorted.reserve(entries.size());
+    for (const FileEntry* e : entries) {
+        if (e != nullptr) sorted.push_back(e);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const FileEntry* a, const FileEntry* b) {
+        return a->virtual_path < b->virtual_path;
+    });
+
+    // A path appearing twice would make the digest depend on sort stability, which is not
+    // guaranteed. Refuse to guess: fold the duplicate's bytes in order instead of dropping one.
+    std::vector<uint8_t> buf;
+    PutDomain(buf, kEnvelopeContentHashDomain);
+    PutU32(buf, key_id);
+    PutU64(buf, static_cast<uint64_t>(sorted.size()));
+
+    std::vector<std::string> tags;
+    for (const FileEntry* e : sorted) {
+        PutString(buf, e->virtual_path);
+        PutU64(buf, e->raw_size);
+
+        // Empty means "the default tag" everywhere else in the library, so it has to mean that
+        // here too - otherwise a file with no tags would hash differently from the same file
+        // declared as {kDefaultTag}, while behaving identically at runtime.
+        tags.clear();
+        if (e->tags.empty()) {
+            tags.emplace_back(kDefaultTag);
+        } else {
+            tags = e->tags;
+            std::sort(tags.begin(), tags.end());
+            tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+        }
+        PutU32(buf, static_cast<uint32_t>(tags.size()));
+        for (const auto& t : tags) PutString(buf, t);
+
+        PutU32(buf, static_cast<uint32_t>(e->chunks.size()));
+        for (const auto& c : e->chunks) {
+            PutBytes(buf, c.chunk_id.data(), c.chunk_id.size());
+            PutU64(buf, c.raw_offset);
+            PutU32(buf, c.raw_len);
+            PutU32(buf, c.comp_len);
+            PutU8(buf, c.flags);
+        }
+    }
+
+    return blake3_hash(buf.data(), buf.size());
+}
+
+Hash32 compute_view_content_hash(const std::map<uint32_t, Hash32>& envelope_hashes) {
+    std::vector<uint8_t> buf;
+    PutDomain(buf, kViewContentHashDomain);
+    PutU32(buf, static_cast<uint32_t>(envelope_hashes.size()));
+    // std::map iterates in key_id order, so no sort is needed and no second copy is made.
+    for (const auto& kv : envelope_hashes) {
+        PutU32(buf, kv.first);
+        PutBytes(buf, kv.second.data(), kv.second.size());
+    }
+    return blake3_hash(buf.data(), buf.size());
 }
 
 } // namespace casvfs

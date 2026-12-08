@@ -1,6 +1,7 @@
 #pragma once
 
 #include "casvfs/types.hpp"
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -93,5 +94,41 @@ bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ve
 
 bool save_manifest_file(const std::string& path, const Manifest& manifest);
 bool load_manifest_file(const std::string& path, Manifest& out);
+
+// ---------------------------------------------------------------------------------------------
+// Canonical content hash
+//
+// A digest of *what a client can see*, not of how it arrived. The same final file set hashes
+// identically whether it came from a fresh base pack, a complete delta manifest, or a base with a
+// patch chain on top - as long as the client holds the same set of keys. That is what makes it
+// useful for "is this install up to date?" without downloading anything.
+//
+// Everything transport-shaped is excluded on purpose: remote_pack_id, remote_vol_id,
+// remote_pack_kind, remote_offset, plan_pos, Manifest::version, PatchManifest::patch_id and the
+// AAD. A mirror move that renumbers packs must not change the answer, and neither must the
+// decision to publish the same content as one pack or six.
+//
+// Included: virtual_path, raw_size, the normalised tag set and each chunk's identity and byte
+// extents (chunk_id, raw_offset, raw_len, comp_len, flags). Two releases that spell the same tags
+// in a different order, or that differ only in chunk layout, are therefore the same content only
+// when they really are the same bytes delivered the same way.
+// ---------------------------------------------------------------------------------------------
+
+// Domain-separated so an envelope hash can never be mistaken for a view hash. The two inputs are
+// already structurally distinct (path/size/tags/chunks versus key_id/digest pairs), so this is
+// defence in depth rather than the only thing separating them - it exists so that a future change
+// to either encoding cannot quietly let the two meet.
+inline constexpr const char* kEnvelopeContentHashDomain = "casvfs:env_content:v1";
+inline constexpr const char* kViewContentHashDomain     = "casvfs:view_content:v1";
+
+// Digest of one envelope's files. `entries` is not reordered: the hash sorts a view of it.
+// An empty list is a valid input and hashes to a well-defined value, so callers that skip empty
+// envelopes must do so deliberately and identically on both sides.
+Hash32 compute_envelope_content_hash(uint32_t key_id, const std::vector<const FileEntry*>& entries);
+
+// Digest of every unlocked envelope, keyed by key_id. Order comes from the map, so the caller
+// does not have to sort. An empty map still hashes (that is "nothing unlocked"), which is
+// different from "no hash available" - see CasVfs::current_content_hash for that distinction.
+Hash32 compute_view_content_hash(const std::map<uint32_t, Hash32>& envelope_hashes);
 
 } // namespace casvfs

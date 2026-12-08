@@ -680,4 +680,33 @@ CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine) {
     }
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(casvfs_engine_t* engine,
+                                                          uint8_t out_hash32[32]) {
+    if (!engine || !engine->impl || !out_hash32) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::Hash32 h{};
+        // "Nothing mounted" and "mounted but nothing unlocked" both answer NOT_FOUND: in either
+        // case there is no view to describe, and a caller must not treat the zero hash as one.
+        if (!engine->impl->current_content_hash(h)) return CASVFS_ERR_NOT_FOUND;
+        std::memcpy(out_hash32, h.data(), h.size());
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_current_envelope_content_hash(casvfs_engine_t* engine,
+                                                                   uint32_t key_id,
+                                                                   uint8_t out_hash32[32]) {
+    if (!engine || !engine->impl || !out_hash32) return CASVFS_ERR_INVALID_ARG;
+    try {
+        casvfs::Hash32 h{};
+        if (!engine->impl->current_envelope_content_hash(key_id, h)) return CASVFS_ERR_NOT_FOUND;
+        std::memcpy(out_hash32, h.data(), h.size());
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 } // extern "C"

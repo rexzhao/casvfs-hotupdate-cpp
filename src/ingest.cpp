@@ -1236,6 +1236,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // to seal against matters: a delta plan may locate a chunk in a historical pack,
         // while a full plan is self-contained. Neither output can borrow the other's
         // envelope any more, so each manifest is sealed against its own plan.
+        // Canonical digests come from the same groups that are about to be sealed, so the released
+        // number describes exactly what this manifest will serve. Empty groups are skipped: an
+        // envelope with no files has nothing to describe, and the runtime reaches the same
+        // conclusion by dropping key_ids whose published file count reaches zero.
+        for (const auto& kv : env_groups) {
+            if (kv.second.empty()) continue;
+            std::vector<const casvfs::FileEntry*> ptrs;
+            ptrs.reserve(kv.second.size());
+            for (const auto& fe : kv.second) ptrs.push_back(&fe);
+            out_report.envelope_content_hashes[kv.first] = compute_envelope_content_hash(kv.first, ptrs);
+        }
+        out_report.content_hash = compute_view_content_hash(out_report.envelope_content_hashes);
+
         for (const auto& kv : env_groups) {
             const uint32_t kid = kv.first;
             const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
@@ -1313,8 +1326,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         bj << "],\n"
            << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n"
-           << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
-           << "}\n";
+           << "  \"chunks\": " << out_report.new_unique_chunks << ",\n"
+           << "  \"content_hash\": \"" << to_hex(out_report.content_hash) << "\",\n"
+           << "  \"envelope_content_hashes\": {";
+        {
+            bool first_hash = true;
+            for (const auto& hk : out_report.envelope_content_hashes) {
+                if (!first_hash) bj << ", ";
+                first_hash = false;
+                bj << "\"" << hk.first << "\": \"" << to_hex(hk.second) << "\"";
+            }
+        }
+        bj << "}\n}";
         const std::string base_path = meta_dir + "/base.json";
         const std::string body = bj.str();
         if (!VolumeStore::atomic_write_file(base_path,

@@ -310,7 +310,11 @@ private:
     // One already-decrypted layer of a target. Produced by whoever authenticated it, consumed by
     // publish_layers_locked(), which does no crypto at all.
     struct OpenedLayer {
-        std::vector<FileEntry>                    entries;
+        // Grouped by key_id, because the canonical content hash is per envelope and the table
+        // itself does not record which envelope a file came from. Keying here is cheaper than
+        // widening FileEntry: the grouping is needed only when the table is published, and the
+        // entry type is what 200k of them cost the client.
+        std::map<uint32_t, std::vector<FileEntry>> by_key;
         // A patch's tombstones; null for the base release, which has none.
         const std::vector<std::string>*           tombstones = nullptr;
         // key_ids whose envelope had a key and still would not authenticate. GC keeps exactly
@@ -332,6 +336,34 @@ private:
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
                                                                      const Key32& content_key) const;
 
+    // Digest of what the currently published table serves, valid only when has_current_release_.
+    // Cached at publish time: computing it on demand would re-sort ~200k entries per call, and a
+    // caller that asks "am I up to date?" asks after every release check.
+    //
+    // Per-envelope hashes cover only key_ids that still hold at least one file. A patch that
+    // deleted an envelope's last file therefore removes that key_id entirely, which is what makes
+    // the digest agree with a fresh release that never had those files.
+    std::map<uint32_t, Hash32> current_envelope_content_hashes_;
+    Hash32                     current_content_hash_{};
+    bool                       has_current_content_hash_ = false;
+
+    // Which envelope each published path came from, filled while publishing and consumed by
+    // compute_publish_hashes_locked(). Released afterwards: it is a scratch index for one
+    // computation, not state worth keeping for a 200k-file table.
+    std::unordered_map<std::string, uint32_t> published_key_ids_;
+
+    // Reads the cached digest under a shared lock.
+    void compute_publish_hashes_locked();
+
+public:
+    // Canonical content digest of the currently mounted view. False when nothing is mounted, or
+    // when no envelope is unlocked (there is nothing to describe).
+    bool current_content_hash(Hash32& out) const;
+    // Same, for one envelope. False when no *published file* belongs to that key_id, which covers
+    // both "locked" and "every file it carried was deleted or covered by a later layer".
+    bool current_envelope_content_hash(uint32_t key_id, Hash32& out) const;
+
+private:
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(

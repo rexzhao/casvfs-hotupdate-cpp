@@ -643,7 +643,11 @@ int cmd_pack(int argc, char** argv) {
               << "  Raw Fallbacks:   " << rep.raw_fallback_chunks << "\n"
               << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
               << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
-              << "  Reused Chunks:   " << rep.reused_chunks << "\n";
+              << "  Reused Chunks:   " << rep.reused_chunks << "\n"
+              // The canonical digest of the content this release serves. Independent of how it was
+              // delivered, so a base rebuild and a delta of the same files print the same value -
+              // which is the quickest way to confirm a repack changed nothing a client can see.
+              << "  Content Hash:    " << casvfs::to_hex(rep.content_hash) << "\n";
 
     // Operational aid: a release is only usable while the pack volumes its manifest still
     // references are on the CDN, so print that set. In Base mode it is just this release's volumes.

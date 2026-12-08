@@ -95,7 +95,20 @@ inline std::string build_release_index(const IngestOptions& opts,
     }
     js << "],\n"
        << "  \"pack_bytes\": " << report.new_pack_bytes << ",\n"
-       << "  \"chunks\": " << report.new_unique_chunks;
+       << "  \"chunks\": " << report.new_unique_chunks << ",\n"
+       << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
+       << "  \"envelope_content_hashes\": {";
+    // Keyed by key_id as a string: JSON object keys are strings anyway, and a numeric key here
+    // would only invite a reader to parse it back into a number to compare.
+    {
+        bool first_hash = true;
+        for (const auto& kv : report.envelope_content_hashes) {
+            if (!first_hash) js << ", ";
+            first_hash = false;
+            js << "\"" << kv.first << "\": \"" << to_hex(kv.second) << "\"";
+        }
+    }
+    js << "}";
     if (!base) {
         // Which historical packs this manifest still references: the retention contract, and the
         // answer to "can a client that skipped these versions still update".

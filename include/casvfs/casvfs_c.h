@@ -341,6 +341,36 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
 /* Index recovery from vol_XXXX.dat 44B frame headers */
 CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine);
 
+/* Canonical content digest of the currently mounted view.
+ *
+ * The same final file set hashes identically whether it arrived as a fresh base pack, a complete
+ * delta manifest, or a base with a patch chain on top - provided the caller holds the same keys.
+ * Transport details (which pack, which volume, which offset, the release version, patch ids) are
+ * deliberately outside the digest, so moving packs or republishing the same content does not
+ * change the answer. Use it to answer "is this install already up to date?" without downloading.
+ *
+ * Only unlocked envelopes contribute, so the digest describes what *this* client can see. Unlock
+ * another key and it changes; hold one key and it matches what any other client holding that key
+ * would compute for the same release.
+ *
+ * Writes 32 bytes to out_hash32.
+ *   CASVFS_OK            - hash written
+ *   CASVFS_ERR_INVALID_ARG - engine or out_hash32 is NULL
+ *   CASVFS_ERR_NOT_FOUND - nothing is mounted, or no envelope is unlocked
+ */
+CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(
+    casvfs_engine_t* engine, uint8_t out_hash32[32]);
+
+/* Canonical content digest of one envelope's published files.
+ *
+ * False with CASVFS_ERR_NOT_FOUND when that key_id holds no *published* file: locked, or every
+ * file it carried was deleted by a patch or overwritten by a later layer. That is intentional -
+ * the digest describes the mounted view, not what an envelope once contained.
+ *
+ * Returns CASVFS_OK and 32 bytes, or CASVFS_ERR_INVALID_ARG / CASVFS_ERR_NOT_FOUND. */
+CASVFS_API int32_t CASVFS_CALL casvfs_current_envelope_content_hash(
+    casvfs_engine_t* engine, uint32_t key_id, uint8_t out_hash32[32]);
+
 #ifdef __cplusplus
 }
 #endif

@@ -7794,6 +7794,454 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     std::cout << "[PASS] test_meta_dir_and_compressed_md5_sidecar\n";
 }
 
+// Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
+// through real packs.
+//
+// These exist because the end-to-end path cannot see them: the packer already normalises tag order
+// before sealing, so a digest that forgot to sort would still agree with itself. Only calling the
+// function directly can tell "the contract holds" from "the caller happened to satisfy it".
+void test_content_hash_normalisation_contract() {
+    auto make_entry = [](const std::string& path, uint64_t size,
+                         std::vector<std::string> tags) {
+        FileEntry fe{};
+        fe.virtual_path = path;
+        fe.raw_size     = size;
+        fe.tags         = std::move(tags);
+        return fe;
+    };
+
+    // -- Tag order must not matter --
+    {
+        FileEntry a = make_entry("f.bin", 100, {"alpha", "beta"});
+        FileEntry b = make_entry("f.bin", 100, {"beta", "alpha"});
+        const Hash32 ha = compute_envelope_content_hash(0, {&a});
+        const Hash32 hb = compute_envelope_content_hash(0, {&b});
+        check(to_hex(ha) == to_hex(hb),
+              "tag order must not change the digest: the set is sorted before hashing");
+    }
+
+    // -- Duplicate tags collapse --
+    {
+        FileEntry a = make_entry("f.bin", 100, {"alpha", "alpha", "beta"});
+        FileEntry b = make_entry("f.bin", 100, {"beta", "alpha"});
+        check(to_hex(compute_envelope_content_hash(0, {&a})) ==
+                  to_hex(compute_envelope_content_hash(0, {&b})),
+              "a repeated tag must not weigh more than one");
+    }
+
+    // -- No tags means the default tag, everywhere --
+    {
+        FileEntry untagged = make_entry("f.bin", 100, {});
+        FileEntry explicit_default = make_entry("f.bin", 100, {kDefaultTag});
+        check(to_hex(compute_envelope_content_hash(0, {&untagged})) ==
+                  to_hex(compute_envelope_content_hash(0, {&explicit_default})),
+              "an untagged entry must hash like one tagged kDefaultTag, matching how it routes");
+    }
+
+    // -- Entry order in the input must not matter --
+    {
+        FileEntry a = make_entry("a.bin", 10, {"core"});
+        FileEntry b = make_entry("b.bin", 20, {"core"});
+        check(to_hex(compute_envelope_content_hash(7, {&a, &b})) ==
+                  to_hex(compute_envelope_content_hash(7, {&b, &a})),
+              "the input order must not matter: entries are sorted by path first");
+    }
+
+    // -- Everything that differs must change the digest --
+    {
+        const FileEntry base = make_entry("f.bin", 100, {"core"});
+        const Hash32 h0 = compute_envelope_content_hash(0, {&base});
+
+        FileEntry other_path = base;
+        other_path.virtual_path = "g.bin";
+        check(to_hex(compute_envelope_content_hash(0, {&other_path})) != to_hex(h0),
+              "a different path must change the digest");
+
+        FileEntry other_size = base;
+        other_size.raw_size = 101;
+        check(to_hex(compute_envelope_content_hash(0, {&other_size})) != to_hex(h0),
+              "a different size must change the digest");
+
+        FileEntry other_tag = base;
+        other_tag.tags = {"dlc"};
+        check(to_hex(compute_envelope_content_hash(0, {&other_tag})) != to_hex(h0),
+              "a different tag must change the digest");
+
+        // Chunk layout counts: same file bytes delivered as one chunk or two is a different
+        // delivery, and the digest is allowed to say so.
+        FileEntry chunked = base;
+        ChunkRef c{};
+        c.raw_offset = 0;
+        c.raw_len    = 50;
+        c.comp_len   = 40;
+        c.chunk_id.fill(0x11);
+        chunked.chunks.push_back(c);
+        const Hash32 h_chunked = compute_envelope_content_hash(0, {&chunked});
+        check(to_hex(h_chunked) != to_hex(h0), "a chunk must change a previously chunk-less entry");
+
+        FileEntry two = chunked;
+        ChunkRef c2 = c;
+        c2.raw_offset = 50;
+        c2.raw_len    = 50;
+        c2.comp_len   = 45;
+        c2.chunk_id.fill(0x22);
+        two.chunks.push_back(c2);
+        check(to_hex(compute_envelope_content_hash(0, {&two})) != to_hex(h_chunked),
+              "splitting a file into more chunks must change the digest");
+
+        // key_id is part of the domain, so the same files under another envelope differ.
+        check(to_hex(compute_envelope_content_hash(1, {&base})) != to_hex(h0),
+              "the same entries under another key_id must hash differently");
+    }
+
+    // -- The two domains must not collide --
+    //
+    // Today the two inputs are structurally different (path/size/tags/chunks versus key_id/digest
+    // pairs), so they cannot collide by accident and the domain prefixes are defence in depth
+    // rather than the thing keeping them apart. This check pins the property anyway: it is the one
+    // assertion that would catch a future refactor that made the encodings share a shape.
+    {
+        FileEntry fe = make_entry("f.bin", 10, {"core"});
+        const Hash32 env_h = compute_envelope_content_hash(0, {&fe});
+        std::map<uint32_t, Hash32> view{{0, env_h}};
+        check(to_hex(compute_view_content_hash(view)) != to_hex(env_h),
+              "a view hash must not coincide with the envelope hash it contains");
+    }
+
+    // -- The view hash tracks its inputs --
+    {
+        Hash32 x{}, y{};
+        x.fill(0x01);
+        y.fill(0x02);
+        const Hash32 one   = compute_view_content_hash({{0, x}});
+        const Hash32 two   = compute_view_content_hash({{0, x}, {1, y}});
+        const Hash32 other = compute_view_content_hash({{0, y}});
+        check(to_hex(one) != to_hex(two), "adding an envelope must change the view hash");
+        check(to_hex(one) != to_hex(other), "changing an envelope must change the view hash");
+
+        // Map order is key order, so insertion order is irrelevant by construction; assert it
+        // anyway because a future refactor to unordered_map would break it silently.
+        std::map<uint32_t, Hash32> forward{{0, x}, {9, y}};
+        std::map<uint32_t, Hash32> reverse{{9, y}, {0, x}};
+        check(to_hex(compute_view_content_hash(forward)) == to_hex(compute_view_content_hash(reverse)),
+              "the view hash must depend on key order, not insertion order");
+
+        // An empty map still has a defined answer: "nothing unlocked" is a state, not an error.
+        const Hash32 empty_h = compute_view_content_hash({});
+        check(to_hex(empty_h) != to_hex(one), "an empty view must not hash like a populated one");
+    }
+
+    std::cout << "[PASS] test_content_hash_normalisation_contract\n";
+}
+
+// The canonical content hash has to answer one question: "do these two installs hold the same
+// content?" - regardless of how the content arrived. This drives one final file set through three
+// deliveries (fresh base pack, base+patch chain, and a second base build) and requires the digests
+// to agree byte for byte, then checks that a real change moves them.
+void test_canonical_content_hash_across_base_delta_and_patch_chain() {
+    const fs::path dir = test_temp_root() / "casvfs_content_hash";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt  = blake3_hash(reinterpret_cast<const uint8_t*>("ChSalt"), 6);
+    const Key32 key0  = blake3_hash(reinterpret_cast<const uint8_t*>("ChKey0"), 6);
+    const Key32 key9  = blake3_hash(reinterpret_cast<const uint8_t*>("ChKey9"), 6);
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    auto read_file = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+    };
+
+    // Two envelopes: key 0 (public) and key 9 (an event key the test unlocks later).
+    struct Version {
+        uint32_t version;
+        std::map<std::string, std::vector<uint8_t>> files;
+        std::map<std::string, std::vector<std::string>> tags;
+        std::map<uint32_t, std::vector<std::string>> by_env;
+    };
+    const std::vector<uint8_t> a1(40 * 1024, 0x01), a2(40 * 1024, 0x02);
+    const std::vector<uint8_t> b1(24 * 1024, 0x03), keep(16 * 1024, 0x04);
+    const std::vector<uint8_t> ev1(8 * 1024, 0x05), ev2(8 * 1024, 0x06);
+
+    auto pack_version = [&](const Version& v, PackMode mode, std::map<uint32_t, Hash32>* out_hashes,
+                            Hash32* out_total) {
+        fs::remove_all(dir / "src", ec);
+        for (const auto& kv : v.files) write_file(dir / "src" / kv.first, kv.second);
+        IngestOptions o{};
+        o.input_dir        = (dir / "src").string();
+        o.output_dir       = (dir / "cdn").string();
+        o.version          = v.version;
+        o.pack_id          = v.version;
+        o.pack_mode        = mode;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        o.envelope_keys[9] = key9;
+        if (!v.tags.empty()) {
+            const auto tags = v.tags;
+            o.tag_resolver = [tags](const std::string& path, std::vector<std::string>& out) {
+                const auto it = tags.find(path);
+                if (it != tags.end()) out = it->second;
+                return true;
+            };
+        }
+        // Event content goes to key 9; everything else stays on the default envelope 0.
+        o.envelope_keys[9] = key9;
+        {
+            EnvelopeRule ev{};
+            ev.path_prefix = "ev/";
+            ev.key_id      = 9;
+            o.rules        = {ev};
+        }
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("hash pack failed: " + err).c_str());
+        if (out_hashes != nullptr) *out_hashes = rep.envelope_content_hashes;
+        if (out_total != nullptr) *out_total = rep.content_hash;
+    };
+
+    Version v100{100, {{"ab/a.bin", a1}, {"ab/keep.bin", keep},
+                       {"ev/one.bin", ev1}},
+                 {{"ab/a.bin", {"core"}}, {"ab/keep.bin", {"core"}},
+                  {"ev/one.bin", {"event"}}},
+                 {{9, {"ev/one.bin"}}}};
+    Version v101{101, {{"ab/a.bin", a2}, {"ab/keep.bin", keep},
+                       {"ev/one.bin", ev1}, {"ev/two.bin", ev2}},
+                 {{"ab/a.bin", {"core"}}, {"ab/keep.bin", {"core"}},
+                  {"ev/one.bin", {"event"}}, {"ev/two.bin", {"event"}}},
+                 {{9, {"ev/one.bin", "ev/two.bin"}}}};
+    // v102 drops ab/b.bin again, so its content equals v100's core set plus the second event file.
+    Version v102{102, {{"ab/a.bin", a1}, {"ab/keep.bin", keep},
+                       {"ev/one.bin", ev1}, {"ev/two.bin", ev2}},
+                 {{"ab/a.bin", {"core"}}, {"ab/keep.bin", {"core"}},
+                  {"ev/one.bin", {"event"}}, {"ev/two.bin", {"event"}}},
+                 {{9, {"ev/one.bin", "ev/two.bin"}}}};
+
+    Hash32 h100{}, h101{}, h102{};
+    std::map<uint32_t, Hash32> env100, env101, env102;
+    pack_version(v100, PackMode::Base,  &env100, &h100);
+    pack_version(v101, PackMode::Delta, &env101, &h101);
+    pack_version(v102, PackMode::Delta, &env102, &h102);
+
+    auto man = [&](uint32_t v) {
+        std::ostringstream o;
+        o << (dir / "cdn" / "manifest_v").string() << std::setw(4) << std::setfill('0') << v
+          << ".bin";
+        return o.str();
+    };
+    auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
+        PatchBuildOptions po{};
+        po.from_manifest = man(from);
+        po.to_manifest   = man(to);
+        po.output_dir    = (dir / "cdn").string();
+        po.patch_id      = id;
+        po.keys[0] = key0;
+        po.keys[9] = key9;
+        PatchBuildReport rep{};
+        std::string err;
+        check(build_patch_between(po, rep, err), ("hash patch failed: " + err).c_str());
+        return read_file(rep.patch_path);
+    };
+    const auto p1 = make_patch(100, 101, 1);
+    const auto p2 = make_patch(101, 102, 2);
+
+    auto m100 = read_file(man(100));
+    auto m102 = read_file(man(102));
+
+    // ---- 1. The digest moves with content, not with delivery ----
+    // v100 and v102 ship the same core files (a.bin goes a1 -> a2 -> a1 across the chain), so the
+    // core envelope hash is the one thing that must NOT move; only the event envelope gained a file.
+    check(to_hex(env102.at(0)) == to_hex(env100.at(0)),
+          "ab/a.bin is byte-identical in v100 and v102, so the core envelope hash must match");
+    check(env102.at(9) != env100.at(9),
+          "the event envelope gained a file, so its hash must differ");
+
+    // A fresh base build of v102's exact content must reproduce the delta manifest's digest.
+    Hash32 h102_base{};
+    std::map<uint32_t, Hash32> env102_base;
+    pack_version(v102, PackMode::Base, &env102_base, &h102_base);
+    check(to_hex(h102_base) == to_hex(h102),
+          ("a base rebuild of the same content must hash identically: " + to_hex(h102_base) +
+           " vs " + to_hex(h102)).c_str());
+    check(to_hex(env102_base.at(9)) == to_hex(env102.at(9)),
+          "per-envelope hashes must survive a base rebuild too");
+
+    // ---- 2. Runtime agrees with the packer, for a base mount ----
+    casvfs_engine_t* eng_fresh =
+        casvfs_create((dir / "store_fresh").string().c_str(), 1u << 20, 4u << 20);
+    check(eng_fresh != nullptr, "engine create (fresh) failed");
+    check(casvfs_add_key(eng_fresh, 0, key0.data()) == CASVFS_OK, "add key0 (fresh) failed");
+
+    auto stage_and_activate = [&](casvfs_engine_t* eng,
+                                  const std::vector<uint8_t>& manifest,
+                                  const std::vector<std::vector<uint8_t>>& patches) {
+        casvfs_target_t* t = casvfs_target_create(manifest.data(), manifest.size());
+        check(t != nullptr, "target create failed");
+        for (const auto& p : patches) {
+            check(casvfs_target_add_patch(t, p.data(), p.size()) == CASVFS_OK,
+                  "add_patch failed");
+        }
+        casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+        check(plan != nullptr, "plan create failed");
+        size_t n = 0;
+        uint64_t bytes = 0;
+        check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "build failed");
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t pack_id = 0;
+            uint16_t vol_id = 0;
+            uint8_t  pack_kind = 0;
+            uint64_t start = 0, end = 0;
+            check(casvfs_plan_get_range(plan, i, &pack_id, &vol_id, &pack_kind, &start, &end) ==
+                      CASVFS_OK,
+                  "get_range failed");
+            std::ifstream pfs(dir / "cdn" / cdn_pack_name(pack_kind, pack_id, vol_id),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open pack");
+            std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
+            pfs.seekg(static_cast<std::streamoff>(start));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                  "commit_range failed");
+        }
+        check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
+        casvfs_plan_destroy(plan);
+        check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate failed");
+        casvfs_target_destroy(t);
+    };
+
+    stage_and_activate(eng_fresh, m102, {});
+
+    // Only key 0 is loaded, so the digest describes the core envelope alone.
+    Hash32 fresh_view0{};
+    check(casvfs_current_content_hash(eng_fresh, fresh_view0.data()) == CASVFS_OK,
+          "fresh v102 must expose a view hash");
+    Hash32 fresh_env0{};
+    check(casvfs_current_envelope_content_hash(eng_fresh, 0, fresh_env0.data()) == CASVFS_OK,
+          "fresh v102 must expose envelope 0");
+    check(to_hex(fresh_env0) == to_hex(env102.at(0)),
+          "fresh runtime envelope 0 must equal the packer's value");
+
+    // Envelope 9 is locked, so it contributes nothing and is reported as absent.
+    uint8_t locked[32] = {0};
+    check(casvfs_current_envelope_content_hash(eng_fresh, 9, locked) == CASVFS_ERR_NOT_FOUND,
+          "a locked envelope must report NOT_FOUND, not a zero hash");
+
+    // ---- 3. The same content delivered as base + p1 + p2 must agree ----
+    casvfs_engine_t* eng_chain =
+        casvfs_create((dir / "store_chain").string().c_str(), 1u << 20, 4u << 20);
+    check(eng_chain != nullptr, "engine create (chain) failed");
+    check(casvfs_add_key(eng_chain, 0, key0.data()) == CASVFS_OK, "add key0 (chain) failed");
+
+    stage_and_activate(eng_chain, m100, {p1, p2});
+
+    Hash32 chain_view0{};
+    check(casvfs_current_content_hash(eng_chain, chain_view0.data()) == CASVFS_OK,
+          "the chain must expose a view hash");
+    Hash32 chain_env0{};
+    check(casvfs_current_envelope_content_hash(eng_chain, 0, chain_env0.data()) == CASVFS_OK,
+          "the chain must expose envelope 0");
+    check(to_hex(chain_env0) == to_hex(fresh_env0),
+          ("the chain's core envelope must match a fresh install: " + to_hex(chain_env0) +
+           " vs " + to_hex(fresh_env0)).c_str());
+    check(to_hex(chain_view0) == to_hex(fresh_view0),
+          ("the chain's view hash must match a fresh install: " + to_hex(chain_view0) +
+           " vs " + to_hex(fresh_view0)).c_str());
+
+    check(casvfs_current_envelope_content_hash(eng_chain, 9, locked) == CASVFS_ERR_NOT_FOUND,
+          "the chain must also hide the locked envelope");
+
+    // ---- 4. Unlock key 9 on both, and they must still agree ----
+    check(casvfs_add_key(eng_fresh, 9, key9.data()) == CASVFS_OK, "unlock key9 (fresh) failed");
+    check(casvfs_add_key(eng_chain, 9, key9.data()) == CASVFS_OK, "unlock key9 (chain) failed");
+
+    // Adding a key does not re-publish the table, so re-activate to make the new envelope visible.
+    stage_and_activate(eng_fresh, m102, {});
+    stage_and_activate(eng_chain, m100, {p1, p2});
+
+    Hash32 fresh_view_all{}, chain_view_all{};
+    check(casvfs_current_content_hash(eng_fresh, fresh_view_all.data()) == CASVFS_OK,
+          "unlocked fresh view hash");
+    check(casvfs_current_content_hash(eng_chain, chain_view_all.data()) == CASVFS_OK,
+          "unlocked chain view hash");
+    check(to_hex(fresh_view_all) == to_hex(chain_view_all),
+          ("with both keys the two installs must still agree: " + to_hex(fresh_view_all) +
+           " vs " + to_hex(chain_view_all)).c_str());
+    check(to_hex(fresh_view_all) == to_hex(h102),
+          ("the unlocked view hash must equal the packer's content hash: " +
+           to_hex(fresh_view_all) + " vs " + to_hex(h102)).c_str());
+
+    Hash32 fresh_env9{}, chain_env9{};
+    check(casvfs_current_envelope_content_hash(eng_fresh, 9, fresh_env9.data()) == CASVFS_OK,
+          "unlocked fresh envelope 9");
+    check(casvfs_current_envelope_content_hash(eng_chain, 9, chain_env9.data()) == CASVFS_OK,
+          "unlocked chain envelope 9");
+    check(to_hex(fresh_env9) == to_hex(chain_env9),
+          "the event envelope must match across deliveries");
+    check(to_hex(fresh_env9) == to_hex(env102.at(9)),
+          "the event envelope must equal the packer's value");
+
+    // ---- 5. Sensitivity: a tag change is a content change ----
+    {
+        Version tagged = v102;
+        tagged.version = 103;
+        tagged.tags["ab/keep.bin"] = {"core", "dlc"};
+        Hash32 h103{};
+        std::map<uint32_t, Hash32> env103;
+        pack_version(tagged, PackMode::Delta, &env103, &h103);
+        check(to_hex(env103.at(0)) != to_hex(env102.at(0)),
+              "retagging a file must change its envelope hash");
+        check(to_hex(h103) != to_hex(h102), "retagging a file must change the view hash");
+    }
+
+    // Tag order must not matter: the same set spelled differently is the same content.
+    {
+        Version reordered = v102;
+        reordered.version = 104;
+        reordered.tags["ab/keep.bin"] = {"dlc", "core"};
+        Hash32 h104{};
+        std::map<uint32_t, Hash32> env104;
+        pack_version(reordered, PackMode::Delta, &env104, &h104);
+        // v102 has keep.bin tagged {"core"} only, so this is a genuine change; compare against the
+        // two-tag build above instead, which the digest must match once sorted.
+        Version again = v102;
+        again.version = 105;
+        again.tags["ab/keep.bin"] = {"core", "dlc"};
+        Hash32 h105{};
+        std::map<uint32_t, Hash32> env105;
+        pack_version(again, PackMode::Delta, &env105, &h105);
+        check(to_hex(env105.at(0)) == to_hex(env104.at(0)),
+              "tag order must not affect the digest: the set is sorted before hashing");
+    }
+
+    // ---- 6. Nothing mounted: the C ABI says NOT_FOUND ----
+    {
+        casvfs_engine_t* empty =
+            casvfs_create((dir / "store_empty").string().c_str(), 1u << 20, 4u << 20);
+        check(empty != nullptr, "engine create (empty) failed");
+        uint8_t h[32] = {0};
+        check(casvfs_current_content_hash(empty, h) == CASVFS_ERR_NOT_FOUND,
+              "an unmounted engine must report NOT_FOUND");
+        check(casvfs_current_envelope_content_hash(empty, 0, h) == CASVFS_ERR_NOT_FOUND,
+              "an unmounted engine must report NOT_FOUND for any key");
+        check(casvfs_current_content_hash(empty, nullptr) == CASVFS_ERR_INVALID_ARG,
+              "a null output must be rejected");
+        check(casvfs_current_content_hash(nullptr, h) == CASVFS_ERR_INVALID_ARG,
+              "a null engine must be rejected");
+        casvfs_destroy(empty);
+    }
+
+    casvfs_destroy(eng_fresh);
+    casvfs_destroy(eng_chain);
+    std::cout << "[PASS] test_canonical_content_hash_across_base_delta_and_patch_chain\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -7859,6 +8307,8 @@ int main() {
     test_fmt10_varint_roundtrip_and_malformed_rejection();
     test_base_multi_volume_and_tail_clustering();
     test_meta_dir_and_compressed_md5_sidecar();
+    test_content_hash_normalisation_contract();
+    test_canonical_content_hash_across_base_delta_and_patch_chain();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

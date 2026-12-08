@@ -4,6 +4,7 @@
 #include "casvfs/patch.hpp"
 #include "casvfs/types.hpp"
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -170,6 +171,17 @@ struct IngestReport {
     std::vector<uint16_t>    pack_vols;  // corresponding volume ids (0..N-1)
     std::string release_index_path;
     std::string base_index_path;     // base.json, written only by PackMode::Base
+
+    // Canonical content digests, computed from the same entry groups that get sealed. Written to
+    // the release index so a client (or a build machine) can ask "is this what I already have?"
+    // without downloading a manifest, and compare across base/delta/patch-chain deliveries of the
+    // same content.
+    //
+    // envelope_content_hashes holds one entry per *non-empty* key_id, matching what the runtime
+    // caches after publishing - an envelope with no files contributes nothing on either side, so a
+    // patch that deletes an envelope's last file still agrees with a fresh release.
+    casvfs::Hash32                     content_hash{};
+    std::map<uint32_t, casvfs::Hash32> envelope_content_hashes;
 };
 
 // The baseline record a Base release writes as <meta_dir>/base.json. Tooling that needs to

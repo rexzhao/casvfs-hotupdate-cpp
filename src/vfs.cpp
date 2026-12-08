@@ -154,7 +154,7 @@ void CasVfs::rebuild_file_table_locked() {
                 base.unreadable_keys.insert(env.key_id);
                 continue;
             }
-            for (auto& fe : entries) base.entries.push_back(std::move(fe));
+            for (auto& fe : entries) base.by_key[env.key_id].push_back(std::move(fe));
         }
         layers.push_back(std::move(base));
 
@@ -179,7 +179,7 @@ void CasVfs::rebuild_file_table_locked() {
                         layer.unreadable_keys.insert(env.key_id);
                         continue;
                     }
-                    for (auto& fe : entries) layer.entries.push_back(std::move(fe));
+                    for (auto& fe : entries) layer.by_key[env.key_id].push_back(std::move(fe));
                 }
                 layers.push_back(std::move(layer));
             }
@@ -200,7 +200,14 @@ void CasVfs::publish_layers_locked(std::vector<OpenedLayer> layers) {
     file_snapshots_.erase(expired, file_snapshots_.end());
 
     applied_patch_unreadable_keys_.clear();
-    if (layers.empty()) return;
+    // Which envelope each published path came from. Only needed while publishing - the hash is
+    // cached at the end, and the table itself stays key_id-free.
+    published_key_ids_.clear();
+    if (layers.empty()) {
+        compute_publish_hashes_locked();
+        return;
+    }
+    published_key_ids_.reserve(file_table_.size());
 
     // Base first, then each patch in order. Every layer runs, not just the last: a chain is
     // sequential by definition, and a file patch1 changed but patch2 did not touch has to come
@@ -209,18 +216,81 @@ void CasVfs::publish_layers_locked(std::vector<OpenedLayer> layers) {
         // Tombstones before the layer's own entries, so a patch that both hides a release file and
         // provides its replacement ends up providing it - the order a reader would assume.
         if (layer.tombstones != nullptr) {
-            for (const auto& del : *layer.tombstones) file_table_.erase(del);
+            for (const auto& del : *layer.tombstones) {
+                file_table_.erase(del);
+                published_key_ids_.erase(del);
+            }
             applied_patch_unreadable_keys_.push_back(std::move(layer.unreadable_keys));
         }
-        for (auto& fe : layer.entries) {
-            std::string path = fe.virtual_path;
-            // Moved, not copied: an activation publishes every entry of the release, and a
-            // 200k-file table copied once per switch is the largest allocation in this path.
-            auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
-            file_snapshots_.emplace_back(snapshot);
-            file_table_[std::move(path)] = std::move(snapshot);
+        for (auto& group : layer.by_key) {
+            const uint32_t key_id = group.first;
+            for (auto& fe : group.second) {
+                std::string path = fe.virtual_path;
+                // Moved, not copied: an activation publishes every entry of the release, and a
+                // 200k-file table copied once per switch is the largest allocation in this path.
+                auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
+                file_snapshots_.emplace_back(snapshot);
+                // A later layer overwrites the path, so its envelope takes ownership of it.
+                published_key_ids_[path] = key_id;
+                file_table_[std::move(path)] = std::move(snapshot);
+            }
         }
     }
+
+    compute_publish_hashes_locked();
+}
+
+void CasVfs::compute_publish_hashes_locked() {
+    // Called from publish_layers_locked, which is the only writer of file_table_. Recomputing
+    // from scratch is correct here precisely because the table was just rebuilt: there is no
+    // incremental case to get wrong.
+    current_envelope_content_hashes_.clear();
+    current_content_hash_ = Hash32{};
+    has_current_content_hash_ = false;
+
+    if (!has_current_release_ || file_table_.empty()) {
+        published_key_ids_.clear();
+        published_key_ids_.rehash(0);
+        return;
+    }
+
+    // Group the published table by envelope. A key_id whose files were all deleted, or all
+    // covered by a later layer, simply does not appear - which is what lets a patched client
+    // agree with a fresh release that never carried those files.
+    std::map<uint32_t, std::vector<const FileEntry*>> by_key;
+    for (const auto& kv : file_table_) {
+        if (!kv.second) continue;
+        const auto it = published_key_ids_.find(kv.first);
+        if (it == published_key_ids_.end()) continue;
+        by_key[it->second].push_back(kv.second.get());
+    }
+
+    for (const auto& kv : by_key) {
+        if (kv.second.empty()) continue;
+        current_envelope_content_hashes_[kv.first] = compute_envelope_content_hash(kv.first, kv.second);
+    }
+    // Scratch from here on; the cached hashes are what callers read.
+    published_key_ids_.clear();
+    published_key_ids_.rehash(0);
+    if (current_envelope_content_hashes_.empty()) return;
+
+    current_content_hash_ = compute_view_content_hash(current_envelope_content_hashes_);
+    has_current_content_hash_ = true;
+}
+
+bool CasVfs::current_content_hash(Hash32& out) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    if (!has_current_content_hash_) return false;
+    out = current_content_hash_;
+    return true;
+}
+
+bool CasVfs::current_envelope_content_hash(uint32_t key_id, Hash32& out) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const auto it = current_envelope_content_hashes_.find(key_id);
+    if (it == current_envelope_content_hashes_.end()) return false;
+    out = it->second;
+    return true;
 }
 
 CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
@@ -313,7 +383,7 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
                         " that failed to authenticate");
         }
         ++envelopes_opened;
-        for (auto& fe : entries) base.entries.push_back(std::move(fe));
+        for (auto& fe : entries) base.by_key[env.key_id].push_back(std::move(fe));
     }
     layers.push_back(std::move(base));
 
@@ -333,7 +403,7 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
                             std::to_string(env.key_id) + " that failed to authenticate");
             }
             ++envelopes_opened;
-            for (auto& fe : entries) layer.entries.push_back(std::move(fe));
+            for (auto& fe : entries) layer.by_key[env.key_id].push_back(std::move(fe));
         }
         layers.push_back(std::move(layer));
     }
