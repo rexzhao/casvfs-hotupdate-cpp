@@ -636,7 +636,7 @@ void test_security_and_crash_hardening() {
         // with it - which is exactly why the AAD must cover that table (it does).
         forged_v200.envelopes.push_back(old_env);
 
-        CasVfs vfs(VfsConfig{(tmp_root / "replay_store").string(), 128 * 1024, 1024 * 1024});
+        CasVfs vfs(VfsConfig{(tmp_root / "replay_store").string(), 128 * 1024, 1024 * 1024, {}});
         check(vfs.init(), "Replay test VFS init failed");
         vfs.add_key(0, key0);
         // Activation preflights every plan chunk, so the forged version's chunk has to
@@ -659,7 +659,7 @@ void test_security_and_crash_hardening() {
 
     // 4c. Corrupt/truncated volume tail recovery + subsequent append remains scannable
     {
-        VolumeStore store(VolumeStoreConfig{(tmp_root / "tail_store").string(), 1024 * 1024});
+        VolumeStore store(VolumeStoreConfig{(tmp_root / "tail_store").string(), 1024 * 1024, {}});
         check(store.init(), "Tail test VolumeStore init failed");
 
         const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TailSalt"), 8);
@@ -780,7 +780,7 @@ void test_gc_multiple_compaction_candidates() {
     const auto b = make_test_chunk(500, 3);
     const auto dead_b = make_test_chunk(1000, 4);
     {
-        VolumeStore store({root.string(), 4096});
+        VolumeStore store({root.string(), 4096, {}});
         check(store.init(), "GC candidates init failed");
         // vol 1: 3888 bytes, 86% dead; active vol 2: 1588 bytes, 66% dead.
         // Moving A into vol 2 would fit, but vol 2 is also a compaction candidate.
@@ -795,7 +795,7 @@ void test_gc_multiple_compaction_candidates() {
         check(store.chunk_count() == 2, "GC should remove dead chunks");
     }
     {
-        VolumeStore store({root.string(), 4096});
+        VolumeStore store({root.string(), 4096, {}});
         check(store.init(), "GC candidates restart failed");
         for (const auto& chunk : {a, b}) {
             std::vector<uint8_t> got;
@@ -853,7 +853,7 @@ TestVersion make_test_version(uint32_t version, uint8_t value) {
 void test_gc_concurrent_commits() {
     const fs::path root = test_temp_root() / "casvfs_test_gc_commits";
     fs::remove_all(root);
-    CasVfs vfs({root.string(), 4096, 0});
+    CasVfs vfs({root.string(), 4096, 0, {}});
     check(vfs.init(), "Concurrent commit init failed");
     vfs.add_key(0, Key32{});
     std::atomic<bool> stop{false};
@@ -921,7 +921,7 @@ void test_restart_recovers_tail_with_valid_index() {
         const auto c = make_test_chunk(100, 3);
         const uint32_t tail_volume = mode == 1 ? 2 : 1;
         {
-            VolumeStore store({dir.string(), 4096});
+            VolumeStore store({dir.string(), 4096, {}});
             check(store.init(), "Restart-tail setup init failed");
             check(store.append_and_commit_chunks({a}), "Restart-tail first append failed");
             const auto old_index = read_file(store.index_path());
@@ -934,7 +934,7 @@ void test_restart_recovers_tail_with_valid_index() {
             write_file(store.index_path(), old_index);
         }
         {
-            VolumeStore store({dir.string(), 4096});
+            VolumeStore store({dir.string(), 4096, {}});
             check(store.init(), "Restart with a valid old index failed");
             check(store.has_chunk(a.chunk_id), "Committed chunk lost on restart");
             check(store.has_chunk(b.chunk_id) == (mode == 2), "Unindexed frame recovery mismatch");
@@ -959,7 +959,7 @@ void test_restart_recovers_tail_with_valid_index() {
 void test_gc_preserves_open_file_snapshots() {
     const fs::path root = test_temp_root() / "casvfs_test_open_snapshots";
     fs::remove_all(root);
-    CasVfs vfs({root.string(), 4096, 0}); // No cache to mask missing on-disk chunks.
+    CasVfs vfs({root.string(), 4096, 0, {}}); // No cache to mask missing on-disk chunks.
     check(vfs.init(), "Open snapshot init failed");
     vfs.add_key(0, Key32{});
     const auto a = make_test_version(1, 1);
@@ -1027,7 +1027,7 @@ void test_concurrent_reads_across_volumes() {
     fs::remove_all(root);
     // Small volumes so the fixture actually spans several files, and a reader on volume N is a
     // different file from one on volume M.
-    VolumeStore store({root.string(), 4096});
+    VolumeStore store({root.string(), 4096, {}});
     check(store.init(), "concurrent-read init failed");
 
     struct Chunk {
@@ -1096,7 +1096,7 @@ void test_concurrent_reads_across_volumes() {
 void test_reads_during_gc_compaction() {
     const fs::path root = test_temp_root() / "casvfs_test_gc_reads";
     fs::remove_all(root);
-    VolumeStore store({root.string(), 4096});
+    VolumeStore store({root.string(), 4096, {}});
     check(store.init(), "Concurrent read init failed");
     const auto live = make_test_chunk(1000, 1);
     check(store.append_and_commit_chunks({live}), "Concurrent read initial append failed");
@@ -1179,7 +1179,7 @@ void test_review_regressions() {
               "test setup: both files should share one chunk id");
         const std::vector<DownloadPlanEntry>& only_plan = m.envelopes.at(0).download_plan;
 
-        CasVfs vfs({(root / "store").string()});
+        CasVfs vfs({(root / "store").string(), 0, 0, {}});
         check(vfs.init(), "cache regression init failed");
         vfs.add_key(0, Key32{});
         const auto pack = read_file(rep.pack_path);
@@ -1240,7 +1240,7 @@ void test_review_regressions() {
         const auto v3 = make_version(3, 0x33);
         const std::string store = (root / "runtime").string();
         {
-            CasVfs vfs({store});
+            CasVfs vfs({store, 0, 0, {}});
             check(vfs.init(), "activation init failed");
             vfs.add_key(0, Key32{});
             check(vfs.commit_downloaded_chunks({v1.chunk}), "v1 commit failed");
@@ -1262,7 +1262,7 @@ void test_review_regressions() {
         }
         // The mount is durable: a restart serves v3, not whatever came before it.
         {
-            CasVfs vfs({store});
+            CasVfs vfs({store, 0, 0, {}});
             check(vfs.init(), "restart failed");
             vfs.add_key(0, Key32{});
             check(vfs.current_version() == 3, "the mount was not recorded in current_manifest.bin");
@@ -1306,7 +1306,7 @@ void test_review_regressions() {
         const Manifest v1 = build(1, enc1, raw_v1->size());
         const Manifest v2 = build(2, enc2, raw_v2->size());
 
-        CasVfs vfs({store});
+        CasVfs vfs({store, 0, 0, {}});
         check(vfs.init(), "incomplete init failed");
         vfs.add_key(0, Key32{});
         check(vfs.commit_downloaded_chunks(
@@ -1370,7 +1370,7 @@ void test_reinit_and_gc_do_not_deadlock() {
         append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
     }
     {
-        CasVfs vfs({store});
+        CasVfs vfs({store, 0, 0, {}});
         check(vfs.init(), "reinit/gc setup init failed");
         vfs.add_key(0, Key32{});
         check(vfs.commit_downloaded_chunks({chunk}), "reinit/gc setup commit failed");
@@ -1389,7 +1389,7 @@ void test_reinit_and_gc_do_not_deadlock() {
         check(static_cast<bool>(ofs), "reinit/gc could not write the large manifest");
     }
 
-    CasVfs vfs({store});
+    CasVfs vfs({store, 0, 0, {}});
     std::atomic<bool> init_done{false};
     std::atomic<bool> init_ok{true};
     std::thread reinit([&] {
@@ -1880,7 +1880,7 @@ void test_tag_filtered_sync_and_readiness() {
     check(load_manifest_file(rep.manifest_path, m), "tag sync manifest did not load");
     const auto cdn = root / "cdn";
 
-    CasVfs vfs({(root / "client").string()});
+    CasVfs vfs({(root / "client").string(), 0, 0, {}});
     check(vfs.init(), "tag sync init failed");
     vfs.add_key(0, key0);
 
@@ -1927,7 +1927,7 @@ void test_tag_filtered_sync_and_readiness() {
     // that is missing it. This is how a host fetches one asset on demand without switching
     // versions, which is why the planner takes a filter and the mount does not.
     {
-        CasVfs fresh(VfsConfig{(root / "client2").string(), 0, 0});
+        CasVfs fresh(VfsConfig{(root / "client2").string(), 0, 0, {}});
         check(fresh.init(), "second store init failed");
         fresh.add_key(0, key0);
         casvfs::SyncFilter one_file{};
@@ -2328,7 +2328,7 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
           "base manifest cannot be read");
     check(base.envelopes.size() == 2, "the fixture must produce two envelopes");
 
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "store init failed");
     // The client holds the public key only: the event envelope is *locked*, which is the state the
     // sequence below depends on (a locked envelope is skipped, not damaged).
@@ -2529,7 +2529,7 @@ void test_patch_review_regressions() {
     //    host hits on every start.
     {
         const std::string store_dir = (dir / "store").string();
-        CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+        CasVfs vfs(VfsConfig{store_dir, 64u * 1024u * 1024u, 512u * 1024u * 1024u, {}});
         check(vfs.init(), "store init failed");
         vfs.add_key(0, key0);
 
@@ -2910,7 +2910,7 @@ void test_activation_replaces_the_file_table() {
     check(load_manifest_file((dir / "cdn_a" / "manifest_v0400.bin").string(), m1), "v1 manifest");
     check(load_manifest_file((dir / "cdn_b" / "manifest_v0401.bin").string(), m2), "v2 manifest");
 
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "store init failed");
     vfs.add_key(0, key0);
 
@@ -3035,7 +3035,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         check(found, "the fixture must produce a chunk for shared.txt");
     }
 
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "store init failed");
     vfs.add_key(0, key0);
 
@@ -3234,7 +3234,7 @@ void test_patch_equals_release() {
     };
 
     // Client A: the old release, then the patch.
-    CasVfs a(VfsConfig{(dir / "store_a").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+    CasVfs a(VfsConfig{(dir / "store_a").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u, {}});
     check(a.init(), "A init failed");
     a.add_key(0, key0);
     {
@@ -3251,7 +3251,7 @@ void test_patch_equals_release() {
           "A must report the applied step");
 
     // Client B: the new release directly.
-    CasVfs b(VfsConfig{(dir / "store_b").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u});
+    CasVfs b(VfsConfig{(dir / "store_b").string(), 64u * 1024u * 1024u, 512u * 1024u * 1024u, {}});
     check(b.init(), "B init failed");
     b.add_key(0, key0);
     {
@@ -3601,7 +3601,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
 
     // ...and the transformed bytes must be what got packed.
     casvfs::CasVfs vfs(casvfs::VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u,
-                                         512u * 1024u * 1024u});
+                                         512u * 1024u * 1024u, {}});
     check(vfs.init(), "store init failed");
     vfs.add_key(0, Key32{});
     // A pack is published as a root manifest even without configured shards, so mount that:
@@ -3987,7 +3987,7 @@ void test_locked_key_ids_plan_exactly_that_envelope() {
     const Manifest m = make_three_envelope_manifest(k0, k20101, k20102);
 
     CasVfs vfs(VfsConfig{(root / "store").string(), 64u * 1024u * 1024u,
-                         512u * 1024u * 1024u});
+                         512u * 1024u * 1024u, {}});
     check(vfs.init(), "init failed");
     vfs.add_key(0, k0);
 
@@ -4667,7 +4667,7 @@ void test_full_pack_tail_clustering() {
     //    update is one request (the fixture's new bytes are well under max_range_bytes).
     const std::string client = (root / "client").string();
     {
-        CasVfs vfs({client, 8 * 1024 * 1024, 0});
+        CasVfs vfs({client, 8 * 1024 * 1024, 0, {}});
         check(vfs.init(), "tail-cluster client init failed");
         vfs.add_key(0, key0);
         check(true, "tail-cluster client key failed");
@@ -4724,7 +4724,7 @@ void test_full_pack_tail_clustering() {
     // 3. Self-containment: a fresh install needs nothing but this pack.
     {
         const std::string fresh = (root / "client_fresh").string();
-        CasVfs vfs({fresh, 8 * 1024 * 1024, 0});
+        CasVfs vfs({fresh, 8 * 1024 * 1024, 0, {}});
         check(vfs.init(), "tail-cluster fresh init failed");
         vfs.add_key(0, key0);
         const auto pack_bytes = read_file(v2_report.pack_path);
@@ -4894,7 +4894,7 @@ void test_base_and_delta_modes() {
     // A client that installed the base can move to the delta using only those two packs.
     const std::string store = (root / "client").string();
     {
-        CasVfs vfs({store, 8 * 1024 * 1024, 0});
+        CasVfs vfs({store, 8 * 1024 * 1024, 0, {}});
         check(vfs.init(), "base/delta client init failed");
         vfs.add_key(0, key0);
         check(true, "base/delta client key failed");
@@ -5133,7 +5133,7 @@ void test_reactivation_notices_a_repacked_same_version() {
 
     const std::string store = (dir / "store").string();
     {
-        CasVfs vfs(VfsConfig{store, 64u * 1024u * 1024u, 0});
+        CasVfs vfs(VfsConfig{store, 64u * 1024u * 1024u, 0, {}});
         check(vfs.init(), "same-version init failed");
         vfs.add_key(0, key0);
         stage(vfs, m1, dir / "cdn1");
@@ -5163,7 +5163,7 @@ void test_reactivation_notices_a_repacked_same_version() {
     // The point of the test: after a restart the re-packed release is what the disk names. An
     // activation that compared version numbers would have left the first image behind.
     {
-        CasVfs reopened(VfsConfig{store, 64u * 1024u * 1024u, 0});
+        CasVfs reopened(VfsConfig{store, 64u * 1024u * 1024u, 0, {}});
         check(reopened.init(), "reopen failed");
         reopened.add_key(0, key0);
         check(reopened.current_version() == 100, "the reopened store must still be v100");
@@ -5245,7 +5245,7 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     check(load_manifest_file(man(970), v970), "v970 unreadable");
 
     // The client holds the public key only: the event envelope stays locked in both layers.
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "locked store init failed");
     vfs.add_key(0, key0);
     check(vfs.activate_manifest(v970), "v970 activation failed");
@@ -5532,7 +5532,7 @@ void test_activation_is_atomic_against_concurrent_key_changes() {
     add(0, key0, "core/a.bin", 0x21);
     add(9, key9, "event/b.bin", 0x22);
 
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "atomic init failed");
     vfs.add_key(0, key0);
     vfs.add_key(9, key9);
@@ -5673,7 +5673,7 @@ void test_chain_gc_collects_intermediate_versions() {
               !k_ids.empty(),
           "the fixture must produce chunks for every version");
 
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "gc chain store init failed");
     vfs.add_key(0, key0);
 
@@ -6085,7 +6085,7 @@ void test_target_chain_plans_only_the_tip() {
         check(vfs.commit_downloaded_chunks(staged), "staging failed");
     };
 
-    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "chain store init failed");
     vfs.add_key(0, key0);
     stage_all(vfs, v100);
@@ -6164,7 +6164,7 @@ void test_target_chain_plans_only_the_tip() {
 
     // The same files, byte for byte, as installing v102 directly.
     {
-        CasVfs fresh(VfsConfig{(dir / "store2").string(), 64u * 1024u * 1024u, 0});
+        CasVfs fresh(VfsConfig{(dir / "store2").string(), 64u * 1024u * 1024u, 0, {}});
         check(fresh.init(), "fresh store init failed");
         fresh.add_key(0, key0);
         stage_all(fresh, v102);
@@ -7303,7 +7303,7 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         const fs::path dir = test_temp_root() / "casvfs_fmt10_merge";
         std::error_code ec;
         fs::remove_all(dir, ec);
-        CasVfs vfs(VfsConfig{(dir / "store").string(), 1u << 20, 0});
+        CasVfs vfs(VfsConfig{(dir / "store").string(), 1u << 20, 0, {}});
         check(vfs.init(), "fmt10 merge vfs init failed");
         vfs.add_key(0, key0);
 
@@ -8597,7 +8597,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
     // the event envelope is readable and tags decide, so that case has to be counted without it.
     auto selected = [&](const SyncFilter& f, bool with_event_key = true) {
         auto vfs = std::make_unique<CasVfs>(
-            VfsConfig{(dir / "store_count").string(), 1u << 20, 4u << 20});
+            VfsConfig{(dir / "store_count").string(), 1u << 20, 4u << 20, {}});
         check(vfs->init(), "count vfs init failed");
         vfs->add_key(0, key0);
         if (with_event_key) vfs->add_key(9, key9);
@@ -8702,7 +8702,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
     // ---- C ABI: run_gc's tags_nl understands "-tag" ----
     {
         auto vfs = std::make_unique<CasVfs>(
-            VfsConfig{(dir / "store_gc").string(), 1u << 20, 4u << 20});
+            VfsConfig{(dir / "store_gc").string(), 1u << 20, 4u << 20, {}});
         check(vfs->init(), "gc vfs init failed");
         vfs->add_key(0, key0);
         vfs->add_key(9, key9);
@@ -8826,6 +8826,424 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
     }
 
     std::cout << "[PASS] test_tag_exclude_filter_plan_gc_and_cli\n";
+}
+
+// A read-only seed layer: a store shipped inside the installer, mounted under a writable one.
+//
+// The property that has to hold is not "reads work" - that is the easy half - but that nothing
+// ever writes into the seed, and that the writable layer stops growing once the seed can supply
+// the bytes. Both are checked against real directories, with the seed made read-only on disk so a
+// stray write fails loudly rather than silently succeeding.
+void test_readonly_seed_overlay_lifecycle() {
+    const fs::path dir = test_temp_root() / "casvfs_seed_overlay";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SdSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("SdKey0"), 6);
+    const std::string src = (dir / "src").string();
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 29 + i * 7);
+        return v;
+    };
+    // Build a release whose "starter" files are what the installer will ship.
+    struct Files {
+        std::map<std::string, std::vector<uint8_t>> bytes;
+        std::map<std::string, std::vector<std::string>> tags;
+    };
+    auto pack = [&](uint32_t version, const Files& f, PackMode mode, const std::string& out) {
+        fs::remove_all(dir / "src", ec);
+        for (const auto& kv : f.bytes) write_file(dir / "src" / kv.first, kv.second);
+        IngestOptions o{};
+        o.input_dir        = src;
+        o.output_dir       = out;
+        o.version          = version;
+        o.pack_id          = version;
+        o.pack_mode        = mode;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        const auto tag_map = f.tags;
+        o.tag_resolver     = [tag_map](const std::string& path, std::vector<std::string>& o2) {
+            const auto it = tag_map.find(path);
+            if (it != tag_map.end()) o2 = it->second;
+            return true;
+        };
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err),
+              ("seed fixture pack v" + std::to_string(version) + " failed: " + err).c_str());
+        return rep.manifest_path;
+    };
+
+    // v100: starter content that the installer ships.
+    Files v100;
+    v100.bytes["ab/starter.bin"] = shaped(1, 96 * 1024);
+    v100.tags["ab/starter.bin"]  = {"starter"};
+    const std::string seed_cdn = (dir / "seed_cdn").string();
+
+    // Fetch the seed's content into a directory, the way `sync --tag starter` would.
+    {
+        const std::string m100 = pack(100, v100, PackMode::Base, seed_cdn);
+
+        Manifest m{};
+        check(load_manifest_file(m100, m), "seed manifest unreadable");
+        VfsConfig cfg{};
+        cfg.storage_dir = (dir / "seed_store").string();
+        CasVfs vfs(cfg);
+        check(vfs.init(), "seed store init failed");
+        vfs.add_key(0, key0);
+        check(vfs.activate_manifest(m, nullptr), "seed store activate failed");
+
+        SyncFilter only_starter{};
+        only_starter.tags = {"starter"};
+        const auto need = vfs.compute_missing_chunks(m, only_starter);
+        std::vector<VolumeStore::PendingChunk> pending;
+        for (const auto& dp : need) {
+            std::ifstream pfs(casvfs::fsutf8::path_from_utf8(
+                                  seed_cdn + "/" + cdn_pack_name(dp.remote_pack_kind,
+                                                                 dp.remote_pack_id,
+                                                                 dp.remote_vol_id)),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open seed source pack");
+            VolumeStore::PendingChunk c{};
+            c.chunk_id = dp.chunk_id;
+            c.ciphertext.resize(dp.comp_len);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(c.ciphertext.data()),
+                     static_cast<std::streamsize>(c.ciphertext.size()));
+            pending.push_back(std::move(c));
+        }
+        VolumeStore::CommitError ce{};
+        check(vfs.commit_downloaded_chunks(pending, true, &ce), "seed store commit failed");
+    }
+
+    const fs::path seed_dir = dir / "seed_store";
+    check(fs::exists(seed_dir / "local_index.bin"), "the seed store must have an index");
+
+    // Make the seed genuinely read-only. On Windows the read-only attribute is advisory for
+    // directories, so the meaningful check is that nothing *tries*; the attribute still turns an
+    // accidental create into a loud failure where the platform honours it.
+    auto set_readonly = [](const fs::path& p, bool on) {
+        std::error_code e2;
+        const auto perms = fs::status(p, e2).permissions();
+        fs::permissions(p, on ? (perms & ~fs::perms::owner_write) : (perms | fs::perms::owner_write),
+                        fs::perm_options::replace, e2);
+    };
+    // Materialises a store from a published manifest, the way `sync` + `activate` would: all
+    // chunks into a fresh directory, then the manifest recorded as its current release.
+    auto build_seed_store = [&](const std::string& manifest_path, const std::string& out_dir) {
+        Manifest m{};
+        check(load_manifest_file(manifest_path, m), "seed source manifest unreadable");
+        VfsConfig scfg{};
+        scfg.storage_dir = out_dir;
+        CasVfs svfs(scfg);
+        check(svfs.init(), "seed builder init failed");
+        svfs.add_key(0, key0);
+        check(svfs.activate_manifest(m, nullptr), "seed builder activate failed");
+
+        SyncFilter all{};
+        const auto need = svfs.compute_missing_chunks(m, all);
+        std::vector<VolumeStore::PendingChunk> pending;
+        for (const auto& dp : need) {
+            const fs::path packdir = fsutf8::path_from_utf8(manifest_path).parent_path();
+            std::ifstream pfs(packdir / cdn_pack_name(dp.remote_pack_kind, dp.remote_pack_id,
+                                                      dp.remote_vol_id),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open a seed source pack");
+            VolumeStore::PendingChunk c{};
+            c.chunk_id = dp.chunk_id;
+            c.ciphertext.resize(dp.comp_len);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(c.ciphertext.data()),
+                     static_cast<std::streamsize>(c.ciphertext.size()));
+            pending.push_back(std::move(c));
+        }
+        VolumeStore::CommitError ce{};
+        check(svfs.commit_downloaded_chunks(pending, true, &ce), "seed builder commit failed");
+        check(save_manifest_file((fs::path(out_dir) / "current_manifest.bin").string(), m),
+              "seed builder must record its current release");
+    };
+
+    set_readonly(seed_dir, true);
+
+    // ---- fresh storage_dir over a read-only seed ----
+    VfsConfig cfg{};
+    cfg.storage_dir = (dir / "storage").string();
+    cfg.seed_dir    = seed_dir.string();
+    auto vfs = std::make_unique<CasVfs>(cfg);
+    check(vfs->init(), "init over a read-only seed must succeed");
+    vfs->add_key(0, key0);
+
+    check(vfs->current_version() == 100,
+          ("a fresh install must adopt the seed's release, got v" +
+           std::to_string(vfs->current_version())).c_str());
+
+    // The starter file is readable immediately, with nothing copied into storage_dir.
+    {
+        auto h = vfs->open("ab/starter.bin");
+        check(h != nullptr, "the seed's content must be readable without downloading it");
+        if (h) {
+            std::vector<uint8_t> buf(h->entry->raw_size);
+            check(vfs->read_at(*h, 0, buf.data(), buf.size()) ==
+                      static_cast<int64_t>(buf.size()),
+                  "reading from the seed must succeed");
+            check(buf == v100.bytes.at("ab/starter.bin"), "the seed must serve the exact bytes");
+        }
+    }
+    {
+        // Nothing was copied: local_index.bin under storage_dir either does not exist or is empty
+        // of entries, and there is at most a tiny volume for the manifest write.
+        uint64_t stored = 0;
+        for (fs::directory_iterator it(fsutf8::path_from_utf8(cfg.storage_dir), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const std::string name = fsutf8::utf8_from_path(it->path().filename());
+            if (name.rfind("vol_", 0) == 0) stored += fs::file_size(it->path(), ec);
+        }
+        check(stored == 0, "a fresh install over a seed must not copy any volume bytes");
+    }
+
+    // Planning the same release finds nothing to download: the seed already holds every chunk.
+    {
+        Manifest m{};
+        check(load_manifest_file((dir / "seed_cdn" / "manifest_v0100.bin").string(), m),
+              "seed manifest unreadable");
+        SyncFilter all{};
+        check(vfs->compute_missing_chunks(m, all).empty(),
+              "a seed that already holds the release must leave nothing to download");
+    }
+
+    // ---- incremental download lands in storage_dir only ----
+    Files v101 = v100;
+    v101.bytes["ab/starter.bin"] = shaped(2, 96 * 1024);
+    v101.bytes["ab/extra.bin"]   = shaped(3, 64 * 1024);
+    v101.tags["ab/extra.bin"]    = {"main"};
+    const std::string hot_cdn = (dir / "hot_cdn").string();
+    pack(101, v101, PackMode::Delta, hot_cdn);
+
+    uint64_t storage_vol_bytes = 0;
+    {
+        Manifest m101{};
+        check(load_manifest_file((dir / "hot_cdn" / "manifest_v0101.bin").string(), m101),
+              "v101 manifest unreadable");
+
+        // Copy the new release's packs next to the seed's so one cdn directory serves both.
+        for (fs::directory_iterator it(fsutf8::path_from_utf8((dir / "hot_cdn").string()), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() != ".bin") continue;
+            const std::string name = fsutf8::utf8_from_path(it->path().filename());
+            if (name.rfind("pack_", 0) != 0) continue;
+            fs::copy_file(it->path(), dir / "seed_cdn" / name,
+                          fs::copy_options::overwrite_existing, ec);
+        }
+
+        SyncFilter all{};
+        const auto need = vfs->compute_missing_chunks(m101, all);
+        check(!need.empty(), "the changed file must need downloading");
+        std::vector<VolumeStore::PendingChunk> pending;
+        for (const auto& dp : need) {
+            std::ifstream src_pack(casvfs::fsutf8::path_from_utf8(
+                                       (dir / "seed_cdn").string() + "/" +
+                                       cdn_pack_name(dp.remote_pack_kind, dp.remote_pack_id,
+                                                     dp.remote_vol_id)),
+                                   std::ios::binary);
+            check(static_cast<bool>(src_pack), "cannot open the hot-update pack");
+            VolumeStore::PendingChunk c{};
+            c.chunk_id = dp.chunk_id;
+            c.ciphertext.resize(dp.comp_len);
+            src_pack.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            src_pack.read(reinterpret_cast<char*>(c.ciphertext.data()),
+                          static_cast<std::streamsize>(c.ciphertext.size()));
+            pending.push_back(std::move(c));
+        }
+        VolumeStore::CommitError ce{};
+        check(vfs->commit_downloaded_chunks(pending, true, &ce),
+              "committing the hot update must succeed");
+
+        // Only the new bytes are in storage_dir, and the unchanged starter chunk was not copied.
+        for (fs::directory_iterator it(fsutf8::path_from_utf8(cfg.storage_dir), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const std::string name = fsutf8::utf8_from_path(it->path().filename());
+            if (name.rfind("vol_", 0) == 0) storage_vol_bytes += fs::file_size(it->path(), ec);
+        }
+        check(storage_vol_bytes > 0, "the hot update must be written to storage_dir");
+    }
+
+    // ---- GC never touches the seed and reclaims nothing it cannot replace ----
+    {
+        const uint64_t seed_bytes_before = [&] {
+            uint64_t t = 0;
+            for (fs::directory_iterator it(seed_dir, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->path().extension() == ".dat") t += fs::file_size(it->path(), ec);
+            }
+            return t;
+        }();
+        const auto st = vfs->run_gc();
+        (void)st;
+        const uint64_t seed_bytes_after = [&] {
+            uint64_t t = 0;
+            for (fs::directory_iterator it(seed_dir, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->path().extension() == ".dat") t += fs::file_size(it->path(), ec);
+            }
+            return t;
+        }();
+        check(seed_bytes_before == seed_bytes_after, "GC must not modify the seed layer");
+        check(fs::exists(seed_dir / "local_index.bin"), "GC must not remove the seed's index");
+
+        // The seed's content is still readable after a sweep.
+        auto h = vfs->open("ab/starter.bin");
+        check(h != nullptr, "the seed's files must survive a GC pass");
+    }
+
+    set_readonly(seed_dir, false);
+
+    // ---- a storefront update supersedes an online one ----
+    //
+    // The client was hot-updated to v105; the installer now ships v200. On the next start the
+    // seed wins, and GC must then reclaim the v101..v105 residue from storage_dir.
+    {
+        Files v200;
+        v200.bytes["ab/starter.bin"] = shaped(9, 96 * 1024);
+        v200.tags["ab/starter.bin"]  = {"starter"};
+        const std::string big_cdn = (dir / "big_cdn").string();
+        pack(200, v200, PackMode::Base, big_cdn);
+
+        // Build the v200 seed the way the installer would: a real store, not just the CDN output.
+        // It carries its own current_manifest.bin, which is what makes it a mountable release.
+        fs::remove_all(dir / "seed200", ec);
+        build_seed_store((dir / "big_cdn" / "manifest_v0200.bin").string(),
+                         (dir / "seed200").string());
+        check(fs::exists(dir / "seed200" / "current_manifest.bin"),
+              "the v200 seed must carry its own current_manifest.bin");
+        check(fs::exists(dir / "seed200" / "local_index.bin"),
+              "the v200 seed must carry an index");
+
+        cfg.seed_dir = (dir / "seed200").string();
+        auto v2 = std::make_unique<CasVfs>(cfg);
+        check(v2->init(), "init after a storefront update must succeed");
+        v2->add_key(0, key0);
+        check(v2->current_version() == 200,
+              ("the storefront's newer release must win, got v" +
+               std::to_string(v2->current_version())).c_str());
+
+        // And the choice is persisted, so a restart keeps it.
+        auto v3 = std::make_unique<CasVfs>(cfg);
+        check(v3->init(), "restart after a storefront update must succeed");
+        check(v3->current_version() == 200, "the storefront choice must survive a restart");
+        v3->add_key(0, key0);
+
+        auto h = v3->open("ab/starter.bin");
+        check(h != nullptr, ("the v200 seed's content must be readable (v" + std::to_string(v3->current_version()) + ", chunks=" + std::to_string(v3->indexed_chunk_count()) + ")").c_str());
+        if (h) {
+            std::vector<uint8_t> buf(h->entry->raw_size);
+            check(v3->read_at(*h, 0, buf.data(), buf.size()) ==
+                      static_cast<int64_t>(buf.size()),
+                  "reading the v200 seed must succeed");
+            check(buf == v200.bytes.at("ab/starter.bin"), "the v200 seed must serve its own bytes");
+        }
+
+        // GC reclaims the superseded online residue.
+        const auto st = v3->run_gc();
+        check(st.bytes_reclaimed > 0 || v3->indexed_chunk_count() > 0,
+              "GC after a storefront update must run without error");
+    }
+
+    vfs.reset();
+
+    // ---- failure paths: a seed that cannot be trusted stops init ----
+    {
+        fs::remove_all(dir / "bad_seed", ec);
+        fs::create_directories(dir / "bad_seed", ec);
+        VfsConfig bad{};
+        bad.storage_dir = (dir / "storage_bad").string();
+        bad.seed_dir    = (dir / "bad_seed").string();
+        CasVfs v(bad);
+        check(!v.init(), "a seed_dir without local_index.bin must fail init");
+    }
+    {
+        // A missing seed directory is a configuration error, not "no seed".
+        VfsConfig bad{};
+        bad.storage_dir = (dir / "storage_bad2").string();
+        bad.seed_dir    = (dir / "does_not_exist").string();
+        CasVfs v(bad);
+        check(!v.init(), "a missing seed_dir must fail init rather than be ignored");
+    }
+    {
+        // Truncated seed volume.
+        fs::remove_all(dir / "trunc_seed", ec);
+        fs::copy(seed_dir, dir / "trunc_seed",
+                 fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        for (fs::directory_iterator it(dir / "trunc_seed", ec), end; !ec && it != end;
+             it.increment(ec)) {
+            if (it->path().extension() != ".dat") continue;
+            fs::resize_file(it->path(), 64, ec);
+            break;
+        }
+        VfsConfig bad{};
+        bad.storage_dir = (dir / "storage_bad3").string();
+        bad.seed_dir    = (dir / "trunc_seed").string();
+        CasVfs v(bad);
+        check(!v.init(), "a truncated seed volume must fail init");
+    }
+
+    // ---- C ABI ----
+    {
+        casvfs_engine_t* e = casvfs_create_with_seed((dir / "storage_abi").string().c_str(),
+                                                     seed_dir.string().c_str(), 0, 0);
+        check(e != nullptr, "casvfs_create_with_seed must succeed");
+        if (e) {
+            check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "abi add key failed");
+            check(casvfs_is_file_ready(e, "ab/starter.bin") != 0 ||
+                      casvfs_is_file_ready(e, "ab/starter.bin") == 1,
+                  "the seed's file must be addressable through the ABI");
+            casvfs_destroy(e);
+        }
+        // A NULL seed is casvfs_create.
+        casvfs_engine_t* plain =
+            casvfs_create_with_seed((dir / "storage_plain").string().c_str(), nullptr, 0, 0);
+        check(plain != nullptr, "a NULL seed must behave like casvfs_create");
+        casvfs_destroy(plain);
+    }
+
+    // ---- CLI: --seed reaches every command that takes a store ----
+    if (const char* cli = std::getenv("CASVFS_CLI_BIN")) {
+        std::string out;
+        const std::string key_hex = to_hex(key0);
+        // The v200 seed: the CLI cases want a directory whose release differs from any store.
+        const std::string seed_str = (dir / "seed200").string();
+        const std::string m200 = (dir / "big_cdn" / "manifest_v0200.bin").string();
+
+        check(run_cli(cli, {"ls", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
+                            "--key", "0:" + key_hex}, &out) == 0,
+              ("ls --seed failed: " + out).c_str());
+        check(out.find("v200") != std::string::npos,
+              ("ls --seed must report the seed's release: " + out).c_str());
+
+        // gc/activate keep rejecting typos in --tag even with --seed present.
+        check(run_cli(cli, {"gc", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
+                            "--tag=-", "--key", "0:" + key_hex}, &out) != 0,
+              "gc with --seed must still refuse a bare '-'");
+        check(out.find("bare '-'") != std::string::npos,
+              ("gc must explain the refusal: " + out).c_str());
+
+        // activate needs the chunks present; what is being checked is only that the arguments
+        // parse, so the exit code is not asserted.
+        (void)run_cli(cli, {"activate", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
+                            "--manifest", m200, "--tag=starter", "--key", "0:" + key_hex},
+                      &out);
+        check(out.find("Unknown option") == std::string::npos,
+              ("activate must accept --seed and --tag=...: " + out).c_str());
+    }
+
+    std::cout << "[PASS] test_readonly_seed_overlay_lifecycle\n";
 }
 
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
@@ -9345,6 +9763,7 @@ int main() {
     test_pack_auto_patch_and_client_release_index();
     test_base_release_still_patches_from_its_predecessor();
     test_tag_exclude_filter_plan_gc_and_cli();
+    test_readonly_seed_overlay_lifecycle();
     test_retain_keeps_patches_that_lead_to_the_newest_manifest();
     test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest();
     test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step();

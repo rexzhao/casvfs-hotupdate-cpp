@@ -919,6 +919,7 @@ bool read_cdn_slice(const std::string& cdn_dir, uint8_t pack_kind, uint32_t pack
 // come from. Each command used to have its own copy of this loop, so every new selector - the
 // --locked-key-id addition is the most recent - had to be written twice and kept in step by hand.
 struct TargetArgs {
+    std::string seed_dir;
     std::string                                     store_dir;
     std::string                                     cdn_dir;
     std::string                                     manifest_path;
@@ -962,6 +963,9 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     } else if (a == "--cdn") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.cdn_dir = v;
+    } else if (a == "--seed") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.seed_dir = v;
     } else if (a == "--manifest") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.manifest_path = v;
@@ -1057,9 +1061,11 @@ int cmd_plan(int argc, char** argv) {
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
+    cfg.seed_dir    = targs.seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+        std::cerr << "Failed to initialize local store: " << store_dir
+                  << (targs.seed_dir.empty() ? "" : " (seed " + targs.seed_dir + ")") << "\n";
         return 1;
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
@@ -1342,6 +1348,7 @@ int cmd_sync(int argc, char** argv) {
         casvfs::VfsConfig cfg{};
         cfg.storage_dir     = store_dir;
         cfg.max_volume_size = max_volume_size;
+        cfg.seed_dir        = targs.seed_dir;
         casvfs::CasVfs vfs(cfg);
         if (!vfs.init()) {
             std::cerr << "Failed to initialize local store: " << store_dir << "\n";
@@ -1358,6 +1365,7 @@ int cmd_sync(int argc, char** argv) {
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
     cfg.max_volume_size = max_volume_size;
+    cfg.seed_dir        = targs.seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
@@ -1570,6 +1578,7 @@ int cmd_dump(int argc, char** argv) {
 
 int cmd_ls(int argc, char** argv) {
     std::string store_dir;
+    std::string seed_dir;
     std::string tag_filter;
     bool has_tag = false;
     bool show_status = false;
@@ -1577,6 +1586,7 @@ int cmd_ls(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
         else if (a == "--tag" && i + 1 < argc) { tag_filter = argv[++i]; has_tag = true; }
         else if (a == "--status") show_status = true;
         else if (a == "--key" && i + 1 < argc) {
@@ -1589,13 +1599,14 @@ int cmd_ls(int argc, char** argv) {
         }
     }
     if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli ls --store <dir> [--key id:64hex...] "
+        std::cerr << "Usage: casvfs_cli ls --store <dir> [--seed <dir>] [--key id:64hex...] "
                      "[--tag <tag>] [--status]\n";
         return 1;
     }
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
+    cfg.seed_dir    = seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
@@ -1631,6 +1642,7 @@ int cmd_ls(int argc, char** argv) {
 
 int cmd_activate(int argc, char** argv) {
     std::string store_dir;
+    std::string seed_dir;
     std::string manifest_path;
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     casvfs::SyncFilter filter{};
@@ -1638,6 +1650,7 @@ int cmd_activate(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
         else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
+        else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
         else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0;
             casvfs::Key32 k{};
@@ -1663,7 +1676,7 @@ int cmd_activate(int argc, char** argv) {
         }
     }
     if (store_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path> "
+        std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path> [--seed <dir>] "
                      "[--tag T...] [--file P...] [--key id:64hex...]\n"
                      "  --tag/--file say which files must already be present; without them every\n"
                      "  visible file counts. --key supplies an envelope key for this run: keys\n"
@@ -1722,6 +1735,7 @@ int cmd_activate(int argc, char** argv) {
 
 int cmd_gc(int argc, char** argv) {
     std::string store_dir;
+    std::string seed_dir;
     double threshold = 0.35;
     uint32_t max_vols = 3;
     casvfs::SyncFilter keep_filter{};
@@ -1731,6 +1745,7 @@ int cmd_gc(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
+        else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
         else if (a == "--threshold" && i + 1 < argc) {
             if (!parse_double(argv[++i], threshold)) { std::cerr << "Invalid --threshold\n"; return 1; }
         } else if (a == "--max-volumes" && i + 1 < argc) {
@@ -1762,7 +1777,8 @@ int cmd_gc(int argc, char** argv) {
         }
     }
     if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3]\n"
+        std::cerr << "Usage: casvfs_cli gc --store <dir> [--seed <dir>] "
+                     "[--threshold 0.35] [--max-volumes 3]\n"
                      "                    [--tag T...] [--file P...] [--keep-manifest <path>...]\n"
                      "                    [--key id:64hex...]\n"
                      "  --tag/--file say which of the mounted release's files to keep; without\n"
@@ -1792,6 +1808,7 @@ int cmd_gc(int argc, char** argv) {
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
+    cfg.seed_dir    = seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";

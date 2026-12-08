@@ -124,6 +124,32 @@ CASVFS_API const char* CASVFS_CALL casvfs_codec_name(void) {
     return casvfs::active_codec_name();
 }
 
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes) {
+    if (!storage_dir || storage_dir[0] == '\0') return nullptr;
+    try {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir     = storage_dir;
+        if (seed_dir != nullptr && seed_dir[0] != '\0') cfg.seed_dir = seed_dir;
+        cfg.max_volume_size = max_volume_size_bytes > 0
+            ? max_volume_size_bytes : casvfs::kDefaultMaxVolumeSize;
+        cfg.lru_cache_bytes = lru_cache_bytes > 0
+            ? lru_cache_bytes : (32u * 1024u * 1024u);
+
+        auto engine = std::make_unique<casvfs_engine>();
+        engine->impl = std::make_unique<casvfs::CasVfs>(cfg);
+        if (!engine->impl->init()) {
+            return nullptr;
+        }
+        return engine.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
     const char* storage_dir,
     uint64_t max_volume_size_bytes,

@@ -23,6 +23,7 @@
 | **Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | 两个版本之间文件表的差量：变了的文件带新块，删掉的文件进墓碑列表。内存覆盖层，重启即消失，因此绝不会与磁盘状态分叉。读/应用在 `patch.cpp`，构建在 `patch_build.cpp` |
 | **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 37 个 `CASVFS_API` 入口。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
+| **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
 | **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
 
 ## 库的分层
@@ -101,6 +102,11 @@ $CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin \
               --tag=main,-starter --key "0:$PUB"
 $CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin      # missing_chunks == 0
 $CLI activate --store ./store --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
+
+# 3b. 商店包内置只读底包：从 --seed 目录直接读，不复制、不重下
+$CLI plan     --store ./storage --seed ./seed_store --manifest ./cdn/manifest_v0100.bin
+$CLI sync     --store ./storage --seed ./seed_store --cdn ./cdn \
+              --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
 
 # 4. 读取。密钥每次都要给：它只在内存里，进程退出即消失
 $CLI ls   --store ./store --key "0:$PUB"

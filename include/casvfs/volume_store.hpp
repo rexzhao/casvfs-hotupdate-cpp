@@ -17,6 +17,14 @@ namespace casvfs {
 struct VolumeStoreConfig {
     std::string root_dir;
     uint64_t    max_volume_size = kDefaultMaxVolumeSize; // Default 256MB
+    // Read-only lower layer: a store shipped inside the installer. Chunks present here are served
+    // from it and never copied into root_dir. Empty means "no seed layer", which is the old
+    // behaviour exactly.
+    //
+    // Nothing in this class ever writes, truncates, renames or deletes anything under seed_dir.
+    // That is a hard requirement, not a convention: on a shipped build it may be a read-only
+    // mount or a signed image.
+    std::string seed_dir;
 };
 
 // Append-only chunk volume container (vol_XXXX.dat) + in-memory HashMap index + persistence & scan rebuild.
@@ -104,7 +112,12 @@ public:
 
     std::string volume_path(uint32_t vol_id) const;
     std::string index_path() const;
+    // Same two, resolved against an arbitrary directory - the seed layer reuses the index and
+    // volume formats verbatim, so the loader takes the directory rather than duplicating itself.
+    static std::string volume_path_in(const std::string& dir, uint32_t vol_id);
+    static std::string index_path_in(const std::string& dir);
     const std::string& root_dir() const noexcept { return cfg_.root_dir; }
+    const std::string& seed_dir() const noexcept { return cfg_.seed_dir; }
 
 private:
     // Requires mu_ (shared for readers, exclusive for GC).
@@ -165,6 +178,34 @@ private:
     // and no I/O happens under it.
     mutable std::mutex read_handles_mu_;
     mutable std::unordered_map<uint32_t, std::shared_ptr<ReadHandle>> read_handles_;
+
+    // ---- read-only seed layer ----
+    //
+    // Loaded once by init() and immutable afterwards, which is what makes reading it lock-free:
+    // the map is never mutated, so readers need no lock at all. Only the handle cache below needs
+    // one, and it is a leaf like the writable side's.
+    std::unordered_map<Hash32, IndexRecord, Hash32Hash> seed_index_;
+    mutable std::mutex seed_read_handles_mu_;
+    mutable std::unordered_map<uint32_t, std::shared_ptr<ReadHandle>> seed_read_handles_;
+
+    // Loads seed_index_ from cfg_.seed_dir and verifies every volume it names is present and long
+    // enough. Returns false with `err` set on any problem: a seed layer that cannot be trusted must
+    // stop init, because the alternative is silently re-downloading everything it was meant to
+    // supply.
+    bool pread_handle(const ReadHandle& handle, uint64_t offset, uint8_t* dst, size_t len,
+                      uint32_t vol_id) const;
+    static bool parse_index_file(const std::string& path,
+                                 std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out);
+    bool load_seed_layer(std::string& err);
+
+    // Why init() failed, for the caller that wants to say which directory is wrong.
+    std::string last_init_error_;
+
+public:
+    const std::string& last_init_error() const noexcept { return last_init_error_; }
+
+private:
+    bool read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
     mutable std::atomic<uint32_t> volume_generation_{0};
     std::unordered_map<Hash32, IndexRecord, Hash32Hash> index_;
     uint32_t active_vol_id_   = 0;

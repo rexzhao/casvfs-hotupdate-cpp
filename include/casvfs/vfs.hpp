@@ -22,6 +22,15 @@ struct VfsConfig {
     std::string storage_dir;
     uint64_t    max_volume_size = kDefaultMaxVolumeSize; // 256MB
     size_t      lru_cache_bytes = 32u * 1024u * 1024u;   // 32MB plaintext cache
+    // Read-only lower layer shipped inside the installer, mounted underneath storage_dir. Last so
+    // that existing brace-initialisation keeps its meaning.
+    //
+    // Two things it buys: a fresh install reads its starter content without copying anything, and
+    // a store that was hot-updated to a version the installer now also ships is superseded by it
+    // on the next start (see init()). Nothing here ever writes to this directory.
+    //
+    // Empty means "no seed", which is the behaviour every caller had before it existed.
+    std::string seed_dir;
 };
 
 struct SyncPlanOptions {

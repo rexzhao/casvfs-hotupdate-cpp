@@ -52,7 +52,7 @@ ManifestLoad read_manifest_file(const std::string& path, Manifest& out) {
 
 CasVfs::CasVfs(const VfsConfig& cfg)
     : cfg_(cfg),
-      store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size}),
+      store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size, cfg.seed_dir}),
       cache_(cfg.lru_cache_bytes) {}
 
 CasVfs::~CasVfs() = default;
@@ -87,6 +87,37 @@ bool CasVfs::init() {
                                                    next_release);
         if (st == ManifestLoad::Unreadable) return fail();
         has_next_release = st == ManifestLoad::Loaded;
+    }
+
+    // The seed layer may bring its own release record. Which side wins is a version comparison,
+    // and it is the whole point of shipping content in the installer: a store that was updated to
+    // v105 online must yield to an installer that carries v200, not the other way round.
+    if (!cfg_.seed_dir.empty()) {
+        Manifest seed_release{};
+        const ManifestLoad seed_st =
+            read_manifest_file(current_manifest_path(cfg_.seed_dir), seed_release);
+        if (seed_st == ManifestLoad::Unreadable) return fail();
+
+        bool adopt_seed = false;
+        if (seed_st == ManifestLoad::Loaded) {
+            // Fresh install: nothing is mounted yet, so the seed's release is simply what this
+            // client has. Nothing is copied - the chunks are read from the seed in place.
+            //
+            // Otherwise the seed wins only when it is strictly newer. Equal versions keep the
+            // storage copy: it is already mounted, and a reinstall of the same build is not a
+            // reason to rewrite current_manifest.bin.
+            adopt_seed = !has_next_release || seed_release.version > next_release.version;
+        }
+        if (adopt_seed) {
+            next_release     = std::move(seed_release);
+            has_next_release = true;
+            // Persist so the choice survives a restart, and so GC (which reads the same record)
+            // agrees with what is mounted. A failure here leaves the mount correct in memory and
+            // is reported through the usual uncertainty flag rather than refusing to start.
+            if (!save_manifest_file(current_manifest_path(cfg_.storage_dir), next_release)) {
+                manifest_persistence_uncertain_ = true;
+            }
+        }
     }
 
     // Publish in one step. Keys are memory-only and stay untouched: a reload of the store does not

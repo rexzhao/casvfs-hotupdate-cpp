@@ -452,6 +452,38 @@ casvfs_cli gc     --store ./s --tag core    # 只保留 core，回收其余
 
 ---
 
+## 5. 只读 Seed 层（`--seed`）
+
+商店安装包可以内置一份只读 store（例如用 `sync --tag starter` 预构建的 2 GB 目录），挂到可写
+目录**下面**。`plan` / `sync` / `activate` / `gc` / `ls` 都接受 `--seed <dir>`。
+
+```bash
+casvfs_cli plan --store ./storage --seed ./seed_store --manifest ./cdn/manifest_v0100.bin
+```
+
+好处有两个：
+
+* **首装零拷贝**：seed 里已有的块直接从它读，不往 `storage_dir` 复制任何字节。全新安装甚至不需要
+  写卷文件。
+* **商店大包覆盖升级**：客户端曾热更到 v105，之后商店装的包内置了 v200——下次启动 seed 版本更高，
+  自动改挂 v200，随后 `gc` 把 `storage_dir` 里被 seed 取代的块收回。
+
+规则：
+
+| 情形 | 挂载 |
+|---|---|
+| `storage` 无清单，seed 有 | seed 的清单（全新安装） |
+| 两边都有，seed 版本更高 | seed 的清单，并原子改写 `storage/current_manifest.bin` |
+| 两边都有，seed 版本相同或更低 | `storage` 的清单（热更已领先） |
+| 两边都没有 | 未挂载，等宿主 `activate` |
+
+**seed 目录只读。** 任何路径都不会向它写入、截断、重命名或删除文件。`local_index.bin` 缺失、
+损坏，或它引用的某个 `vol_XXXX.dat` 不存在/被截断，`init()` 直接失败而不是静默忽略——否则客户端
+会无声重下整份 seed 的内容。
+
+`gc` 只扫可写层，并且把 seed 已提供的块一律视为可回收：seed 是只读且已挂载的，可写层里的副本
+是纯重复。
+
 ## 5. 发布运维
 
 **分发按「清单是否可用」分，不按客户端版本分。**

@@ -21,6 +21,28 @@ typedef struct casvfs_gc_stats {
 } casvfs_gc_stats_t;
 
 /* Engine lifecycle */
+/* Creates an engine over a writable store plus a read-only seed layer.
+ *
+ * seed_dir is a complete store shipped inside the installer. Chunks it holds are read from there
+ * and never copied into storage_dir, so a fresh install serves its starter content without
+ * allocating a second copy. init() refuses to start if the seed's local_index.bin is missing or
+ * unreadable, or if any volume it names is absent or truncated - a seed that cannot be trusted
+ * must not silently fall back to re-downloading everything it was meant to supply.
+ *
+ * Neither this call nor anything the engine does later writes, truncates, renames or deletes
+ * anything under seed_dir.
+ *
+ * When the seed carries its own current_manifest.bin, it is adopted if storage_dir has none
+ * (fresh install) or if its version is newer (a storefront update that supersedes an online
+ * update). Equal or older, storage_dir keeps what it has.
+ *
+ * seed_dir NULL or "" behaves exactly like casvfs_create. Returns NULL on any failure. */
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes);
+
 CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
     const char* storage_dir,
     uint64_t max_volume_size_bytes,

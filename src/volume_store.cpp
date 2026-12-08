@@ -216,71 +216,7 @@ bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
         }
     }
 
-#if defined(_WIN32)
-    HANDLE h = static_cast<HANDLE>(slot->handle);
-    size_t done = 0;
-    bool   failed = false;
-    while (done < len) {
-        OVERLAPPED ov{};
-        const uint64_t cur = offset + done;
-        ov.Offset     = static_cast<DWORD>(cur & 0xFFFFFFFFull);
-        ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFull);
-        DWORD to_read = static_cast<DWORD>(std::min<size_t>(len - done, 0x40000000u));
-        DWORD got = 0;
-        // A read with an explicit OVERLAPPED offset addresses that offset, so two readers never
-        // resolve to the wrong position. This is a *synchronous* HANDLE (no
-        // FILE_FLAG_OVERLAPPED), and the NT kernel serialises concurrent ReadFile calls on one
-        // file object internally, so the requests are safe rather than parallel.
-        //
-        // Do not "fix" that by adding FILE_FLAG_OVERLAPPED: an asynchronous handle requires its
-        // own hEvent per operation, and reusing one without it makes a reader wake for
-        // somebody else's completion. The concurrency that matters is already here - different
-        // volumes use different handles, and the lock covers only the lookup.
-        if (!ReadFile(h, dst + done, to_read, &got, &ov) || got == 0) {
-            failed = true;
-            break;
-        }
-        done += got;
-    }
-    if (failed) {
-        // Drop it from the cache so the next attempt reopens; this reader's reference keeps the
-        // handle alive only until it returns, and a stale one would keep failing anyway.
-        std::lock_guard<std::mutex> guard(read_handles_mu_);
-        auto it = read_handles_.find(vol_id);
-        if (it != read_handles_.end() && it->second == slot) read_handles_.erase(it);
-        return false;
-    }
-    return true;
-#else
-    const int fd = slot->fd;
-    size_t done = 0;
-    bool   failed = false;
-    while (done < len) {
-        const uint64_t position = offset + done;
-#if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
-        ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
-#else
-        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(position));
-#endif
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            failed = true;
-            break;
-        }
-        if (n == 0) {
-            failed = true;
-            break;
-        }
-        done += static_cast<size_t>(n);
-    }
-    if (failed) {
-        std::lock_guard<std::mutex> guard(read_handles_mu_);
-        auto it = read_handles_.find(vol_id);
-        if (it != read_handles_.end() && it->second == slot) read_handles_.erase(it);
-        return false;
-    }
-    return true;
-#endif
+    return pread_handle(*slot, offset, dst, len, vol_id);
 }
 
 void VolumeStore::invalidate_read_handles() const {
@@ -318,14 +254,22 @@ VolumeStore::~VolumeStore() {
     close_read_handles();
 }
 
-std::string VolumeStore::volume_path(uint32_t vol_id) const {
+std::string VolumeStore::volume_path_in(const std::string& dir, uint32_t vol_id) {
     std::ostringstream oss;
-    oss << cfg_.root_dir << "/vol_" << std::setw(4) << std::setfill('0') << vol_id << ".dat";
+    oss << dir << "/vol_" << std::setw(4) << std::setfill('0') << vol_id << ".dat";
     return oss.str();
 }
 
+std::string VolumeStore::index_path_in(const std::string& dir) {
+    return dir + "/local_index.bin";
+}
+
+std::string VolumeStore::volume_path(uint32_t vol_id) const {
+    return volume_path_in(cfg_.root_dir, vol_id);
+}
+
 std::string VolumeStore::index_path() const {
-    return cfg_.root_dir + "/local_index.bin";
+    return index_path_in(cfg_.root_dir);
 }
 
 uint64_t VolumeStore::get_file_size_bytes(const std::string& path) const {
@@ -459,6 +403,17 @@ std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
 }
 
 bool VolumeStore::init() {
+    // The seed layer is loaded and validated before anything touches root_dir: a broken seed
+    // means the install is not usable, and creating a writable store first would leave the
+    // caller half-initialised with no clean way to say so.
+    {
+        std::string seed_err;
+        if (!load_seed_layer(seed_err)) {
+            last_init_error_ = seed_err;
+            return false;
+        }
+    }
+
     std::unique_lock<std::shared_mutex> lock(mu_);
     if (!create_directories_durable(cfg_.root_dir)) return false;
 
@@ -481,8 +436,12 @@ bool VolumeStore::init() {
     return true;
 }
 
-bool VolumeStore::load_index_file() {
-    std::ifstream ifs(fsutf8::path_from_utf8(index_path()), std::ios::binary | std::ios::ate);
+// Parses an index image from disk into `out`. Shared by the writable layer (whose result becomes
+// index_) and the seed layer (seed_index_), so the two cannot drift apart: the seed was written by
+// this same code, and a second parser here would be a second chance to disagree.
+bool VolumeStore::parse_index_file(const std::string& path,
+                                   std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     const std::streamsize sz = ifs.tellg();
     if (sz < 16) return false;
@@ -503,8 +462,8 @@ bool VolumeStore::load_index_file() {
     const size_t expected_size = 12 + static_cast<size_t>(count) * 48 + 4;
     if (buf.size() != expected_size) return false;
 
-    index_.clear();
-    index_.reserve(count);
+    out.clear();
+    out.reserve(count);
     size_t pos = 12;
     for (uint32_t i = 0; i < count; ++i) {
         Hash32 cid{};
@@ -513,10 +472,14 @@ bool VolumeStore::load_index_file() {
         rec.vol_id   = get_le32(buf.data() + pos + 32);
         rec.offset   = get_le64(buf.data() + pos + 36);
         rec.comp_len = get_le32(buf.data() + pos + 44);
-        index_[cid]  = rec;
+        out[cid]     = rec;
         pos += 48;
     }
     return true;
+}
+
+bool VolumeStore::load_index_file() {
+    return parse_index_file(index_path(), index_);
 }
 
 bool VolumeStore::index_matches_volumes_locked() const {
@@ -562,6 +525,9 @@ bool VolumeStore::save_index_file_locked() {
 }
 
 bool VolumeStore::has_chunk(const Hash32& chunk_id) const {
+    // The seed map is immutable after init(), so it needs no lock: reading a map nobody writes is
+    // safe, and taking mu_ here would serialise a lookup that cannot conflict with anything.
+    if (!seed_index_.empty() && seed_index_.find(chunk_id) != seed_index_.end()) return true;
     std::shared_lock<std::shared_mutex> lock(mu_);
     return index_.find(chunk_id) != index_.end();
 }
@@ -576,12 +542,165 @@ bool VolumeStore::lookup(const Hash32& chunk_id, IndexRecord& out) const {
 
 size_t VolumeStore::chunk_count() const {
     std::shared_lock<std::shared_mutex> lock(mu_);
-    return index_.size();
+    // De-duplicated: a chunk can legitimately be in both layers (the writable copy is what GC is
+    // about to reclaim once the seed that supersedes it is mounted).
+    if (seed_index_.empty()) return index_.size();
+    size_t unique = seed_index_.size();
+    for (const auto& kv : index_) {
+        if (seed_index_.find(kv.first) == seed_index_.end()) ++unique;
+    }
+    return unique;
 }
 
 bool VolumeStore::read_chunk_by_record(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
     std::shared_lock<std::shared_mutex> lock(mu_);
     return read_chunk_by_record_locked(rec, out_cipher);
+}
+
+// The I/O half of a volume read, factored out so the seed layer can use it with no cache
+// invalidation at all. `vol_id` is only used to drop a failing writable handle from the cache;
+// pass UINT32_MAX for a read-only layer, where nothing ever needs dropping.
+bool VolumeStore::pread_handle(const ReadHandle& handle, uint64_t offset, uint8_t* dst, size_t len,
+                               uint32_t vol_id) const {
+    if (len == 0) return true;
+#if defined(_WIN32)
+    HANDLE h = static_cast<HANDLE>(handle.handle);
+    size_t done = 0;
+    bool   failed = false;
+    while (done < len) {
+        OVERLAPPED ov{};
+        const uint64_t cur = offset + done;
+        ov.Offset     = static_cast<DWORD>(cur & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>((cur >> 32) & 0xFFFFFFFFull);
+        DWORD to_read = static_cast<DWORD>(std::min<size_t>(len - done, 0x40000000u));
+        DWORD got = 0;
+        // A read with an explicit OVERLAPPED offset addresses that offset, so two readers never
+        // resolve to the wrong position. This is a *synchronous* HANDLE (no
+        // FILE_FLAG_OVERLAPPED), and the NT kernel serialises concurrent ReadFile calls on one
+        // file object internally, so the requests are safe rather than parallel.
+        //
+        // Do not "fix" that by adding FILE_FLAG_OVERLAPPED: an asynchronous handle requires its
+        // own hEvent per operation, and reusing one without it makes a reader wake for
+        // somebody else's completion. The concurrency that matters is already here - different
+        // volumes use different handles, and the lock covers only the lookup.
+        if (!ReadFile(h, dst + done, to_read, &got, &ov) || got == 0) {
+            failed = true;
+            break;
+        }
+        done += got;
+    }
+    if (failed) {
+        // Drop it from the cache so the next attempt reopens; this reader's reference keeps the
+        // handle alive only until it returns, and a stale one would keep failing anyway.
+        if (vol_id != std::numeric_limits<uint32_t>::max()) {
+            std::lock_guard<std::mutex> guard(read_handles_mu_);
+            auto it = read_handles_.find(vol_id);
+            if (it != read_handles_.end() && it->second.get() == &handle) read_handles_.erase(it);
+        }
+        return false;
+    }
+    return true;
+#else
+    const int fd = handle.fd;
+    size_t done = 0;
+    bool   failed = false;
+    while (done < len) {
+        const uint64_t position = offset + done;
+#if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
+        ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
+#else
+        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(position));
+#endif
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            failed = true;
+            break;
+        }
+        if (n == 0) {
+            failed = true;
+            break;
+        }
+        done += static_cast<size_t>(n);
+    }
+    if (failed) {
+        if (vol_id != std::numeric_limits<uint32_t>::max()) {
+            std::lock_guard<std::mutex> guard(read_handles_mu_);
+            auto it = read_handles_.find(vol_id);
+            if (it != read_handles_.end() && it->second.get() == &handle) read_handles_.erase(it);
+        }
+        return false;
+    }
+    return true;
+#endif
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Read-only seed layer
+
+bool VolumeStore::load_seed_layer(std::string& err) {
+    if (cfg_.seed_dir.empty()) return true;
+
+    std::error_code ec;
+    if (!fs::is_directory(fsutf8::path_from_utf8(cfg_.seed_dir), ec)) {
+        err = "seed_dir is not a directory: " + cfg_.seed_dir;
+        return false;
+    }
+
+    const std::string idx = index_path_in(cfg_.seed_dir);
+    if (!parse_index_file(idx, seed_index_)) {
+        err = "seed_dir has no readable local_index.bin: " + idx;
+        return false;
+    }
+
+    // Every volume the index names has to be there and long enough. Checking now rather than on
+    // first read is the whole point of a seed layer: a store that is going to fail should fail at
+    // startup, while the host can still show "reinstall", not in the middle of a play session.
+    std::unordered_map<uint32_t, uint64_t> needs;
+    for (const auto& kv : seed_index_) {
+        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(kv.second.comp_len);
+        auto& want = needs[kv.second.vol_id];
+        want = std::max(want, kv.second.offset + frame_bytes);
+    }
+    for (const auto& kv : needs) {
+        const std::string path = volume_path_in(cfg_.seed_dir, kv.first);
+        const uint64_t have = get_file_size_bytes(path);
+        if (have == 0) {
+            err = "seed_dir is missing " + path;
+            return false;
+        }
+        if (have < kv.second) {
+            err = "seed_dir volume is truncated: " + path;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VolumeStore::read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
+    // No generation counter here: nothing ever deletes or compacts a seed volume, so a cached
+    // handle stays valid for the life of the store. That is also why this cannot reuse
+    // pread_volume(), which is built around invalidation.
+    std::shared_ptr<ReadHandle> slot;
+    {
+        std::lock_guard<std::mutex> guard(seed_read_handles_mu_);
+        auto it = seed_read_handles_.find(rec.vol_id);
+        if (it != seed_read_handles_.end()) {
+            slot = it->second;
+        } else {
+            std::shared_ptr<ReadHandle> fresh =
+                open_read_handle(volume_path_in(cfg_.seed_dir, rec.vol_id));
+            if (!fresh) return false;
+            seed_read_handles_[rec.vol_id] = fresh;
+            slot = std::move(fresh);
+        }
+    }
+
+    out_cipher.resize(rec.comp_len);
+    if (rec.comp_len == 0) return true;
+    const uint64_t payload_offset = rec.offset + kVolumeFrameHeaderSize;
+    return pread_handle(*slot, payload_offset, out_cipher.data(), rec.comp_len,
+                        std::numeric_limits<uint32_t>::max());
 }
 
 bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
@@ -593,10 +712,18 @@ bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vecto
 bool VolumeStore::read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const {
     // Keep the volume protected from compaction/deletion until pread finishes,
     // not merely until the index record has been copied.
-    std::shared_lock<std::shared_mutex> lock(mu_);
-    auto it = index_.find(chunk_id);
-    if (it == index_.end()) return false;
-    return read_chunk_by_record_locked(it->second, out_cipher);
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        auto it = index_.find(chunk_id);
+        if (it != index_.end()) return read_chunk_by_record_locked(it->second, out_cipher);
+    }
+    // Writable layer first, seed second: a chunk that was re-downloaded (because the seed did not
+    // have it) lives in root_dir, and after the seed is replaced by a newer one the writable copy
+    // is the stale one - but GC reclaims those, so preferring the writable layer is both correct
+    // and the fastest path for content this install fetched itself.
+    auto seed = seed_index_.find(chunk_id);
+    if (seed == seed_index_.end()) return false;
+    return read_seed_chunk(seed->second, out_cipher);
 }
 
 bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
@@ -731,8 +858,12 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     // handle alive across calls would pin the file - and Windows then refuses to delete or
     // truncate it, which is exactly what GC and a host's own cleanup need to do.
     for (const auto& c : chunks) {
-        if (index_.find(c.chunk_id) != index_.end() || !batch_seen.insert(c.chunk_id).second) {
-            continue; // Already present locally or duplicated within batch
+        // A chunk the seed already serves is never written again: copying it into root_dir would
+        // spend the space twice and leave a duplicate that GC then has to reclaim.
+        if (index_.find(c.chunk_id) != index_.end() ||
+            (!seed_index_.empty() && seed_index_.find(c.chunk_id) != seed_index_.end()) ||
+            !batch_seen.insert(c.chunk_id).second) {
+            continue;
         }
         IndexRecord rec{};
         // errno is only meaningful for the POSIX write path; on Windows the failing
@@ -904,9 +1035,17 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         IndexRecord rec;
         bool        alive = false;
     };
+    // A chunk the seed already serves counts as dead here even when the caller says it is live:
+    // the seed is read-only and mounted, so the writable copy is pure duplication. That is what
+    // reclaims a store that was hot-updated to v200 and then had v200 installed underneath it -
+    // the new lower layer makes the downloaded copies redundant with no extra bookkeeping.
     std::unordered_map<uint32_t, std::vector<VolChunk>> by_vol;
+    stats.chunks_in_seed = 0;
     for (const auto& kv : index_) {
-        bool alive = (live_set.find(kv.first) != live_set.end());
+        const bool in_seed =
+            !seed_index_.empty() && seed_index_.find(kv.first) != seed_index_.end();
+        if (in_seed) ++stats.chunks_in_seed;
+        const bool alive = !in_seed && live_set.find(kv.first) != live_set.end();
         by_vol[kv.second.vol_id].push_back(VolChunk{kv.first, kv.second, alive});
     }
 

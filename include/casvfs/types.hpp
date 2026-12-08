@@ -187,6 +187,9 @@ struct GcStats {
     // Volumes whose file could not be unlinked: the bytes are still on disk, so they are
     // reported apart instead of being counted as reclaimed.
     uint32_t volumes_undeleted = 0;
+    // Writable-layer chunks that the read-only seed already serves. They are treated as dead
+    // regardless of the live set, because the seed makes them pure duplication.
+    uint64_t chunks_in_seed = 0;
 };
 
 std::string to_hex(const Hash32& h);
