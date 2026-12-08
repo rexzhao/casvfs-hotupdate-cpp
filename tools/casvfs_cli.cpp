@@ -2080,64 +2080,171 @@ int cmd_retain(int argc, char** argv) {
         }
     }
 
-    // Hotfix patches (manifest_patch_v<from>_to_v<to>_p<id>.bin). Always kept regardless of floor.
+    // Hotfix patches.
+    //
+    // Patches are kept because of where they lead, not where they start. A client can be arbitrarily
+    // far behind - one still on v100 when v200 became the baseline needs v100->v101 before anything
+    // else can happen - so a patch is only dead once nothing reaches the newest release through it.
+    //
+    // The rule applied here is reachability from the newest manifest: walk the patch graph backwards
+    // from the highest version on disk, and keep every (from, to) edge that lies on some path into
+    // it. Edges that lead only into versions nobody can get to any more are reported and dropped.
+    // Scanning the directory rather than trusting one chain is what makes this independent of the
+    // order releases happened to be built in.
     {
-        std::vector<fs::path> patch_files;
-        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn_dir), ec), end;
-             !ec && it != end; it.increment(ec)) {
+        struct PatchFile {
+            uint32_t    from = 0;
+            uint32_t    to   = 0;
+            uint32_t    patch_id = 0;
+            fs::path    path;
+            casvfs::PatchManifest manifest{};
+        };
+        std::vector<PatchFile> patches;
+        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn_dir), ec), end_it;
+             !ec && it != end_it; it.increment(ec)) {
             const auto& entry = *it;
             std::error_code stat_ec;
             if (!entry.is_regular_file(stat_ec)) continue;
             const std::string name = casvfs::fsutf8::utf8_from_path(entry.path().filename());
-            if (name.rfind("manifest_patch_v", 0) == 0 && entry.path().extension() == ".bin") {
-                patch_files.push_back(entry.path());
+            uint32_t from = 0, to = 0, pid = 0;
+            // Strict parser: a name this writer would not have produced is not a patch of ours, so
+            // it is left alone rather than skipped silently.
+            if (!casvfs::parse_patch_name(name, from, to, pid)) continue;
+            PatchFile pf{};
+            pf.from     = from;
+            pf.to       = to;
+            pf.patch_id = pid;
+            pf.path     = entry.path();
+            if (!casvfs::load_patch_manifest_file(casvfs::fsutf8::utf8_from_path(pf.path),
+                                                  pf.manifest)) {
+                std::cerr << "Cannot read " << casvfs::fsutf8::utf8_from_path(pf.path)
+                          << "; refusing to classify anything as deletable\n";
+                return 1;
             }
+            patches.push_back(std::move(pf));
         }
         if (ec) {
             std::cerr << "Cannot scan " << cdn_dir << ": " << ec.message()
                       << "; refusing to classify anything as deletable\n";
             return 1;
         }
-        std::sort(patch_files.begin(), patch_files.end());
 
-        for (const auto& path : patch_files) {
-            casvfs::PatchManifest pm{};
-            if (!casvfs::load_patch_manifest_file(casvfs::fsutf8::utf8_from_path(path), pm)) {
-                std::cerr << "Cannot read " << casvfs::fsutf8::utf8_from_path(path)
-                          << "; refusing to classify anything as deletable\n";
-                return 1;
+        // Newest manifest on disk - the version a patch chain has to reach to be worth anything.
+        const uint32_t newest = manifests.back().first;
+
+        // (from, to) -> the patch to keep for it. A repack that reused a pair leaves several; the
+        // highest patch_id is the one the release index would have named.
+        std::map<std::pair<uint32_t, uint32_t>, size_t> edges;
+        for (size_t i = 0; i < patches.size(); ++i) {
+            const auto key = std::make_pair(patches[i].from, patches[i].to);
+            auto it_edge = edges.find(key);
+            if (it_edge == edges.end() || patches[i].patch_id > patches[it_edge->second].patch_id) {
+                edges[key] = i;
             }
-            // A patch that ends at or below the baseline bridges two versions the baseline has
-            // already folded in. Its target manifest is pre-base history, so it cannot be what a
-            // current client applies - and counting its packs would keep deploy debris alive.
-            // (This is the common case after a new base release: the previous line's patches stay
-            // on disk until retention removes them.)
-            if (pm.target_version <= floor_version) continue;
+        }
 
-            const std::string label = casvfs::fsutf8::utf8_from_path(path.filename()) +
-                                      " (base v" + std::to_string(pm.base_version) + ", p" +
-                                      std::to_string(pm.patch_id) + ")";
+        // Which patches are worth keeping, walking backwards from the newest release.
+        //
+        // Two stopping conditions, both of which describe "a client would be better off fetching the
+        // whole manifest":
+        //
+        //   * the chain breaks - some version has no patch leading onwards, so nothing below it
+        //     can reach the newest release;
+        //   * the patches accumulated so far already cost more than the manifest they would save.
+        //     A three-step chain that adds up to 90% of the manifest is a slower download, not a
+        //     smaller one.
+        //
+        // Walking rather than testing each patch in isolation is what makes this correct regardless
+        // of which side of the baseline a patch sits on: a client can be arbitrarily far behind,
+        // and a patch that predates the baseline is exactly what such a client needs first.
+        std::set<size_t> live;
+        {
+            std::error_code size_ec;
+            const uint64_t manifest_bytes =
+                static_cast<uint64_t>(fs::file_size(
+                    casvfs::fsutf8::path_from_utf8(manifests.back().second), size_ec));
+            // A stat failure leaves the budget at zero, which stops the walk immediately: keeping
+            // nothing is the safe answer when the comparison cannot be made.
+            const uint64_t budget = size_ec ? 0 : manifest_bytes;
+            uint64_t accumulated = 0;
+            uint32_t cursor = newest;
+            bool growing = true;
+            while (growing) {
+                growing = false;
+                for (const auto& kv : edges) {
+                    if (kv.first.second != cursor || kv.first.first >= kv.first.second) continue;
+
+                    std::error_code psz_ec;
+                    const uint64_t sz =
+                        static_cast<uint64_t>(fs::file_size(patches[kv.second].path, psz_ec));
+                    if (psz_ec) break;  // cannot size it, so cannot justify it
+
+                    if (accumulated + sz > budget) {
+                        std::cerr << "note: stopping the patch chain at v" << cursor
+                                  << ": adding "
+                                  << casvfs::fsutf8::utf8_from_path(
+                                         patches[kv.second].path.filename())
+                                  << " (" << sz << " bytes) would exceed the " << budget
+                                  << "-byte manifest it replaces, so clients should fetch that\n";
+                        break;
+                    }
+
+                    live.insert(kv.second);
+                    accumulated += sz;
+                    cursor   = kv.first.first;
+                    growing  = true;
+                    break;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < patches.size(); ++i) {
+            const auto& pf = patches[i];
+            const auto key = std::make_pair(pf.from, pf.to);
+            const bool is_best = edges.at(key) == i;
+            if (!is_best || live.count(i) == 0) continue;
+
+            const std::string label = casvfs::fsutf8::utf8_from_path(pf.path.filename()) +
+                                      " (base v" + std::to_string(pf.manifest.base_version) +
+                                      ", p" + std::to_string(pf.patch_id) + ")";
             std::set<PackKey> referenced;
-            pm.manifest.for_each_plan_entry([&](const casvfs::DownloadPlanEntry& dp) {
-                const PackKey key{dp.remote_pack_kind, dp.remote_pack_id, dp.remote_vol_id};
-                const std::string name = pack_name_for(key.kind, key.pack_id, key.vol_id);
+            pf.manifest.manifest.for_each_plan_entry([&](const casvfs::DownloadPlanEntry& dp) {
+                const PackKey k{dp.remote_pack_kind, dp.remote_pack_id, dp.remote_vol_id};
+                const std::string name = pack_name_for(k.kind, k.pack_id, k.vol_id);
                 keep.insert(name);
-                keep_reason[name].push_back(pm.base_version);
-                referenced.insert(key);
+                keep_reason[name].push_back(pf.manifest.base_version);
+                referenced.insert(k);
             });
             for (const auto& pk : referenced) {
                 if (pk.pack_id == 0 || pk.pack_id >= floor_version) continue;
-                std::cerr << "warning: " << label << " references "
+                std::cerr << "note: " << label << " references "
                           << pack_name_for(pk.kind, pk.pack_id, pk.vol_id)
-                          << ", which is older than the baseline v" << floor_version << ".\n"
-                          << "         Those chunks are already folded into the baseline, so this\n"
-                          << "         patch keeps an otherwise reclaimable pack alive. It was\n"
-                          << "         probably built against a stale --prev-manifest.\n";
+                          << ", which predates the baseline v" << floor_version << ".\n"
+                          << "      That pack is kept because this patch still serves clients\n"
+                          << "      upgrading from v" << pf.manifest.base_version
+                          << ". Retire that upgrade path before removing either.\n";
             }
             if (verbose) {
                 std::cout << "  patch " << label << " keeps " << referenced.size()
                           << " historical pack volume(s)\n";
             }
+        }
+
+        // Name the patches that lead nowhere: an operator who expected a chain to work should see
+        // which edge broke it, and which files are now merely occupying the directory.
+        for (size_t i = 0; i < patches.size(); ++i) {
+            const auto& pf = patches[i];
+            const auto key = std::make_pair(pf.from, pf.to);
+            if (edges.at(key) != i) {
+                std::cerr << "note: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
+                          << " is superseded by a newer patch_id for v" << pf.from << "->v" << pf.to
+                          << "; its packs are not counted\n";
+                continue;
+            }
+            if (live.count(i) != 0) continue;
+            std::cerr << "warning: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
+                      << " does not lead to v" << newest
+                      << " (its target v" << pf.to << " has no patch onwards); nothing keeps it\n";
         }
     }
 

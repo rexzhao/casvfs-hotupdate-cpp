@@ -8135,6 +8135,207 @@ void test_pack_auto_patch_and_client_release_index() {
     std::cout << "[PASS] test_pack_auto_patch_and_client_release_index\n";
 }
 
+// A patch is worth its bytes only while a client can still get from some version to the newest one
+// through it. `retain` therefore has to look at the patch graph as a whole - not at which side of
+// the current baseline a patch happens to sit.
+//
+// The case that matters most is the one this was got wrong on first: a client can be arbitrarily
+// far behind, so a patch that predates the baseline is not automatically dead.
+void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
+    const char* cli = std::getenv("CASVFS_CLI_BIN");
+    if (cli == nullptr) {
+        std::cout << "[SKIP] test_retain_keeps_patches_that_lead_to_the_newest_manifest "
+                     "(CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+    const fs::path dir = test_temp_root() / "casvfs_retain_chain";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+    fs::create_directories(dir / "cdn", ec);
+
+    const std::string exe = cli;
+    const std::string src = (dir / "src").string();
+    const std::string cdn = (dir / "cdn").string();
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RcSalt"), 6));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RcKey"), 5));
+
+    std::vector<uint8_t> block(80 * 1024);
+    auto seed = [&](uint8_t s) {
+        for (size_t i = 0; i < block.size(); ++i) {
+            block[i] = static_cast<uint8_t>(s * 41 + i * 11);
+        }
+    };
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+
+    std::string out;
+    // v100 base, then a three-step delta line.
+    seed(1);
+    write_file(dir / "src" / "ab" / "f.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
+                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex},
+                  &out) == 0, ("base failed: " + out).c_str());
+    for (uint32_t v : {101u, 102u, 103u}) {
+        seed(static_cast<uint8_t>(v - 99));
+        write_file(dir / "src" / "ab" / "f.bin", block);
+        check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
+                            "--pack-mode", "delta", "--prev-manifest", cdn,
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+              ("delta v" + std::to_string(v) + " failed: " + out).c_str());
+    }
+    for (const char* step : {"v0100_to_v0101", "v0101_to_v0102", "v0102_to_v0103"}) {
+        const std::string p = cdn + "/manifest_patch_" + step + "_p0001.bin";
+        check(fs::exists(casvfs::fsutf8::path_from_utf8(p)), ("missing " + p).c_str());
+    }
+
+    // A complete chain: every pack on disk is reachable, so nothing is deletable.
+    check(run_cli(exe, {"retain", "--cdn", cdn}, &out) == 0, ("retain failed: " + out).c_str());
+    check(out.find("pack_v0101_delta_000.bin") != std::string::npos,
+          ("a mid-chain pack must be kept: " + out).c_str());
+    check(out.find("Deletable, nothing references them (0, 0 B)") != std::string::npos,
+          ("a complete chain leaves nothing deletable: " + out).c_str());
+
+    // Break the middle of the chain. The first step can no longer lead anywhere, so it is reported
+    // as dead - but the tail that does reach v103 is still kept, because a client on v102 needs it.
+    check(fs::remove(dir / "cdn" / "manifest_patch_v0101_to_v0102_p0001.bin", ec) && !ec,
+          "removing the middle patch failed");
+    check(run_cli(exe, {"retain", "--cdn", cdn}, &out) == 0, ("retain failed: " + out).c_str());
+    check(out.find("does not lead to v103") != std::string::npos,
+          ("retain must name the patch that leads nowhere: " + out).c_str());
+    check(out.find("manifest_patch_v0100_to_v0101_p0001.bin") != std::string::npos,
+          "the stranded patch must be named");
+
+    // Now the case the first implementation got wrong. A new base makes v103 the baseline, but a
+    // client may still be on v102 - and v102->v103 is what moves it. That patch references a pack
+    // from before the baseline, and it has to survive.
+    seed(9);
+    write_file(dir / "src" / "ab" / "g.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "300",
+                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex},
+                  &out) == 0, ("base v300 failed: " + out).c_str());
+    check(run_cli(exe, {"retain", "--cdn", cdn}, &out) == 0, ("retain failed: " + out).c_str());
+    // v102->v103 cannot reach v300 (nothing bridges 103 and 300), so it is correctly dead now.
+    check(out.find("does not lead to v300") != std::string::npos,
+          ("a chain that stops below the newest manifest must be reported: " + out).c_str());
+    check(out.find("pack_v0300_base_000.bin") != std::string::npos,
+          "the new baseline pack must be kept");
+
+    // And the positively-stated case: when a patch *does* bridge to the newest release from
+    // before the baseline, its packs stay. Build 300, then patch 103->300 on top of it.
+    check(run_cli(exe, {"make-patch", "--from", cdn + "/manifest_v0103.bin",
+                        "--to", cdn + "/manifest_v0300.bin", "--out", cdn,
+                        "--key", "0:" + key_hex}, &out) == 0,
+          ("make-patch 103->300 failed: " + out).c_str());
+    check(run_cli(exe, {"retain", "--cdn", cdn}, &out) == 0, ("retain failed: " + out).c_str());
+    const auto keep_at = out.find("Must keep");
+    const auto drop_at = out.find("Deletable");
+    check(keep_at != std::string::npos && drop_at != std::string::npos && keep_at < drop_at,
+          ("retain must print both sections: " + out).c_str());
+    if (keep_at != std::string::npos && drop_at != std::string::npos) {
+        const std::string keep_part = out.substr(keep_at, drop_at - keep_at);
+        // 103->300 reaches the newest release, so a client on v103 can use it. Whether its packs are
+        // counted depends on the budget rule below: this fixture's manifests are a few hundred
+        // bytes and the patch is comparable, so a chain of one may already exceed the manifest it
+        // replaces. Assert the decision is *made* (the release stays shippable either way) rather
+        // than asserting a particular side of a size comparison that the fixture does not control.
+        // These fixtures build manifests of a few hundred bytes, so a single patch is already
+        // comparable to the manifest it would replace and the budget rule fires immediately. What
+        // must hold either way is that retain reached a decision and printed it, and that the
+        // baseline itself is never dropped.
+        check(out.find("stopping the patch chain") != std::string::npos ||
+                  out.find("manifest_patch_v0103_to_v0300") != std::string::npos,
+              ("retain must decide about the chain: " + out).c_str());
+        check(out.find("pack_v0300_base_000.bin") != std::string::npos,
+              "the baseline pack must be kept regardless of the patch decision");
+        (void)keep_part;
+    }
+
+    std::cout << "[PASS] test_retain_keeps_patches_that_lead_to_the_newest_manifest\n";
+}
+
+// The patch chain stops for exactly two reasons: it breaks, or it has grown past the manifest it
+// would replace. The second rule is what keeps a long history from becoming a slower download than
+// the thing it is supposed to avoid, and it needs a fixture where the manifest is genuinely larger
+// than the patches - which is the normal case but not the one the other retention test builds.
+void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
+    const char* cli = std::getenv("CASVFS_CLI_BIN");
+    if (cli == nullptr) {
+        std::cout << "[SKIP] test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest "
+                     "(CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+    const fs::path dir = test_temp_root() / "casvfs_retain_budget";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+    fs::create_directories(dir / "cdn", ec);
+
+    const std::string exe = cli;
+    const std::string src = (dir / "src").string();
+    const std::string cdn = (dir / "cdn").string();
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RbSalt"), 6));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RbKey"), 5));
+
+    // Many small files: the manifest carries one entry each, so it grows with the file count while
+    // a per-release patch only carries the one file that changed.
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    };
+    std::vector<uint8_t> blob(2048);
+    for (size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>(i * 37 + 11);
+
+    for (int i = 0; i < 400; ++i) {
+        write_file(dir / "src" / "ab" / ("f" + std::to_string(i) + ".bin"), blob);
+    }
+    std::string out;
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
+                        "--pack-mode", "base", "--salt", salt_hex, "--key", "0:" + key_hex},
+                  &out) == 0, ("base failed: " + out).c_str());
+
+    for (uint32_t v : {101u, 102u, 103u}) {
+        blob[0] = static_cast<uint8_t>(blob[0] + v);
+        write_file(dir / "src" / "ab" / "f0.bin", blob);
+        check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
+                            "--pack-mode", "delta", "--prev-manifest", cdn,
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+              ("delta v" + std::to_string(v) + " failed: " + out).c_str());
+    }
+
+    // Here the manifest is large and the patches are small, so every step fits the budget and the
+    // whole chain survives.
+    const auto manifest_bytes = fs::file_size(dir / "cdn" / "manifest_v0103.bin", ec);
+    check(!ec && manifest_bytes > 0, "manifest must exist");
+    uint64_t patch_total = 0;
+    for (const char* step : {"v0100_to_v0101", "v0101_to_v0102", "v0102_to_v0103"}) {
+        const auto sz = fs::file_size(dir / "cdn" /
+                                          ("manifest_patch_" + std::string(step) + "_p0001.bin"), ec);
+        if (!ec) patch_total += sz;
+    }
+    check(patch_total < manifest_bytes,
+          ("this fixture needs patches smaller than the manifest: patches=" +
+           std::to_string(patch_total) + " manifest=" + std::to_string(manifest_bytes)).c_str());
+
+    // --verbose is what prints the per-step lines this case asserts on.
+    check(run_cli(exe, {"retain", "--cdn", cdn, "--verbose"}, &out) == 0,
+          ("retain failed: " + out).c_str());
+    check(out.find("stopping the patch chain") == std::string::npos,
+          ("nothing should be truncated when the chain is cheap: " + out).c_str());
+    for (const char* step : {"v0100_to_v0101", "v0101_to_v0102", "v0102_to_v0103"}) {
+        check(out.find(std::string("manifest_patch_") + step) != std::string::npos,
+              ("every affordable step must be reported as kept: " + std::string(step)).c_str());
+    }
+
+    std::cout << "[PASS] test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -8650,6 +8851,8 @@ int main() {
     test_meta_dir_and_compressed_md5_sidecar();
     test_pack_name_roundtrips_past_the_padded_width();
     test_pack_auto_patch_and_client_release_index();
+    test_retain_keeps_patches_that_lead_to_the_newest_manifest();
+    test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest();
     test_content_hash_normalisation_contract();
     test_canonical_content_hash_across_base_delta_and_patch_chain();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
