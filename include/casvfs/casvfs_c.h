@@ -122,9 +122,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
  *     size_t n = 0;
  *     casvfs_plan_build(plan, &n, NULL);
  *     for (size_t i = 0; i < n; ++i) {
- *         uint32_t pack; uint64_t start, end;
- *         casvfs_plan_get_range(plan, i, &pack, &start, &end);
- *         fetch(pack, start, end, &buf, &len);            // the host's HTTP layer
+ *         uint32_t pack; uint16_t vol; uint8_t kind; uint64_t start, end;
+ *         casvfs_plan_get_range(plan, i, &pack, &vol, &kind, &start, &end);
+ *         fetch(kind, pack, vol, start, end, &buf, &len); // the host's HTTP layer
  *         casvfs_plan_commit_range(engine, plan, i, buf, len);
  *     }
  *     casvfs_plan_flush(engine, plan);
@@ -158,7 +158,7 @@ typedef struct casvfs_plan casvfs_plan_t;
 #define CASVFS_PLAN_FLUSH_CHUNKS 4096u
 #endif
 
-/* Creates a plan for `target`. Defaults: include_all_when_empty = 1, max_gap = 64 KiB,
+/* Creates a plan for `target`. Defaults: unfiltered (whole tip), max_gap = 64 KiB,
  * max_range = 4 MiB. Returns NULL when the engine or target is unusable. */
 CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine,
                                                          const casvfs_target_t* target);
@@ -180,10 +180,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
  * so a host that unlocked an event does not keep pulling the tags it excluded. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan,
                                                              uint32_t key_id);
-
-/* With no tag, file or locked key id set: 1 (the default) means the whole tip, 0 means nothing. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_include_all_when_empty(casvfs_plan_t* plan,
-                                                                     int32_t include_all);
 
 /* max_gap_bytes: merge two chunks into one request when the hole between them is at most this
  * (0 merges only byte-adjacent chunks, UINT64_MAX disables the limit). The bytes in the hole are
@@ -209,12 +205,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
 /* How many HTTP requests this plan describes. 0 before the plan is built. */
 CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan);
 
-/* The range at `range_index`: which pack to ask for, and an inclusive byte span (HTTP
- * "Range: bytes=start-end"). Returns CASVFS_ERR_INVALID_ARG for a NULL plan, an index past the end,
- * or a plan that has not been built. Any output pointer may be NULL to skip it. */
+/* The range at `range_index`: which pack volume to ask for (pack_id, vol_id, pack_kind), and an
+ * inclusive byte span (HTTP "Range: bytes=start-end"). Returns CASVFS_ERR_INVALID_ARG for a NULL
+ * plan, an index past the end, or a plan that has not been built. Any output pointer may be NULL
+ * to skip it. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
                                                      size_t range_index,
                                                      uint32_t* out_pack_id,
+                                                     uint16_t* out_vol_id,
+                                                     uint8_t*  out_pack_kind, /* 0 = delta, 1 = base */
                                                      uint64_t* out_start_offset,
                                                      uint64_t* out_end_offset);
 
@@ -334,7 +333,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     uint32_t max_volumes,
     const char* tags_nl,
     const char* files_nl,
-    int32_t include_all_when_empty,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,
     size_t extra_manifest_count,

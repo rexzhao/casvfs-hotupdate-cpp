@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -69,14 +70,57 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     }
     return with_meta;
 }
-// fmt 8: chunk_id(32) + remote_pack_id(4) + remote_offset(8) + comp_len(4).
-constexpr size_t kDownloadPlanEntryBytes = 32 + 4 + 8 + 4;
-constexpr size_t kMinEnvelopeEntryBytes  = 4 + 4 + 1 + 4 + 4;
+// fmt 10: chunk_id(32) + remote_pack_kind(1) + 4 LEB128 varints (at least 1 byte each).
+constexpr size_t kMinDownloadPlanEntryBytes = 32 + 1 + 4;
+constexpr size_t kMinEnvelopeEntryBytes     = 4 + 4 + 1 + 4 + 4;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
 // + file_tag_count(2) + chunk_count(4).
 constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 2 + 4;
 // Tags are addressed by a u16 index, so an envelope cannot carry more than this many.
 constexpr size_t kMaxTagsPerEnvelope     = 0xFFFFu;
+
+// Hand-written unsigned LEB128 varint (fmt 10 download_plan integer fields).
+void write_varint_u64(BinWriter& w, uint64_t v) {
+    while (v >= 0x80u) {
+        w.write_u8(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
+        v >>= 7;
+    }
+    w.write_u8(static_cast<uint8_t>(v));
+}
+
+// Strict canonical LEB128 decoder:
+//  - at most 10 bytes, and byte 9 must be <= 1 (prevents shift overflow / >64-bit values)
+//  - rejects truncated streams
+//  - rejects non-canonical trailing 0x00 bytes (i > 0 && b == 0)
+bool read_varint_u64(BinReader& r, uint64_t& out) {
+    uint64_t result = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        uint8_t b = 0;
+        if (!r.read_u8(b)) return false;
+        if (i == 9 && b > 1u) return false;
+        if (i > 0 && b == 0u) return false;
+        result |= static_cast<uint64_t>(b & 0x7Fu) << (i * 7u);
+        if ((b & 0x80u) == 0u) {
+            out = result;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool read_varint_u32(BinReader& r, uint32_t& out) {
+    uint64_t v = 0;
+    if (!read_varint_u64(r, v) || v > std::numeric_limits<uint32_t>::max()) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool read_varint_u16(BinReader& r, uint16_t& out) {
+    uint64_t v = 0;
+    if (!read_varint_u64(r, v) || v > std::numeric_limits<uint16_t>::max()) return false;
+    out = static_cast<uint16_t>(v);
+    return true;
+}
 
 } // namespace
 
@@ -506,13 +550,18 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
     for (const auto& env : m.envelopes) {
         w.write_u32(env.key_id);
         w.write_string(env.aad);
-        // fmt 9: the envelope's own location table, ahead of its sealed payload.
+        // fmt 10: the envelope's own location table, ahead of its sealed payload.
         w.write_u32(static_cast<uint32_t>(env.download_plan.size()));
         for (const auto& dp : env.download_plan) {
+            if (dp.remote_pack_kind != kPackKindDelta && dp.remote_pack_kind != kPackKindBase) {
+                return {};
+            }
             w.write_bytes(dp.chunk_id.data(), 32);
-            w.write_u32(dp.remote_pack_id);
-            w.write_u64(dp.remote_offset);
-            w.write_u32(dp.comp_len);
+            w.write_u8(dp.remote_pack_kind);
+            write_varint_u64(w, dp.remote_pack_id);
+            write_varint_u64(w, dp.remote_vol_id);
+            write_varint_u64(w, dp.remote_offset);
+            write_varint_u64(w, dp.comp_len);
         }
         w.write_u8(env.plain_flags);
         w.write_u32(env.plain_raw_len);
@@ -556,16 +605,19 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         if (!r.read_u32(env.key_id) || !r.read_string(env.aad)) return false;
         if (!seen_key_ids.insert(env.key_id).second) return false;
         if (!r.read_u32(dp_count)) return false;
-        if (static_cast<size_t>(dp_count) > r.remaining() / kDownloadPlanEntryBytes) {
+        if (static_cast<size_t>(dp_count) > r.remaining() / kMinDownloadPlanEntryBytes) {
             return false;
         }
         env.download_plan.resize(dp_count);
         for (uint32_t j = 0; j < dp_count; ++j) {
             auto& dp = env.download_plan[j];
             if (!r.read_bytes(dp.chunk_id.data(), 32) ||
-                !r.read_u32(dp.remote_pack_id) ||
-                !r.read_u64(dp.remote_offset) ||
-                !r.read_u32(dp.comp_len)) {
+                !r.read_u8(dp.remote_pack_kind) ||
+                (dp.remote_pack_kind != kPackKindDelta && dp.remote_pack_kind != kPackKindBase) ||
+                !read_varint_u32(r, dp.remote_pack_id) ||
+                !read_varint_u16(r, dp.remote_vol_id) ||
+                !read_varint_u64(r, dp.remote_offset) ||
+                !read_varint_u32(r, dp.comp_len)) {
                 return false;
             }
         }

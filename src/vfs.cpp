@@ -224,13 +224,11 @@ void CasVfs::publish_layers_locked(std::vector<OpenedLayer> layers) {
 }
 
 CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
-    // No selector means "everything the caller did not exclude": the default filter
-    // (include_all_when_empty = true) is what plan/sync/activate/gc use when the caller says
-    // nothing, and it has to agree with compute_missing_chunks(), where the same filter means the
-    // whole plan. Reading it as "matches nothing" made an unfiltered GC collect every visible
-    // file, which is the one outcome a mark pass must never produce.
+    // No selector means "everything": the default filter is what plan/sync/activate/gc use when
+    // the caller says nothing, and it has to agree with compute_missing_chunks(), where the same
+    // filter means the whole plan.
     if (!filter.has_selector()) {
-        all = filter.include_all_when_empty;
+        all = true;
         return;
     }
     // A locked_key_ids-only filter selects *some* envelopes and no files by tag or path, so a
@@ -368,8 +366,10 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
         }
         current_manifest_    = target.base;
         has_current_release_ = true;
-        current_unreadable_keys_.clear();
     }
+    // Every openable envelope of target.base just authenticated above, so even when the base
+    // image did not change on disk no stale unreadable-key record may survive this activation.
+    current_unreadable_keys_.clear();
 
     applied_patches_ = target.patches;
     // Rebuilt from scratch rather than layered on top: the target may share its base with what is
@@ -486,11 +486,6 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
                                                               std::string* why) const {
     std::vector<DownloadPlanEntry> missing;
     std::unordered_set<Hash32, Hash32Hash> seen;
-
-    // Nothing to plan is not an error, and it is the one answer that costs nothing to give: an
-    // empty filter with include_all_when_empty = false means "no content wanted", which needs
-    // neither the keyring nor a scan of every layer's plan.
-    if (!filter.has_selector() && !filter.include_all_when_empty) return missing;
 
     // Where every chunk the merged view references lives. Each layer's own plan is consulted, so
     // a file the chain left untouched keeps pointing at the pack that originally held it.
@@ -682,8 +677,14 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
     if (missing.empty()) return {};
     std::sort(missing.begin(), missing.end(),
               [](const DownloadPlanEntry& a, const DownloadPlanEntry& b) {
+                  if (a.remote_pack_kind != b.remote_pack_kind) {
+                      return a.remote_pack_kind < b.remote_pack_kind;
+                  }
                   if (a.remote_pack_id != b.remote_pack_id) {
                       return a.remote_pack_id < b.remote_pack_id;
+                  }
+                  if (a.remote_vol_id != b.remote_vol_id) {
+                      return a.remote_vol_id < b.remote_vol_id;
                   }
                   return a.remote_offset < b.remote_offset;
               });
@@ -698,7 +699,10 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
         const uint64_t c_start = c.remote_offset;
         const uint64_t c_end   = c.remote_offset + c.comp_len - 1;
 
-        if (!ranges.empty() && ranges.back().remote_pack_id == c.remote_pack_id) {
+        if (!ranges.empty() &&
+            ranges.back().remote_pack_kind == c.remote_pack_kind &&
+            ranges.back().remote_pack_id == c.remote_pack_id &&
+            ranges.back().remote_vol_id == c.remote_vol_id) {
             auto& cur = ranges.back();
             // cur.end_offset + 1 would wrap when it is UINT64_MAX; such a range already
             // covers everything after the chunk, so treat the gap as zero.
@@ -715,9 +719,11 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
             }
         }
         MergedRangeRequest req{};
-        req.remote_pack_id = c.remote_pack_id;
-        req.start_offset   = c_start;
-        req.end_offset     = c_end;
+        req.remote_pack_id   = c.remote_pack_id;
+        req.remote_vol_id    = c.remote_vol_id;
+        req.remote_pack_kind = c.remote_pack_kind;
+        req.start_offset     = c_start;
+        req.end_offset       = c_end;
         req.chunks.push_back(c);
         ranges.push_back(std::move(req));
     }
@@ -1038,16 +1044,17 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
                     // The per-layer unreadable sets are maintained alongside applied_patches_ by
                     // whoever publishes the table. A length mismatch would mean that invariant
-                    // broke; treating the layer as unknown (keep its plan) is the safe reading.
-                    const std::unordered_set<uint32_t> kNoUnreadable{};
-                    const auto& unreadable =
-                        layer < applied_patch_unreadable_keys_.size()
-                            ? applied_patch_unreadable_keys_[layer]
-                            : kNoUnreadable;
+                    // broke; treating the layer as unknown (conservatively keep every envelope's
+                    // plan) is the safe reading.
+                    const bool layer_unknown = layer >= applied_patch_unreadable_keys_.size();
                     for (const auto& env : applied_patches_[layer].manifest.envelopes) {
                         Key32 key{};
                         const bool locked = !keyring_.get_key(env.key_id, key);
-                        if (!locked && unreadable.find(env.key_id) == unreadable.end()) {
+                        const bool unreadable =
+                            layer_unknown ||
+                            applied_patch_unreadable_keys_[layer].find(env.key_id) !=
+                                applied_patch_unreadable_keys_[layer].end();
+                        if (!locked && !unreadable) {
                             continue;
                         }
                         for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);

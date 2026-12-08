@@ -48,10 +48,15 @@ struct IngestProgress {
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
+    // Directory for CI-side metadata (release_vNNNN.json, base.json, manifest_vNNNN.bin.md5.zst).
+    // Empty defaults to output_dir so co-located layouts keep working out of the box.
+    std::string meta_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
     uint32_t    pack_id    = 1;
     PackMode    pack_mode  = PackMode::Delta;
+    // Maximum bytes per CDN pack volume (default 2 GiB). 0 disables splitting (all chunks in _000.bin).
+    uint64_t    max_pack_size = 2ULL << 30;
     Key32       global_salt{};
     std::unordered_map<uint32_t, Key32> envelope_keys; // key_id -> 32B envelope key
     std::vector<EnvelopeRule> rules;
@@ -158,29 +163,41 @@ struct IngestReport {
     // total_raw_bytes/total_chunks - the numbers describe the work this run actually did.
     uint64_t files_skipped      = 0;
     uint64_t bytes_skipped      = 0;
+    uint32_t    pack_id = 0;        // pack_id this run published
     std::string manifest_path;      // the manifest this run published
-    std::string pack_path;          // the pack this run published
+    std::string pack_path;          // first volume this run published
+    std::vector<std::string> pack_paths; // all pack volumes published, in ascending vol_id order
+    std::vector<uint16_t>    pack_vols;  // corresponding volume ids (0..N-1)
     std::string release_index_path;
     std::string base_index_path;     // base.json, written only by PackMode::Base
 };
 
-// The baseline record a Base release writes as <dir>/base.json. Tooling that needs to
+// The baseline record a Base release writes as <meta_dir>/base.json. Tooling that needs to
 // reason about retention or history reads it through this instead of re-parsing the file.
 struct BaseRecord {
-    uint32_t    base_version = 0;
-    uint32_t    pack_id      = 0;
-    std::string manifest;   // file name inside the directory
-    std::string pack;       // file name inside the directory
+    uint32_t                 base_version = 0;
+    uint32_t                 pack_id      = 0;
+    std::string              pack_kind;  // "base" or "delta"
+    std::string              manifest;   // file name inside the CDN directory
+    std::string              pack;       // first volume file name
+    std::vector<std::string> packs;      // all volume file names
 };
 
 // Returns false when <dir>/base.json is absent (the base model is not in use) or cannot
 // be parsed, so a directory that predates it keeps its old behaviour.
 bool read_base_record(const std::string& dir, BaseRecord& out);
 
+// Reads a digest sidecar ("<manifest>.md5.zst" zstd-compressed, or legacy plain "<manifest>.md5")
+// into path -> lowercase hex md5. Returns the number of valid entries loaded, or -1 if the file
+// cannot be opened or decompressed.
+long read_digest_sidecar(const std::string& path,
+                         std::unordered_map<std::string, std::string>& out);
+
 // Offline Ingest Pipeline:
 // Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
 // + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, and writes one
-// manifest and one pack into opts.output_dir plus the release index (release_vXXXX.json):
+// manifest and one or more pack volumes into opts.output_dir plus release metadata into
+// opts.meta_dir (defaulting to opts.output_dir):
 //
 //   PackMode::Base   every chunk of this version goes into the pack (self-contained), and
 //                    base.json records this version as the baseline
@@ -192,9 +209,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 // historical manifests carry the same chunk the newest location wins and older packs become
 // retireable sooner). A directory that records a base starts after it: everything older lives
 // inside the base pack, so reusing it could resurrect a chunk the base dropped.
+// When `meta_dir` is non-empty, base.json and release_vNNNN.json are looked up there first.
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
-                                  std::string& out_error);
+                                  std::string& out_error,
+                                  const std::string& meta_dir = {});
 
 // Measured FastCDC chunk/byte reuse between two input trees, used to answer "would a delta
 // release be small" before packing anything.

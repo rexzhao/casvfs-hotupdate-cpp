@@ -142,7 +142,7 @@ struct PatchBuildReport {
     std::string skipped_reason;
 };
 
-// Builds patch_v<from>_p<id>.bin by diffing the two releases' file tables.
+// Builds manifest_patch_v<from>_to_v<to>_p<id>.bin by diffing the two releases' file tables.
 //
 // Returns false only for a real failure (unreadable input, a key that does not open its
 // envelope, a malformed tombstone, I/O). A skipped patch returns true with `skipped_reason`

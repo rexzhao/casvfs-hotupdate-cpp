@@ -77,8 +77,7 @@ int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap,
 
 
 casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
-                               const uint32_t* locked_key_ids, size_t locked_key_id_count,
-                               int32_t include_all_when_empty) {
+                               const uint32_t* locked_key_ids, size_t locked_key_id_count) {
     // A caller that builds the list with a Windows newline leaves a '\r' on every entry but the
     // last. getline() splits on '\n' only, so "core\r" would be appended verbatim and then match
     // no tag at all - the filter looks applied and quietly selects nothing.
@@ -97,7 +96,6 @@ casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
     if (locked_key_ids != nullptr) {
         filter.locked_key_ids.assign(locked_key_ids, locked_key_ids + locked_key_id_count);
     }
-    filter.include_all_when_empty = include_all_when_empty != 0;
     return filter;
 }
 
@@ -323,13 +321,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan
     }
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_include_all_when_empty(casvfs_plan_t* plan,
-                                                                     int32_t include_all) {
-    if (!configure_allowed(plan)) return CASVFS_ERR_INVALID_ARG;
-    plan->filter.include_all_when_empty = include_all != 0;
-    return CASVFS_OK;
-}
-
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_range_limits(casvfs_plan_t* plan,
                                                             uint64_t max_gap_bytes,
                                                             uint64_t max_range_bytes) {
@@ -384,6 +375,8 @@ CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan)
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
                                                      size_t range_index,
                                                      uint32_t* out_pack_id,
+                                                     uint16_t* out_vol_id,
+                                                     uint8_t*  out_pack_kind,
                                                      uint64_t* out_start_offset,
                                                      uint64_t* out_end_offset) {
     if (plan == nullptr || !plan->built || range_index >= plan->ranges.size()) {
@@ -391,6 +384,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
     }
     const auto& r = plan->ranges[range_index];
     if (out_pack_id != nullptr) *out_pack_id = r.remote_pack_id;
+    if (out_vol_id != nullptr) *out_vol_id = r.remote_vol_id;
+    if (out_pack_kind != nullptr) *out_pack_kind = r.remote_pack_kind;
     if (out_start_offset != nullptr) *out_start_offset = r.start_offset;
     if (out_end_offset != nullptr) *out_end_offset = r.end_offset;
     return CASVFS_OK;
@@ -583,7 +578,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     uint32_t max_volumes,
     const char* tags_nl,
     const char* files_nl,
-    int32_t include_all_when_empty,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,
     size_t extra_manifest_count,
@@ -596,8 +590,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
         double thr = (compaction_threshold > 0.0 && compaction_threshold <= 1.0)
             ? compaction_threshold : 0.35;
 
-        const casvfs::SyncFilter filter = make_filter(tags_nl, files_nl, nullptr, 0,
-                                                      include_all_when_empty);
+        const casvfs::SyncFilter filter = make_filter(tags_nl, files_nl, nullptr, 0);
         // A host-protected manifest that does not parse is an argument error, not "no list":
         // dropping it would let this pass reclaim every chunk it still references.
         std::vector<casvfs::Manifest> extra;

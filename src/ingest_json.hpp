@@ -73,10 +73,11 @@ inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report,
                                        const std::string& index_dir) {
     const bool base = opts.pack_mode == PackMode::Base;
+    const char* kind_str = base ? "base" : "delta";
     std::ostringstream js;
     js << "{\n"
        << "  \"version\": " << opts.version << ",\n"
-       << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
+       << "  \"mode\": \"" << kind_str << "\",\n"
        << "  \"salt_id\": " << opts.salt_id << ",\n"
        << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
        << ", \"avg\": " << opts.cdc_config.avg_size
@@ -85,7 +86,14 @@ inline std::string build_release_index(const IngestOptions& opts,
        << "\",\n"
        << "  \"manifest\": \"" << json_escape(file_name_of(report.manifest_path)) << "\",\n"
        << "  \"pack_id\": " << opts.pack_id << ",\n"
+       << "  \"pack_kind\": \"" << kind_str << "\",\n"
        << "  \"pack\": \"" << json_escape(file_name_of(report.pack_path)) << "\",\n"
+       << "  \"packs\": [";
+    for (size_t i = 0; i < report.pack_paths.size(); ++i) {
+        if (i > 0) js << ", ";
+        js << "\"" << json_escape(file_name_of(report.pack_paths[i])) << "\"";
+    }
+    js << "],\n"
        << "  \"pack_bytes\": " << report.new_pack_bytes << ",\n"
        << "  \"chunks\": " << report.new_unique_chunks;
     if (!base) {

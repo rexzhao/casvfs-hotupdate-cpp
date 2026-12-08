@@ -30,16 +30,16 @@ struct SyncPlanOptions {
 };
 
 // Which files of a manifest a call is about. Tags and virtual_paths are a union (a file matching
-// either is included); with both empty the filter means "everything" or "nothing", decided by
-// include_all_when_empty.
+// either is included); with no selector set (empty tags, virtual_paths, and locked_key_ids), the
+// filter always matches everything.
 //
 // Stateless and passed per call: what an install owns is the host's business, not the VFS's. The
 // same filter drives planning, activation readiness and GC, so the three cannot disagree about
 // which files this operation is responsible for.
 //
 // Only files inside an envelope the keyring can open are addressable by tag or path: a locked
-// envelope hides its file table, so its chunks are reachable only through the unfiltered form -
-// which is how content behind a not-yet-delivered key gets pre-downloaded.
+// envelope hides its file table, so its chunks are reachable only through the unfiltered form or
+// through locked_key_ids - which is how content behind a not-yet-delivered key gets pre-downloaded.
 struct SyncFilter {
     std::vector<std::string> tags;
     std::vector<std::string> virtual_paths;
@@ -52,9 +52,6 @@ struct SyncFilter {
     // pre-downloaded an event would keep pulling files it deliberately excluded (an hd_tex tag)
     // for as long as it kept passing the same argument.
     std::vector<uint32_t> locked_key_ids;
-    // Only consulted when nothing above is set: true plans the whole release (still the default,
-    // since an empty filter used to mean "everything"), false plans nothing.
-    bool include_all_when_empty = true;
 
     // A filter that names something, regardless of which of the three selectors did.
     bool has_selector() const {
@@ -172,13 +169,6 @@ public:
     std::vector<DownloadPlanEntry> compute_missing_chunks(const PatchManifest& patch) const;
     std::vector<DownloadPlanEntry> compute_missing_chunks(const PatchManifest& patch,
                                                          const SyncFilter& filter) const;
-    std::vector<MergedRangeRequest> build_range_sync_plan(
-        const PatchManifest& patch,
-        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
-    std::vector<MergedRangeRequest> build_range_sync_plan(
-        const PatchManifest& patch,
-        const SyncFilter& filter,
-        const SyncPlanOptions& opts = SyncPlanOptions{}) const;
 
     // Computes missing chunks and merges them into HTTP Range requests.
     //
@@ -342,7 +332,6 @@ private:
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
                                                                      const Key32& content_key) const;
 
-    // Every patch envelope this keyring can open, or false with `why` when one it CAN open fails
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
@@ -358,7 +347,7 @@ private:
         // asking for that tag means the unclassified content too.
         bool matches(const FileEntry& entry) const;
 
-        bool all = false; // empty selectors: the filter means "everything" or "nothing"
+        bool all = false; // empty selectors: matches everything
         std::unordered_set<std::string> tags;
         std::unordered_set<std::string> paths;
     };

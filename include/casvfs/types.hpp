@@ -31,6 +31,11 @@ constexpr uint32_t kVolumeMagic = 0x56534143u; // "CASV" little-endian
 constexpr size_t   kVolumeFrameHeaderSize = 44; // Magic(4) + ChunkID(32) + CompLen(4) + CRC32(4)
 constexpr uint64_t kDefaultMaxVolumeSize = 256ULL * 1024ULL * 1024ULL; // 256 MB
 
+// Pack kind carried explicitly by DownloadPlanEntry and MergedRangeRequest (fmt 10).
+// 0 = Delta (pack_delta_vNNNN_VVV.bin), 1 = Base (pack_base_vNNNN_VVV.bin).
+constexpr uint8_t kPackKindDelta = 0;
+constexpr uint8_t kPackKindBase  = 1;
+
 // Manifest download_plan entry (public / opaque for a keyless client)
 //
 // Nothing about which file a chunk belongs to is published here, and nothing selects a subset
@@ -38,9 +43,11 @@ constexpr uint64_t kDefaultMaxVolumeSize = 256ULL * 1024ULL * 1024ULL; // 256 MB
 // a SyncFilter. That keeps the plan a pure location table.
 struct DownloadPlanEntry {
     Hash32   chunk_id{};       // BLAKE3(ciphertext)
-    uint32_t remote_pack_id = 0;
-    uint64_t remote_offset  = 0;
-    uint32_t comp_len       = 0;
+    uint32_t remote_pack_id   = 0;
+    uint16_t remote_vol_id    = 0;
+    uint8_t  remote_pack_kind = kPackKindDelta; // 0 = Delta, 1 = Base
+    uint64_t remote_offset    = 0;
+    uint32_t comp_len         = 0;
 };
 
 // Manifest wire format version. Only the current version is accepted: v1 was slimmed
@@ -62,7 +69,10 @@ struct DownloadPlanEntry {
 //    keyless client could not ask for "this locked event" without also taking every public chunk.
 //    FileEntry::plan_pos is now an index into *its own* envelope's plan, and each envelope's plan
 //    is covered by the AEAD AAD, so the plaintext location table can no longer be spliced.
-constexpr uint32_t kManifestFmtVer = 9u;
+// 10: download_plan carries explicit multi-volume coordinates (remote_pack_kind: 1B, plus LEB128
+//    varint-encoded remote_pack_id, remote_vol_id, remote_offset, comp_len) while keeping
+//    remote_pack_id a plain version number with no bit-packing.
+constexpr uint32_t kManifestFmtVer = 10u;
 
 // Tag given to a file that the packager did not classify. A caller that filters by tag usually
 // wants to include it, since "no tag" must not silently mean "never downloaded".
@@ -175,9 +185,11 @@ struct IndexRecord {
 
 // Merged HTTP Range download request
 struct MergedRangeRequest {
-    uint32_t                       remote_pack_id = 0;
-    uint64_t                       start_offset   = 0;
-    uint64_t                       end_offset     = 0; // inclusive byte end (HTTP Range: bytes=start-end)
+    uint32_t                       remote_pack_id   = 0;
+    uint16_t                       remote_vol_id    = 0;
+    uint8_t                        remote_pack_kind = kPackKindDelta; // 0 = Delta, 1 = Base
+    uint64_t                       start_offset     = 0;
+    uint64_t                       end_offset       = 0; // inclusive byte end (HTTP Range: bytes=start-end)
     std::vector<DownloadPlanEntry> chunks;
 };
 

@@ -8,6 +8,7 @@
 #include "test_temp_dir.hpp"
 #include "../src/fs_utf8.hpp"
 #include "../src/bin_io.hpp"
+#include "../src/pack_name.hpp"
 #include "../src/virtual_path.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
@@ -82,10 +83,12 @@ bool read_pack_range(const fs::path& pack, uint64_t offset, uint32_t len,
     return ifs.gcount() == static_cast<std::streamsize>(len);
 }
 
-std::string cdn_pack_name(uint32_t pack_id) {
-    std::ostringstream oss;
-    oss << "cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
-    return oss.str();
+std::string cdn_pack_name(uint8_t pack_kind, uint32_t pack_id, uint16_t vol_id = 0) {
+    return casvfs::pack_name_for(pack_kind, pack_id, vol_id);
+}
+
+std::string cdn_pack_name(const DownloadPlanEntry& dp) {
+    return cdn_pack_name(dp.remote_pack_kind, dp.remote_pack_id, dp.remote_vol_id);
 }
 
 void test_crypto_vectors() {
@@ -286,18 +289,19 @@ void test_end_to_end_lifecycle() {
         const size_t ranges = casvfs_plan_range_count(plan);
         for (size_t i = 0; i < ranges; ++i) {
             uint32_t pack_id = 0;
+            uint16_t vol_id = 0;
+            uint8_t  pack_kind = 0;
             uint64_t start = 0, end = 0;
-            check(casvfs_plan_get_range(plan, i, &pack_id, &start, &end) == CASVFS_OK,
+            check(casvfs_plan_get_range(plan, i, &pack_id, &vol_id, &pack_kind, &start, &end) ==
+                      CASVFS_OK,
                   "casvfs_plan_get_range failed");
             check(end >= start, "a planned range ends before it starts");
 
-            // What a host does with those three numbers: one HTTP GET. Here the "CDN" is a pack
-            // file on disk.
-            std::ostringstream pname;
-            pname << (tmp_root / "cdn").string() << "/cdn_pack_v" << std::setw(4)
-                  << std::setfill('0') << pack_id << ".bin";
+            // What a host does with those coordinates: one HTTP GET. Here the "CDN" is a pack
+            // volume file on disk.
+            const fs::path ppath = tmp_root / "cdn" / cdn_pack_name(pack_kind, pack_id, vol_id);
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
-            std::ifstream pfs(pname.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open the pack a range names");
             pfs.seekg(static_cast<std::streamoff>(start));
             pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -372,13 +376,13 @@ void test_end_to_end_lifecycle() {
     {
         const uint8_t* extra_list[1] = {m2_bytes.data()};
         const size_t   extra_lens[1] = {m2_bytes.size()};
-        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, extra_list, extra_lens, 1,
+        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, extra_list, extra_lens, 1,
                             &gc1) == CASVFS_OK,
               "GC with a protected pre-download failed");
     }
     // A length array without the matching bytes is an argument error, not "protect nothing":
     // silently protecting nothing is what deletes a pre-download.
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 1,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, nullptr, 1,
                         &gc1) == CASVFS_ERR_INVALID_ARG,
           "run_gc must reject extra manifest count without arrays");
 
@@ -485,7 +489,7 @@ void test_end_to_end_lifecycle() {
         casvfs_target_destroy(t);
     }
     casvfs_gc_stats_t gc2{};
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, 1, nullptr, nullptr, 0,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, nullptr, 0,
                         &gc2) == CASVFS_OK,
           "Final GC failed");
     // Verify v2 files are still 100% intact after GC
@@ -563,7 +567,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     check(r3.new_unique_chunks == 0,
           ("identical content must reuse every chunk, emitted " +
            std::to_string(r3.new_unique_chunks)).c_str());
-    check(fs::file_size((root / "cdn/cdn_pack_v0030.bin").string()) == 0,
+    check(fs::file_size((root / "cdn/pack_delta_v0030_000.bin").string()) == 0,
           "a no-op version should publish an empty delta pack");
 
     // A single manifest file argument must follow its release index backwards.
@@ -619,7 +623,7 @@ void test_security_and_crash_hardening() {
         ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
         fe.chunks.push_back(ref);
 
-        const std::vector<DownloadPlanEntry> plan{{enc.chunk_id, 100, 0, ref.comp_len}};
+        const std::vector<DownloadPlanEntry> plan{{enc.chunk_id, 100, 0, kPackKindDelta, 0, ref.comp_len}};
         // Seal envelope legitimately for version 100
         ManifestEnvelope old_env = seal_envelope(0, "v100:key0", key0, {fe}, plan);
         check(!old_env.cipher_blob.empty(), "Replay test envelope sealing failed");
@@ -819,7 +823,7 @@ void append_sealed_file(Manifest& manifest,
     std::vector<DownloadPlanEntry> plan;
     for (const auto& fe : entries) {
         for (const auto& c : fe.chunks) {
-            plan.push_back({c.chunk_id, manifest.version, 0, c.comp_len});
+            plan.push_back({c.chunk_id, manifest.version, 0, kPackKindDelta, 0, c.comp_len});
         }
     }
     ManifestEnvelope env = seal_envelope(key_id, aad, key, entries, plan);
@@ -1887,7 +1891,7 @@ void test_tag_filtered_sync_and_readiness() {
 
     std::vector<VolumeStore::PendingChunk> core_chunks;
     for (const auto& r : core_ranges) {
-        const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
+        const auto pack = read_file(cdn / "pack_delta_v0021_000.bin");
         for (const auto& c : r.chunks) {
             core_chunks.push_back({c.chunk_id,
                                    std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
@@ -1930,7 +1934,7 @@ void test_tag_filtered_sync_and_readiness() {
         const auto file_ranges = fresh.build_range_sync_plan(m, one_file);
         check(file_ranges.size() == 1, "single-file plan should be a single range");
         std::vector<VolumeStore::PendingChunk> file_chunks;
-        const auto pack = read_file(cdn / "cdn_pack_v0021.bin");
+        const auto pack = read_file(cdn / "pack_delta_v0021_000.bin");
         for (const auto& r : file_ranges) {
             for (const auto& c : r.chunks) {
                 file_chunks.push_back({c.chunk_id,
@@ -2052,7 +2056,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     std::vector<casvfs::VolumeStore::PendingChunk> staged;
     m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         std::vector<uint8_t> bytes;
-        check(read_pack_range(dir / "rel" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+        check(read_pack_range(dir / "rel" / cdn_pack_name(dp), dp.remote_offset,
                               dp.comp_len, bytes),
               "cannot read a planned chunk");
         casvfs::VolumeStore::PendingChunk pc{};
@@ -2332,7 +2336,7 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
     std::vector<VolumeStore::PendingChunk> staged;
     base.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         std::vector<uint8_t> bytes;
-        check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+        check(read_pack_range(dir / "cdn" / cdn_pack_name(dp), dp.remote_offset,
                               dp.comp_len, bytes),
               "cannot read a planned chunk");
         staged.push_back({dp.chunk_id, std::move(bytes)});
@@ -2534,7 +2538,7 @@ void test_patch_review_regressions() {
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp), dp.remote_offset,
                                   dp.comp_len, bytes),
                   "cannot read a planned chunk");
             VolumeStore::PendingChunk pc{};
@@ -2888,7 +2892,7 @@ void test_activation_replaces_the_file_table() {
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
-            if (!read_pack_range(cdn / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+            if (!read_pack_range(cdn / cdn_pack_name(dp), dp.remote_offset,
                                  dp.comp_len, bytes)) {
                 check(false, "cannot read a planned chunk");
             }
@@ -3038,7 +3042,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
-            if (!read_pack_range(dir / "cdn_a" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+            if (!read_pack_range(dir / "cdn_a" / cdn_pack_name(dp), dp.remote_offset,
                                  dp.comp_len, bytes)) {
                 check(false, "cannot read a planned chunk");
             }
@@ -3056,7 +3060,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     std::vector<VolumeStore::PendingChunk> patch_chunks;
     patch.manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
         std::vector<uint8_t> bytes;
-        if (!read_pack_range(dir / "cdn_b" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+        if (!read_pack_range(dir / "cdn_b" / cdn_pack_name(dp), dp.remote_offset,
                              dp.comp_len, bytes)) {
             check(false, "cannot read a patch chunk");
         }
@@ -3111,7 +3115,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         for (const auto& dp : base.envelopes.at(0).download_plan) {
             if (!(dp.chunk_id == hd_id)) continue;
             std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "cdn_a" / cdn_pack_name(dp.remote_pack_id),
+            check(read_pack_range(dir / "cdn_a" / cdn_pack_name(dp),
                                   dp.remote_offset, dp.comp_len, bytes),
                   "cannot re-read the hd chunk");
             again.push_back({dp.chunk_id, std::move(bytes)});
@@ -3216,7 +3220,7 @@ void test_patch_equals_release() {
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) { plan.push_back(dp); });
         for (const auto& dp : plan) {
             std::vector<uint8_t> bytes;
-            if (!read_pack_range(cdn + "/" + cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+            if (!read_pack_range(cdn + "/" + cdn_pack_name(dp), dp.remote_offset,
                                  dp.comp_len, bytes)) {
                 return false;
             }
@@ -3613,7 +3617,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
         std::vector<casvfs::VolumeStore::PendingChunk> staged;
         manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp.remote_pack_id), dp.remote_offset,
+            check(read_pack_range(dir / "cdn" / cdn_pack_name(dp), dp.remote_offset,
                                   dp.comp_len, bytes),
                   "cannot read a planned chunk from the pack");
             casvfs::VolumeStore::PendingChunk pc{};
@@ -4005,7 +4009,6 @@ void test_fmt9_locked_key_ids_plan_exactly_that_envelope() {
     //    dragging the releasable content along.
     {
         SyncFilter f{};
-        f.include_all_when_empty = true; // ignored: a selector is present
         f.locked_key_ids = {20101};
         const auto got = plan_chunks(f);
         check(got == chunks_of(1), "locked_key_ids=20101 must plan exactly that envelope");
@@ -4030,29 +4033,21 @@ void test_fmt9_locked_key_ids_plan_exactly_that_envelope() {
               "hd_tex must stay out of a core-only plan");
     }
 
-    // 3. Unfiltered still means the whole release.
+    // 3. Unfiltered always means the whole release.
     {
         SyncFilter f{};
         check(plan_chunks(f).size() == 4, "an unfiltered plan must cover every envelope");
     }
 
-    // 4. include_all_when_empty=false with a locked id: the selector wins, nothing is dropped.
+    // 4. Another locked id selects only its own envelope.
     {
         SyncFilter f{};
-        f.include_all_when_empty = false;
-        f.locked_key_ids         = {20102};
+        f.locked_key_ids = {20102};
         check(plan_chunks(f) == chunks_of(2),
-              "a locked id must plan its envelope even when include_all_when_empty is false");
+              "a locked id must plan its own envelope");
     }
 
-    // 5. Nothing selected and include_all_when_empty=false plans nothing.
-    {
-        SyncFilter f{};
-        f.include_all_when_empty = false;
-        check(plan_chunks(f).empty(), "no selector and include_all=false must plan nothing");
-    }
-
-    // 6. Once the key is handed over, the same argument stops applying: tags decide, so an
+    // 5. Once the key is handed over, the same argument stops applying: tags decide, so an
     //    unlocked event no longer drags in everything it contains.
     {
         vfs.add_key(20101, k20101);
@@ -4380,7 +4375,7 @@ void test_parallel_reads_do_not_change_output() {
     const casvfs::IngestReport one = pack_with(1, root / "cdn1");
     const casvfs::IngestReport many = pack_with(8, root / "cdn8");
     check(one.total_files == many.total_files, "reader count changed the file total");
-    check(read_file(root / "cdn1/cdn_pack_v0055.bin") == read_file(root / "cdn8/cdn_pack_v0055.bin"),
+    check(read_file(root / "cdn1/pack_base_v0055_000.bin") == read_file(root / "cdn8/pack_base_v0055_000.bin"),
           "reader count changed the pack bytes");
     check(read_file(root / "cdn1/manifest_v0055.bin") == read_file(root / "cdn8/manifest_v0055.bin"),
           "reader count changed the manifest bytes");
@@ -4819,7 +4814,7 @@ void test_base_and_delta_modes() {
     // One directory, plain names, and a baseline record.
     const fs::path out = root / "cdn";
     check(fs::exists(out / "manifest_v0081.bin"), "base must publish manifest_vNNNN.bin");
-    check(fs::exists(out / "cdn_pack_v0081.bin"), "base must publish cdn_pack_vNNNN.bin");
+    check(fs::exists(out / "pack_base_v0081_000.bin"), "base must publish pack_base_vNNNN_VVV.bin");
     check(!fs::exists(out / "manifest_v0081.full.bin"),
           "base must not use the legacy .full suffix");
     check(fs::exists(out / "base.json"), "base must record itself as the baseline");
@@ -4862,7 +4857,7 @@ void test_base_and_delta_modes() {
     IngestReport delta_report{};
     check(run_ingest(delta, delta_report, err), ("delta pack failed: " + err).c_str());
     check(fs::exists(out / "manifest_v0082.bin"), "delta must publish manifest_vNNNN.bin");
-    check(fs::exists(out / "cdn_pack_v0082.bin"), "delta must publish its own pack");
+    check(fs::exists(out / "pack_delta_v0082_000.bin"), "delta must publish its own pack");
     check(delta_report.new_unique_chunks > 0, "delta should carry the changed chunks");
     check(delta_report.new_unique_chunks < base_report.new_unique_chunks,
           "delta should carry fewer chunks than the base");
@@ -5154,9 +5149,6 @@ void test_planning_a_damaged_envelope_fails_loudly() {
         if (!f.tags.empty()) {
             for (const auto& tag : f.tags) casvfs_plan_add_tag(plan, tag.c_str());
         }
-        if (!f.has_selector()) {
-            casvfs_plan_set_include_all_when_empty(plan, f.include_all_when_empty ? 1 : 0);
-        }
         rc     = casvfs_plan_build(plan, &ranges, nullptr);
         casvfs_plan_destroy(plan);
         casvfs_target_destroy(t);
@@ -5245,11 +5237,9 @@ void test_reactivation_notices_a_repacked_same_version() {
     auto stage = [&](CasVfs& vfs, const Manifest& m, const fs::path& cdn) {
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            std::ostringstream pn;
-            pn << cdn.string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-               << dp.remote_pack_id << ".bin";
+            const fs::path ppath = cdn / cdn_pack_name(dp);
             std::vector<uint8_t> bytes(dp.comp_len);
-            std::ifstream pfs(pn.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open a pack");
             pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
             pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -5439,17 +5429,14 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         std::vector<VolumeStore::PendingChunk> staged;
         SyncFilter all_locked{};
         all_locked.locked_key_ids = {9};
-        all_locked.include_all_when_empty = true;
         const auto missing = vfs.compute_missing_chunks(target, all_locked);
         std::set<std::string> want;
         for (const auto& dp : missing) want.insert(to_hex(dp.chunk_id));
         target.base.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             if (want.count(to_hex(dp.chunk_id)) == 0) return;
-            std::ostringstream pn;
-            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-               << dp.remote_pack_id << ".bin";
+            const fs::path ppath = dir / "cdn" / cdn_pack_name(dp);
             std::vector<uint8_t> bytes(dp.comp_len);
-            std::ifstream pfs(pn.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open a pack");
             pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
             pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -5458,11 +5445,9 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         for (const auto& p : target.patches) {
             p.manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
                 if (want.count(to_hex(dp.chunk_id)) == 0) return;
-                std::ostringstream pn;
-                pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-                   << dp.remote_pack_id << ".bin";
+                const fs::path ppath = dir / "cdn" / cdn_pack_name(dp);
                 std::vector<uint8_t> bytes(dp.comp_len);
-                std::ifstream pfs(pn.str(), std::ios::binary);
+                std::ifstream pfs(ppath, std::ios::binary);
                 if (!pfs) return;
                 pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
                 pfs.read(reinterpret_cast<char*>(bytes.data()),
@@ -5553,7 +5538,8 @@ void test_plan_two_phase_state_machine() {
 
     // --- before build: the range list does not exist yet ---
     check(casvfs_plan_range_count(plan) == 0, "an unbuilt plan must report zero ranges");
-    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr, nullptr, nullptr) ==
+              CASVFS_ERR_INVALID_ARG,
           "get_range before build must be refused");
     check(casvfs_plan_commit_range(eng, plan, 0, nullptr, 0) == CASVFS_ERR_INVALID_ARG,
           "commit_range before build must be refused");
@@ -5583,16 +5569,15 @@ void test_plan_two_phase_state_machine() {
           "add_file after build must be refused");
     check(casvfs_plan_add_locked_key_id(plan, 7) == CASVFS_ERR_INVALID_ARG,
           "add_locked_key_id after build must be refused");
-    check(casvfs_plan_set_include_all_when_empty(plan, 0) == CASVFS_ERR_INVALID_ARG,
-          "set_include_all_when_empty after build must be refused");
     check(casvfs_plan_set_range_limits(plan, 1, 1) == CASVFS_ERR_INVALID_ARG,
           "set_range_limits after build must be refused");
 
     // The frozen list is still readable, and out-of-range is still an argument error.
     check(casvfs_plan_range_count(plan) == n, "the built count must be stable");
-    check(casvfs_plan_get_range(plan, n, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+    check(casvfs_plan_get_range(plan, n, nullptr, nullptr, nullptr, nullptr, nullptr) ==
+              CASVFS_ERR_INVALID_ARG,
           "one past the end must be refused");
-    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_OK,
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr, nullptr, nullptr) == CASVFS_OK,
           "a valid index must be accepted");
 
     // A chain that does not join is refused where it is assembled, so a plan is never built from
@@ -5814,11 +5799,9 @@ void test_chain_gc_collects_intermediate_versions() {
     auto stage = [&](const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            std::ostringstream pn;
-            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-               << dp.remote_pack_id << ".bin";
+            const fs::path ppath = dir / "cdn" / cdn_pack_name(dp);
             std::vector<uint8_t> bytes(dp.comp_len);
-            std::ifstream pfs(pn.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open pack");
             pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
             pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -5961,13 +5944,15 @@ void test_c_abi_target_chain_end_to_end() {
         check(casvfs_plan_build(plan, &n, &bytes) == CASVFS_OK, "build failed");
         for (size_t i = 0; i < n; ++i) {
             uint32_t pack_id = 0;
+            uint16_t vol_id = 0;
+            uint8_t  pack_kind = 0;
             uint64_t start = 0, end = 0;
-            check(casvfs_plan_get_range(plan, i, &pack_id, &start, &end) == CASVFS_OK, "get_range");
-            std::ostringstream pn;
-            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-               << pack_id << ".bin";
+            check(casvfs_plan_get_range(plan, i, &pack_id, &vol_id, &pack_kind, &start, &end) ==
+                      CASVFS_OK,
+                  "get_range");
+            const fs::path ppath = dir / "cdn" / cdn_pack_name(pack_kind, pack_id, vol_id);
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
-            std::ifstream pfs(pn.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open pack");
             pfs.seekg(static_cast<std::streamoff>(start));
             pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -6087,13 +6072,15 @@ void test_c_abi_target_chain_end_to_end() {
         check(n > 0, "a fresh install must have something to download");
         for (size_t i = 0; i < n; ++i) {
             uint32_t pack_id = 0;
+            uint16_t vol_id = 0;
+            uint8_t  pack_kind = 0;
             uint64_t start = 0, end = 0;
-            check(casvfs_plan_get_range(plan, i, &pack_id, &start, &end) == CASVFS_OK, "range");
-            std::ostringstream pn;
-            pn << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-               << pack_id << ".bin";
+            check(casvfs_plan_get_range(plan, i, &pack_id, &vol_id, &pack_kind, &start, &end) ==
+                      CASVFS_OK,
+                  "range");
+            const fs::path ppath = dir / "cdn" / cdn_pack_name(pack_kind, pack_id, vol_id);
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
-            std::ifstream pfs(pn.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             pfs.seekg(static_cast<std::streamoff>(start));
             pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
             check(casvfs_plan_commit_range(fresh, plan, i, buf.data(), buf.size()) == CASVFS_OK,
@@ -6203,11 +6190,9 @@ void test_target_chain_plans_only_the_tip() {
     auto stage_all = [&](CasVfs& vfs, const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            std::ostringstream pname;
-            pname << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4)
-                  << std::setfill('0') << dp.remote_pack_id << ".bin";
+            const fs::path ppath = dir / "cdn" / cdn_pack_name(dp);
             std::vector<uint8_t> bytes(dp.comp_len);
-            std::ifstream pfs(pname.str(), std::ios::binary);
+            std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open a pack");
             pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
             pfs.read(reinterpret_cast<char*>(bytes.data()),
@@ -6605,7 +6590,8 @@ void test_plan_handle_rejects_bad_range_bytes() {
     casvfs_plan_t* plan = casvfs_plan_create(eng, target);
     check(plan != nullptr, "casvfs_plan_create failed");
     check(casvfs_plan_range_count(plan) == 0, "an unbuilt plan must report no ranges");
-    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr, nullptr, nullptr) ==
+              CASVFS_ERR_INVALID_ARG,
           "an unbuilt plan must refuse get_range");
     check(casvfs_plan_set_range_limits(plan, 64 * 1024, 4u << 20) == CASVFS_OK,
           "range limits failed");
@@ -6618,18 +6604,19 @@ void test_plan_handle_rejects_bad_range_bytes() {
           "configuration after build must be refused");
 
     uint32_t pack_id = 0;
+    uint16_t vol_id = 0;
+    uint8_t  pack_kind = 0;
     uint64_t start = 0, end = 0;
-    check(casvfs_plan_get_range(plan, 0, &pack_id, &start, &end) == CASVFS_OK, "get_range failed");
+    check(casvfs_plan_get_range(plan, 0, &pack_id, &vol_id, &pack_kind, &start, &end) == CASVFS_OK,
+          "get_range failed");
     const size_t want = static_cast<size_t>(end - start + 1);
     check(want > 0, "the range must not be empty");
 
     // Read the real bytes so a valid commit is possible later.
-    std::ostringstream pname;
-    pname << (dir / "cdn").string() << "/cdn_pack_v" << std::setw(4) << std::setfill('0')
-          << pack_id << ".bin";
+    const fs::path ppath = dir / "cdn" / cdn_pack_name(pack_kind, pack_id, vol_id);
     std::vector<uint8_t> good(want);
     {
-        std::ifstream pfs(pname.str(), std::ios::binary);
+        std::ifstream pfs(ppath, std::ios::binary);
         check(static_cast<bool>(pfs), "cannot open the pack");
         pfs.seekg(static_cast<std::streamoff>(start));
         pfs.read(reinterpret_cast<char*>(good.data()), static_cast<std::streamsize>(want));
@@ -6672,10 +6659,11 @@ void test_plan_handle_rejects_bad_range_bytes() {
     check(casvfs_plan_commit_range(eng, plan, 9999, good.data(), good.size()) ==
               CASVFS_ERR_INVALID_ARG,
           "an out-of-range index must be refused");
-    check(casvfs_plan_get_range(plan, 9999, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+    check(casvfs_plan_get_range(plan, 9999, nullptr, nullptr, nullptr, nullptr, nullptr) ==
+              CASVFS_ERR_INVALID_ARG,
           "get_range must refuse an out-of-range index");
-    // NULL outputs are allowed: a host may want only one of the three fields.
-    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr) == CASVFS_OK,
+    // NULL outputs are allowed: a host may want only one of the fields.
+    check(casvfs_plan_get_range(plan, 0, nullptr, nullptr, nullptr, nullptr, nullptr) == CASVFS_OK,
           "get_range must accept NULL outputs");
 
     casvfs_plan_destroy(plan);
@@ -6756,10 +6744,10 @@ void test_unchanged_files_are_carried_over() {
     Manifest v1{};
     check(load_manifest_file(r1.manifest_path, v1), "v500 manifest unreadable");
 
-    // The sidecar the run wrote is what the next run reads.
-    const std::string sidecar = r1.manifest_path + ".md5";
+    // The zstd-compressed sidecar the run wrote is what the next run reads.
+    const std::string sidecar = r1.manifest_path + ".md5.zst";
     check(fs::is_regular_file(fsutf8::path_from_utf8(sidecar)),
-          "the digest sidecar must be written next to the manifest");
+          "the digest sidecar (.md5.zst) must be written next to the manifest");
 
     const fs::path in_v2 = dir / "in2";
     write_file(in_v2 / "ab/stable.bin", stable_bytes);
@@ -6982,7 +6970,7 @@ void test_failed_ingest_keeps_previous_artifacts() {
     IngestReport rep{};
     std::string err;
     check(run_ingest(opts, rep, err), ("atomic test: the first pack failed: " + err).c_str());
-    const fs::path pack     = root / "cdn/cdn_pack_v0071.bin";
+    const fs::path pack     = root / "cdn/pack_base_v0071_000.bin";
     const fs::path manifest = root / "cdn/manifest_v0071.bin";
     const auto pack_bytes     = read_file(pack);
     const auto manifest_bytes = read_file(manifest);
@@ -7004,9 +6992,10 @@ void test_failed_ingest_keeps_previous_artifacts() {
     // The first pack legitimately owns this name; the failed re-pack must not have
     // touched it (byte comparison below) and must not leave staging files behind.
     check(fs::exists(pack), "the failed re-pack removed the existing pack");
-    check(!fs::exists(root / "cdn/cdn_pack_v0071.bin.tmp"), "a failed pack left its staging file");
-    check(!fs::exists(root / "cdn/manifest_v0071.bin.tmp"),
-          "a failed pack left a staging manifest");
+    for (const auto& entry : fs::directory_iterator(root / "cdn")) {
+        check(entry.path().filename().string().find(".tmp") == std::string::npos,
+              "a failed pack left a staging file behind");
+    }
     check(read_file(pack) == pack_bytes, "the failed re-pack damaged the existing pack");
     check(read_file(manifest) == manifest_bytes,
           "the failed re-pack damaged the existing manifest");
@@ -7122,9 +7111,9 @@ void test_cli_retain_and_verify() {
           ("retain failed: " + out).c_str());
     check(out.find("Base: v200") != std::string::npos,
           ("retain should name the baseline: " + out).c_str());
-    check(out.find("cdn_pack_v0200.bin") != std::string::npos,
+    check(out.find("pack_base_v0200_000.bin") != std::string::npos,
           "retain must keep the base pack");
-    check(out.find("cdn_pack_v0201.bin") != std::string::npos,
+    check(out.find("pack_delta_v0201_000.bin") != std::string::npos,
           "retain must keep the delta pack");
     // Every pre-base pack must appear in the deletable section, never in "must keep".
     const auto keep_at = out.find("Must keep");
@@ -7133,15 +7122,15 @@ void test_cli_retain_and_verify() {
           ("retain should print both sections in order: " + out).c_str());
     const std::string keep_part = out.substr(keep_at, drop_at - keep_at);
     const std::string drop_part = out.substr(drop_at);
-    check(keep_part.find("cdn_pack_v0100.bin") == std::string::npos &&
-          keep_part.find("cdn_pack_v0101.bin") == std::string::npos,
+    check(keep_part.find("pack_base_v0100_000.bin") == std::string::npos &&
+          keep_part.find("pack_delta_v0101_000.bin") == std::string::npos,
           ("pre-base packs must not be listed as needed: " + keep_part).c_str());
-    check(drop_part.find("cdn_pack_v0100.bin") != std::string::npos &&
-          drop_part.find("cdn_pack_v0101.bin") != std::string::npos,
+    check(drop_part.find("pack_base_v0100_000.bin") != std::string::npos &&
+          drop_part.find("pack_delta_v0101_000.bin") != std::string::npos,
           ("pre-base packs should be deletable: " + drop_part).c_str());
 
     // Applying retain's advice must leave the newest manifest verifiable.
-    for (const char* name : {"cdn_pack_v0100.bin", "cdn_pack_v0101.bin"}) {
+    for (const char* name : {"pack_base_v0100_000.bin", "pack_delta_v0101_000.bin"}) {
         std::error_code ec;
         check(fs::remove(fs::path(cdn) / name, ec) && !ec, "deleting a retired pack failed");
     }
@@ -7150,8 +7139,8 @@ void test_cli_retain_and_verify() {
     check(out.find("verify OK") != std::string::npos, ("verify should pass: " + out).c_str());
 
     // verify must catch a pack that is still referenced but gone.
-    const fs::path base_pack = fs::path(cdn) / "cdn_pack_v0201.bin";
-    const fs::path parked = root / "cdn_pack_v0201.parked";
+    const fs::path base_pack = fs::path(cdn) / "pack_delta_v0201_000.bin";
+    const fs::path parked = root / "pack_delta_v0201_000.parked";
     {
         std::error_code ec;
         fs::rename(base_pack, parked, ec);
@@ -7205,24 +7194,24 @@ void test_cli_retain_and_verify() {
                             "--key", "0:" + key_hex}, &out) == 0,
               ("width fixture pack failed: " + out).c_str());
         for (const char* id : {"9999", "10001", "10002", "261119"}) {
-            write_file(dir / (std::string("cdn_pack_v") + id + ".bin"), {'x'});
+            write_file(dir / (std::string("pack_delta_v") + id + "_000.bin"), {'x'});
         }
-        write_file(dir / "cdn_pack_v200.bak.bin", {'x'});
+        write_file(dir / "pack_delta_v200_000.bak.bin", {'x'});
 
         check(run_cli(exe, {"retain", "--cdn", dir.string()}, &out) == 0,
               ("retain on the width fixture failed: " + out).c_str());
-        const auto at9999 = out.find("cdn_pack_v9999.bin");
-        const auto at10001 = out.find("cdn_pack_v10001.bin");
+        const auto at9999 = out.find("pack_delta_v9999_000.bin");
+        const auto at10001 = out.find("pack_delta_v10001_000.bin");
         check(at9999 != std::string::npos && at10001 != std::string::npos,
               ("retain should list both ids: " + out).c_str());
         check(at9999 < at10001,
               ("ranges must be ordered numerically, not by file name: " + out).c_str());
-        check(out.find("cdn_pack_v10001.bin .. cdn_pack_v10002.bin") != std::string::npos,
+        check(out.find("pack_delta_v10001_000.bin .. pack_delta_v10002_000.bin") != std::string::npos,
               ("consecutive ids should compress: " + out).c_str());
         // The stray file is neither kept nor reprinted as an id it does not have.
-        check(out.find("cdn_pack_v0200.bin") == std::string::npos,
+        check(out.find("pack_delta_v0200_000.bin") == std::string::npos,
               ("a stray name must not be reprinted as a canonical pack: " + out).c_str());
-        check(out.find("ignoring cdn_pack_v200.bak.bin") != std::string::npos,
+        check(out.find("ignoring pack_delta_v200_000.bak.bin") != std::string::npos,
               ("the stray file should be called out: " + out).c_str());
     }
 
@@ -7241,6 +7230,563 @@ void test_cli_retain_and_verify() {
 
     fs::remove_all(root);
     std::cout << "[PASS] test_cli_retain_and_verify\n";
+}
+
+void test_fmt10_varint_roundtrip_and_malformed_rejection() {
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("Fmt10Key0"), 9);
+
+    auto make_chunk_id = [](uint8_t tag) {
+        Hash32 h{};
+        h.fill(tag);
+        return h;
+    };
+
+    // 1. Roundtrip across boundary integer values for all varint fields and both pack kinds.
+    std::vector<DownloadPlanEntry> plan = {
+        {make_chunk_id(0x01), 0u, 0u, kPackKindDelta, 0ull, 1u},
+        {make_chunk_id(0x02), 127u, 127u, kPackKindBase, 127ull, 127u},
+        {make_chunk_id(0x03), 128u, 128u, kPackKindDelta, 128ull, 128u},
+        {make_chunk_id(0x04), 16384u, 16384u, kPackKindBase, 16384ull, 65536u},
+        {make_chunk_id(0x05), std::numeric_limits<uint32_t>::max(),
+         std::numeric_limits<uint16_t>::max(), kPackKindBase,
+         std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint32_t>::max()},
+    };
+
+    FileEntry fe{};
+    fe.virtual_path = "ab/varint.bin";
+    fe.tags         = {"core"};
+    fe.raw_size     = 500;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        ChunkRef c{};
+        c.chunk_id   = plan[i].chunk_id;
+        c.raw_offset = i * 100;
+        c.raw_len    = 100;
+        c.comp_len   = plan[i].comp_len;
+        c.flags      = 0;
+        fe.chunks.push_back(c);
+    }
+
+    Manifest m{};
+    m.version = 100;
+    m.salt_id = 7;
+    m.envelopes.push_back(seal_envelope(0, "v100:key0", key0, {fe}, plan));
+    check(!m.envelopes[0].cipher_blob.empty(), "fmt10 envelope sealing failed");
+
+    const auto bytes = serialize_manifest(m);
+    check(!bytes.empty(), "fmt10 serialize_manifest failed");
+
+    Manifest parsed{};
+    check(deserialize_manifest(bytes.data(), bytes.size(), parsed),
+          "fmt10 deserialize_manifest roundtrip failed");
+    check(parsed.version == 100 && parsed.salt_id == 7, "fmt10 header mismatch");
+    check(parsed.envelopes.size() == 1 && parsed.envelopes[0].download_plan.size() == plan.size(),
+          "fmt10 plan size mismatch");
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const auto& a = plan[i];
+        const auto& b = parsed.envelopes[0].download_plan[i];
+        check(a.chunk_id == b.chunk_id &&
+                  a.remote_pack_kind == b.remote_pack_kind &&
+                  a.remote_pack_id == b.remote_pack_id &&
+                  a.remote_vol_id == b.remote_vol_id &&
+                  a.remote_offset == b.remote_offset &&
+                  a.comp_len == b.comp_len,
+              "fmt10 DownloadPlanEntry field mismatch after roundtrip");
+    }
+
+    // 2. Non-10 fmt_ver (e.g. fmt 9) is strictly rejected.
+    {
+        auto bad = bytes;
+        bad[4] = 9;
+        bad[5] = 0;
+        bad[6] = 0;
+        bad[7] = 0;
+        Manifest out{};
+        check(!deserialize_manifest(bad.data(), bad.size(), out),
+              "deserialize_manifest must reject fmt_ver=9");
+    }
+
+    // 3. Invalid remote_pack_kind (> 1) is rejected by both serializer and deserializer.
+    {
+        Manifest bad_m = m;
+        bad_m.envelopes[0].download_plan[0].remote_pack_kind = 2;
+        check(serialize_manifest(bad_m).empty(),
+              "serialize_manifest must reject remote_pack_kind=2");
+    }
+
+    // Helper to build a raw single-envelope fmt10 image with custom download_plan entry bytes.
+    auto build_raw_manifest = [&](const std::vector<uint8_t>& dp_tail_bytes) {
+        // Use a valid 1-entry envelope's header/cipher_blob and replace the single dp entry's
+        // fields after chunk_id(32).
+        std::vector<DownloadPlanEntry> one = {{make_chunk_id(0xAA), 1u, 0u, kPackKindBase, 0ull, 16u}};
+        FileEntry fe1{};
+        fe1.virtual_path = "ab/one.bin";
+        fe1.tags         = {"core"};
+        fe1.raw_size     = 16;
+        fe1.chunks.push_back(ChunkRef{one[0].chunk_id, 0, 16, 16, 0});
+        ManifestEnvelope env = seal_envelope(0, "v1:key0", key0, {fe1}, one);
+
+        auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(static_cast<uint8_t>(x & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+        };
+        std::vector<uint8_t> raw;
+        push_u32(raw, 0x464E4D43u); // CMNF
+        push_u32(raw, kManifestFmtVer);
+        push_u32(raw, 1u); // version
+        push_u32(raw, 1u); // salt_id
+        push_u32(raw, 1u); // env_count
+        push_u32(raw, env.key_id);
+        push_u32(raw, static_cast<uint32_t>(env.aad.size()));
+        raw.insert(raw.end(), env.aad.begin(), env.aad.end());
+        push_u32(raw, 1u); // dp_count
+        raw.insert(raw.end(), one[0].chunk_id.begin(), one[0].chunk_id.end());
+        raw.insert(raw.end(), dp_tail_bytes.begin(), dp_tail_bytes.end());
+        raw.push_back(env.plain_flags);
+        push_u32(raw, env.plain_raw_len);
+        push_u32(raw, static_cast<uint32_t>(env.cipher_blob.size()));
+        raw.insert(raw.end(), env.cipher_blob.begin(), env.cipher_blob.end());
+        return raw;
+    };
+
+    // Sanity check: valid canonical tail parses cleanly.
+    {
+        // kind=1, pack_id=1, vol_id=0, offset=0, comp_len=16
+        const auto good_raw = build_raw_manifest({0x01, 0x01, 0x00, 0x00, 0x10});
+        Manifest out{};
+        check(deserialize_manifest(good_raw.data(), good_raw.size(), out),
+              "hand-built valid fmt10 manifest must parse");
+    }
+
+    // 4. Malformed cases: invalid pack_kind, truncated varint, >10-byte varint, 10th-byte overflow,
+    //    non-canonical trailing 0x00, u32 overflow, u16 overflow.
+    const std::vector<std::pair<const char*, std::vector<uint8_t>>> bad_cases = {
+        {"invalid pack_kind=2", {0x02, 0x01, 0x00, 0x00, 0x10}},
+        {"invalid pack_kind=0xFF", {0xFF, 0x01, 0x00, 0x00, 0x10}},
+        {"non-canonical trailing 0x00 for pack_id=0", {0x01, 0x80, 0x00, 0x00, 0x00, 0x10}},
+        {"non-canonical trailing 0x00 for pack_id=1", {0x01, 0x81, 0x00, 0x00, 0x00, 0x10}},
+        {"non-canonical trailing 0x00 for vol_id=0", {0x01, 0x01, 0x80, 0x00, 0x00, 0x10}},
+        {"overlong >10-byte varint",
+         {0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x00, 0x00, 0x10}},
+        {"10th-byte overflow (>UINT64_MAX)",
+         {0x01, 0x01, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0x10}},
+        {"u32 overflow on remote_pack_id (2^32)",
+         {0x01, 0x80, 0x80, 0x80, 0x80, 0x10, 0x00, 0x00, 0x10}},
+        {"u16 overflow on remote_vol_id (65536)",
+         {0x01, 0x01, 0x80, 0x80, 0x04, 0x00, 0x10}},
+        {"u32 overflow on comp_len (2^32)",
+         {0x01, 0x01, 0x00, 0x00, 0x80, 0x80, 0x80, 0x80, 0x10}},
+    };
+    for (const auto& tc : bad_cases) {
+        const auto raw = build_raw_manifest(tc.second);
+        Manifest out{};
+        check(!deserialize_manifest(raw.data(), raw.size(), out),
+              (std::string("malformed fmt10 must be rejected: ") + tc.first).c_str());
+    }
+
+    // Truncated stream inside a continuation varint.
+    {
+        auto raw = build_raw_manifest({0x01, 0x80, 0x80});
+        raw.resize(raw.size() - 10); // truncate mid-envelope
+        Manifest out{};
+        check(!deserialize_manifest(raw.data(), raw.size(), out),
+              "truncated fmt10 stream must be rejected");
+        // Strictly truncate right after a continuation byte (0x80) at EOF.
+        std::vector<uint8_t> trunc_varint = {
+            0x43, 0x4D, 0x4E, 0x46, // CMNF
+            10, 0, 0, 0,            // fmt 10
+            1, 0, 0, 0,             // version
+            1, 0, 0, 0,             // salt_id
+            1, 0, 0, 0,             // env_count
+            0, 0, 0, 0,             // key_id
+            0, 0, 0, 0,             // empty aad
+            1, 0, 0, 0,             // dp_count
+        };
+        trunc_varint.insert(trunc_varint.end(), 32, 0x55); // chunk_id
+        trunc_varint.push_back(0x01);                      // kind
+        trunc_varint.push_back(0x80);                      // incomplete varint at EOF
+        check(!deserialize_manifest(trunc_varint.data(), trunc_varint.size(), out),
+              "truncated varint at EOF must be rejected");
+    }
+
+    // 5. Range merging groups strictly by (remote_pack_kind, remote_pack_id, remote_vol_id).
+    {
+        const fs::path dir = test_temp_root() / "casvfs_fmt10_merge";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        CasVfs vfs(VfsConfig{(dir / "store").string(), 1u << 20, 0});
+        check(vfs.init(), "fmt10 merge vfs init failed");
+        vfs.add_key(0, key0);
+
+        std::vector<DownloadPlanEntry> multi_plan = {
+            {make_chunk_id(0x11), 100u, 0u, kPackKindBase,  0ull, 100u},
+            {make_chunk_id(0x12), 100u, 0u, kPackKindBase,  100ull, 100u}, // merges with 0x11
+            {make_chunk_id(0x13), 100u, 1u, kPackKindBase,  200ull, 100u}, // different vol_id
+            {make_chunk_id(0x14), 100u, 0u, kPackKindDelta, 200ull, 100u}, // different pack_kind
+        };
+        FileEntry f{};
+        f.virtual_path = "ab/split.bin";
+        f.tags         = {"core"};
+        f.raw_size     = 400;
+        for (size_t i = 0; i < multi_plan.size(); ++i) {
+            f.chunks.push_back(ChunkRef{multi_plan[i].chunk_id, i * 100, 100, 100, 0});
+        }
+        Manifest mm{};
+        mm.version = 100;
+        mm.salt_id = 1;
+        mm.envelopes.push_back(seal_envelope(0, "v100:key0", key0, {f}, multi_plan));
+        const auto ranges = vfs.build_range_sync_plan(mm);
+        check(ranges.size() == 3,
+              ("ranges across (kind, pack_id, vol_id) must stay separate, got " +
+               std::to_string(ranges.size())).c_str());
+        // Sorted by (pack_kind, pack_id, vol_id): Delta(0,100,0), Base(1,100,0), Base(1,100,1).
+        check(ranges[0].remote_pack_kind == kPackKindDelta && ranges[0].remote_vol_id == 0 &&
+                  ranges[0].chunks.size() == 1,
+              "first range must be Delta vol 0");
+        check(ranges[1].remote_pack_kind == kPackKindBase && ranges[1].remote_vol_id == 0 &&
+                  ranges[1].chunks.size() == 2 && ranges[1].start_offset == 0 &&
+                  ranges[1].end_offset == 199,
+              "second range must merge Base vol 0 chunks");
+        check(ranges[2].remote_pack_kind == kPackKindBase && ranges[2].remote_vol_id == 1 &&
+                  ranges[2].chunks.size() == 1,
+              "third range must be Base vol 1");
+        fs::remove_all(dir, ec);
+    }
+
+    std::cout << "[PASS] test_fmt10_varint_roundtrip_and_malformed_rejection\n";
+}
+
+void test_base_multi_volume_and_tail_clustering() {
+    const std::string exe = cli_bin();
+    const fs::path root = test_temp_root() / "casvfs_multi_vol_base";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("MultiVolSalt"), 12);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("MultiVolKey0"), 12);
+    const std::string salt_hex = to_hex(salt);
+    const std::string key_hex  = to_hex(key0);
+
+    const fs::path src = root / "src";
+    const fs::path cdn = root / "cdn";
+
+    // Build incompressible random files so compressed sizes are close to raw sizes:
+    //  - f1..f4: 40 KiB each (~160 KiB total) -> spans multiple 64 KiB volumes
+    //  - big.bin: 80 KiB single chunk (using min_size = 96 KiB) -> tests single oversized chunk > 64 KiB
+    write_random_file(src / "ab/f1.bin", 40 * 1024, 101);
+    write_random_file(src / "ab/f2.bin", 40 * 1024, 102);
+    write_random_file(src / "ab/f3.bin", 40 * 1024, 103);
+    write_random_file(src / "ab/big.bin", 80 * 1024, 104);
+
+    // 1. Base v100 with max_pack_size = 64 KiB and min_size = 96 KiB so big.bin stays 1 chunk (> 64 KiB).
+    IngestOptions o100{};
+    o100.input_dir          = src.string();
+    o100.output_dir         = cdn.string();
+    o100.version            = 100;
+    o100.pack_id            = 100;
+    o100.pack_mode          = PackMode::Base;
+    o100.max_pack_size      = 64ULL * 1024ULL;
+    o100.cdc_config.min_size = 96 * 1024;
+    o100.cdc_config.avg_size = 128 * 1024;
+    o100.cdc_config.max_size = 256 * 1024;
+    o100.global_salt        = salt;
+    o100.salt_id            = 1;
+    o100.envelope_keys[0]   = key0;
+
+    IngestReport r100{};
+    std::string err;
+    check(run_ingest(o100, r100, err), ("multi-vol base v100 failed: " + err).c_str());
+    check(r100.pack_paths.size() >= 4,
+          ("v100 must split into >= 4 volumes (including solo oversized chunk), got " +
+           std::to_string(r100.pack_paths.size())).c_str());
+    check(r100.pack_vols.size() == r100.pack_paths.size(), "pack_vols size mismatch");
+    for (size_t i = 0; i < r100.pack_paths.size(); ++i) {
+        check(r100.pack_vols[i] == static_cast<uint16_t>(i), "vol ids must be sequential 0..N-1");
+        check(fs::is_regular_file(r100.pack_paths[i]), "every reported volume must exist");
+    }
+    // At least one volume must exceed 64 KiB (the solo 80 KiB chunk) without looping.
+    bool saw_oversized_solo = false;
+    for (const auto& p : r100.pack_paths) {
+        if (fs::file_size(p) > o100.max_pack_size) saw_oversized_solo = true;
+    }
+    check(saw_oversized_solo, "a single chunk > max_pack_size must occupy its own volume");
+
+    // Verify base.json and release_v0100.json record pack_kind and packs array.
+    BaseRecord brec{};
+    check(read_base_record(cdn.string(), brec), "read_base_record failed for multi-vol v100");
+    check(brec.base_version == 100 && brec.pack_id == 100 && brec.pack_kind == "base",
+          "base.json fields mismatch");
+    check(brec.packs.size() == r100.pack_paths.size(),
+          "base.json packs list must include every volume");
+
+    Manifest m100{};
+    check(load_manifest_file(r100.manifest_path, m100), "v100 manifest load failed");
+
+    // 2. Base v101 with tail_clustering enabled (previous_manifests = {m100}) and > 80 KiB of new
+    //    data so the tail does NOT fit in front's last volume -> zero-copy tail volume adoption!
+    write_random_file(src / "ab/new1.bin", 50 * 1024, 201);
+    write_random_file(src / "ab/new2.bin", 50 * 1024, 202);
+
+    IngestOptions o101 = o100;
+    o101.version            = 101;
+    o101.pack_id            = 101;
+    o101.previous_manifests = {m100};
+
+    IngestReport r101{};
+    check(run_ingest(o101, r101, err), ("multi-vol tail-clustered base v101 failed: " + err).c_str());
+    check(r101.pack_paths.size() >= r100.pack_paths.size() + 2,
+          ("v101 must adopt >= 2 independent tail volumes, got " +
+           std::to_string(r101.pack_paths.size())).c_str());
+
+    // Confirm all new chunks live in higher volume IDs than all carried front chunks.
+    std::unordered_set<Hash32, Hash32Hash> old_chunks;
+    m100.for_each_plan_entry([&](const DownloadPlanEntry& dp) { old_chunks.insert(dp.chunk_id); });
+    Manifest m101{};
+    check(load_manifest_file(r101.manifest_path, m101), "v101 manifest load failed");
+    uint16_t max_front_vol = 0;
+    uint16_t min_tail_vol  = std::numeric_limits<uint16_t>::max();
+    m101.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+        check(dp.remote_pack_kind == kPackKindBase && dp.remote_pack_id == 101u,
+              "v101 base manifest must reference only base pack 101");
+        if (old_chunks.count(dp.chunk_id)) {
+            max_front_vol = std::max(max_front_vol, dp.remote_vol_id);
+        } else {
+            min_tail_vol = std::min(min_tail_vol, dp.remote_vol_id);
+        }
+    });
+    check(min_tail_vol > max_front_vol,
+          "tail-clustered new chunks must land in dedicated zero-copy tail volumes after front");
+
+    // No staging temp files left behind.
+    for (const auto& entry : fs::directory_iterator(cdn)) {
+        check(entry.path().filename().string().find(".tmp") == std::string::npos,
+              "multi-volume ingest must not leave staging files behind");
+    }
+
+    // 3. CLI verify / sync / activate / dump / retain end-to-end (when CLI binary is available).
+    if (!exe.empty()) {
+        std::string out;
+        // Review fix #4: sync without required args prints Usage and returns 1.
+        check(run_cli(exe, {"sync", "--store", (root / "store").string()}, &out) != 0,
+              "sync missing --cdn/--manifest must fail");
+        check(out.find("Usage:") != std::string::npos,
+              ("sync missing args should print Usage: " + out).c_str());
+
+        check(run_cli(exe, {"verify", "--manifest", r101.manifest_path, "--cdn", cdn.string()},
+                      &out) == 0,
+              ("verify v101 multi-vol failed: " + out).c_str());
+        check(out.find("verify OK") != std::string::npos, "verify v101 must report OK");
+
+        const fs::path store = root / "store";
+        check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", cdn.string(),
+                            "--manifest", r101.manifest_path, "--key", "0:" + key_hex}, &out) == 0,
+              ("sync v101 multi-vol failed: " + out).c_str());
+        check(run_cli(exe, {"activate", "--store", store.string(),
+                            "--manifest", r101.manifest_path, "--key", "0:" + key_hex}, &out) == 0,
+              ("activate v101 multi-vol failed: " + out).c_str());
+
+        const fs::path dumped_big = root / "dumped_big.bin";
+        const fs::path dumped_new = root / "dumped_new2.bin";
+        check(run_cli(exe, {"dump", "--store", store.string(), "--file", "ab/big.bin",
+                            "--out", dumped_big.string(), "--key", "0:" + key_hex}, &out) == 0,
+              ("dump big.bin failed: " + out).c_str());
+        check(run_cli(exe, {"dump", "--store", store.string(), "--file", "ab/new2.bin",
+                            "--out", dumped_new.string(), "--key", "0:" + key_hex}, &out) == 0,
+              ("dump new2.bin failed: " + out).c_str());
+        check(read_file(dumped_big) == read_file(src / "ab/big.bin"),
+              "oversized solo-volume file content mismatch");
+        check(read_file(dumped_new) == read_file(src / "ab/new2.bin"),
+              "zero-copy tail-volume file content mismatch");
+
+        check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--verbose"}, &out) == 0,
+              ("retain multi-vol failed: " + out).c_str());
+        const auto keep_pos = out.find("Must keep");
+        const auto drop_pos = out.find("Deletable");
+        check(keep_pos != std::string::npos && drop_pos != std::string::npos && keep_pos < drop_pos,
+              ("retain output missing sections: " + out).c_str());
+        const std::string keep_sec = out.substr(keep_pos, drop_pos - keep_pos);
+        const std::string drop_sec = out.substr(drop_pos);
+        for (const auto& p : r101.pack_paths) {
+            const std::string fname = fs::path(p).filename().string();
+            check(keep_sec.find(fname) != std::string::npos,
+                  ("retain must keep every v101 base volume: " + fname).c_str());
+        }
+        for (const auto& p : r100.pack_paths) {
+            const std::string fname = fs::path(p).filename().string();
+            check(drop_sec.find(fname) != std::string::npos,
+                  ("retain must mark every retired v100 volume deletable: " + fname).c_str());
+        }
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_base_multi_volume_and_tail_clustering\n";
+}
+
+void test_meta_dir_and_compressed_md5_sidecar() {
+    const std::string exe = cli_bin();
+    const fs::path root = test_temp_root() / "casvfs_meta_dir_zst";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("MetaDirSalt"), 11);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("MetaDirKey0"), 11);
+    const std::string salt_hex = to_hex(salt);
+    const std::string key_hex  = to_hex(key0);
+
+    const fs::path src_v1 = root / "src_v1";
+    const fs::path src_v2 = root / "src_v2";
+    const fs::path cdn    = root / "cdn";
+    const fs::path meta   = root / "meta";
+
+    std::vector<uint8_t> keep_a(48 * 1024, 0x31);
+    std::vector<uint8_t> keep_b(48 * 1024, 0x32);
+    std::vector<uint8_t> edit_1(32 * 1024, 0x33);
+    std::vector<uint8_t> edit_2(32 * 1024, 0x34);
+
+    write_file(src_v1 / "ab/keep_a.bin", keep_a);
+    write_file(src_v1 / "ab/keep_b.bin", keep_b);
+    write_file(src_v1 / "ab/edit.bin",   edit_1);
+
+    write_file(src_v2 / "ab/keep_a.bin", keep_a);
+    write_file(src_v2 / "ab/keep_b.bin", keep_b);
+    write_file(src_v2 / "ab/edit.bin",   edit_2);
+
+    const std::string d_keep_a = to_hex(blake3_hash(keep_a.data(), keep_a.size())).substr(0, 32);
+    const std::string d_keep_b = to_hex(blake3_hash(keep_b.data(), keep_b.size())).substr(0, 32);
+    const std::string d_edit_1 = to_hex(blake3_hash(edit_1.data(), edit_1.size())).substr(0, 32);
+    const std::string d_edit_2 = to_hex(blake3_hash(edit_2.data(), edit_2.size())).substr(0, 32);
+
+    // 1. Library-level test: --meta-dir isolates base.json / release_*.json / .md5.zst from cdn/.
+    IngestOptions o200{};
+    o200.input_dir        = src_v1.string();
+    o200.output_dir       = cdn.string();
+    o200.meta_dir         = meta.string();
+    o200.version          = 200;
+    o200.pack_id          = 200;
+    o200.pack_mode        = PackMode::Base;
+    o200.global_salt      = salt;
+    o200.salt_id          = 1;
+    o200.envelope_keys[0] = key0;
+    o200.include_files    = {"ab/keep_a.bin", "ab/keep_b.bin", "ab/edit.bin"};
+    o200.expected_md5     = {
+        {"ab/keep_a.bin", d_keep_a},
+        {"ab/keep_b.bin", d_keep_b},
+        {"ab/edit.bin",   d_edit_1},
+    };
+
+    IngestReport r200{};
+    std::string err;
+    check(run_ingest(o200, r200, err), ("meta_dir base v200 failed: " + err).c_str());
+
+    // CDN dir must hold ONLY manifest_v0200.bin and pack_base_v0200_000.bin (no json or md5!).
+    check(fs::is_regular_file(cdn / "manifest_v0200.bin"), "cdn must hold manifest");
+    check(fs::is_regular_file(cdn / "pack_base_v0200_000.bin"), "cdn must hold base pack");
+    for (const auto& entry : fs::directory_iterator(cdn)) {
+        const std::string name = entry.path().filename().string();
+        check(name.find(".json") == std::string::npos && name.find(".md5") == std::string::npos,
+              ("CDN dir must not contain metadata files, found: " + name).c_str());
+    }
+
+    // Meta dir must hold base.json, release_v0200.json, and manifest_v0200.bin.md5.zst.
+    const fs::path sidecar_zst = meta / "manifest_v0200.bin.md5.zst";
+    check(fs::is_regular_file(meta / "base.json"), "meta_dir must hold base.json");
+    check(fs::is_regular_file(meta / "release_v0200.json"), "meta_dir must hold release_v0200.json");
+    check(fs::is_regular_file(sidecar_zst), "meta_dir must hold manifest_v0200.bin.md5.zst");
+
+    // Verify zstd magic header (0xFD2FB528 little-endian: 28 B5 2F FD).
+    const auto zst_bytes = read_file(sidecar_zst);
+    check(zst_bytes.size() >= 4 && zst_bytes[0] == 0x28 && zst_bytes[1] == 0xB5 &&
+              zst_bytes[2] == 0x2F && zst_bytes[3] == 0xFD,
+          "sidecar must be a valid zstd frame");
+
+    // Verify read_digest_sidecar handles both .md5.zst and legacy plaintext .md5.
+    std::unordered_map<std::string, std::string> loaded_zst;
+    check(read_digest_sidecar(sidecar_zst.string(), loaded_zst) == 3,
+          "read_digest_sidecar must load 3 entries from .md5.zst");
+    check(loaded_zst["ab/keep_a.bin"] == d_keep_a && loaded_zst["ab/edit.bin"] == d_edit_1,
+          "zst sidecar digest values mismatch");
+
+    const fs::path legacy_md5 = root / "legacy.md5";
+    {
+        std::string txt = d_keep_a + "\tab/keep_a.bin\n" + d_keep_b + "\tab/keep_b.bin\n";
+        write_file(legacy_md5, std::vector<uint8_t>(txt.begin(), txt.end()));
+    }
+    std::unordered_map<std::string, std::string> loaded_plain;
+    check(read_digest_sidecar(legacy_md5.string(), loaded_plain) == 2,
+          "read_digest_sidecar must remain compatible with legacy plaintext .md5");
+    check(loaded_plain["ab/keep_a.bin"] == d_keep_a, "legacy sidecar digest mismatch");
+
+    // 2. Delta v201 using loaded .md5.zst sidecar carries over the 2 unchanged files.
+    IngestOptions o201 = o200;
+    o201.input_dir   = src_v2.string();
+    o201.version     = 201;
+    o201.pack_id     = 201;
+    o201.pack_mode   = PackMode::Delta;
+    o201.expected_md5["ab/edit.bin"] = d_edit_2;
+    o201.previous_md5 = loaded_zst;
+    check(load_previous_manifest_chain(cdn.string(), o201.previous_manifests, err, meta.string()),
+          ("load_previous_manifest_chain with meta_dir failed: " + err).c_str());
+
+    IngestReport r201{};
+    check(run_ingest(o201, r201, err), ("meta_dir delta v201 failed: " + err).c_str());
+    check(r201.files_skipped == 2,
+          ("delta v201 must carry over 2 unchanged files from .md5.zst, got " +
+           std::to_string(r201.files_skipped)).c_str());
+    check(fs::is_regular_file(meta / "release_v0201.json"), "meta_dir must hold release_v0201.json");
+    check(fs::is_regular_file(meta / "manifest_v0201.bin.md5.zst"),
+          "meta_dir must hold v201 .md5.zst");
+
+    // CDN dir is STILL completely free of metadata files!
+    for (const auto& entry : fs::directory_iterator(cdn)) {
+        const std::string name = entry.path().filename().string();
+        check(name.find(".json") == std::string::npos && name.find(".md5") == std::string::npos,
+              ("CDN dir must stay free of metadata after delta pack, found: " + name).c_str());
+    }
+
+    // 3. CLI end-to-end: pack --meta-dir carry-over + make-patch naming + retain --meta-dir.
+    if (!exe.empty()) {
+        const fs::path flist2 = root / "files_v202.txt";
+        {
+            std::string body =
+                "ab/keep_a.bin = core @" + d_keep_a + "\n"
+                "ab/keep_b.bin = core @" + d_keep_b + "\n"
+                "ab/edit.bin = core @" + d_edit_2 + "\n";
+            write_file(flist2, std::vector<uint8_t>(body.begin(), body.end()));
+        }
+        std::string out;
+        check(run_cli(exe, {"pack", "--in", src_v2.string(), "--out", cdn.string(),
+                            "--meta-dir", meta.string(), "--version", "202",
+                            "--pack-mode", "delta", "--prev-manifest", cdn.string(),
+                            "--file-list", flist2.string(),
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+              ("CLI delta v202 with --meta-dir failed: " + out).c_str());
+        check(out.find("manifest_v0201.bin.md5.zst") != std::string::npos,
+              ("CLI pack must load .md5.zst from --meta-dir: " + out).c_str());
+        check(out.find("Pack Chunks:     0") != std::string::npos,
+              ("CLI delta v202 with all unchanged digests must emit 0 new chunks: " + out).c_str());
+
+        // make-patch outputs manifest_patch_v0200_to_v0201_p0001.bin.
+        check(run_cli(exe, {"make-patch", "--from", (cdn / "manifest_v0200.bin").string(),
+                            "--to", (cdn / "manifest_v0201.bin").string(),
+                            "--out", cdn.string(), "--patch", "1",
+                            "--key", "0:" + key_hex}, &out) == 0,
+              ("CLI make-patch failed: " + out).c_str());
+        check(fs::is_regular_file(cdn / "manifest_patch_v0200_to_v0201_p0001.bin"),
+              "make-patch must write manifest_patch_v<from>_to_v<to>_p<id>.bin");
+
+        // retain --cdn --meta-dir reads base.json from meta/ and scans manifest_patch_v*.bin.
+        check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                            "--verbose"}, &out) == 0,
+              ("CLI retain --meta-dir failed: " + out).c_str());
+        check(out.find("Base: v200") != std::string::npos,
+              ("retain --meta-dir must read base.json from meta_dir: " + out).c_str());
+        check(out.find("manifest_patch_v0200_to_v0201_p0001.bin") != std::string::npos,
+              ("retain must scan manifest_patch_v*.bin patches: " + out).c_str());
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_meta_dir_and_compressed_md5_sidecar\n";
 }
 
 int main() {
@@ -7305,6 +7851,9 @@ int main() {
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();
+    test_fmt10_varint_roundtrip_and_malformed_rejection();
+    test_base_multi_volume_and_tail_clustering();
+    test_meta_dir_and_compressed_md5_sidecar();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

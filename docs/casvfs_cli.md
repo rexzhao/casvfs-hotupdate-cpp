@@ -1,6 +1,6 @@
 # casvfs_cli 使用手册
 
-面向 **fmt 9**。若与 `casvfs_cli --help` 输出不一致，以程序为准。
+面向 **fmt 10**。若与 `casvfs_cli --help` 输出不一致，以程序为准。
 
 ---
 
@@ -95,12 +95,24 @@ casvfs_cli pack --config deploy/casvfs/v0201.conf --version 261205   # 临时覆
 
 ```bash
 casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex> \
-                [--pack-id N] [--pack-mode base|delta] [--prev-manifest <path>...] \
+                [--meta-dir <dir>] [--pack-id N] [--pack-mode base|delta] \
+                [--max-pack-size <bytes>] [--prev-manifest <path>...] \
                 [--file-list F] [--tags T...] [--tag-prefix P...] [--exclude-tags T...] \
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
 ```
 
-产物写进 `--out`：一份 `manifest_vNNNN.bin` + 一个 `cdn_pack_vNNNN.bin` + 一个 `release_vNNNN.json`。
+**统一产物命名与目录隔离**
+
+- CDN 目录（`--out`）：
+  - 完整版本清单：`manifest_v0100.bin`
+  - 整包数据分卷：`pack_base_v0100_000.bin`、`pack_base_v0100_001.bin` ...
+  - 增量数据分卷：`pack_delta_v0101_000.bin`（超阈值自动滚 `_001.bin` ...）
+- CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`，无需上传 CDN）：
+  - 发布记录：`release_v0100.json`（含 `"pack_kind"` 与 `"packs": [...]` 全卷列表）
+  - 基线锚点：`base.json`（仅 `base` 模式写入）
+  - 增量加速侧车：`manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
+
+`--max-pack-size <bytes>` 控制单卷切分上限，默认 `2 GiB`（`2147483648`），设为 `0` 关闭分卷（全量写入 `_000.bin`）。单个大于阈值的块允许独占一卷。
 
 **两种模式**
 
@@ -130,11 +142,11 @@ ab/ui/lobby.ab = core @aabcf4bf0dc1484b69137c949f82fa6b
 
 配合 `--prev-manifest` 使用时，若这个摘要与上一版记录的相同，`pack` 就**不读这个文件**——切块、压缩、加密全部跳过，条目直接从上一版清单搬过来。一个没变的文件因此只花一次 stat，而不是一次完整读取。
 
-上一版的摘要来自 pack 自己写的 `<manifest>.md5` 旁路文件：
+上一版的摘要来自 pack 自己写在 `--meta-dir`（默认 `--out`）里的 `<manifest>.md5.zst` 旁路文件（读取时兼容旧纯文本 `.md5`）：
 
 ```
-cdn/manifest_v0200.bin        清单
-cdn/manifest_v0200.bin.md5    摘要旁路，一行 "md5<TAB>path"
+cdn/manifest_v0200.bin              清单（上传 CDN）
+meta/manifest_v0200.bin.md5.zst     zstd 压缩摘要旁路，解压后一行 "md5<TAB>path"
 ```
 
 旁路文件缺失、摘要对不上、文件在上一版里不存在、或者用了 `--ab-rewrite`（它会在打包前改写内容，摘要便不再描述被打包的东西）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
@@ -175,7 +187,7 @@ casvfs_cli plan --store <dir> --manifest <path> [--cdn <dir>] [--verbose] [--jso
 
 | 情况 | 行为 |
 |---|---|
-| 什么都没传，`include_all_when_empty = true` | 整个 release |
+| 什么都没传（未设置任何 selector） | 整个 release |
 | 只传 `--locked-key-id 20101` | **只有** 20101，公开资源 0 字节 |
 | `--tag core` + `--locked-key-id 20101` | core 的块 + 20101 整份，跳过 `hd_tex` 和其他活动 |
 | 已经持有 20101 的密钥 | 改按 tag 过滤——否则解锁后还会继续拉它排除的 tag |
@@ -194,8 +206,8 @@ casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...
 
 ```bash
 casvfs_cli sync --store ./s --cdn ./cdn \
-                --patch ./cdn/patch_v0100_p0001.bin \
-                --patch ./cdn/patch_v0101_p0002.bin --key 0:<hex>
+                --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin \
+                --patch ./cdn/manifest_patch_v0101_to_v0102_p0002.bin --key 0:<hex>
 ```
 
 链的价值在**只下末端需要的块**：patch1 改过、patch2 又改的文件只按 v102 下载；patch1 加了、patch2 删了的文件一块都不下。断链（`base_version` 接不上）会被拒绝并指出差在哪一步。
@@ -223,7 +235,7 @@ casvfs_cli make-patch --from <manifest_vA.bin> --to <manifest_vB.bin> \
                       --out <dir> --patch <id> --key id:hex... [--max-files N] [--level N]
 ```
 
-需要**两个版本所有信封的密钥**。产物 `patch_v<A>_p<id>.bin`。
+需要**两个版本所有信封的密钥**。产物 `manifest_patch_v<A>_to_v<B>_p<id>.bin`。
 
 patch 只描述「文件表从 A 到 B 的差量」：变了的文件带新块，删掉的文件进墓碑列表。构造算法在 `docs/casvfs_patch_design.md`。
 
@@ -266,10 +278,10 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 ### 3.9 `retain` — 哪些 pack 还不能删
 
 ```bash
-casvfs_cli retain --cdn <dir> [--base-version N] [--verbose]
+casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version N] [--verbose]
 ```
 
-扫目录里的所有 manifest，列出它们仍然引用的 `cdn_pack_v*.bin`。没被任何清单引用的 pack 可以删。
+扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_base_v*.bin` / `pack_delta_v*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。若打包时使用了 `--meta-dir`，`retain` 同样传 `--meta-dir` 读取 `base.json`。
 
 ### 3.10 `verify` — 核对 CDN 目录完整性
 
@@ -277,7 +289,7 @@ casvfs_cli retain --cdn <dir> [--base-version N] [--verbose]
 casvfs_cli verify --manifest <path> [--cdn <dir>]
 ```
 
-按清单里每个 `remote_pack_id` / `remote_offset` / `comp_len` 检查对应 pack 是否存在、长度是否覆盖。
+按清单里每个 `(remote_pack_kind, remote_pack_id, remote_vol_id, remote_offset, comp_len)` 检查对应分卷是否存在、长度是否覆盖。
 
 ### 3.11 `inspect` — 看一份清单
 
@@ -357,7 +369,8 @@ casvfs_cli sync --store ./s --cdn ./cdn --manifest ./cdn/m.bin --locked-key-id 2
 ```bash
 casvfs_cli make-patch --from ./cdn/manifest_v0100.bin --to ./cdn/manifest_v0101.bin \
                       --out ./cdn --patch 1 --key 0:<hex>
-casvfs_cli sync --store ./s --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin --key 0:<hex>
+casvfs_cli sync --store ./s --cdn ./cdn \
+                --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin --key 0:<hex>
 # patch 直接生效，不需要 activate
 casvfs_cli gc   --store ./s --threshold 0.35 --max-volumes 3 --keep-manifest ./cdn/m.bin
 ```
@@ -384,4 +397,5 @@ casvfs_cli gc     --store ./s --tag core    # 只保留 core，回收其余
 | `--mode`（plan） | 恢复为按 tag 收窄，不再是死开关 |
 | `sync --activate` | 删除。`sync` 只下载，挂载归 `activate` |
 | `--pending` / `--no-pin` / `--version`（activate） | 删除。挂载即原子写，没有 pending 清单 |
+| `casvfs_plan_set_include_all_when_empty` / `include_all_when_empty` | 删除。未设置任何 selector 时始终匹配全部 |
 | Unity C# 绑定 | 删除。客户端直接用 C ABI |

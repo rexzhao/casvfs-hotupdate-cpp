@@ -547,6 +547,26 @@ int main() {
         check(!has_token(out, "--file-list"), "file-list must not reach the sync parser");
     }
 
+    // 8. max-pack-size and meta-dir expand cleanly, and meta-dir rebases against the .conf dir.
+    {
+        const fs::path conf = root / "deploy/meta.conf";
+        write_file(conf, "[pack]\nmax-pack-size = 65536\nmeta-dir = ../meta\n[retain]\ncdn = ../cdn\nmeta-dir = ../meta\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("pack meta-dir expansion failed: ") + err).c_str());
+        check(last_token_value(out, "--max-pack-size") == "65536",
+              "max-pack-size must reach pack");
+        check(last_token_value(out, "--meta-dir") == under(conf, "../meta"),
+              "meta-dir must rebase against the conf directory for pack");
+
+        std::vector<std::string> rout, rtrace;
+        check(expand_args({"casvfs_cli", "retain", "--config", conf.string()}, rout, rtrace, err),
+              (std::string("retain meta-dir expansion failed: ") + err).c_str());
+        check(last_token_value(rout, "--meta-dir") == under(conf, "../meta"),
+              "meta-dir must rebase against the conf directory for retain");
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] cli config expansion (env:/file:, include, sections, precedence, errors)\n";
     return 0;

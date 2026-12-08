@@ -42,10 +42,12 @@ bool same_file(const FileEntry& a, const FileEntry& b) {
     return true;
 }
 
-std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint32_t id) {
+std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint32_t target,
+                                uint32_t id) {
     std::ostringstream oss;
-    oss << out_dir << "/patch_v" << std::setw(4) << std::setfill('0') << base << "_p"
-        << std::setw(4) << std::setfill('0') << id << ".bin";
+    oss << out_dir << "/manifest_patch_v" << std::setw(4) << std::setfill('0') << base
+        << "_to_v" << std::setw(4) << std::setfill('0') << target
+        << "_p" << std::setw(4) << std::setfill('0') << id << ".bin";
     return oss.str();
 }
 
@@ -215,7 +217,7 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         err = "cannot create " + out_dir + ": " + dir_ec.message();
         return false;
     }
-    const std::string path = patch_file_path_for(out_dir, from.version, patch_id);
+    const std::string path = patch_file_path_for(out_dir, from.version, to.version, patch_id);
     if (!save_patch_manifest_file(path, patch)) {
         err = "cannot write " + path;
         return false;

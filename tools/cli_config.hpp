@@ -43,7 +43,8 @@ inline const std::vector<OptionSpec>& all_options() {
         {"cdn", true},             {"manifest", true},        {"file", true},
         {"old", true},             {"new", true},             {"version", true},
         {"salt", true},            {"salt-id", true},         {"pack-id", true},
-        {"pack-mode", true},       {"key", true},
+        {"pack-mode", true},       {"max-pack-size", true},   {"meta-dir", true},
+        {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
         {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
@@ -69,8 +70,8 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "delta-out", "version", "salt", "salt-id", "pack-id",
-        "pack-mode", "allow-salt-change", "key", "rule", "domain-rule",
+        "in", "out", "delta-out", "meta-dir", "version", "salt", "salt-id", "pack-id",
+        "pack-mode", "max-pack-size", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads", "ab-rewrite",
         "assume-transform-unchanged",
@@ -102,7 +103,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
-    static const std::vector<std::string> retain = {"cdn", "out", "base-version", "verbose"};
+    static const std::vector<std::string> retain = {"cdn", "out", "meta-dir", "base-version", "verbose"};
     static const std::vector<std::string> verify = {"manifest", "cdn", "out"};
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
 
@@ -308,12 +309,12 @@ inline bool is_path_option(const std::string& command, const std::string& key) {
     if (key == "pack") return false; // never reached; kept for readability
     if (command == "pack") {
         // delta-out is the older spelling of out and names the same directory.
-        return key == "in" || key == "out" || key == "delta-out" || key == "file-list" ||
-               key == "prev-manifest";
+        return key == "in" || key == "out" || key == "delta-out" || key == "meta-dir" ||
+               key == "file-list" || key == "prev-manifest";
     }
     // A path written in a config file is relative to that file, so every option that names one has
     // to be listed here or the value silently stays relative to the caller's working directory.
-    if (key == "store" || key == "cdn") return true;
+    if (key == "store" || key == "cdn" || key == "meta-dir") return true;
     if (key == "manifest") return true;      // activate / inspect / plan / sync / verify
     if (key == "out") return true;           // dump destination, retain/verify alias of --cdn
     if (key == "keep-manifest") return true; // gc: a release to protect

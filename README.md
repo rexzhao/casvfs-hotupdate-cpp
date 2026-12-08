@@ -15,13 +15,13 @@
 | **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、cut-point skipping、双掩码归一化（MaskS / MaskL）。只在打包侧使用，不进客户端库 |
 | **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；压缩后不小于原体积则回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖——没有它读不了任何当前 pack |
 | **分块加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖 BLAKE3（标准 + Keyed）与 RFC 8439 ChaCha20-Poly1305。`K = derive_content_key(envelope_key)`，`nonce = BLAKE3_Keyed(salt, payload)[0..11]`，合成 nonce 随块一起存，`ChunkID = BLAKE3(密文)`。确定性：相同输入打两次包，字节完全一致 |
-| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | `fmt_ver=9`（旧版一律拒收）。位置表 `download_plan` 在**每个信封内部**，所以「预下载某个未解锁活动」不会牵动公开资源。AAD 覆盖信封自带的 `(chunk_id, comp_len)` 摘要，位置表被改写或换序都会验证失败（`remote_pack_id`/`remote_offset` 有意不绑定，镜像搬迁无需重签）。同一 `key_id` 重复出现直接拒收。`ChunkRef` 线上 9 B/块 |
+| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | `fmt_ver=10`（旧版一律拒收）。位置表 `download_plan` 在**每个信封内部**，所以「预下载某个未解锁活动」不会牵动公开资源；每条记录显式携带 `remote_pack_kind`（1B：`0=Delta, 1=Base`）与手写 LEB128 varint 编码的 `(remote_pack_id, remote_vol_id, remote_offset, comp_len)`，支持多卷切分（默认 2 GiB/卷）。AAD 覆盖信封自带的 `(chunk_id, comp_len)` 摘要，位置表被改写或换序都会验证失败（位置坐标有意不绑定，镜像搬迁无需重签）。同一 `key_id` 重复出现直接拒收。`ChunkRef` 线上 9 B/块 |
 | **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
 | **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封**判定：解开的按过滤条件，未解锁或认证失败的整封保活（只限该封，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
 | **Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | 两个版本之间文件表的差量：变了的文件带新块，删掉的文件进墓碑列表。内存覆盖层，重启即消失，因此绝不会与磁盘状态分叉。读/应用在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 27 个 `CASVFS_API` 入口。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪些 Range」和「字节交回来」，切片与校验都在库内 |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 37 个 `CASVFS_API` 入口。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **Unity AB 重写** | `tools/ab_bundle.*`, `tools/ab_rewrite.*`, `third_party/unityfs-codecs/` | 判定 UnityFS 压缩类型并解压。`ab_rewrite_memory()` 供 `pack --ab-rewrite` 在内存内解压——小改动不该让整个 bundle 重新压缩、失去块级复用。解码器来自 Unity 2019.4.25f1 源码树 |
 
@@ -32,7 +32,7 @@
 | `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
 | `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 27 个入口，零个离线符号。
+客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 37 个入口，零个离线符号。
 
 ## 构建
 
@@ -80,9 +80,11 @@ CLI=./build/make/casvfs_cli
 SALT=$($CLI genkey "ProdGlobalSalt_v1")
 PUB=$($CLI genkey "PublicEnvelopeKey_0")
 
-# 2. 打一个自包含的基线发布
-$CLI pack --in ./assets_v100 --out ./cdn --version 100 \
+# 2. 打一个自包含的基线发布（可选 --max-pack-size 分卷阈值、--meta-dir 隔离 CI 元数据）
+$CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --pack-id 100 --pack-mode base --salt "$SALT" --key "0:$PUB"
+# ./cdn:  manifest_v0100.bin + pack_base_v0100_000.bin（超阈值自动滚 _001.bin ...）
+# ./meta: base.json + release_v0100.json + manifest_v0100.bin.md5.zst
 
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载
 $CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin --cdn ./cdn
@@ -125,7 +127,8 @@ $CLI sync --store ./store --cdn ./cdn --manifest ./cdn/m.bin --locked-key-id 201
 ```bash
 $CLI make-patch --from ./cdn/manifest_v0100.bin --to ./cdn/manifest_v0101.bin \
                 --out ./cdn --patch 1 --key "0:$PUB"
-$CLI sync --store ./store --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin --key "0:$PUB"
+$CLI sync --store ./store --cdn ./cdn \
+          --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin --key "0:$PUB"
 # patch 是覆盖层，直接生效，不需要 activate；重启即消失
 ```
 
@@ -136,7 +139,9 @@ $CLI sync --store ./store --cdn ./cdn --patch ./cdn/patch_v0100_p0001.bin --key 
 ```c
 casvfs_engine_t* e = casvfs_create(store_dir, max_volume_bytes, cache_bytes);
 casvfs_add_key(e, 0, public_key32);
-casvfs_activate_manifest(e, manifest_bytes, manifest_len);
+casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len);
+casvfs_activate_target(e, t);
+casvfs_target_destroy(t);
 
 casvfs_file_t* h = casvfs_open(e, "ab/scene_01.ab");
 casvfs_read_at(e, h, offset, buf, len);
@@ -155,11 +160,12 @@ casvfs_plan_add_tag(plan, "core");                /* 可选：按 tag 收窄 */
 casvfs_plan_build(plan, &n, NULL);
 
 for (size_t i = 0; i < n; ++i) {
-    uint32_t pack; uint64_t start, end;
-    casvfs_plan_get_range(plan, i, &pack, &start, &end);
+    uint32_t pack; uint16_t vol; uint8_t kind; uint64_t start, end;
+    casvfs_plan_get_range(plan, i, &pack, &vol, &kind, &start, &end);
 
     uint8_t* buf; size_t len;
-    http_get_range(pack, start, end, &buf, &len);   /* 宿主的 HTTP */
+    /* kind: 0 = pack_delta_vNNNN_VVV.bin, 1 = pack_base_vNNNN_VVV.bin */
+    http_get_range(kind, pack, vol, start, end, &buf, &len);   /* 宿主的 HTTP */
 
     casvfs_plan_commit_range(e, plan, i, buf, len); /* 切片 + BLAKE3 + 落盘 */
 }

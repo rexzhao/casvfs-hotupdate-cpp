@@ -6,17 +6,22 @@
 #include "casvfs/volume_store.hpp"
 #include "ingest_inputs.hpp"
 #include "ingest_json.hpp"
+#include "pack_name.hpp"
 #include <algorithm>
+#include <cctype>
 #include <condition_variable>
-#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <zstd.h>
 
 namespace fs = std::filesystem;
 
@@ -80,11 +85,282 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     return true;
 }
 
-std::string pack_file_path(const std::string& output_dir, uint32_t pack_id) {
-    std::ostringstream oss;
-    oss << output_dir << "/cdn_pack_v" << std::setw(4) << std::setfill('0') << pack_id << ".bin";
-    return oss.str();
+std::string pack_file_path(const std::string& output_dir, uint8_t pack_kind,
+                           uint32_t pack_id, uint16_t vol_id) {
+    return output_dir + "/" + pack_name_for(pack_kind, pack_id, vol_id);
 }
+
+// Multi-volume staged CDN pack writer.
+//
+// Each volume is written to its own per-writer staging file and atomically renamed into place
+// only after every volume passes its size and plan-bounds self-checks. On any failure path,
+// closing cur_ofs_ first (declared after volumes_ and closed in ~PackWriter) guarantees every
+// staging file is unlocked and removed cleanly, including on Windows.
+class PackWriter {
+public:
+    struct Volume {
+        std::unique_ptr<StagedArtifact> staged;
+        uint16_t                        vol_id = 0;
+        uint64_t                        size   = 0;
+    };
+
+    PackWriter(std::string output_dir, uint8_t pack_kind, uint32_t pack_id, uint64_t max_pack_size)
+        : output_dir_(std::move(output_dir)),
+          pack_kind_(pack_kind),
+          pack_id_(pack_id),
+          max_pack_size_(max_pack_size) {}
+
+    ~PackWriter() {
+        if (cur_ofs_.is_open()) cur_ofs_.close();
+    }
+
+    PackWriter(const PackWriter&)            = delete;
+    PackWriter& operator=(const PackWriter&) = delete;
+
+    bool write_chunk(const uint8_t* data, uint32_t comp_len,
+                     uint16_t& out_vol_id, uint64_t& out_offset,
+                     std::string& out_error) {
+        // Roll to the next volume before writing if appending this chunk would exceed
+        // max_pack_size. An empty volume (cur_offset_ == 0) always accepts a single oversized
+        // chunk so a chunk larger than max_pack_size occupies its own volume instead of looping.
+        if (!open_) {
+            if (!open_next_volume(out_error)) return false;
+        } else if (cur_offset_ > 0 && max_pack_size_ > 0 &&
+                   (comp_len > max_pack_size_ || cur_offset_ > max_pack_size_ - comp_len)) {
+            if (!open_next_volume(out_error)) return false;
+        }
+
+        out_vol_id = volumes_.back().vol_id;
+        out_offset = cur_offset_;
+        if (comp_len > 0) {
+            cur_ofs_.write(reinterpret_cast<const char*>(data),
+                           static_cast<std::streamsize>(comp_len));
+            if (!cur_ofs_) {
+                out_error = "Failed to write CDN pack volume: " + volumes_.back().staged->final_path;
+                return false;
+            }
+        }
+        cur_offset_ += comp_len;
+        volumes_.back().size = cur_offset_;
+        return true;
+    }
+
+    // Flushes and closes the active stream without creating a dummy volume when empty.
+    bool close_stream(std::string& out_error) {
+        if (!open_) return true;
+        cur_ofs_.flush();
+        if (!cur_ofs_) {
+            out_error = "Failed to flush CDN pack volume: " + volumes_.back().staged->final_path;
+            cur_ofs_.close();
+            open_ = false;
+            return false;
+        }
+        cur_ofs_.close();
+        open_ = false;
+        return true;
+    }
+
+    // Closes the active stream and ensures volume 0 exists even when zero bytes were written.
+    bool finish(std::string& out_error) {
+        if (volumes_.empty()) {
+            if (!open_next_volume(out_error)) return false;
+        }
+        return close_stream(out_error);
+    }
+
+    // Appends the bytes of a single-volume tail staging file onto this writer's active last volume.
+    bool append_file_to_current_volume(const std::string& src_stage_path,
+                                       uint64_t expected_bytes,
+                                       std::string& out_error) {
+        if (!open_ || volumes_.empty()) {
+            out_error = "PackWriter has no open volume to append tail bytes into";
+            return false;
+        }
+        std::ifstream in(fsutf8::path_from_utf8(src_stage_path), std::ios::binary);
+        if (!in) {
+            out_error = "Failed to reopen tail staging volume: " + src_stage_path;
+            return false;
+        }
+        std::vector<char> buf(1u << 20);
+        uint64_t copied = 0;
+        while (true) {
+            in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) break;
+            cur_ofs_.write(buf.data(), got);
+            if (!cur_ofs_) {
+                out_error = "Failed to append tail bytes to " + volumes_.back().staged->final_path;
+                return false;
+            }
+            copied += static_cast<uint64_t>(got);
+        }
+        if (in.bad() || copied != expected_bytes) {
+            out_error = "Failed to read complete tail staging volume: " + src_stage_path;
+            return false;
+        }
+        cur_offset_ += copied;
+        volumes_.back().size = cur_offset_;
+        return true;
+    }
+
+    // Zero-copy adoption: takes ownership of every staged volume from `tail` and assigns them
+    // consecutive volume IDs starting at `out_vol_offset = volumes_.size()`.
+    bool adopt_volumes_zero_copy(PackWriter& tail, uint16_t& out_vol_offset,
+                                 std::string& out_error) {
+        if (!close_stream(out_error)) return false;
+        if (!tail.close_stream(out_error)) return false;
+        const size_t base_idx = volumes_.size();
+        const size_t total    = base_idx + tail.volumes_.size();
+        if (total > static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1u) {
+            out_error = "Total pack volume count exceeds 65536 (uint16_t vol_id limit)";
+            return false;
+        }
+        out_vol_offset = static_cast<uint16_t>(base_idx);
+        for (size_t j = 0; j < tail.volumes_.size(); ++j) {
+            Volume v = std::move(tail.volumes_[j]);
+            const uint16_t new_vid = static_cast<uint16_t>(base_idx + j);
+            v.vol_id = new_vid;
+            // Deliberate decoupling: v.staged->stage_path keeps the temporary path created under
+            // tail's original 0-based volume id so zero bytes are copied or renamed twice.
+            // commit_all() performs the renumbering in one atomic_replace_file(stage_path,
+            // final_path), and ~StagedArtifact() always cleans up via stage_path directly — never
+            // infer stage_path from final_path.
+            v.staged->final_path = pack_file_path(output_dir_, pack_kind_, pack_id_, new_vid);
+            volumes_.push_back(std::move(v));
+        }
+        tail.volumes_.clear();
+        return true;
+    }
+
+    // Removes all staged volumes owned by this writer (e.g. after a tail volume was appended).
+    void discard_all() {
+        if (cur_ofs_.is_open()) cur_ofs_.close();
+        open_ = false;
+        volumes_.clear();
+    }
+
+    bool verify_volumes(uint64_t expected_total_bytes, std::string& out_error) const {
+        uint64_t sum = 0;
+        std::error_code ec;
+        for (const auto& v : volumes_) {
+            const uint64_t actual =
+                static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(v.staged->stage_path), ec));
+            if (ec || actual != v.size) {
+                out_error = "Pack volume self-check failed for " + v.staged->final_path +
+                            ": expected " + std::to_string(v.size) + " bytes, on disk " +
+                            (ec ? std::string("unreadable") : std::to_string(actual));
+                return false;
+            }
+            sum += v.size;
+        }
+        if (sum != expected_total_bytes) {
+            out_error = "Pack volume self-check failed: volumes total " + std::to_string(sum) +
+                        " bytes but report expects " + std::to_string(expected_total_bytes);
+            return false;
+        }
+        return true;
+    }
+
+    bool check_plan_bounds(const std::map<uint32_t, std::vector<DownloadPlanEntry>>& plan,
+                           bool must_be_self_contained,
+                           std::string& out_error) const {
+        for (const auto& kv : plan) {
+            for (const auto& dp : kv.second) {
+                const bool is_ours = (dp.remote_pack_kind == pack_kind_ &&
+                                      dp.remote_pack_id == pack_id_);
+                if (!is_ours) {
+                    if (must_be_self_contained) {
+                        out_error = "Base manifest references a foreign pack";
+                        return false;
+                    }
+                    continue;
+                }
+                if (dp.remote_vol_id >= volumes_.size()) {
+                    out_error = "Manifest references out-of-range volume " +
+                                std::to_string(dp.remote_vol_id) + " (only " +
+                                std::to_string(volumes_.size()) + " volume(s) written)";
+                    return false;
+                }
+                const uint64_t vol_sz = volumes_[dp.remote_vol_id].size;
+                if (dp.comp_len > vol_sz || dp.remote_offset > vol_sz - dp.comp_len) {
+                    out_error = "Manifest references bytes outside pack volume " +
+                                std::to_string(dp.remote_vol_id) + ": chunk at " +
+                                std::to_string(dp.remote_offset) + "+" +
+                                std::to_string(dp.comp_len) + " but volume holds " +
+                                std::to_string(vol_sz) + " bytes";
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool commit_all(std::string& out_error) {
+        if (!close_stream(out_error)) return false;
+        for (auto& v : volumes_) {
+            if (!commit_artifact(*v.staged, out_error)) return false;
+        }
+        return true;
+    }
+
+    size_t volume_count() const { return volumes_.size(); }
+    uint64_t last_volume_size() const { return volumes_.empty() ? 0 : volumes_.back().size; }
+    uint64_t volume_size(size_t idx) const { return volumes_[idx].size; }
+    const std::string& stage_path(size_t idx) const { return volumes_[idx].staged->stage_path; }
+
+    void populate_report(IngestReport& report) const {
+        report.pack_id = pack_id_;
+        report.pack_paths.clear();
+        report.pack_vols.clear();
+        report.pack_paths.reserve(volumes_.size());
+        report.pack_vols.reserve(volumes_.size());
+        for (const auto& v : volumes_) {
+            report.pack_paths.push_back(v.staged->final_path);
+            report.pack_vols.push_back(v.vol_id);
+        }
+        report.pack_path = report.pack_paths.empty() ? std::string{} : report.pack_paths.front();
+    }
+
+private:
+    bool open_next_volume(std::string& out_error) {
+        if (!close_stream(out_error)) return false;
+        const size_t next_idx = volumes_.size();
+        if (next_idx > static_cast<size_t>(std::numeric_limits<uint16_t>::max())) {
+            out_error = "Pack volume count exceeds 65536 (uint16_t vol_id limit)";
+            return false;
+        }
+        const uint16_t vid = static_cast<uint16_t>(next_idx);
+        auto staged = std::make_unique<StagedArtifact>();
+        staged->final_path = pack_file_path(output_dir_, pack_kind_, pack_id_, vid);
+        staged->stage_path = VolumeStore::staging_path_for(staged->final_path);
+
+        cur_ofs_.open(fsutf8::path_from_utf8(staged->stage_path),
+                      std::ios::binary | std::ios::trunc);
+        if (!cur_ofs_) {
+            out_error = "Failed to open CDN pack volume for writing: " + staged->final_path;
+            return false;
+        }
+        Volume v{};
+        v.staged = std::move(staged);
+        v.vol_id = vid;
+        v.size   = 0;
+        volumes_.push_back(std::move(v));
+        cur_offset_ = 0;
+        open_       = true;
+        return true;
+    }
+
+    std::string         output_dir_;
+    uint8_t             pack_kind_ = kPackKindDelta;
+    uint32_t            pack_id_   = 0;
+    uint64_t            max_pack_size_ = 0;
+    std::vector<Volume> volumes_;
+    // Declared after volumes_ so cur_ofs_ is destroyed first, releasing Windows file locks before
+    // ~StagedArtifact unlinks any uncommitted staging files.
+    std::ofstream       cur_ofs_;
+    uint64_t            cur_offset_ = 0;
+    bool                open_       = false;
+};
 
 std::string manifest_file_path(const std::string& output_dir, uint32_t version) {
     std::ostringstream oss;
@@ -357,6 +633,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "Failed to create output directory: " + opts.output_dir;
         return false;
     }
+    const std::string meta_dir = opts.meta_dir.empty() ? opts.output_dir : opts.meta_dir;
+    if (meta_dir != opts.output_dir) {
+        fs::create_directories(fsutf8::path_from_utf8(meta_dir), ec);
+        if (ec) {
+            out_error = "Failed to create meta directory: " + meta_dir;
+            return false;
+        }
+    }
     // Reusable entries from the newest previous manifest, keyed by virtual path. Used only to
     // carry an unchanged file over without reading it.
     //
@@ -403,20 +687,23 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         "; chunk reuse would be zero (pass allow_salt_change to override)";
             return false;
         }
-        // A previous manifest that locates chunks in the pack this run is about to write is
-        // not a reuse candidate, it is a collision: the run truncates cdn_pack_v<pack_id>.bin,
-        // which would destroy the older release and (worse) let the length self-check pass
-        // while the published offsets point at bytes that now belong to another version.
-        // Re-using a pack id across versions is never correct: old manifests keep pointing at
-        // that file, so they must be given a distinct one.
+        // A previous manifest that locates chunks in the same (pack_kind, pack_id, *) namespace
+        // this run is about to write is not a reuse candidate, it is a collision: this run would
+        // overwrite those volume files and break the older release.
+        const uint8_t target_pack_kind =
+            opts.pack_mode == PackMode::Base ? kPackKindBase : kPackKindDelta;
         bool collides = false;
         pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (dp.remote_pack_id == opts.pack_id) collides = true;
+            if (dp.remote_pack_kind == target_pack_kind && dp.remote_pack_id == opts.pack_id) {
+                collides = true;
+            }
             known_chunks[dp.chunk_id] = dp;
         });
         if (collides) {
             out_error = "Previous manifest v" + std::to_string(pm.version) +
-                        " locates chunks in pack " + std::to_string(opts.pack_id) +
+                        " locates chunks in " +
+                        std::string(target_pack_kind == kPackKindBase ? "base" : "delta") +
+                        " pack " + std::to_string(opts.pack_id) +
                         ", which this run overwrites; pick a different pack id for this "
                         "version (or re-pack that version instead of a new one)";
             return false;
@@ -476,34 +763,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     };
     publish_progress(std::string());
 
-    // One release publishes exactly one manifest and one pack into --out. Base packs every
-    // chunk of the version (self-contained, becomes the baseline); Delta packs only the
-    // chunks no earlier version published.
+    // One release publishes exactly one manifest and one or more pack volumes into --out.
+    // Base packs every chunk of the version (self-contained, becomes the baseline); Delta packs
+    // only the chunks no earlier version published.
     const bool base_mode  = opts.pack_mode == PackMode::Base;
     const bool want_base  = base_mode;
     const bool want_delta = !base_mode;
 
-    const std::string delta_pack_path = want_delta ? pack_file_path(opts.output_dir, opts.pack_id)
-                                                   : std::string{};
-    const std::string full_pack_path  = want_base ? pack_file_path(opts.output_dir, opts.pack_id)
-                                                  : std::string{};
-    // Staged under a per-writer name and renamed at the end; see StagedArtifact. The name comes
-    // from the store's helper rather than "<final>.tmp" so two packers targeting one output
-    // directory cannot write into each other's file.
-    StagedArtifact delta_pack;
-    StagedArtifact full_pack;
-    if (want_delta) {
-        delta_pack.final_path = delta_pack_path;
-        delta_pack.stage_path = casvfs::VolumeStore::staging_path_for(delta_pack_path);
-    }
-    if (want_base) {
-        full_pack.final_path = full_pack_path;
-        full_pack.stage_path = casvfs::VolumeStore::staging_path_for(full_pack_path);
-    }
-    // The manifest or root that names this release; kept staged until the pack is published.
+    // The manifest that names this release; kept staged until every pack volume is published.
     StagedArtifact entry_artifact{};
-    const std::string delta_stage = delta_pack.stage_path;
-    const std::string full_stage  = full_pack.stage_path;
     // Tail clustering for the full pack (layout only).
     //
     // A rebased full pack is self-contained, so a new install reads it front to back. An
@@ -540,49 +808,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
     const bool tail_clustering = want_base && !prev_tip_chunks.empty();
-    // Staged through the same helper as every other artifact: a fixed suffix collides the moment
-    // two runs share an output directory.
-    const std::string full_tail_path =
-        tail_clustering ? casvfs::VolumeStore::staging_path_for(full_pack_path) : std::string{};
 
-    // Removes the staging file on every exit path, including the early returns below.
-    struct TailFileGuard {
-        std::string path;
-        bool        active = false;
-        ~TailFileGuard() {
-            if (!active || path.empty()) return;
-            std::error_code ec;
-            fs::remove(fsutf8::path_from_utf8(path), ec);
-        }
-    } tail_guard{full_tail_path, tail_clustering};
-
-    std::ofstream delta_ofs;
-    std::ofstream full_ofs;
-    std::ofstream full_tail_ofs;
-    if (want_delta) {
-        delta_ofs.open(fsutf8::path_from_utf8(delta_stage),
-                       std::ios::binary | std::ios::trunc);
-        if (!delta_ofs) {
-            out_error = "Failed to open CDN pack for writing: " + delta_pack_path;
-            return false;
-        }
-    }
-    if (want_base) {
-        full_ofs.open(fsutf8::path_from_utf8(full_stage),
-                      std::ios::binary | std::ios::trunc);
-        if (!full_ofs) {
-            out_error = "Failed to open full CDN pack for writing: " + full_pack_path;
-            return false;
-        }
-        if (tail_clustering) {
-            full_tail_ofs.open(fsutf8::path_from_utf8(full_tail_path),
-                               std::ios::binary | std::ios::trunc);
-            if (!full_tail_ofs) {
-                out_error = "Failed to open the full pack staging file: " + full_tail_path;
-                return false;
-            }
-        }
-    }
+    PackWriter delta_writer(opts.output_dir, kPackKindDelta, opts.pack_id, opts.max_pack_size);
+    PackWriter full_writer(opts.output_dir, kPackKindBase, opts.pack_id, opts.max_pack_size);
+    PackWriter full_tail_writer(opts.output_dir, kPackKindBase, opts.pack_id, opts.max_pack_size);
 
     FastCdcChunker chunker(opts.cdc_config);
     Manifest delta_manifest{};
@@ -596,15 +825,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::map<uint32_t, std::vector<FileEntry>> env_groups;
     // Chunks emitted by this run, so a chunk shared by several files is written once.
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted;
-    // Chunk ids referenced by at least one pre-tagged file. Collected during the pass and
-    uint64_t delta_cursor = 0;
-    // full_cursor tracks the front (previous-version) section; the clustered tail is
-    // written to its own file and appended once everything has been chunked.
-    uint64_t full_cursor      = 0;
-    uint64_t full_tail_cursor = 0;
-    // Tail entries are collected with offsets relative to the tail file and rebased by
-    // full_cursor when the two sections are joined. Per key_id, because fmt 9 makes the plan an
-    // envelope-local table: a chunk may only be indexed from the envelope that owns it.
+    // Tail entries are collected with volume IDs and offsets relative to full_tail_writer, then
+    // either appended into full_writer's last volume or adopted zero-copy as volumes k, k+1, ...
     std::map<uint32_t, std::vector<DownloadPlanEntry>> full_tail_plan;
 
     // Plan tables under construction, split the same way. A chunk is routed to the bucket of the
@@ -791,6 +1013,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         fe.virtual_path = vpath;
         fe.tags = std::move(tags);
 
+        std::string write_err;
         auto emit_chunk = [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
                 fe.raw_size += len;
                 out_report.total_raw_bytes += len;
@@ -829,23 +1052,24 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     // version's chunks stay in front, everything new lands in the tail.
                     const bool in_prev_tip = prev_tip_chunks.find(mle.chunk_id) !=
                                              prev_tip_chunks.end();
-                    full_dp.chunk_id       = mle.chunk_id;
-                    full_dp.remote_pack_id = opts.pack_id;
-                    full_dp.comp_len       = comp_len;
+                    full_dp.chunk_id         = mle.chunk_id;
+                    full_dp.remote_pack_id   = opts.pack_id;
+                    full_dp.remote_pack_kind = kPackKindBase;
+                    full_dp.comp_len         = comp_len;
 
                     if (!tail_clustering || in_prev_tip) {
-                        full_dp.remote_offset = full_cursor;
-                        full_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
-                                       static_cast<std::streamsize>(comp_len));
-                        if (!full_ofs) return false;
-                        full_cursor += comp_len;
+                        if (!full_writer.write_chunk(mle.ciphertext.data(), comp_len,
+                                                     full_dp.remote_vol_id, full_dp.remote_offset,
+                                                     write_err)) {
+                            return false;
+                        }
                         full_plan[key_id].push_back(full_dp);
                     } else {
-                        full_dp.remote_offset = full_tail_cursor;
-                        full_tail_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
-                                            static_cast<std::streamsize>(comp_len));
-                        if (!full_tail_ofs) return false;
-                        full_tail_cursor += comp_len;
+                        if (!full_tail_writer.write_chunk(mle.ciphertext.data(), comp_len,
+                                                          full_dp.remote_vol_id,
+                                                          full_dp.remote_offset, write_err)) {
+                            return false;
+                        }
                         full_tail_plan[key_id].push_back(full_dp);
                     }
                     out_report.new_pack_bytes += comp_len;
@@ -858,15 +1082,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         delta_plan[key_id].push_back(hist_it->second);
                     } else {
                         DownloadPlanEntry dp{};
-                        dp.chunk_id       = mle.chunk_id;
-                        dp.remote_pack_id = opts.pack_id;
-                        dp.remote_offset  = delta_cursor;
-                        dp.comp_len       = comp_len;
+                        dp.chunk_id         = mle.chunk_id;
+                        dp.remote_pack_id   = opts.pack_id;
+                        dp.remote_pack_kind = kPackKindDelta;
+                        dp.comp_len         = comp_len;
 
-                        delta_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
-                                        static_cast<std::streamsize>(comp_len));
-                        if (!delta_ofs) return false;
-                        delta_cursor += comp_len;
+                        if (!delta_writer.write_chunk(mle.ciphertext.data(), comp_len,
+                                                      dp.remote_vol_id, dp.remote_offset,
+                                                      write_err)) {
+                            return false;
+                        }
 
                         out_report.new_unique_chunks++;
                         out_report.new_pack_bytes += comp_len;
@@ -904,7 +1129,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
         }
         if (!chunk_ok) {
-            out_error = "Failed to chunk file: " + fsutf8::utf8_from_path(full_path);
+            out_error = write_err.empty()
+                            ? ("Failed to chunk file: " + fsutf8::utf8_from_path(full_path))
+                            : write_err;
             return false;
         }
         {
@@ -923,103 +1150,59 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         publish_progress(vpath);
     }
     if (want_delta) {
-        delta_ofs.flush();
-        if (!delta_ofs) {
-            out_error = "Failed to flush CDN pack: " + delta_pack_path;
-            return false;
-        }
-        delta_ofs.close();
+        if (!delta_writer.finish(out_error)) return false;
+        if (!delta_writer.verify_volumes(out_report.new_pack_bytes, out_error)) return false;
+        if (!delta_writer.check_plan_bounds(delta_plan, false, out_error)) return false;
     }
     if (want_base) {
-        // Join the two sections: flush and close the staging stream, append it to the
-        // front section with a fixed buffer (the pack may be tens of GB, so neither side
-        // is ever held in memory), then rebase the tail plan onto the front cursor.
+        // Join front and tail sections when tail_clustering is active:
+        // - If the tail fits inside front's last volume (single tail volume and combined size <=
+        //   max_pack_size, or max_pack_size == 0), append its bytes and rebase offsets.
+        // - Otherwise adopt the tail's staged volumes zero-copy as volumes k, k+1, ... and shift
+        //   remote_vol_id in full_tail_plan by k.
         if (tail_clustering) {
-            full_tail_ofs.flush();
-            if (!full_tail_ofs) {
-                out_error = "Failed to flush the full pack staging file: " + full_tail_path;
-                return false;
-            }
-            full_tail_ofs.close();
-
-            if (full_tail_cursor > 0) {
-                std::ifstream tail_in(fsutf8::path_from_utf8(full_tail_path), std::ios::binary);
-                if (!tail_in) {
-                    out_error = "Failed to reopen the full pack staging file: " + full_tail_path;
-                    return false;
-                }
-                std::vector<char> copy_buf(1u << 20);
-                while (true) {
-                    tail_in.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
-                    const std::streamsize got = tail_in.gcount();
-                    if (got <= 0) break;
-                    full_ofs.write(copy_buf.data(), got);
-                    if (!full_ofs) {
-                        out_error = "Failed to append the clustered tail to " + full_pack_path;
+            if (!full_tail_writer.close_stream(out_error)) return false;
+            if (full_tail_writer.volume_count() > 0) {
+                const size_t front_vols = full_writer.volume_count();
+                const uint64_t front_last = front_vols > 0 ? full_writer.last_volume_size() : 0;
+                const uint64_t tail_v0_size = full_tail_writer.volume_size(0);
+                const bool fits_in_front_last =
+                    front_vols > 0 && full_tail_writer.volume_count() == 1 &&
+                    (opts.max_pack_size == 0 ||
+                     (front_last <= opts.max_pack_size &&
+                      tail_v0_size <= opts.max_pack_size - front_last));
+                if (fits_in_front_last) {
+                    if (!full_writer.append_file_to_current_volume(full_tail_writer.stage_path(0),
+                                                                   tail_v0_size, out_error)) {
                         return false;
                     }
-                }
-                if (tail_in.bad()) {
-                    out_error = "Failed to read the full pack staging file: " + full_tail_path;
-                    return false;
-                }
-                for (auto& kvtail : full_tail_plan) {
-                    for (auto& dp : kvtail.second) {
-                        dp.remote_offset += full_cursor;
-                        full_plan[kvtail.first].push_back(dp);
+                    const uint16_t target_vol = static_cast<uint16_t>(front_vols - 1);
+                    for (auto& kvtail : full_tail_plan) {
+                        for (auto& dp : kvtail.second) {
+                            dp.remote_vol_id  = target_vol;
+                            dp.remote_offset += front_last;
+                            full_plan[kvtail.first].push_back(dp);
+                        }
+                    }
+                    full_tail_writer.discard_all();
+                } else {
+                    uint16_t vol_offset = 0;
+                    if (!full_writer.adopt_volumes_zero_copy(full_tail_writer, vol_offset,
+                                                             out_error)) {
+                        return false;
+                    }
+                    for (auto& kvtail : full_tail_plan) {
+                        for (auto& dp : kvtail.second) {
+                            dp.remote_vol_id = static_cast<uint16_t>(dp.remote_vol_id + vol_offset);
+                            full_plan[kvtail.first].push_back(dp);
+                        }
                     }
                 }
-                full_cursor += full_tail_cursor;
             }
-
-            std::error_code rm_ec;
-            fs::remove(fsutf8::path_from_utf8(full_tail_path), rm_ec);
-            if (rm_ec) {
-                out_error = "Failed to remove the full pack staging file: " + full_tail_path;
-                return false;
-            }
-            tail_guard.active = false;
         }
-
-        full_ofs.flush();
-        if (!full_ofs) {
-            out_error = "Failed to flush full CDN pack: " + full_pack_path;
-            return false;
-        }
-        full_ofs.close();
-    }
-
-    if (want_base) {
-        // The full manifest must cover the full pack exactly; a mismatch means the
-        // published pair is unusable by a fresh install and cannot be recovered by
-        // falling back to delta.
-        if (full_cursor != out_report.new_pack_bytes ||
-            static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(full_stage), ec)) != out_report.new_pack_bytes) {
-            out_error = "Full pack self-check failed: plan covers " + std::to_string(full_cursor) +
-                        " bytes but the pack holds " +
-                        std::to_string(fs::file_size(fsutf8::path_from_utf8(full_stage), ec));
-            return false;
-        }
-    }
-
-    if (want_delta) {
-        // Every entry that claims to live in this run's delta pack must fit inside
-        // it. A stale or self-referential previous manifest (e.g. re-packing the
-        // same version) would otherwise publish offsets into a pack that was just
-        // truncated.
-        for (const auto& kvplan : delta_plan) {
-          for (const auto& dp : kvplan.second) {
-            if (dp.remote_pack_id != opts.pack_id) continue;
-            // Phrased so a near-UINT64_MAX offset cannot wrap the check into a pass.
-            if (dp.comp_len > delta_cursor || dp.remote_offset > delta_cursor - dp.comp_len) {
-                out_error = "Delta manifest references bytes outside its own pack: chunk at " +
-                            std::to_string(dp.remote_offset) + "+" +
-                            std::to_string(dp.comp_len) + " but the pack holds " +
-                            std::to_string(delta_cursor) + " bytes";
-                return false;
-            }
-          }
-        }
+        if (!full_writer.finish(out_error)) return false;
+        if (!full_writer.verify_volumes(out_report.new_pack_bytes, out_error)) return false;
+        if (!full_writer.check_plan_bounds(full_plan, true, out_error)) return false;
     }
 
     // Both plans are complete now, so the pre bit is applied in one linear sweep each. Doing it
@@ -1097,19 +1280,20 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
         out_report.manifest_path = man_path;
-        out_report.pack_path     = want_base ? full_pack_path : delta_pack_path;
+        if (want_base) full_writer.populate_report(out_report);
+        else           delta_writer.populate_report(out_report);
     }
 
-    // Publish in dependency order: the pack first, then the file that points into it. Until
-    // these renames happen nothing above is visible, so every failure path so far leaves the
-    // previous release exactly as it was instead of a truncated pack in its place.
-    if (want_delta && !commit_artifact(delta_pack, out_error)) return false;
-    if (want_base && !commit_artifact(full_pack, out_error)) return false;
+    // Publish in dependency order: all pack volumes first, then the manifest that points into them.
+    // Until these renames happen nothing above is visible, so every failure path so far leaves the
+    // previous release exactly as it was instead of truncated volumes in its place.
+    if (want_delta && !delta_writer.commit_all(out_error)) return false;
+    if (want_base && !full_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
 
 
-    // A base release records itself as the baseline so later "delta only" builds and the
-    // retention tooling have one place to read it from.
+    // A base release records itself as the baseline in meta_dir so later "delta only" builds and
+    // retention tooling have one place to read it from without uploading metadata to the CDN.
     if (base_mode) {
         std::ostringstream bj;
         bj << "{\n"
@@ -1120,11 +1304,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
            << ", \"max\": " << opts.cdc_config.max_size << "},\n"
            << "  \"manifest\": \"" << detail::json_escape(detail::file_name_of(out_report.manifest_path)) << "\",\n"
            << "  \"pack_id\": " << opts.pack_id << ",\n"
+           << "  \"pack_kind\": \"base\",\n"
            << "  \"pack\": \"" << detail::json_escape(detail::file_name_of(out_report.pack_path)) << "\",\n"
-           << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n";
-        bj << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
+           << "  \"packs\": [";
+        for (size_t i = 0; i < out_report.pack_paths.size(); ++i) {
+            if (i > 0) bj << ", ";
+            bj << "\"" << detail::json_escape(detail::file_name_of(out_report.pack_paths[i])) << "\"";
+        }
+        bj << "],\n"
+           << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n"
+           << "  \"chunks\": " << out_report.new_unique_chunks << "\n"
            << "}\n";
-        const std::string base_path = opts.output_dir + "/base.json";
+        const std::string base_path = meta_dir + "/base.json";
         const std::string body = bj.str();
         if (!VolumeStore::atomic_write_file(base_path,
                                             reinterpret_cast<const uint8_t*>(body.data()),
@@ -1135,10 +1326,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_report.base_index_path = base_path;
     }
 
-    // The release index stays in --out (the release root) and records the relative
-    // directory of each side, so hosts can resolve full artifacts from elsewhere.
-    const std::string idx_path = release_index_path(opts.output_dir, opts.version);
-    const std::string idx_body = detail::build_release_index(opts, out_report, opts.output_dir);
+    // The release index stays in meta_dir and records the relative directory of the CDN artifacts.
+    const std::string idx_path = release_index_path(meta_dir, opts.version);
+    const std::string idx_body = detail::build_release_index(opts, out_report, meta_dir);
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {
@@ -1147,15 +1337,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
     out_report.release_index_path = idx_path;
 
-    // Digest sidecar. Written after the manifest so a reader that finds it can always find the
-    // manifest it describes; an interrupted run leaves the old pair alone rather than a sidecar
-    // pointing at a manifest that was never published.
+    // Zstd-compressed digest sidecar in meta_dir ("manifest_vNNNN.bin.md5.zst"). Written after
+    // the manifest so a reader that finds it can always find the manifest it describes.
     //
-    // Format is one "md5<TAB>path" per line: line-oriented so a partial file is detectable, and
-    // digests first so a reader can stop at the first malformed line instead of misparsing a
-    // path that contains a tab.
+    // Plaintext format is one "md5<TAB>path" per line, compressed with zstd so large 200k-file
+    // release tables shrink dramatically while remaining readable by standard zstd tools.
     {
-        const std::string md5_path = out_report.manifest_path + ".md5";
+        const std::string md5_path =
+            meta_dir + "/" + detail::file_name_of(out_report.manifest_path) + ".md5.zst";
         std::string body;
         body.reserve(publish_md5.size() * 72);
         for (const auto& kv : publish_md5) {
@@ -1164,9 +1353,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             body += kv.first;
             body += '\n';
         }
-        if (!VolumeStore::atomic_write_file(md5_path,
-                                            reinterpret_cast<const uint8_t*>(body.data()),
-                                            body.size())) {
+        const size_t bound = ZSTD_compressBound(body.size());
+        std::vector<uint8_t> comp(bound);
+        const void* src_ptr = body.empty() ? static_cast<const void*>("") : body.data();
+        const size_t csize =
+            ZSTD_compress(comp.data(), comp.size(), src_ptr, body.size(), opts.compression_level);
+        if (ZSTD_isError(csize)) {
+            out_error = "Failed to compress digest sidecar: " + std::string(ZSTD_getErrorName(csize));
+            return false;
+        }
+        if (!VolumeStore::atomic_write_file(md5_path, comp.data(), csize)) {
             out_error = "Failed to write the digest sidecar: " + md5_path;
             return false;
         }
@@ -1217,7 +1413,121 @@ bool json_string_field(const std::string& text, const char* key, std::string& ou
     return true;
 }
 
+bool json_string_array_field(const std::string& text, const char* key,
+                             std::vector<std::string>& out) {
+    out.clear();
+    const std::string quoted = std::string("\"") + key + "\"";
+    const auto key_pos = text.find(quoted);
+    if (key_pos == std::string::npos) return false;
+    const auto colon = text.find(':', key_pos + quoted.size());
+    if (colon == std::string::npos) return false;
+    const auto open_br = text.find('[', colon + 1);
+    if (open_br == std::string::npos) return false;
+    const auto close_br = text.find(']', open_br + 1);
+    if (close_br == std::string::npos) return false;
+    size_t i = open_br + 1;
+    while (i < close_br) {
+        const auto q1 = text.find('"', i);
+        if (q1 == std::string::npos || q1 >= close_br) break;
+        const auto q2 = text.find('"', q1 + 1);
+        if (q2 == std::string::npos || q2 >= close_br) return false;
+        out.push_back(text.substr(q1 + 1, q2 - q1 - 1));
+        i = q2 + 1;
+    }
+    return true;
+}
+
+bool decompress_zstd_sidecar(const std::vector<uint8_t>& comp, std::string& out) {
+    constexpr size_t kMaxSidecarBytes = 512ull << 20;
+    const unsigned long long fsize = ZSTD_getFrameContentSize(comp.data(), comp.size());
+    if (fsize == ZSTD_CONTENTSIZE_ERROR) return false;
+    if (fsize != ZSTD_CONTENTSIZE_UNKNOWN) {
+        if (fsize > kMaxSidecarBytes) return false;
+        out.resize(static_cast<size_t>(fsize));
+        if (fsize == 0) return true;
+        const size_t dsize = ZSTD_decompress(&out[0], out.size(), comp.data(), comp.size());
+        if (ZSTD_isError(dsize) || dsize != out.size()) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+    // Streaming fallback for externally compressed frames without a header content size.
+    ZSTD_DStream* dstream = ZSTD_createDStream();
+    if (!dstream) return false;
+    struct DStreamGuard {
+        ZSTD_DStream* s;
+        ~DStreamGuard() { ZSTD_freeDStream(s); }
+    } guard{dstream};
+    if (ZSTD_isError(ZSTD_initDStream(dstream))) return false;
+    ZSTD_inBuffer input{comp.data(), comp.size(), 0};
+    std::vector<char> chunk(ZSTD_DStreamOutSize());
+    out.clear();
+    while (input.pos < input.size) {
+        ZSTD_outBuffer output{chunk.data(), chunk.size(), 0};
+        const size_t ret = ZSTD_decompressStream(dstream, &output, &input);
+        if (ZSTD_isError(ret)) {
+            out.clear();
+            return false;
+        }
+        if (out.size() + output.pos > kMaxSidecarBytes) {
+            out.clear();
+            return false;
+        }
+        out.append(chunk.data(), output.pos);
+    }
+    return true;
+}
+
 } // namespace
+
+long read_digest_sidecar(const std::string& path,
+                         std::unordered_map<std::string, std::string>& out) {
+    out.clear();
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!ifs) return -1;
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 0) return -1;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(sz));
+        if (ifs.gcount() != static_cast<std::streamsize>(sz)) return -1;
+    }
+
+    const bool has_zst_ext =
+        path.size() >= 4 && path.compare(path.size() - 4, 4, ".zst") == 0;
+    const bool has_zstd_magic =
+        raw.size() >= 4 && raw[0] == 0x28u && raw[1] == 0xB5u && raw[2] == 0x2Fu && raw[3] == 0xFDu;
+
+    std::string text;
+    if (has_zst_ext || has_zstd_magic) {
+        if (raw.empty() || !decompress_zstd_sidecar(raw, text)) return -1;
+    } else {
+        text.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+    }
+
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        // "md5<TAB>path": the digest is fixed-width, so a tab in a path cannot be mistaken for
+        // the separator (the path is everything after the first tab).
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos || tab != 32) continue;
+        std::string digest = line.substr(0, tab);
+        bool hex_ok = true;
+        for (char c : digest) {
+            if (!std::isxdigit(static_cast<unsigned char>(c))) { hex_ok = false; break; }
+        }
+        if (!hex_ok) continue;
+        for (char& c : digest) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string vpath = line.substr(tab + 1);
+        if (!vpath.empty()) out[vpath] = digest;
+    }
+    return static_cast<long>(out.size());
+}
 
 bool read_base_record(const std::string& dir, BaseRecord& out) {
     std::ifstream ifs(fsutf8::path_from_utf8(dir + "/base.json"), std::ios::binary);
@@ -1234,6 +1544,12 @@ bool read_base_record(const std::string& dir, BaseRecord& out) {
         return false;
     }
     if (!json_string_field(text, "pack", record.pack)) return false;
+    if (!json_string_field(text, "pack_kind", record.pack_kind) || record.pack_kind.empty()) {
+        record.pack_kind = "base";
+    }
+    if (!json_string_array_field(text, "packs", record.packs) || record.packs.empty()) {
+        if (!record.pack.empty()) record.packs.push_back(record.pack);
+    }
     out = std::move(record);
     return true;
 }
@@ -1278,17 +1594,39 @@ void normalize_chain(std::vector<Manifest>& chain) {
 
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
-                                  std::string& out_error) {
+                                  std::string& out_error,
+                                  const std::string& meta_dir) {
     // Appended, not replaced: the caller passes one --prev-manifest per call, and a function that
     // cleared its output made every argument but the last disappear (while each call still spent
     // the I/O to load it). Versions already in the chain are skipped so a directory and a file
     // that names the same release do not produce it twice.
     std::error_code ec;
 
+    auto resolve_base_version = [&](const std::string& fallback_dir,
+                                    uint32_t& out_ver,
+                                    bool& out_present,
+                                    std::string& out_checked_dir) -> bool {
+        if (!meta_dir.empty()) {
+            bool meta_present = false;
+            if (read_base_version(meta_dir, out_ver, &meta_present)) {
+                out_present = true;
+                out_checked_dir = meta_dir;
+                return true;
+            }
+            if (meta_present) {
+                out_present = true;
+                out_checked_dir = meta_dir;
+                return false;
+            }
+        }
+        out_checked_dir = fallback_dir;
+        return read_base_version(fallback_dir, out_ver, &out_present);
+    };
+
     // A single file is the common case (--prev-manifest manifest_v0100.bin). It still has to
-    // bring its ancestors: the release index next to it names them through base_versions, and a
-    // caller passing one file means "reuse everything this release can see", not "reuse only
-    // this file".
+    // bring its ancestors: the release index next to it (or in meta_dir) names them through
+    // base_versions, and a caller passing one file means "reuse everything this release can see",
+    // not "reuse only this file".
     if (!fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
         Manifest self{};
         if (!load_manifest_file(path_or_dir, self)) {
@@ -1308,9 +1646,10 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         // valid reuse source.
         uint32_t base_version = 0;
         bool base_present = false;
-        const bool base_bounded = read_base_version(dir, base_version, &base_present);
+        std::string base_dir;
+        const bool base_bounded = resolve_base_version(dir, base_version, base_present, base_dir);
         if (!base_bounded && base_present) {
-            out_error = "base.json in " + dir +
+            out_error = "base.json in " + base_dir +
                         " is unreadable; refusing to pick a reuse source without knowing the "
                         "baseline (repair or remove it)";
             return false;
@@ -1322,10 +1661,16 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             return false;
         }
 
-        auto index_of = [&](uint32_t version) {
-            std::ostringstream oss;
-            oss << dir << "/release_v" << std::setw(4) << std::setfill('0') << version << ".json";
-            return oss.str();
+        auto read_bases_for = [&](uint32_t version, std::vector<uint32_t>& out_bases) -> bool {
+            auto idx_path = [](const std::string& d, uint32_t v) {
+                std::ostringstream oss;
+                oss << d << "/release_v" << std::setw(4) << std::setfill('0') << v << ".json";
+                return oss.str();
+            };
+            if (!meta_dir.empty() && detail::read_index_base_versions(idx_path(meta_dir, version), out_bases)) {
+                return true;
+            }
+            return detail::read_index_base_versions(idx_path(dir, version), out_bases);
         };
         auto manifest_of = [&](uint32_t version) {
             std::ostringstream oss;
@@ -1337,7 +1682,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         std::vector<uint32_t> visited{self_version};
         {
             std::vector<uint32_t> bases;
-            if (detail::read_index_base_versions(index_of(self_version), bases)) {
+            if (read_bases_for(self_version, bases)) {
                 for (uint32_t v : bases) pending.push_back(v);
             }
         }
@@ -1355,7 +1700,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             // dangling reference later.
             if (!load_manifest_file(manifest_of(version), ancestor)) continue;
             std::vector<uint32_t> ancestor_bases;
-            if (detail::read_index_base_versions(index_of(version), ancestor_bases)) {
+            if (read_bases_for(version, ancestor_bases)) {
                 for (uint32_t v : ancestor_bases) pending.push_back(v);
             }
             out_chain.push_back(std::move(ancestor));
@@ -1412,7 +1757,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     // pack. When the directory records a base, nothing before it is a valid reuse source.
     uint32_t base_version = 0;
     bool base_present = false;
-    if (read_base_version(path_or_dir, base_version, &base_present)) {
+    std::string base_dir;
+    if (resolve_base_version(path_or_dir, base_version, base_present, base_dir)) {
         for (auto it = manifests.begin(); it != manifests.end();) {
             if (it->first < base_version) it = manifests.erase(it);
             else ++it;
@@ -1425,7 +1771,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     } else if (base_present) {
         // base.json exists but does not parse: the baseline is unknown, so any manifest older
         // than it could be reused and would publish a reference to a released pack.
-        out_error = "base.json in " + path_or_dir +
+        out_error = "base.json in " + base_dir +
                     " is unreadable; refusing to pick a reuse source without knowing the "
                     "baseline (repair or remove it)";
         return false;
