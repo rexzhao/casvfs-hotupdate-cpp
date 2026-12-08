@@ -1053,13 +1053,9 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 if (!compiled.matches(fe)) continue;
                 for (const auto& c : fe.chunks) live_set.insert(c.chunk_id);
             }
-            // Envelopes the file table cannot explain are marked from their own plan.
-            //
-            // Before fmt 9 this was a complement over the top-level plan ("every plan entry not
-            // visible"), which was release-wide: one damaged envelope forced the whole plan to be
-            // protected. Since each envelope now owns its plan, the answer is local and needs no
-            // decryption at all - the two facts that decide it were recorded when the table was
-            // built (rebuild_file_table_locked) rather than being recomputed here.
+            // Envelopes the file table cannot explain are marked from their own plan. The answer
+            // is per envelope and needs no decryption: the two facts that decide it were recorded
+            // when the table was built (rebuild_file_table_locked).
             //
             // Two reasons mean "keep this envelope's whole plan":
             //   * no key - genuinely locked, the everyday pre-download case. The VFS cannot

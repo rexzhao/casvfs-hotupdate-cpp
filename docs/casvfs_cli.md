@@ -193,7 +193,7 @@ cdn/manifest_v0200.bin              清单（上传 CDN）
 meta/manifest_v0200.bin.md5.zst     zstd 压缩摘要旁路，解压后一行 "md5<TAB>path"
 ```
 
-旁路文件缺失、摘要对不上、文件在上一版里不存在、或者用了 `--ab-rewrite`（它会在打包前改写内容，摘要便不再描述被打包的东西）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
+旁路文件缺失、摘要对不上、文件在上一版里不存在，或者内容变换插件改过内容而调用方没有声明确实没变（`assume-transform-unchanged`）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
 
 `scripts/gen_tag_filelist.py` 会从 `packagelist.txt` 自动带上摘要：
 
@@ -327,6 +327,14 @@ casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version N] [--verbose]
 
 扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_v*_base_*.bin` / `pack_v*_delta_*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。若打包时使用了 `--meta-dir`，`retain` 同样传 `--meta-dir` 读取 `base.json`。
 
+patch 的保留不是逐个判断，而是从目录里**最新的 manifest** 往前回溯：
+
+* 遇到断链就停（某版本没有向前的 patch，更早的都到不了最新版）；
+* 累计 patch 字节超过目标 manifest 就停（三份补丁加起来等于 90% 的清单，那是更慢的下载）。
+
+停下来之前收集到的都会保留，所以停在旧线上的客户端仍能靠 patch 逐级升上来。
+被排除的 patch 会逐条说明原因。
+
 ### 3.10 `verify` — 核对 CDN 目录完整性
 
 ```bash
@@ -428,18 +436,24 @@ casvfs_cli gc     --store ./s --tag core    # 只保留 core，回收其余
 
 ---
 
-## 5. 已移除的能力
+## 5. 发布运维
 
-这些在早期版本存在，现在删了。看到旧文档提到它们时，以下是对照：
+**分发按「清单是否可用」分，不按客户端版本分。**
 
-| 旧命令 / 选项 | 现状 |
-|---|---|
-| `subscribe` / `unsubscribe` / `pin` / `unpin` | 删除。订阅是宿主状态，库只接收过滤条件 |
-| `add-key` / `remove-key` | 删除。密钥只在内存，由宿主每次启动下发 |
-| `profile` | 删除。profile 是冻结的 tag 快照，宿主直接传 tag |
-| `--shard` / `--profile`（pack） | 删除。fmt 6 起一个版本一份清单 |
-| `--mode`（plan） | 恢复为按 tag 收窄，不再是死开关 |
-| `sync --activate` | 删除。`sync` 只下载，挂载归 `activate` |
-| `--pending` / `--no-pin` / `--version`（activate） | 删除。挂载即原子写，没有 pending 清单 |
-| `casvfs_plan_set_include_all_when_empty` / `include_all_when_empty` | 删除。未设置任何 selector 时始终匹配全部 |
-| Unity C# 绑定 | 删除。客户端直接用 C ABI |
+最新一份 delta 清单引用的 pack 都在保留集合里（base 之前的块位置收敛到 base pack，之后的
+在各自己的 pack 里），所以**任何版本**的客户端——包括停在 base 之前的——都能直接用它完成增量
+更新。宿主不需要 `if client_version < base_version` 这类分流：
+
+```
+deliver release_v<latest>.json      # 默认，适用于任何已有内容的客户端
+deliver manifest_v<base>.bin        # 全新安装：单包顺序读，ranges 最少
+```
+
+只有**去拉早于 base 的旧清单**才会 404——那些清单引用的 pre-base pack 已被 `retain` 删除。
+
+**`verify` 把「pack 缺失」提前到发版时。** `verify --manifest <path> --cdn <dir>` 逐分卷检查
+存在性与字节区间覆盖，返回非零就是客户端会遇到的 404。
+
+**salt 变了，一切归零。** `chunk_id` 与 `enc_key` 都由 salt 派生，base 模型的所有收益都建立在
+salt 不变之上。轮换 salt 等于重开一条内容线，必须在没有存量客户端时单独处理。
+`--allow-salt-change` 存在但不要在正常发版里用。

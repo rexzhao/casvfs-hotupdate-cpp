@@ -23,12 +23,6 @@ struct TransformStats {
     std::atomic<uint64_t> changed{0};
     std::atomic<uint64_t> unchanged{0};
     std::atomic<uint64_t> rejected{0};
-
-    void add(const TransformStats& o) {
-        changed.fetch_add(o.changed.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        unchanged.fetch_add(o.unchanged.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        rejected.fetch_add(o.rejected.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    }
 };
 
 // The file name looked for next to the executable. Platform-specific because the loader is.

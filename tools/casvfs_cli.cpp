@@ -820,22 +820,8 @@ int cmd_make_patch(int argc, char** argv) {
 // Release targets
 // ---------------------------------------------------------------------------
 //
-// A release on disk is described by one file: manifest_vNNNN.bin (monolithic) or
-// A release on disk is one file: manifest_vNNNN.bin. Every command that takes --manifest goes
-// through here, so a v5 tree (root plus shards) is refused in one place.
-
-struct ReleaseSource {
-    casvfs::Manifest manifest{};
-    std::string      path;
-
-    uint32_t version() const { return manifest.version; }
-};
-
-bool load_release_source(const std::string& path, ReleaseSource& out) {
-    out = ReleaseSource{};
-    out.path = path;
-    return load_manifest_or_explain(path, out.manifest);
-}
+// A release on disk is one file: manifest_vNNNN.bin. Every command that takes --manifest loads it
+// through here, so a file that is not a valid manifest is refused in one place.
 
 // Fetches one (pack_kind, pack_id, vol_id, offset, len) slice from the local CDN directory.
 bool read_cdn_slice(const std::string& cdn_dir, uint8_t pack_kind, uint32_t pack_id,
@@ -975,8 +961,8 @@ int cmd_plan(int argc, char** argv) {
 
     // Only load a release when one was named: a pure hotfix plan is priced against what the
     // store already has mounted, and an empty --manifest is not an error there.
-    ReleaseSource release{};
-    if (!manifest_path.empty() && !load_release_source(manifest_path, release)) return 1;
+    casvfs::Manifest release{};
+    if (!manifest_path.empty() && !load_manifest_or_explain(manifest_path, release)) return 1;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
@@ -1044,7 +1030,7 @@ int cmd_plan(int argc, char** argv) {
         return 0;
     }
 
-    casvfs::Manifest target = release.manifest;
+    casvfs::Manifest target = release;
     const auto missing = vfs.compute_missing_chunks(target, filter);
     const auto ranges  = vfs.build_range_sync_plan(target, filter, opts);
 
@@ -1274,9 +1260,9 @@ int cmd_sync(int argc, char** argv) {
         return sync_patch_chain(vfs, cdn_dir, patch_paths, filter, plan_opts);
     }
 
-    ReleaseSource release{};
-    if (!load_release_source(manifest_path, release)) return 1;
-    casvfs::Manifest target = release.manifest;
+    casvfs::Manifest release{};
+    if (!load_manifest_or_explain(manifest_path, release)) return 1;
+    casvfs::Manifest target = release;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir     = store_dir;
@@ -1380,7 +1366,7 @@ int cmd_sync(int argc, char** argv) {
                       : "downloaded (the mounted version is unchanged until you activate)";
 
     std::cout << "Sync succeeded (manifest v"
-              << release.version() << ")\n"
+              << release.version << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
               << batcher.committed_bytes() << " B ciphertext)\n"
@@ -1598,9 +1584,9 @@ int cmd_activate(int argc, char** argv) {
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
-    ReleaseSource release{};
-    if (!load_release_source(manifest_path, release)) return 1;
-    casvfs::Manifest m = release.manifest;
+    casvfs::Manifest release{};
+    if (!load_manifest_or_explain(manifest_path, release)) return 1;
+    casvfs::Manifest m = release;
     // Readiness is this command's policy, not the library's: activate_manifest authenticates the
     // manifest and mounts it, and deliberately says nothing about which chunks are on disk (a
     // client that downloaded one tag must be able to mount and fetch the rest on demand).
@@ -1733,8 +1719,8 @@ int cmd_rebuild_index(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
         else {
-            // Run on the wrong store: a mistyped --store used to become "no store given" and the
-            // command went on to rebuild whatever the empty string resolved to.
+            // A mistyped flag is an error, not a silent fallback to "no --store given": the
+            // rebuild would then run against whatever the empty path resolved to.
             std::cerr << "Unknown option for rebuild-index: " << a << "\n";
             return 1;
         }
@@ -2271,17 +2257,16 @@ int cmd_retain(int argc, char** argv) {
                 }
             }
 
-            if (stop_reason == "budget" && pf.to >= stop_at) {
-                std::cerr << "note: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
-                          << " is not counted: the chain was cut at v" << stop_at
-                          << " because it already reached the manifest's size\n";
-            } else if (superseded_by_nearer) {
-                // A shortcut past versions that have their own patches. Keeping it would strand the
-                // clients sitting on those versions, so the nearest predecessor is preferred and
-                // this one is simply not needed.
+            // Order matters: a shortcut past a version that has its own patch is not "dead", and
+            // saying so would send an operator looking for a file that is right there.
+            if (superseded_by_nearer) {
                 std::cerr << "note: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
                           << " shortcuts past v" << pf.to
                           << ", which has its own patch onwards; the nearer steps are used\n";
+            } else if (stop_reason == "budget" && pf.to <= stop_at) {
+                std::cerr << "note: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
+                          << " is not counted: the chain was cut at v" << stop_at
+                          << " because it already reached the manifest's size\n";
             } else {
                 std::cerr << "warning: " << casvfs::fsutf8::utf8_from_path(pf.path.filename())
                           << " does not lead to v" << newest << " (its target v" << pf.to

@@ -24,7 +24,6 @@ class FastCdcChunker {
 public:
     explicit FastCdcChunker(const FastCdcConfig& cfg = FastCdcConfig{});
 
-    // Returns the length of the next chunk in data[0..len)
     size_t next_cut(const uint8_t* data, size_t len) const noexcept;
 
     // Splits an in-memory buffer into ChunkSpans

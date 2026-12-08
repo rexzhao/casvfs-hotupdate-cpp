@@ -305,9 +305,9 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
     std::vector<std::string> tags(tag_count);
     for (auto& tag : tags) {
         if (!r.read_string(tag)) return false;
-        // An empty tag used to be accepted and cost nothing in the budget below, so a table of
-        // "" entries let a tiny ciphertext declare millions of tag references for free. A tag is
-        // a name the packer chose; an empty one is a mistake or an attempt, never data.
+        // An empty tag costs nothing in the budget below, so accepting one would let a tiny
+        // ciphertext declare millions of tag references. A tag is a name the packer chose; an
+        // empty one is never data.
         if (tag.empty()) return false;
         // A tag with a newline would split any list the host exchanges (tags_nl in the C ABI
         // is newline-separated), and a NUL would truncate at the same boundary as a path.

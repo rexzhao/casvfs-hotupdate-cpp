@@ -1,6 +1,6 @@
 # CASVFS Patch 热修机制设计
 
-本文描述 **fmt 9** 的 Manifest / Patch 结构与运行时语义。若与代码冲突，以代码为准；改代码时请同步改本文。
+本文描述 **fmt 10** 的 Manifest / Patch 结构与运行时语义。若与代码冲突，以代码为准；改代码时请同步改本文。
 
 ---
 
@@ -29,22 +29,39 @@ Release manifest_vNNNN.bin
 ├── version, salt_id
 └── envelopes[]                       一个 key_id 一个信封
     ├── key_id, aad
-    ├── download_plan[]               ← fmt 9：位置表在信封内
-    │   └── { chunk_id, remote_pack_id, remote_offset, comp_len }   48 B
+    ├── download_plan[]               位置表在信封内
+    │   └── { chunk_id, remote_pack_kind, remote_pack_id,
+    │         remote_vol_id, remote_offset, comp_len }   可变长（见 1.2）
     ├── plain_flags, plain_raw_len
     └── cipher_blob                   AEAD(文件表) ，密钥 = 该 key_id 的密钥
 
-Patch patch_v<base>_p<id>.bin
-├── magic "CPAT", fmt_ver, base_version, patch_id
+Patch manifest_patch_v<from>_to_v<to>_p<id>.bin
+├── magic "CPAT", fmt_ver, base_version, target_version, patch_id
 ├── deleted_paths[]                   墓碑：这些路径在本 patch 下不可见
 └── manifest                         内嵌一个 Manifest（结构同上），version == base_version
 ```
 
-**fmt 9 的关键变化**：`download_plan` 从 `Manifest` 顶层下沉进每个 `ManifestEnvelope`。原因是 fmt 5 起每个 `key_id` 有独立的内容密钥，chunk id 在不同 key_id 之间本就互斥；顶层表只是把各信封的表串起来，却强制了「全有或全无」——一个没有活动密钥的客户端，无法只预下载那个活动而不拉全部公开资源。
+`download_plan` 属于每个 `ManifestEnvelope` 自己。每个 `key_id` 有独立的内容密钥，chunk id
+在不同 `key_id` 之间本就互斥，所以顶层合并表不带来信息，只强制「全有或全无」——没有活动密钥
+的客户端无法只预下载那个活动。`FileEntry::plan_pos` 因此是**它自己所属信封**的下标，让「用别的
+信封的表解析本信封的块」成为不可表达的状态。
 
-现在 `FileEntry::plan_pos` 是**它自己所属信封**的 `download_plan` 下标。这让「用别的信封的表解析本信封的块」变成不可表达的状态，而不是靠调用方自觉。
+### 1.2 download_plan 条目与 ChunkRef
 
-### 1.2 ChunkRef 线上 9 字节
+位置表条目是变长的：
+
+```
+chunk_id(32) + remote_pack_kind(1) + LEB128{remote_pack_id, remote_vol_id,
+                                            remote_offset, comp_len}
+```
+
+`remote_pack_kind` 显式写成 1 字节（0 = delta，1 = base），而不是编码进 `remote_pack_id`
+的高位：位编码省几个字节，却让每个读者多做一次解码加范围检查，并让语义依赖一个必须与命名
+代码永久同步的位布局。LEB128 让显式形式反而更小——典型 36–56 字节，固定宽度要 48 字节。
+
+`remote_pack_id` 仍是裸版本号，不带任何打包信息；`remote_vol_id` 在线格式上是 16 bit。
+
+ChunkRef 线上 9 字节：
 
 ```
 plan_pos(4) + raw_len(4) + flags(1)
@@ -81,7 +98,7 @@ Tag 用**索引**而非字符串：一个章节 tag 在两千个文件上重复�
 |---|---|
 | `v<version>:key<key_id>` | 防止把旧版本的信封挪进新版本（跨版本重放） |
 | `plain_flags`、`plain_raw_len` | 防止改压缩参数骗出超大解压缓冲 |
-| **`download_plan` 每行的 `(chunk_id, comp_len)` 有序摘要** | fmt 9 新增。位置表是明文，它决定 `plan_pos` 指向哪个块；被改写或换序必须验证失败 |
+| **`download_plan` 每行的 `(chunk_id, comp_len)` 有序摘要** | 位置表是明文，它决定 `plan_pos` 指向哪个块；被改写或换序必须验证失败 |
 
 **刻意不绑定** `remote_pack_id` / `remote_offset`：那是「这个块从哪台机器取」，换 CDN、加镜像不该需要重签清单。谎报它只会让下载失败，不会让一个已验证的块被重定向到错误内容。
 
@@ -100,7 +117,7 @@ patch 的信封用 `patch_envelope_aad(base_version, patch_id, key_id)`，与 re
 | `plan_pos < 本信封 plan 大小` | 越界读 |
 | `sum(raw_len) == raw_size` | 篡改块链 |
 | 同一信封内路径不重复 | 让「哪份生效」取决于信封顺序 |
-| **同一 manifest 内 key_id 不重复** | fmt 9 新增：两个信封 = 两份竞争的位置表 |
+| **同一 manifest 内 key_id 不重复** | 两个信封 = 两份竞争的位置表 |
 | flags 保留位为 0 | 读出端与写入端对同一个字节理解不一致 |
 
 ---
@@ -119,7 +136,7 @@ patch 的信封用 `patch_envelope_aad(base_version, patch_id, key_id)`，与 re
 
 ### 3.2 职责划分：库管机制，宿主管策略
 
-这是 fmt 8 定下、fmt 9 延续的核心边界。
+这是核心边界。
 
 | 库负责 | 宿主负责 |
 |---|---|
@@ -165,7 +182,7 @@ revert_patch()       丢掉，回到 release 自己的文件表
 有密钥但认证失败（damaged）        整个 plan 保活（只限这一封）
 ```
 
-旧实现在 fmt 9 之前用「顶层 plan 减去可见集合」反推，是 release 级的：一个信封坏了，整份 plan 都被保活。现在判定是局部的——一个损坏的活动锁，不该让整个可发行业务的块都收不回来。
+判定是局部的：一个损坏的活动锁，不该让整个可发行业务的块都收不回来。
 
 这也是为什么 GC 现在**不做任何解密**：判定所需的两个事实（有没有密钥、认证是否失败）在建表时就记录好了。在持有状态写锁的情况下重解一遍 20 万文件的表，是纯粹的浪费。
 
@@ -219,3 +236,32 @@ patch 的 `manifest.version` 必须等于 `base_version`，`apply_patch` 会校�
 | `test_activation_replaces_the_file_table` | 换版本时旧文件不残留（幽灵文件） |
 
 跨语言 / 持久化：`casvfs_durability_tests`（POSIX，含 fsync/rename 包裹）覆盖崩溃后索引与卷的一致性。
+
+---
+
+## 6. Canonical Content Hash
+
+回答一个问题：**两份安装的内容是不是同一份**——不管内容是怎么到的。
+
+```
+compute_envelope_content_hash(key_id, entries)   // 单个信封
+compute_view_content_hash(envelope_hashes)       // 已解锁视图
+```
+
+两者都在 `manifest.cpp` 实现，打包器和运行时共用，因此不可能各自漂移。
+
+**排除**任何传输/打包元数据：`remote_pack_id`、`remote_vol_id`、`remote_pack_kind`、
+`remote_offset`、`plan_pos`、`Manifest::version`、`PatchManifest::patch_id`、AAD。镜像搬迁
+或把同一份内容拆成不同数量的分卷，都不能改变结果。
+
+**包含** `virtual_path`、`raw_size`、规范化后的 tag 集合、以及每个块的 `chunk_id` /
+`raw_offset` / `raw_len` / `comp_len` / `flags`。两处归一化：空 tag 列表等于 `{kDefaultTag}`
+（路由时就是这个含义，否则行为相同的两个文件会算出不同摘要）；tag 排序去重（同一集合换个书写
+顺序仍是同一集合）。
+
+域分离前缀 `casvfs:env_content:v1` / `casvfs:view_content:v1` 是纵深防御——两种输入结构本就
+不同，前缀只是保证将来改了任一种编码时两者仍不会相遇。
+
+运行时分信封只统计**仍有已发布文件**的 `key_id`。因此某次 patch 删掉某信封的最后一份文件后，
+该 `key_id` 从 map 中消失——这正是让打过补丁的客户端与从未有过那些文件的全新 release 相一致的
+原因。

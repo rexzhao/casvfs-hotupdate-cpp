@@ -34,18 +34,6 @@ namespace detail {
 
 namespace fs = std::filesystem;
 
-// Directory of `artifact` relative to the directory holding the release index, so a host can
-// resolve an artifact that lives on another CDN path or bucket. Generic separators, "." when both
-// live in the same directory.
-inline std::string index_relative_dir(const std::string& index_dir, const std::string& artifact) {
-    std::error_code ec;
-    auto rel = fs::relative(fsutf8::path_from_utf8(artifact).parent_path(),
-                            fsutf8::path_from_utf8(index_dir), ec);
-    if (ec) return fsutf8::utf8_from_path(fsutf8::path_from_utf8(artifact).parent_path());
-    std::string text = fsutf8::utf8_from_path(rel);
-    return text.empty() ? "." : text;
-}
-
 inline std::string file_name_of(const std::string& path) {
     return fsutf8::utf8_from_path(fsutf8::path_from_utf8(path).filename());
 }
@@ -82,8 +70,7 @@ inline std::string json_escape(const std::string& in) {
 // and load_previous_manifest_chain() both decide which manifests a delta may reference by reading
 // it. Removing it would silently change how a later release is packed.
 inline std::string build_release_index(const IngestOptions& opts,
-                                       const IngestReport& report,
-                                       const std::string& /*index_dir*/) {
+                                       const IngestReport& report) {
     const bool base = opts.pack_mode == PackMode::Base;
     std::ostringstream js;
     js << "{\n"
@@ -143,8 +130,9 @@ inline std::string build_release_index(const IngestOptions& opts,
     return js.str();
 }
 
-// "manifest_vNNNN.bin" / "...full.bin" -> version and whether it is the full form.
-inline bool parse_manifest_filename(const std::string& name, uint32_t& version, bool& full) {
+// "manifest_vNNNN.bin" -> version. Anything else, including the retired ".full.bin" form, is not
+// a manifest name this writer produces.
+inline bool parse_manifest_filename(const std::string& name, uint32_t& version) {
     static const std::string kPrefix = "manifest_v";
     if (name.rfind(kPrefix, 0) != 0) return false;
     size_t i = kPrefix.size();
@@ -155,11 +143,9 @@ inline bool parse_manifest_filename(const std::string& name, uint32_t& version, 
         if (parsed > std::numeric_limits<uint32_t>::max()) return false;
         ++i;
     }
+    if (name.compare(i, std::string::npos, ".bin") != 0) return false;
     version = static_cast<uint32_t>(parsed);
-    const std::string rest = name.substr(i);
-    if (rest == ".bin") { full = false; return true; }
-    if (rest == ".full.bin") { full = true; return true; }
-    return false;
+    return true;
 }
 
 // Minimal reader for the base_versions array of a release index we wrote ourselves.

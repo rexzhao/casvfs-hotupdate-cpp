@@ -50,28 +50,12 @@ struct DownloadPlanEntry {
     uint32_t comp_len         = 0;
 };
 
-// Manifest wire format version. Only the current version is accepted: v1 was slimmed
-// away in Step 1 and v2 gained the per-file tag table in Step 2, so an older manifest
-// is reported as a version mismatch instead of being parsed.
-// See docs/casvfs_tag_and_manifest_v2_design.md.
-// 4: the envelope's plain_flags/plain_raw_len are covered by the AEAD AAD. A v3 manifest
-// cannot be read any more (the format is bumped rather than kept compatible on purpose).
-// 5: FileEntry no longer carries a whole-file BLAKE3 (chunk ids + Poly1305 already
-//    authenticate the content, and a per-file hash cost a second pass over every byte).
-// 6: the sharded layout is gone (one manifest describes the whole release).
-// 7: the download profile list is gone - a profile was a frozen tag snapshot, and a host passes
-//    tags directly. A v6 image is refused at the version check rather than misread.
-// 8: download_plan entries lost their flags byte (the pre-download marker is gone with it), so
-//    an entry is 48 bytes: chunk_id(32) + remote_pack_id(4) + remote_offset(8) + comp_len(4).
-// 9: download_plan moved into each ManifestEnvelope. Since fmt 5 derives a distinct content key
-//    per key_id, chunk ids are already disjoint between key_ids, so a top-level plan was only a
-//    concatenation of per-envelope plans - except that it forced an all-or-nothing download: a
-//    keyless client could not ask for "this locked event" without also taking every public chunk.
-//    FileEntry::plan_pos is now an index into *its own* envelope's plan, and each envelope's plan
-//    is covered by the AEAD AAD, so the plaintext location table can no longer be spliced.
-// 10: download_plan carries explicit multi-volume coordinates (remote_pack_kind: 1B, plus LEB128
-//    varint-encoded remote_pack_id, remote_vol_id, remote_offset, comp_len) while keeping
-//    remote_pack_id a plain version number with no bit-packing.
+// Manifest wire format. Only this version is read; anything else is reported as a version
+// mismatch rather than parsed, so an old manifest cannot be half-understood.
+//
+// Each envelope carries its own download_plan, and location entries use LEB128 varints for
+// remote_pack_id / remote_vol_id / remote_offset / comp_len with an explicit 1-byte
+// remote_pack_kind. Variable widths are why an entry is not a fixed size on the wire.
 constexpr uint32_t kManifestFmtVer = 10u;
 
 // Tag given to a file that the packager did not classify. A caller that filters by tag usually

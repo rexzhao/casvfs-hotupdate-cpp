@@ -23,7 +23,7 @@
 | **Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | 两个版本之间文件表的差量：变了的文件带新块，删掉的文件进墓碑列表。内存覆盖层，重启即消失，因此绝不会与磁盘状态分叉。读/应用在 `patch.cpp`，构建在 `patch_build.cpp` |
 | **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 37 个 `CASVFS_API` 入口。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
-| **Unity AB 重写** | `tools/ab_bundle.*`, `tools/ab_rewrite.*`, `third_party/unityfs-codecs/` | 判定 UnityFS 压缩类型并解压。`ab_rewrite_memory()` 供 `pack --ab-rewrite` 在内存内解压——小改动不该让整个 bundle 重新压缩、失去块级复用。解码器来自 Unity 2019.4.25f1 源码树 |
+| **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
 
 ## 库的分层
 
@@ -195,11 +195,8 @@ casvfs_target_destroy(t);
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [`docs/casvfs_cli.md`](docs/casvfs_cli.md) | 命令参考：每个选项、配置文件的写法、典型流程、已移除的能力对照表 |
+| [`docs/casvfs_cli.md`](docs/casvfs_cli.md) | 命令参考：每个选项、配置文件的写法、典型流程、发布运维 |
 | [`docs/casvfs_patch_design.md`](docs/casvfs_patch_design.md) | Patch 与 Manifest 的线格式、AAD 绑定了什么以及为什么、库/宿主职责划分、GC 规则 |
-| [`docs/casvfs_base_and_rebase.md`](docs/casvfs_base_and_rebase.md) | base / delta 两种打包模式与基线重建 |
-| [`docs/casvfs_tag_and_manifest_v2_design.md`](docs/casvfs_tag_and_manifest_v2_design.md) | Tag 体系与信封设计的背景（v2 时代，部分已被 fmt 9 取代） |
-| [`docs/abconv.md`](docs/abconv.md) | UnityFS 格式细节与解压验证记录 |
 
 ## 测试
 

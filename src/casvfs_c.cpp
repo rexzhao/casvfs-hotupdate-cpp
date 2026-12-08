@@ -605,9 +605,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
             }
             extra.push_back(std::move(m));
         }
-        // max_volumes is taken literally: 0 means "delete 100% dead volumes but do not
-        // compact anything", which a host that wants the cheapest possible pass cannot
-        // express otherwise. It used to be replaced with 3.
+        // max_volumes is taken literally: 0 means "delete dead volumes, compact nothing", the
+        // cheapest pass a host can ask for. Substituting a default here would remove that.
         auto s = engine->impl->run_gc(thr, max_volumes, filter, extra);
         if (out_stats) {
             out_stats->volumes_scanned   = s.volumes_scanned;

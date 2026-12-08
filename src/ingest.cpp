@@ -1559,7 +1559,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     // The release index stays in meta_dir and records the relative directory of the CDN artifacts.
     const std::string idx_path = release_index_path(meta_dir, opts.version);
-    const std::string idx_body = detail::build_release_index(opts, out_report, meta_dir);
+    const std::string idx_body = detail::build_release_index(opts, out_report);
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {
@@ -1952,7 +1952,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     // resolved by preferring the delta one: its chunk locations are the newest, and a reuse
     // decision made from an older full manifest would miss where a chunk actually lives.
     std::map<uint32_t, std::string> manifests;
-    std::map<uint32_t, bool> manifest_is_full;
     // Stepped by hand: the range-for form hides the error state, so a directory that failed to
     // open would look like an empty one, and a failure mid-enumeration would throw out of a
     // function that reports errors by return value.
@@ -1970,13 +1969,10 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         if (!entry.is_regular_file(ec)) continue;
         const std::string name = fsutf8::utf8_from_path(entry.path().filename());
         uint32_t version = 0;
-        bool full = false;
-        if (!detail::parse_manifest_filename(name, version, full)) continue;
-        auto it = manifests.find(version);
-        if (it == manifests.end() || (manifest_is_full[version] && !full)) {
-            manifests[version] = fsutf8::utf8_from_path(entry.path());
-            manifest_is_full[version] = full;
-        }
+        if (!detail::parse_manifest_filename(name, version)) continue;
+        // A directory should hold one manifest per version; if it holds more, the first wins and
+        // a re-pack is expected to have replaced it rather than added to it.
+        manifests.emplace(version, fsutf8::utf8_from_path(entry.path()));
     }
     if (manifests.empty()) {
         out_error = "No manifest_v*.bin found in " + path_or_dir;
