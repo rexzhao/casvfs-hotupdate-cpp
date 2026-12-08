@@ -78,7 +78,7 @@ typedef void (*casvfs_transform_close_fn)(struct casvfs_transform_ctx* ctx);
 // The transform itself.
 //
 //   vpath  - forward-slash path inside the release, used for routing (a plugin can match on
-//            "i6/card_h/" or a ".ab" suffix). Never null.
+//            a directory prefix or a file suffix). Never null.
 //   in     - file bytes as read from disk. Never null when inlen > 0.
 //   out    - receives the plugin-allocated result buffer. Only written for
 //            CASVFS_TRANSFORM_CHANGED.
