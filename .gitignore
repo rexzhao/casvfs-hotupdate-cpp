@@ -15,3 +15,7 @@ dist/
 Thumbs.db
 bin/
 obj/
+
+# Plugin implementations are per-project and never published with the packer.
+# The ABI (include/casvfs/casvfs_transform.h) is public; what a plugin *does* is not.
+plugins/

@@ -5,8 +5,8 @@
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
 #include "file_list.hpp"
-#include "ab_rewrite.hpp"
 #include "progress.hpp"
+#include "transform_plugin.hpp"
 #include "utf8_argv.hpp"
 #include "../src/fs_utf8.hpp"
 #include "../src/pack_name.hpp"
@@ -304,24 +304,20 @@ private:
 };
 
 int cmd_pack(int argc, char** argv) {
-    // --ab-rewrite: decompress UnityFS bundles in memory before packing, so a small edit no
-    // longer reshuffles their compressed blocks (which is what makes a delta large today).
-    bool ab_rewrite = false;
-    // "The ab-rewrite transform is the same one the previous release used" - the assertion that
-    // makes the digest skip usable together with --ab-rewrite. Only meaningful for a run whose
-    // transform matches; asserting it wrongly publishes previous bytes for a changed file, so it
-    // is an explicit flag rather than an inference.
+    // "The transform is the same one the previous release used" - the assertion that makes the
+    // digest skip usable together with a transform plugin. Only meaningful for a run whose
+    // plugin is unchanged; asserting it wrongly publishes previous bytes for a changed file, so
+    // it is an explicit flag rather than an inference.
     bool assume_transform_unchanged = false;
-    // The transform below runs on the prefetcher's worker threads (IngestOptions requires it
-    // to be thread-safe), so every counter is atomic: a plain uint64_t incremented from several
-    // threads is a data race, which is UB and loses counts.
-    struct AbStats {
-        std::atomic<uint64_t> rewritten{0};
-        std::atomic<uint64_t> already_plain{0};
-        std::atomic<uint64_t> not_bundle{0};
-        std::atomic<uint64_t> too_large{0};
-        std::atomic<uint64_t> failed{0};
-    } ab_stats;
+    // Explicit override for the plugin's location. Empty means "look next to the executable",
+    // which is the normal case and needs no flag at all.
+    std::string transform_path_override;
+    // Passed verbatim to the plugin's open(). The CLI does not parse it: the option's meaning
+    // belongs to whoever wrote the plugin.
+    std::string transform_options;
+    // Set by --no-transform, for the case where an operator wants a byte-for-byte release with
+    // the plugin still sitting next to the CLI.
+    bool no_transform = false;
     casvfs::IngestOptions opts{};
     bool has_salt = false;
     bool has_pack_id = false;
@@ -407,10 +403,16 @@ int cmd_pack(int argc, char** argv) {
             }
         } else if (a == "--allow-salt-change") {
             opts.allow_salt_change = true;
-        } else if (a == "--ab-rewrite") {
-            ab_rewrite = true;
         } else if (a == "--assume-transform-unchanged") {
             assume_transform_unchanged = true;
+        } else if (a == "--transform-options") {
+            const char* v = need_val(); if (!v) return 1;
+            transform_options = v;
+        } else if (a == "--transform-dll") {
+            const char* v = need_val(); if (!v) return 1;
+            transform_path_override = v;
+        } else if (a == "--no-transform") {
+            no_transform = true;
         } else if (a == "--read-threads") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.read_threads)) {
@@ -570,50 +572,48 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
-    if (ab_rewrite) {
-        // Bounded by the prefetcher: a file above the prefetch cap is read inline by the main
-        // thread and would be rewritten there anyway, so the same limit applies to both.
-        AbRewriteOptions ab_opts{};
-        ab_opts.raw_blocks_info = true;   // fixed on purpose: switching between raw/keep
-                                          // between releases would change every bundle's
-                                          // bytes and throw away all chunk reuse
-        // 64 MiB: the packer's own prefetch cap. Anything larger is read by the main thread,
-        // so bounding the rewrite the same way keeps the two paths identical.
-        ab_opts.max_input_bytes = size_t(64) << 20;
-        opts.transform_unchanged_since_previous = assume_transform_unchanged;
-        opts.content_transform = [ab_opts, &ab_stats](const std::string& vpath,
-                                                      std::vector<uint8_t>& data,
-                                                      std::string& err) {
-            std::vector<uint8_t> out;
-            std::string why;
-            switch (ab_rewrite_memory(data.data(), data.size(), ab_opts, out, why)) {
-                case AbRewriteResult::Rewritten:
-                    data = std::move(out);
-                    ab_stats.rewritten.fetch_add(1, std::memory_order_relaxed);
-                    return true;
-                case AbRewriteResult::AlreadyPlain:
-                    ab_stats.already_plain.fetch_add(1, std::memory_order_relaxed);
-                    return true;
-                case AbRewriteResult::NotABundle:
-                    ab_stats.not_bundle.fetch_add(1, std::memory_order_relaxed);
-                    return true;
-                case AbRewriteResult::TooLarge:
-                    // Pass through and say so: one oversized bundle must not stop a release.
-                    ab_stats.too_large.fetch_add(1, std::memory_order_relaxed);
-                    return true;
-                case AbRewriteResult::Unsupported:
-                    ab_stats.failed.fetch_add(1, std::memory_order_relaxed);
-                    err = "unsupported asset bundle " + vpath + (why.empty() ? "" : ": " + why);
-                    return false;
-                case AbRewriteResult::Corrupt:
-                    // Never pass a truncated bundle through: it would ship a package that only
-                    // breaks when a player opens that screen.
-                    ab_stats.failed.fetch_add(1, std::memory_order_relaxed);
-                    err = "corrupt asset bundle " + vpath + (why.empty() ? "" : ": " + why);
-                    return false;
+    // The content transform is an optional plugin that sits next to this executable. Its absence
+    // is the normal case - a project with nothing to decrypt ships no DLL and packs source bytes
+    // verbatim. Its *presence* and failure is an error: silently packing untransformed assets
+    // would publish a release that looks fine here and breaks on a device.
+    std::unique_ptr<casvfs_cli::TransformPlugin> transform;
+    std::string transform_searched;
+    if (!no_transform) {
+        std::string candidate = transform_path_override;
+        if (candidate.empty()) {
+            const std::string dir = casvfs_cli::executable_directory();
+            if (!dir.empty()) {
+                candidate = dir + "/" + casvfs_cli::transform_library_name();
             }
-            return false;
-        };
+        }
+        transform_searched = candidate;
+        if (!candidate.empty()) {
+            // path_from_utf8 yields an empty path for an invalid sequence, so a non-empty result
+            // is the "the name is representable" check; the stat then answers the real question.
+            const std::filesystem::path probe = casvfs::fsutf8::path_from_utf8(candidate);
+            std::error_code probe_ec;
+            const bool present =
+                !probe.empty() && std::filesystem::is_regular_file(probe, probe_ec);
+            if (present) {
+                std::string why;
+                transform = casvfs_cli::TransformPlugin::load(candidate, transform_options, why);
+                if (!transform) {
+                    std::cerr << "Transform plugin failed to load: " << why << "\n";
+                    return 1;
+                }
+                opts.transform_unchanged_since_previous = assume_transform_unchanged;
+                casvfs_cli::TransformPlugin* plugin = transform.get();
+                opts.content_transform = [plugin](const std::string& vpath,
+                                                   std::vector<uint8_t>& data,
+                                                   std::string& err) {
+                    return plugin->apply(vpath, data, err);
+                };
+            } else if (!transform_path_override.empty()) {
+                // An explicit path that does not exist is a typo, not an absent plugin.
+                std::cerr << "Transform plugin not found: " << transform_path_override << "\n";
+                return 1;
+            }
+        }
     }
 
     casvfs::IngestReport rep{};
@@ -656,16 +656,18 @@ int cmd_pack(int argc, char** argv) {
             std::vector<PackKey> packs;
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
             std::sort(packs.begin(), packs.end());
-            if (ab_rewrite) {
+            if (transform) {
                 // .load() so the line reads a value: operator<< has no atomic
                 // overload, and reading it through the implicit conversion would
                 // only compile by accident of the value type.
                 const auto rel = std::memory_order_relaxed;
-                std::cout << "  AB Rewrite:      "
-                          << ab_stats.rewritten.load(rel) << " rewritten, "
-                          << ab_stats.already_plain.load(rel) << " already plain, "
-                          << ab_stats.not_bundle.load(rel) << " not a bundle, "
-                          << ab_stats.too_large.load(rel) << " too large" << "\n";
+                const auto& ts = transform->stats();
+                std::cout << "  Transform:       " << ts.changed.load(rel) << " changed, "
+                          << ts.unchanged.load(rel) << " passed through, "
+                          << ts.rejected.load(rel) << " rejected" << "\n";
+            } else if (!transform_searched.empty()) {
+                std::cout << "  Transform:       unused (no "
+                          << casvfs_cli::transform_library_name() << " next to the CLI)\n";
             }
             std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);

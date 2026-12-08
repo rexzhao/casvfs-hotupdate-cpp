@@ -52,19 +52,8 @@ STATIC_LIB := $(BUILD_DIR)/libcasvfs.a
 CLI_BIN    := $(BUILD_DIR)/casvfs_cli
 TEST_BIN   := $(BUILD_DIR)/casvfs_tests
 
-# The UnityFS rewriter links the vendored LZ4/LZMA codecs, not libcasvfs.
-# The parser (ab_bundle.cpp) and the in-memory rewriter (ab_rewrite.cpp) are their own objects
-# so `casvfs_cli pack --ab-rewrite` can link the same code without going through the CLI.
-UNITYFS_TP    := third_party/unityfs-codecs
-UNITYFS_CSRC  := $(UNITYFS_TP)/lz4.c $(UNITYFS_TP)/lz4hc.c $(UNITYFS_TP)/LzmaDec.c
-UNITYFS_COBJS := $(patsubst $(UNITYFS_TP)/%.c,$(BUILD_DIR)/unityfs_obj/%.o,$(UNITYFS_CSRC))
-UNITYFS_LIB_OBJS := $(BUILD_DIR)/unityfs_obj/ab_bundle.o $(BUILD_DIR)/unityfs_obj/ab_rewrite.o
-UNITYFS_HDRS  := tools/ab_bundle.hpp tools/ab_rewrite.hpp
-
 # CLI option-table / config-file tests: includes tools/cli_config.hpp, needs no library.
 CLI_TEST_BIN := $(BUILD_DIR)/casvfs_cli_config_tests
-# UnityFS reader/writer tests: link the rewriter objects, not libcasvfs.
-AB_TEST_BIN := $(BUILD_DIR)/casvfs_ab_bundle_tests
 
 # tests/test_durability.cpp links with GNU ld --wrap to fault-inject fsync/rename,
 # so it exists only on Linux (CMake gates it the same way).
@@ -113,7 +102,7 @@ $(BUILD_DIR):
 # keeps running - a class that grew a member then has two different sizes, and the result is
 # a heap corruption that looks like a logic bug in whatever ran last. It cost three wrong
 # diagnoses before it was tracked.
-DEPS := $(LIB_OBJS:.o=.d) $(UNITYFS_LIB_OBJS:.o=.d)
+DEPS := $(LIB_OBJS:.o=.d)
 
 # -MMD tracks headers, not command lines: pointing ZSTD_DIR somewhere else leaves every object "up
 # to date" while the binary keeps the previous headers and library. A stamp file with the current
@@ -147,28 +136,15 @@ $(STATIC_LIB): $(LIB_OBJS)
 # The tools include their headers from this directory (quoted includes resolve next to
 # the source), so track them as prerequisites or a header edit leaves a stale binary.
 TOOL_HEADERS := $(wildcard tools/*.hpp)
-# casvfs_cli also carries the UnityFS rewriter, so `pack --ab-rewrite` needs no extra binary.
-$(CLI_BIN): tools/casvfs_cli.cpp $(TOOL_HEADERS) $(STATIC_LIB) $(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS)
-	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools -I$(UNITYFS_TP) $< $(STATIC_LIB) \
-		$(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
-
-# One object directory for the vendored C codecs and the two rewriter objects, kept apart from
-# $(BUILD_DIR) so a name there can never collide with a target.
-$(BUILD_DIR)/unityfs_obj/%.o: $(UNITYFS_TP)/%.c | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/unityfs_obj/%.o: tools/%.cpp $(UNITYFS_HDRS) | $(BUILD_DIR)
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -I$(UNITYFS_TP) -c $< -o $@
+# The content transform is a plugin loaded at run time from next to this binary
+# (include/casvfs/casvfs_transform.h), so the CLI links the loader and nothing else.
+$(CLI_BIN): tools/casvfs_cli.cpp tools/transform_plugin.cpp $(TOOL_HEADERS) $(STATIC_LIB)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools \
+		tools/casvfs_cli.cpp tools/transform_plugin.cpp $(STATIC_LIB) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
 		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
-
-$(AB_TEST_BIN): tests/test_ab_bundle.cpp $(UNITYFS_HDRS) $(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS)
-	$(CXX) $(CXXFLAGS) -MMD -MP -Itools -I$(UNITYFS_TP) $< $(UNITYFS_LIB_OBJS) $(UNITYFS_COBJS) \
-		-o $@ $(LDFLAGS)
 
 $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.hpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -Itools -DCASVFS_STATIC $< $(STATIC_LIB) \
@@ -185,10 +161,9 @@ endif
 # which does not understand an MSYS '/f/work/...' path, so hand it a native one.
 CLI_BIN_ABS := $(shell cygpath -w "$(CURDIR)/$(CLI_BIN)" 2>/dev/null || echo "$(CURDIR)/$(CLI_BIN)")
 
-test: $(TEST_BINS) $(CLI_TEST_BIN) $(AB_TEST_BIN) $(CLI_BIN)
+test: $(TEST_BINS) $(CLI_TEST_BIN) $(CLI_BIN)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(TEST_BIN)
 	$(RUN_ENV)./$(CLI_TEST_BIN)
-	$(RUN_ENV)./$(AB_TEST_BIN)
 ifneq ($(DURABILITY_TEST_BIN),)
 	$(RUN_ENV)./$(DURABILITY_TEST_BIN)
 endif

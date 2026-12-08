@@ -171,46 +171,19 @@ endif()
 
 # CLI Tools (PC / CI)
 if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
-    add_executable(casvfs_cli tools/casvfs_cli.cpp)
+    # The content transform (decrypt / decompress before chunking) is NOT linked in. It is a
+    # plugin loaded at run time from next to this executable; see
+    # include/casvfs/casvfs_transform.h. Absent plugin, bytes are packed as they sit on disk.
+    add_executable(casvfs_cli
+        tools/casvfs_cli.cpp
+        tools/transform_plugin.cpp
+    )
     target_link_libraries(casvfs_cli PRIVATE casvfs_static)
     if(WIN32)
         # CommandLineToArgvW (tools/utf8_argv.hpp): the tools read the command line as
         # UTF-16 so paths the ANSI code page cannot represent still arrive intact.
         target_link_libraries(casvfs_cli PRIVATE shell32)
     endif()
-
-    # UnityFS AssetBundle probe / decompressor / uncompressed-rewriter.
-    #
-    # A static library of its own so `casvfs_cli pack --ab-rewrite` links the parser and the
-    # decode path without pulling the whole tool.
-    #
-    # enable_language(C) lives here rather than in project(): the vendored codecs are C, but
-    # nothing else in the tree is, and a library-only build should not require a C compiler.
-    enable_language(C)
-    add_library(unityfs_rewrite STATIC
-        tools/ab_bundle.cpp
-        tools/ab_rewrite.cpp
-        third_party/unityfs-codecs/lz4.c
-        third_party/unityfs-codecs/lz4hc.c
-        third_party/unityfs-codecs/LzmaDec.c
-    )
-    target_include_directories(unityfs_rewrite PUBLIC third_party/unityfs-codecs tools)
-    target_compile_definitions(unityfs_rewrite PRIVATE LZ4_STATIC_LINKING_ONLY _CRT_SECURE_NO_WARNINGS)
-    if(MSVC)
-        target_compile_options(unityfs_rewrite PRIVATE /W4 /utf-8)
-        # lz4.c / LzmaDec.c are third-party C and do not survive /W4 cleanly.
-        set_source_files_properties(
-            third_party/unityfs-codecs/lz4.c third_party/unityfs-codecs/lz4hc.c third_party/unityfs-codecs/LzmaDec.c
-            PROPERTIES COMPILE_OPTIONS "/w")
-    else()
-        target_compile_options(unityfs_rewrite PRIVATE -Wall -Wextra)
-        set_source_files_properties(
-            third_party/unityfs-codecs/lz4.c third_party/unityfs-codecs/lz4hc.c third_party/unityfs-codecs/LzmaDec.c
-            PROPERTIES COMPILE_OPTIONS "-w")
-    endif()
-
-    # casvfs_cli already links casvfs_static; add the rewriter next to it.
-    target_link_libraries(casvfs_cli PRIVATE unityfs_rewrite)
 endif()
 
 # Tests
@@ -234,14 +207,6 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     # The fixtures are resolved relative to the source tree.
     set_tests_properties(casvfs_cli_config PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-
-    # UnityFS reader/writer. Links the rewriter, not libcasvfs, so it runs wherever the tool
-    # builds - including MSVC, which is where the bundle format's edge cases actually differ.
-    if(TARGET unityfs_rewrite)
-        add_executable(casvfs_ab_bundle_tests tests/test_ab_bundle.cpp)
-        target_link_libraries(casvfs_ab_bundle_tests PRIVATE unityfs_rewrite)
-        add_test(NAME casvfs_ab_bundle COMMAND casvfs_ab_bundle_tests)
-    endif()
 
     # Fault-inject POSIX durability syscalls without test hooks in the library.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
