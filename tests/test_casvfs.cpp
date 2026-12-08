@@ -8782,6 +8782,45 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
         // turns a request into a different one without saying so.
         check(with_args({"--tag=-"}) != 0, "a bare '-' must be refused");
         check(with_args({"--tag=main,,x"}) != 0, "an empty token must be refused");
+
+        // activate and gc have hand-written loops rather than going through parse_target_option,
+        // and both used to reject the inline spelling outright. All four commands take --tag, so
+        // all four have to spell it the same way.
+        auto activate_args = [&](const std::string& tag_arg) {
+            return run_cli(cli, {"activate", "--store", (dir / "store_cli").string().c_str(),
+                                 "--manifest", manifest_path.c_str(), tag_arg.c_str(),
+                                 "--key", ("0:" + key_hex).c_str()},
+                           &out);
+        };
+        const int act_inline  = activate_args("--tag=main,-starter");
+        const std::string act_inline_out = out;
+        const int act_split   = activate_args("--tag");
+        (void)act_split;
+        // Neither form may be reported as an unknown option; both must reach the same decision.
+        check(act_inline_out.find("Unknown option") == std::string::npos,
+              ("activate must accept --tag=... : " + act_inline_out).c_str());
+        {
+            auto rc_split = run_cli(cli, {"activate", "--store",
+                                          (dir / "store_cli").string().c_str(), "--manifest",
+                                          manifest_path.c_str(), "--tag", "main,-starter",
+                                          "--key", ("0:" + key_hex).c_str()},
+                                    &out);
+            check(rc_split == act_inline,
+                  "activate must treat --tag=a,b and --tag a,b identically");
+            check(out.find("Unknown option") == std::string::npos,
+                  ("activate must accept the split form too: " + out).c_str());
+        }
+
+        // gc reads the mounted release, so an empty store is enough: the point is the argument.
+        auto gc_args = [&](const std::string& tag_arg) {
+            return run_cli(cli, {"gc", "--store", (dir / "store_cli").string().c_str(),
+                                 tag_arg.c_str(), "--key", ("0:" + key_hex).c_str()},
+                           &out);
+        };
+        check(gc_args("--tag=main,-starter") == 0,
+              ("gc must accept --tag=... : " + out).c_str());
+        check(out.find("Unknown option") == std::string::npos,
+              ("gc must not report --tag=... as unknown: " + out).c_str());
     } else {
         std::cout << "[SKIP] test_tag_exclude_filter_plan_gc_and_cli (CLI part)\n";
     }

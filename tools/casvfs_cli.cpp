@@ -116,6 +116,32 @@ bool parse_tag_filter_spec(const std::string& spec, casvfs::SyncFilter& out, std
     return true;
 }
 
+// "--tag=main,-starter" and "--tag main,-starter" are the same request. Only options whose value
+// is a list accept the inline form, which is why this is explicit rather than general.
+//
+// Four commands take --tag and two of them (activate, gc) have hand-written loops rather than
+// going through parse_target_option; those two only compared `a == "--tag"` and rejected the
+// inline spelling outright. These two helpers exist so all four go through one rule.
+bool is_inline(const char* name, const std::string& arg) {
+    const size_t n = std::strlen(name);
+    return arg.size() > n && arg.compare(0, n, name) == 0 && arg[n] == '=';
+}
+
+// The value for `name`, whether it was inline or the next argument. `ok` is false when it is
+// missing, in which case the message has already been printed.
+std::string take_tag_value(const char* name, int& i, int argc, char** argv, const std::string& a,
+                           bool& ok) {
+    ok = true;
+    if (is_inline(name, a)) return a.substr(std::strlen(name) + 1);
+    if (i + 1 >= argc) {
+        std::cerr << "Missing value for " << name << "\n";
+        ok = false;
+        return {};
+    }
+    return argv[++i];
+}
+
+
 bool parse_u32(const std::string& s, uint32_t& out) {
     if (s.empty() || s[0] == '-') return false;
     try {
@@ -910,21 +936,19 @@ enum class ArgOutcome {
 
 // Consumes argv[i] when it is one of the shared options, advancing `i` past its value.
 ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
-    std::string a = argv[i];
-    // "--tag=main,-starter" and "--tag main,-starter" mean the same thing. Only --tag is split:
-    // it is the one option whose value is a list, and a caller writing it inline expects the
-    // shell to keep the comma inside the word.
-    std::string inline_value;
-    bool has_inline = false;
-    if (a.rfind("--tag=", 0) == 0) {
-        inline_value.assign(a, 6, std::string::npos);
-        has_inline = true;
-        a = "--tag";
-    }
+    const std::string raw = argv[i];
+    // --tag accepts "--tag=main,-starter" as well as "--tag main,-starter"; only it does, since it
+    // is the one option whose value is a list.
+    const bool tag_inline = is_inline("--tag", raw);
+    const std::string a   = tag_inline ? std::string("--tag") : raw;
+    // The inline spelling's value lives in a local, so `value` hands back a pointer into `holder`
+    // which outlives every call site below.
+    std::string holder;
     auto value = [&]() -> const char* {
-        if (has_inline) {
-            has_inline = false;
-            return inline_value.c_str();
+        if (tag_inline) {
+            bool ok = true;
+            holder = take_tag_value("--tag", i, argc, argv, raw, ok);
+            return ok ? holder.c_str() : nullptr;
         }
         if (i + 1 >= argc) {
             std::cerr << "Missing value for " << a << "\n";
@@ -1622,9 +1646,12 @@ int cmd_activate(int argc, char** argv) {
                 return 1;
             }
             keys.emplace_back(kid, k);
-        } else if (a == "--tag" && i + 1 < argc) {
+        } else if (a == "--tag" || is_inline("--tag", a)) {
+            bool ok = true;
+            const std::string value = take_tag_value("--tag", i, argc, argv, a, ok);
+            if (!ok) return 1;
             std::string tag_err;
-            if (!parse_tag_filter_spec(argv[++i], filter, tag_err)) {
+            if (!parse_tag_filter_spec(value, filter, tag_err)) {
                 std::cerr << "Invalid --tag: " << tag_err << "\n";
                 return 1;
             }
@@ -1708,9 +1735,12 @@ int cmd_gc(int argc, char** argv) {
             if (!parse_double(argv[++i], threshold)) { std::cerr << "Invalid --threshold\n"; return 1; }
         } else if (a == "--max-volumes" && i + 1 < argc) {
             if (!parse_u32(argv[++i], max_vols)) { std::cerr << "Invalid --max-volumes\n"; return 1; }
-        } else if (a == "--tag" && i + 1 < argc) {
+        } else if (a == "--tag" || is_inline("--tag", a)) {
+            bool ok = true;
+            const std::string value = take_tag_value("--tag", i, argc, argv, a, ok);
+            if (!ok) return 1;
             std::string tag_err;
-            if (!parse_tag_filter_spec(argv[++i], keep_filter, tag_err)) {
+            if (!parse_tag_filter_spec(value, keep_filter, tag_err)) {
                 std::cerr << "Invalid --tag: " << tag_err << "\n";
                 return 1;
             }
