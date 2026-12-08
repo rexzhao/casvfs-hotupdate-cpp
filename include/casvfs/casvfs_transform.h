@@ -40,8 +40,18 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32) && defined(CASVFS_TRANSFORM_BUILD)
+// Visibility of the one symbol a plugin exports. Both branches matter: a plugin built with
+// -fvisibility=hidden (which is what this project's own build uses, and a reasonable default for
+// any shared library) exports nothing without an explicit attribute, and the failure looks like
+// "the DLL is fine but the entry point is missing".
+#if defined(_WIN32)
+#ifdef CASVFS_TRANSFORM_BUILD
 #define CASVFS_TRANSFORM_API __declspec(dllexport)
+#else
+#define CASVFS_TRANSFORM_API
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define CASVFS_TRANSFORM_API __attribute__((visibility("default")))
 #else
 #define CASVFS_TRANSFORM_API
 #endif

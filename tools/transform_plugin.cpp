@@ -154,31 +154,23 @@ std::unique_ptr<TransformPlugin> TransformPlugin::load(const std::string& path,
     p->table_  = table;
     p->path_   = path;
 
-    if (!options.empty()) {
-        // Only now does the plugin get to fail on our terms. Reported as a load failure rather
-        // than silently packing untransformed bytes: --transform-options that the plugin cannot
-        // accept is a configuration error, and shipping raw assets would hide it.
-        std::vector<char> err(512, '\0');
-        casvfs_transform_ctx* ctx = nullptr;
-        if (table.open(options.c_str(), &ctx, err.data(), err.size()) != 0) {
-            p->ctx_ = ctx;  // a failed open may still have allocated; close() tolerates it
-            p->~TransformPlugin();
-            close_library(h);
-            reason = path + ": " + (err[0] != '\0' ? err.data() : "open() failed");
-            return nullptr;
-        }
+    // One path for both "options given" and "no options": the header promises the plugin that
+    // `err` is writable and NUL-terminated, so handing it a null pointer in the no-options case
+    // would crash any plugin that follows that contract. Only the options pointer itself varies.
+    //
+    // The failure branch deliberately does *not* clean up by hand. `p` owns handle_ and ctx_, and
+    // returning nullptr destroys it exactly once - which is what closes the library and the
+    // context. Doing either explicitly here as well double-frees both.
+    std::vector<char> err(512, '\0');
+    casvfs_transform_ctx* ctx = nullptr;
+    if (table.open(options.empty() ? nullptr : options.c_str(), &ctx, err.data(), err.size()) != 0) {
+        // A failed open may still have allocated; close() has to tolerate that, and the ABI says
+        // so. Storing it on `p` is what lets the destructor release it.
         p->ctx_ = ctx;
-    } else {
-        casvfs_transform_ctx* ctx = nullptr;
-        if (table.open(nullptr, &ctx, nullptr, 0) != 0) {
-            p->ctx_ = ctx;
-            p->~TransformPlugin();
-            close_library(h);
-            reason = path + ": open() failed";
-            return nullptr;
-        }
-        p->ctx_ = ctx;
+        reason = path + ": " + (err[0] != '\0' ? err.data() : "open() failed");
+        return nullptr;
     }
+    p->ctx_ = ctx;
     return p;
 }
 

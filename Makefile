@@ -55,9 +55,38 @@ TEST_BIN   := $(BUILD_DIR)/casvfs_tests
 # CLI option-table / config-file tests: includes tools/cli_config.hpp, needs no library.
 CLI_TEST_BIN := $(BUILD_DIR)/casvfs_cli_config_tests
 
+# Plugin loader tests. The cases are all on the boundary - a version mismatch, a null vtable
+# entry, an open() that fails - so they need real shared libraries to load. Four fixtures are
+# built from one source with different defines; the loader is compiled in directly rather than
+# reached through the CLI, so a failure names the check instead of an exit code.
+PLUGIN_TEST_BIN := $(BUILD_DIR)/casvfs_transform_plugin_tests
+DUMMY_SRC       := tests/dummy_transform.cpp
+# Recursively expanded: SHLIB_SUFFIX is decided further down, next to the other platform probes.
+DUMMY_GOOD      = $(BUILD_DIR)/dummy_transform$(SHLIB_SUFFIX)
+DUMMY_MISSING   = $(BUILD_DIR)/dummy_transform_missing$(SHLIB_SUFFIX)
+DUMMY_NULL      = $(BUILD_DIR)/dummy_transform_null$(SHLIB_SUFFIX)
+DUMMY_BADABI    = $(BUILD_DIR)/dummy_transform_badabi$(SHLIB_SUFFIX)
+DUMMY_FAILOPEN  = $(BUILD_DIR)/dummy_transform_failopen$(SHLIB_SUFFIX)
+DUMMY_LIBS      = $(DUMMY_GOOD) $(DUMMY_MISSING) $(DUMMY_NULL) $(DUMMY_BADABI) $(DUMMY_FAILOPEN)
+
 # tests/test_durability.cpp links with GNU ld --wrap to fault-inject fsync/rename,
 # so it exists only on Linux (CMake gates it the same way).
 UNAME_S ?= $(shell uname -s 2>/dev/null)
+
+# Shared-library spelling, used by the plugin loader fixtures. Keyed on uname rather than $(OS)
+# because $(OS) is only set when the environment happens to carry it, and a build launched from a
+# stripped environment would then quietly produce .so files on Windows.
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+SHLIB_SUFFIX := .dll
+SHLIB_FLAGS  := -shared
+else ifeq ($(UNAME_S),Darwin)
+SHLIB_SUFFIX := .dylib
+SHLIB_FLAGS  := -dynamiclib
+else
+SHLIB_SUFFIX := .so
+SHLIB_FLAGS  := -shared
+endif
+
 ifeq ($(UNAME_S),Linux)
 DURABILITY_TEST_BIN := $(BUILD_DIR)/casvfs_durability_tests
 endif
@@ -150,6 +179,22 @@ $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -Itools -DCASVFS_STATIC $< $(STATIC_LIB) \
 		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
+$(DUMMY_GOOD): $(DUMMY_SRC)
+	$(CXX) $(CXXFLAGS) $(SHLIB_FLAGS) -Iinclude -DCASVFS_TRANSFORM_BUILD $< -o $@ $(LDFLAGS)
+$(DUMMY_MISSING): $(DUMMY_SRC)
+	$(CXX) $(CXXFLAGS) $(SHLIB_FLAGS) -Iinclude -DCASVFS_TRANSFORM_BUILD -DDUMMY_MISSING_SYMBOL $< -o $@ $(LDFLAGS)
+$(DUMMY_NULL): $(DUMMY_SRC)
+	$(CXX) $(CXXFLAGS) $(SHLIB_FLAGS) -Iinclude -DCASVFS_TRANSFORM_BUILD -DDUMMY_NULL_POINTER $< -o $@ $(LDFLAGS)
+$(DUMMY_BADABI): $(DUMMY_SRC)
+	$(CXX) $(CXXFLAGS) $(SHLIB_FLAGS) -Iinclude -DCASVFS_TRANSFORM_BUILD -DDUMMY_BAD_ABI $< -o $@ $(LDFLAGS)
+$(DUMMY_FAILOPEN): $(DUMMY_SRC)
+	$(CXX) $(CXXFLAGS) $(SHLIB_FLAGS) -Iinclude -DCASVFS_TRANSFORM_BUILD -DDUMMY_ALWAYS_FAIL_OPEN $< -o $@ $(LDFLAGS)
+
+$(PLUGIN_TEST_BIN): tests/test_transform_plugin.cpp tools/transform_plugin.cpp \
+                    tools/transform_plugin.hpp include/casvfs/casvfs_transform.h
+	$(CXX) $(CXXFLAGS) -MMD -MP -Iinclude -Itools $< tools/transform_plugin.cpp \
+		-o $@ $(LDFLAGS)
+
 ifneq ($(DURABILITY_TEST_BIN),)
 $(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
 	# Links the zstd-enabled libcasvfs.a, so the zstd flags are part of this rule too.
@@ -161,9 +206,11 @@ endif
 # which does not understand an MSYS '/f/work/...' path, so hand it a native one.
 CLI_BIN_ABS := $(shell cygpath -w "$(CURDIR)/$(CLI_BIN)" 2>/dev/null || echo "$(CURDIR)/$(CLI_BIN)")
 
-test: $(TEST_BINS) $(CLI_TEST_BIN) $(CLI_BIN)
+test: $(TEST_BINS) $(CLI_TEST_BIN) $(CLI_BIN) $(PLUGIN_TEST_BIN) $(DUMMY_LIBS)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(TEST_BIN)
 	$(RUN_ENV)./$(CLI_TEST_BIN)
+	$(RUN_ENV)./$(PLUGIN_TEST_BIN) $(DUMMY_GOOD) $(DUMMY_MISSING) $(DUMMY_NULL) $(DUMMY_BADABI) \
+		$(DUMMY_FAILOPEN)
 ifneq ($(DURABILITY_TEST_BIN),)
 	$(RUN_ENV)./$(DURABILITY_TEST_BIN)
 endif

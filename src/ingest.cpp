@@ -1337,7 +1337,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 bj << "\"" << hk.first << "\": \"" << to_hex(hk.second) << "\"";
             }
         }
-        bj << "}\n}";
+        bj << "}\n}\n";
         const std::string base_path = meta_dir + "/base.json";
         const std::string body = bj.str();
         if (!VolumeStore::atomic_write_file(base_path,

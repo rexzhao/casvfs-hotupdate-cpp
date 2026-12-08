@@ -208,6 +208,52 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     set_tests_properties(casvfs_cli_config PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # Plugin loader tests. Every case is on the binary boundary - a version mismatch, a null vtable
+    # entry, an open() that fails before options exist - so five fixtures are built from one source
+    # with different defines and passed to the test as arguments.
+    add_executable(casvfs_transform_plugin_tests tests/test_transform_plugin.cpp
+                                                  tools/transform_plugin.cpp)
+    target_include_directories(casvfs_transform_plugin_tests PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools
+                               ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(WIN32)
+        target_link_libraries(casvfs_transform_plugin_tests PRIVATE shell32)
+    endif()
+
+    set(DUMMY_SRC ${CMAKE_CURRENT_SOURCE_DIR}/tests/dummy_transform.cpp)
+    set(DUMMY_FIXTURES "")
+    foreach(variant good missing null badabi failopen)
+        set(defs "")
+        if(variant STREQUAL "missing")
+            set(defs DUMMY_MISSING_SYMBOL)
+        elseif(variant STREQUAL "null")
+            set(defs DUMMY_NULL_POINTER)
+        elseif(variant STREQUAL "badabi")
+            set(defs DUMMY_BAD_ABI)
+        elseif(variant STREQUAL "failopen")
+            set(defs DUMMY_ALWAYS_FAIL_OPEN)
+        endif()
+        add_library(dummy_transform_${variant} MODULE ${DUMMY_SRC})
+        target_include_directories(dummy_transform_${variant} PRIVATE
+                                   ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        # CASVFS_TRANSFORM_API expands to __declspec(dllexport) only when this is set; without it
+        # the fixtures build on MSVC but export nothing, and every case degenerates into
+        # "missing export".
+        target_compile_definitions(dummy_transform_${variant} PRIVATE CASVFS_TRANSFORM_BUILD)
+        if(defs)
+            target_compile_definitions(dummy_transform_${variant} PRIVATE ${defs})
+        endif()
+        # MODULE libraries are not given the right suffix by default on some generators; the test
+        # is told the exact file name so it never has to guess.
+        set_target_properties(dummy_transform_${variant} PROPERTIES PREFIX "")
+        list(APPEND DUMMY_FIXTURES $<TARGET_FILE:dummy_transform_${variant}>)
+    endforeach()
+    add_dependencies(casvfs_transform_plugin_tests
+                     dummy_transform_good dummy_transform_missing dummy_transform_null
+                     dummy_transform_badabi dummy_transform_failopen)
+    add_test(NAME casvfs_transform_plugin COMMAND casvfs_transform_plugin_tests
+             ${DUMMY_FIXTURES})
+
     # Fault-inject POSIX durability syscalls without test hooks in the library.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(casvfs_durability_tests tests/test_durability.cpp)
