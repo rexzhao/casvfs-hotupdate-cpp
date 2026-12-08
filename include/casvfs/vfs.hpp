@@ -219,7 +219,8 @@ public:
     // Only envelopes this keyring can open contribute. A locked one has no readable file table, so
     // its files are absent here and are planned wholesale instead (see compute_missing_chunks).
     // Returns false when a chain is not contiguous or an envelope that had a key fails to
-    // authenticate; `why` says which.
+    // authenticate; `why` says which. Takes state_mu_ itself, so it is safe to call from any
+    // thread; internal callers that already hold the lock use merge_target_locked().
     bool merge_target(const ReleaseTarget& target, std::vector<TargetEntry>& out,
                       std::string* why = nullptr) const;
 
@@ -308,10 +309,26 @@ private:
     // Reads a persisted manifest back. A release is one file, so this is just a load.
     bool save_release_file(const std::string& path, const Manifest& manifest);
     void rebuild_file_table_locked();
-    // Publishes already-decrypted release entries into file_table_, then layers the applied patch
-    // on top. Requires state_mu_. The caller is responsible for having authenticated the envelopes
-    // (open_envelope), which is what `opened` holds.
-    void apply_opened_entries_locked(std::vector<FileEntry> opened);
+    // One already-decrypted layer of a target. Produced by whoever authenticated it, consumed by
+    // publish_layers_locked(), which does no crypto at all.
+    struct OpenedLayer {
+        std::vector<FileEntry>                    entries;
+        // A patch's tombstones; null for the base release, which has none.
+        const std::vector<std::string>*           tombstones = nullptr;
+        // key_ids whose envelope had a key and still would not authenticate. GC keeps exactly
+        // these envelopes' plans alive.
+        std::unordered_set<uint32_t>              unreadable_keys;
+    };
+    // Publishes file_table_ from layers that are already authenticated: clears the previous table,
+    // then applies base and each patch in order (a layer's tombstones before its own entries).
+    //
+    // Requires state_mu_, and takes entries by value so they can be moved into snapshots - a
+    // 200k-file table copied once per switch is the largest allocation on this path.
+    void publish_layers_locked(std::vector<OpenedLayer> layers);
+    // merge_target's body. Requires state_mu_: it reads keyring_, which add_key/remove_key mutate
+    // under the same lock.
+    bool merge_target_locked(const ReleaseTarget& target, std::vector<TargetEntry>& out,
+                             std::string* why) const;
     // `content_key` comes from the FileEntry: it is derived from the envelope key that
     // opened that entry, so the chunk itself carries no key.
     std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,

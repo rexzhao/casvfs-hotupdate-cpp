@@ -471,9 +471,11 @@ void test_end_to_end_lifecycle() {
     }
 
     {
-        uint64_t m = 0;
-        casvfs_file_missing_bytes(eng, "ab/scene_01.ab", &m);
-        std::cerr << m << "\n";
+        // The file is fully staged, so nothing is missing. Asserted rather than printed: a stray
+        // line on stdout is noise in every run and tells a reader nothing.
+        uint64_t m = 1;
+        check(casvfs_file_missing_bytes(eng, "ab/scene_01.ab", &m) == CASVFS_OK && m == 0,
+              "a fully staged file must report nothing missing");
     }
     // Activate v2, then run GC to reclaim dead v1 chunks.
     {
@@ -5078,6 +5080,104 @@ void test_carry_over_failure_leaves_earlier_files_intact() {
 // that the plan a target produces asks only for what the tip needs.
 // A chain's intermediate versions are garbage once the tip is live: their chunks are referenced
 // by no file the merged table exposes. This is what makes a chain cheaper than keeping every step.
+// Activation must be atomic against a concurrent key change: the entries it publishes have to be
+// the set it authenticated, not a mixture of two keyrings.
+//
+// Before this was one lock, activation authenticated under one state_mu_ acquisition and rebuilt
+// the table under another. A remove_key/add_key landing in between could publish an empty table
+// for a target whose checks had just passed - the mount then looks like a store that lost its data.
+void test_activation_is_atomic_against_concurrent_key_changes() {
+    const fs::path dir = test_temp_root() / "casvfs_activate_atomic";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("AtomicKey0"), 9);
+    const Key32 key9 = blake3_hash(reinterpret_cast<const uint8_t*>("AtomicKey9"), 9);
+
+    // Two envelopes: key 0 always present, key 9 present only while the keyring holds it.
+    const auto data0 = make_test_version(900, 0x11);
+    (void)data0;
+    Manifest m{};
+    m.version = 900;
+    m.salt_id = 1;
+    auto add = [&](uint32_t key_id, const Key32& key, const char* path, uint8_t fill) {
+        FileEntry fe{};
+        fe.virtual_path = path;
+        std::vector<uint8_t> payload(16 * 1024, fill);
+        fe.raw_size = payload.size();
+        const auto enc = test_encrypt(key, payload.data(), payload.size());
+        ChunkRef ref{};
+        ref.chunk_id = enc.chunk_id;
+        ref.raw_len  = static_cast<uint32_t>(payload.size());
+        ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+        fe.chunks.push_back(ref);
+        DownloadPlanEntry dp{};
+        dp.chunk_id       = enc.chunk_id;
+        dp.remote_pack_id = 900;
+        dp.comp_len       = ref.comp_len;
+        append_sealed_file(m, key_id, "v900:key" + std::to_string(key_id), key, {fe});
+        (void)dp;
+    };
+    add(0, key0, "core/a.bin", 0x21);
+    add(9, key9, "event/b.bin", 0x22);
+
+    CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0});
+    check(vfs.init(), "atomic init failed");
+    vfs.add_key(0, key0);
+    vfs.add_key(9, key9);
+    // Mount once so current_target() has a base to re-activate. Chunks are not staged: activation
+    // does not audit the store, which is exactly why the table, not the reads, is what this checks.
+    check(vfs.activate_manifest(m), "initial activation failed");
+    check(vfs.file_exists("core/a.bin") && vfs.file_exists("event/b.bin"),
+          "both envelopes must be visible while both keys are held");
+
+    // A reader thread checking that the visible set never becomes partial: while a release is
+    // mounted with both keys, either both files are visible or (after a key is dropped) one is -
+    // but core/a.bin must never vanish, because key 0 is never removed.
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> lost_core{0};
+    std::thread reader([&] {
+        while (!stop.load()) {
+            if (!vfs.file_exists("core/a.bin")) ++lost_core;
+            std::this_thread::yield();
+        }
+    });
+
+    // Re-activate repeatedly while another thread toggles the event key. Each activation must be
+    // internally consistent: either both envelopes were read with the keyring as it was, or neither.
+    std::thread toggler([&] {
+        for (int i = 0; i < 200 && !stop.load(); ++i) {
+            vfs.remove_key(9);
+            std::this_thread::yield();
+            vfs.add_key(9, key9);
+        }
+    });
+
+    for (int i = 0; i < 200; ++i) {
+        std::string why;
+        const bool ok = vfs.activate_target(vfs.current_target(), &why);
+        // Sequenced on purpose: building the message and calling the function in one expression
+        // left the message reading `why` before the call had a chance to fill it.
+        check(ok, ("re-activation must succeed: " + why).c_str());
+        if (!ok) break;
+    }
+    toggler.join();
+    stop = true;
+    reader.join();
+
+    check(lost_core.load() == 0,
+          "a key change during activation must not drop an envelope whose key was never touched");
+
+    // And the store is still usable: the public file reads back.
+    vfs.add_key(9, key9);
+    check(vfs.activate_target(vfs.current_target()), "final activation failed");
+    auto h = vfs.open("core/a.bin");
+    check(h != nullptr, "the public file must be readable after the stress");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_activation_is_atomic_against_concurrent_key_changes\n";
+}
+
 void test_chain_gc_collects_intermediate_versions() {
     const fs::path dir = test_temp_root() / "casvfs_chain_gc";
     std::error_code ec;
@@ -6628,6 +6728,7 @@ int main() {
     test_whitelist_rejects_rooted_entries();
     test_full_pack_tail_clustering();
     test_base_and_delta_modes();
+    test_activation_is_atomic_against_concurrent_key_changes();
     test_chain_gc_collects_intermediate_versions();
     test_c_abi_target_chain_end_to_end();
     test_target_chain_plans_only_the_tip();
