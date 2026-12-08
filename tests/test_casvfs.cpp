@@ -567,7 +567,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     check(r3.new_unique_chunks == 0,
           ("identical content must reuse every chunk, emitted " +
            std::to_string(r3.new_unique_chunks)).c_str());
-    check(fs::file_size((root / "cdn/pack_delta_v0030_000.bin").string()) == 0,
+    check(fs::file_size((root / "cdn/pack_v0030_delta_000.bin").string()) == 0,
           "a no-op version should publish an empty delta pack");
 
     // A single manifest file argument must follow its release index backwards.
@@ -1891,7 +1891,7 @@ void test_tag_filtered_sync_and_readiness() {
 
     std::vector<VolumeStore::PendingChunk> core_chunks;
     for (const auto& r : core_ranges) {
-        const auto pack = read_file(cdn / "pack_delta_v0021_000.bin");
+        const auto pack = read_file(cdn / "pack_v0021_delta_000.bin");
         for (const auto& c : r.chunks) {
             core_chunks.push_back({c.chunk_id,
                                    std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
@@ -1934,7 +1934,7 @@ void test_tag_filtered_sync_and_readiness() {
         const auto file_ranges = fresh.build_range_sync_plan(m, one_file);
         check(file_ranges.size() == 1, "single-file plan should be a single range");
         std::vector<VolumeStore::PendingChunk> file_chunks;
-        const auto pack = read_file(cdn / "pack_delta_v0021_000.bin");
+        const auto pack = read_file(cdn / "pack_v0021_delta_000.bin");
         for (const auto& r : file_ranges) {
             for (const auto& c : r.chunks) {
                 file_chunks.push_back({c.chunk_id,
@@ -4375,7 +4375,7 @@ void test_parallel_reads_do_not_change_output() {
     const casvfs::IngestReport one = pack_with(1, root / "cdn1");
     const casvfs::IngestReport many = pack_with(8, root / "cdn8");
     check(one.total_files == many.total_files, "reader count changed the file total");
-    check(read_file(root / "cdn1/pack_base_v0055_000.bin") == read_file(root / "cdn8/pack_base_v0055_000.bin"),
+    check(read_file(root / "cdn1/pack_v0055_base_000.bin") == read_file(root / "cdn8/pack_v0055_base_000.bin"),
           "reader count changed the pack bytes");
     check(read_file(root / "cdn1/manifest_v0055.bin") == read_file(root / "cdn8/manifest_v0055.bin"),
           "reader count changed the manifest bytes");
@@ -4814,7 +4814,7 @@ void test_base_and_delta_modes() {
     // One directory, plain names, and a baseline record.
     const fs::path out = root / "cdn";
     check(fs::exists(out / "manifest_v0081.bin"), "base must publish manifest_vNNNN.bin");
-    check(fs::exists(out / "pack_base_v0081_000.bin"), "base must publish pack_base_vNNNN_VVV.bin");
+    check(fs::exists(out / "pack_v0081_base_000.bin"), "base must publish pack_vNNNN_<base|delta>_VVV.bin");
     check(!fs::exists(out / "manifest_v0081.full.bin"),
           "base must not use the legacy .full suffix");
     check(fs::exists(out / "base.json"), "base must record itself as the baseline");
@@ -4857,7 +4857,7 @@ void test_base_and_delta_modes() {
     IngestReport delta_report{};
     check(run_ingest(delta, delta_report, err), ("delta pack failed: " + err).c_str());
     check(fs::exists(out / "manifest_v0082.bin"), "delta must publish manifest_vNNNN.bin");
-    check(fs::exists(out / "pack_delta_v0082_000.bin"), "delta must publish its own pack");
+    check(fs::exists(out / "pack_v0082_delta_000.bin"), "delta must publish its own pack");
     check(delta_report.new_unique_chunks > 0, "delta should carry the changed chunks");
     check(delta_report.new_unique_chunks < base_report.new_unique_chunks,
           "delta should carry fewer chunks than the base");
@@ -6970,7 +6970,7 @@ void test_failed_ingest_keeps_previous_artifacts() {
     IngestReport rep{};
     std::string err;
     check(run_ingest(opts, rep, err), ("atomic test: the first pack failed: " + err).c_str());
-    const fs::path pack     = root / "cdn/pack_base_v0071_000.bin";
+    const fs::path pack     = root / "cdn/pack_v0071_base_000.bin";
     const fs::path manifest = root / "cdn/manifest_v0071.bin";
     const auto pack_bytes     = read_file(pack);
     const auto manifest_bytes = read_file(manifest);
@@ -7111,9 +7111,9 @@ void test_cli_retain_and_verify() {
           ("retain failed: " + out).c_str());
     check(out.find("Base: v200") != std::string::npos,
           ("retain should name the baseline: " + out).c_str());
-    check(out.find("pack_base_v0200_000.bin") != std::string::npos,
+    check(out.find("pack_v0200_base_000.bin") != std::string::npos,
           "retain must keep the base pack");
-    check(out.find("pack_delta_v0201_000.bin") != std::string::npos,
+    check(out.find("pack_v0201_delta_000.bin") != std::string::npos,
           "retain must keep the delta pack");
     // Every pre-base pack must appear in the deletable section, never in "must keep".
     const auto keep_at = out.find("Must keep");
@@ -7122,15 +7122,15 @@ void test_cli_retain_and_verify() {
           ("retain should print both sections in order: " + out).c_str());
     const std::string keep_part = out.substr(keep_at, drop_at - keep_at);
     const std::string drop_part = out.substr(drop_at);
-    check(keep_part.find("pack_base_v0100_000.bin") == std::string::npos &&
-          keep_part.find("pack_delta_v0101_000.bin") == std::string::npos,
+    check(keep_part.find("pack_v0100_base_000.bin") == std::string::npos &&
+          keep_part.find("pack_v0101_delta_000.bin") == std::string::npos,
           ("pre-base packs must not be listed as needed: " + keep_part).c_str());
-    check(drop_part.find("pack_base_v0100_000.bin") != std::string::npos &&
-          drop_part.find("pack_delta_v0101_000.bin") != std::string::npos,
+    check(drop_part.find("pack_v0100_base_000.bin") != std::string::npos &&
+          drop_part.find("pack_v0101_delta_000.bin") != std::string::npos,
           ("pre-base packs should be deletable: " + drop_part).c_str());
 
     // Applying retain's advice must leave the newest manifest verifiable.
-    for (const char* name : {"pack_base_v0100_000.bin", "pack_delta_v0101_000.bin"}) {
+    for (const char* name : {"pack_v0100_base_000.bin", "pack_v0101_delta_000.bin"}) {
         std::error_code ec;
         check(fs::remove(fs::path(cdn) / name, ec) && !ec, "deleting a retired pack failed");
     }
@@ -7139,8 +7139,8 @@ void test_cli_retain_and_verify() {
     check(out.find("verify OK") != std::string::npos, ("verify should pass: " + out).c_str());
 
     // verify must catch a pack that is still referenced but gone.
-    const fs::path base_pack = fs::path(cdn) / "pack_delta_v0201_000.bin";
-    const fs::path parked = root / "pack_delta_v0201_000.parked";
+    const fs::path base_pack = fs::path(cdn) / "pack_v0201_delta_000.bin";
+    const fs::path parked = root / "pack_v0201_delta_000.parked";
     {
         std::error_code ec;
         fs::rename(base_pack, parked, ec);
@@ -7193,25 +7193,30 @@ void test_cli_retain_and_verify() {
                             "--pack-mode", "base", "--salt", salt_hex,
                             "--key", "0:" + key_hex}, &out) == 0,
               ("width fixture pack failed: " + out).c_str());
-        for (const char* id : {"9999", "10001", "10002", "261119"}) {
-            write_file(dir / (std::string("pack_delta_v") + id + "_000.bin"), {'x'});
+        // Deletable candidates the manifest does not reference. Two have four-digit versions and
+        // one has five, which is what exercises the fixed-width ordering.
+        for (const char* id : {"0999", "1000", "1001", "1002", "2611"}) {
+            write_file(dir / (std::string("pack_v") + id + "_delta_000.bin"), {'x'});
         }
-        write_file(dir / "pack_delta_v200_000.bak.bin", {'x'});
+        // Not a canonical name: a suffix the writer never produces.
+        write_file(dir / "pack_v0200_delta_000.bak.bin", {'x'});
 
         check(run_cli(exe, {"retain", "--cdn", dir.string()}, &out) == 0,
               ("retain on the width fixture failed: " + out).c_str());
-        const auto at9999 = out.find("pack_delta_v9999_000.bin");
-        const auto at10001 = out.find("pack_delta_v10001_000.bin");
-        check(at9999 != std::string::npos && at10001 != std::string::npos,
-              ("retain should list both ids: " + out).c_str());
-        check(at9999 < at10001,
+        // 999 stands alone (1000 follows, but the list is a set of versions the manifests name,
+        // and 999..1002 happen to be consecutive - so the run is printed once, starting at 999).
+        const auto at_run = out.find("pack_v0999_delta_000.bin .. pack_v1002_delta_000.bin");
+        check(at_run != std::string::npos,
+              ("consecutive volumes should compress into one range: " + out).c_str());
+        // Numerically ordered, not by name: with zero padding the two coincide, which is the
+        // point - a wider version (2611) must still sort after 1002.
+        const auto at2611 = out.find("pack_v2611_delta_000.bin");
+        check(at2611 != std::string::npos && at_run < at2611,
               ("ranges must be ordered numerically, not by file name: " + out).c_str());
-        check(out.find("pack_delta_v10001_000.bin .. pack_delta_v10002_000.bin") != std::string::npos,
-              ("consecutive ids should compress: " + out).c_str());
         // The stray file is neither kept nor reprinted as an id it does not have.
-        check(out.find("pack_delta_v0200_000.bin") == std::string::npos,
+        check(out.find("pack_v0200_delta_000.bin") == std::string::npos,
               ("a stray name must not be reprinted as a canonical pack: " + out).c_str());
-        check(out.find("ignoring pack_delta_v200_000.bak.bin") != std::string::npos,
+        check(out.find("ignoring pack_v0200_delta_000.bak.bin") != std::string::npos,
               ("the stray file should be called out: " + out).c_str());
     }
 
@@ -7679,9 +7684,9 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     std::string err;
     check(run_ingest(o200, r200, err), ("meta_dir base v200 failed: " + err).c_str());
 
-    // CDN dir must hold ONLY manifest_v0200.bin and pack_base_v0200_000.bin (no json or md5!).
+    // CDN dir must hold ONLY manifest_v0200.bin and pack_v0200_base_000.bin (no json or md5!).
     check(fs::is_regular_file(cdn / "manifest_v0200.bin"), "cdn must hold manifest");
-    check(fs::is_regular_file(cdn / "pack_base_v0200_000.bin"), "cdn must hold base pack");
+    check(fs::is_regular_file(cdn / "pack_v0200_base_000.bin"), "cdn must hold base pack");
     for (const auto& entry : fs::directory_iterator(cdn)) {
         const std::string name = entry.path().filename().string();
         check(name.find(".json") == std::string::npos && name.find(".md5") == std::string::npos,

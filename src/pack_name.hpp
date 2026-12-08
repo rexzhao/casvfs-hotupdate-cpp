@@ -5,9 +5,15 @@
 // naming and retention parsing can never drift apart: if the packer and `retain` ever disagreed on
 // a filename format, retention could classify live volumes as deletable.
 //
-// Format:
-//   Base:  pack_base_v0100_000.bin   (pack_id >= 4 zero-padded digits, vol_id >= 3 zero-padded digits, no 'v' before vol_id)
-//   Delta: pack_delta_v0101_000.bin
+// Format:  pack_v<version>_<base|delta>_<vol>.bin
+//
+//   pack_v0100_base_000.bin      baseline for v100, first volume
+//   pack_v0101_delta_003.bin     delta for v101, fourth volume
+//
+// The version comes first so a plain `ls` groups a release's volumes together and orders them
+// chronologically: a directory holding several versions reads top to bottom in the order they were
+// published. Version and volume are both zero-padded to fixed widths for the same reason - without
+// that, v999 would sort after v1000 and volume 10 before volume 9.
 
 #include "casvfs/types.hpp"
 
@@ -21,54 +27,93 @@
 
 namespace casvfs {
 
+// Widths are fixed so the lexical order matches the numeric one and a name can be parses by
+// position rather than by scanning for a separator.
+constexpr int kPackVersionDigits = 4;
+constexpr int kPackVolumeDigits  = 3;
+
+inline const char* pack_kind_tag(uint8_t pack_kind) {
+    return pack_kind == kPackKindBase ? "base" : "delta";
+}
+
 inline std::string pack_name_for(uint8_t pack_kind, uint32_t pack_id, uint16_t vol_id) {
     std::ostringstream oss;
-    oss << (pack_kind == kPackKindBase ? "pack_base_v" : "pack_delta_v")
-        << std::setw(4) << std::setfill('0') << pack_id << "_"
-        << std::setw(3) << std::setfill('0') << vol_id << ".bin";
+    oss << "pack_v" << std::setw(kPackVersionDigits) << std::setfill('0') << pack_id << "_"
+        << pack_kind_tag(pack_kind) << "_" << std::setw(kPackVolumeDigits) << std::setfill('0')
+        << vol_id << ".bin";
     return oss.str();
 }
 
 // Strict bidirectional parser: accepts only canonical strings that round-trip through
 // pack_name_for(out_kind, out_pack_id, out_vol_id).
+//
+// The version is *at least* four digits, not exactly four: a real release number is six (261110),
+// and the writer's setw(4) pads but never truncates. The volume stays exactly three, because a
+// variable-width tail would make lexical order disagree with numeric order - which is the whole
+// reason the name is padded at all.
 inline bool parse_pack_name(const std::string& name, uint8_t& out_kind,
                             uint32_t& out_pack_id, uint16_t& out_vol_id) {
-    constexpr const char* kBasePrefix  = "pack_base_v";
-    constexpr const char* kDeltaPrefix = "pack_delta_v";
-    constexpr const char* kExt         = ".bin";
+    constexpr const char kPrefix[] = "pack_v";
+    constexpr const char kExt[]    = ".bin";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+    constexpr size_t kExtLen    = sizeof(kExt) - 1;
+
+    if (name.size() <= kPrefixLen + kExtLen) return false;
+    if (name.compare(0, kPrefixLen, kPrefix) != 0) return false;
+    if (name.compare(name.size() - kExtLen, kExtLen, kExt) != 0) return false;
+    const size_t body_end = name.size() - kExtLen;
+
+    // Digits of the version, at least kPackVersionDigits of them, then '_'.
+    size_t pos = kPrefixLen;
+    const size_t ver_begin = pos;
+    while (pos < body_end && name[pos] >= '0' && name[pos] <= '9') ++pos;
+    const size_t ver_len = pos - ver_begin;
+    if (ver_len < static_cast<size_t>(kPackVersionDigits)) return false;
+    if (pos >= body_end || name[pos] != '_') return false;
+    ++pos;
+
     uint8_t kind = kPackKindDelta;
-    size_t prefix_len = 0;
-    if (name.rfind(kBasePrefix, 0) == 0) {
-        kind = kPackKindBase;
-        prefix_len = std::strlen(kBasePrefix);
-    } else if (name.rfind(kDeltaPrefix, 0) == 0) {
-        kind = kPackKindDelta;
-        prefix_len = std::strlen(kDeltaPrefix);
+    size_t  kind_len = 0;
+    if (name.compare(pos, 4, "base") == 0) {
+        kind     = kPackKindBase;
+        kind_len = 4;
+    } else if (name.compare(pos, 5, "delta") == 0) {
+        kind     = kPackKindDelta;
+        kind_len = 5;
     } else {
         return false;
     }
-    const size_t ext_len = std::strlen(kExt);
-    if (name.size() <= prefix_len + ext_len) return false;
-    if (name.compare(name.size() - ext_len, ext_len, kExt) != 0) return false;
-    const size_t body_end = name.size() - ext_len;
-    const size_t sep = name.find('_', prefix_len);
-    if (sep == std::string::npos || sep == prefix_len || sep + 1 >= body_end) return false;
+    pos += kind_len;
+    if (pos >= body_end || name[pos] != '_') return false;
+    ++pos;
 
-    uint64_t parsed_id = 0;
-    for (size_t i = prefix_len; i < sep; ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
-        parsed_id = parsed_id * 10 + static_cast<uint64_t>(name[i] - '0');
-        if (parsed_id > std::numeric_limits<uint32_t>::max()) return false;
-    }
-    uint64_t parsed_vol = 0;
-    for (size_t i = sep + 1; i < body_end; ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
-        parsed_vol = parsed_vol * 10 + static_cast<uint64_t>(name[i] - '0');
-        if (parsed_vol > std::numeric_limits<uint16_t>::max()) return false;
-    }
-    const uint32_t pid = static_cast<uint32_t>(parsed_id);
-    const uint16_t vid = static_cast<uint16_t>(parsed_vol);
+    // Exactly three digits of volume, then the extension - which body_end already bounds.
+    if (body_end - pos != static_cast<size_t>(kPackVolumeDigits)) return false;
+
+    auto digits = [&](size_t at, size_t count, uint64_t& out) -> bool {
+        uint64_t v = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const char c = name[at + i];
+            if (c < '0' || c > '9') return false;
+            v = v * 10 + static_cast<uint64_t>(c - '0');
+        }
+        out = v;
+        return true;
+    };
+
+    uint64_t version = 0;
+    if (!digits(ver_begin, ver_len, version)) return false;
+    if (version > 0xFFFFFFFFull) return false;
+    uint64_t vol = 0;
+    if (!digits(pos, kPackVolumeDigits, vol)) return false;
+    if (vol > std::numeric_limits<uint16_t>::max()) return false;
+
+    const uint32_t pid = static_cast<uint32_t>(version);
+    const uint16_t vid = static_cast<uint16_t>(vol);
+    // The one check that makes the rest safe: a name that does not regenerate to itself is not a
+    // name this writer produces, whatever it parsed into.
     if (pack_name_for(kind, pid, vid) != name) return false;
+
     out_kind    = kind;
     out_pack_id = pid;
     out_vol_id  = vid;

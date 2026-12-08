@@ -1877,7 +1877,7 @@ int cmd_diff_dedup(int argc, char** argv) {
 // ---------------------------------------------------------------------------
 // retain / verify - read-only release maintenance
 // ---------------------------------------------------------------------------
-// Pack volume naming (pack_base_v0100_000.bin / pack_delta_v0101_000.bin) is shared with
+// Pack volume naming (pack_v0100_base_000.bin / pack_v0101_delta_000.bin) is shared with
 // src/ingest.cpp via src/pack_name.hpp so packer and retain can never drift apart.
 
 bool manifest_version_from_name(const std::string& name, uint32_t& out_version) {
@@ -1953,7 +1953,7 @@ int cmd_retain(int argc, char** argv) {
     }
     if (cdn_dir.empty()) {
         std::cerr << "Usage: casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version <n>] [--verbose]\n"
-                     "  Lists which pack_base_v*.bin / pack_delta_v*.bin volumes the manifests in\n"
+                     "  Lists which pack_v*.bin volumes the manifests in\n"
                      "  <dir> still reference and which ones nothing uses any more. Read-only.\n";
         return 1;
     }
@@ -2124,12 +2124,12 @@ int cmd_retain(int argc, char** argv) {
         PackFile file{};
         file.name = casvfs::fsutf8::utf8_from_path(entry.path().filename());
         if (!parse_pack_name(file.name, file.key.kind, file.key.pack_id, file.key.vol_id)) {
-            if ((file.name.rfind("pack_base_v", 0) == 0 ||
-                 file.name.rfind("pack_delta_v", 0) == 0) &&
-                entry.path().extension() == ".bin") {
+            // Called out only when it looks like a pack: any other .bin in a CDN directory is
+            // something else entirely (a stray download, a notes file) and does not need a line.
+            if (file.name.rfind("pack_v", 0) == 0 && entry.path().extension() == ".bin") {
                 std::cout.flush();
                 std::cerr << "note: ignoring " << file.name
-                          << " (not a pack_base_v0000_000.bin / pack_delta_v0000_000.bin file name)\n";
+                          << " (not a pack_v0000_base_000.bin / pack_v0000_delta_000.bin file name)\n";
             }
             continue;
         }
