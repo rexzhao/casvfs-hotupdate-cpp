@@ -97,8 +97,18 @@ typedef struct casvfs_target casvfs_target_t;
 CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* manifest_bytes,
                                                              size_t manifest_len);
 
+/* The version of the mounted release plus its applied patches, or 0 when nothing is mounted.
+ *
+ * Prefer this to reading the version off casvfs_target_from_mounted(): that call has to reload and
+ * parse the whole manifest to build a target, which on a 250k-file release costs a few hundred ms
+ * and a full copy of the manifest in memory. This answers from state the engine already holds. */
+CASVFS_API uint32_t CASVFS_CALL casvfs_mounted_version(casvfs_engine_t* engine);
+
 /* The mounted release plus whatever patches are applied, as a target. Returns NULL when nothing is
- * mounted. The result is independent: destroying it does not affect the engine. */
+ * mounted. The result is independent: destroying it does not affect the engine.
+ *
+ * Reloads and parses the manifest. Do not call this only to learn the version - use
+ * casvfs_mounted_version() for that. */
 CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine_t* engine);
 
 /* Appends one step. `patch.base_version` must equal the current tip.

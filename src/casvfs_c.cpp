@@ -260,6 +260,15 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine
     }
 }
 
+CASVFS_API uint32_t CASVFS_CALL casvfs_mounted_version(casvfs_engine_t* engine) {
+    if (!engine || !engine->impl) return 0;
+    try {
+        return engine->impl->current_version();
+    } catch (...) {
+        return 0;
+    }
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
                                                        const uint8_t* patch_bytes,
                                                        size_t patch_len) {

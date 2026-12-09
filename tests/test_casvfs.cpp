@@ -11185,6 +11185,8 @@ void test_strict_update_session_and_target_cache() {
         CasVfs vfs(VfsConfig{(root / "cpp_store").string(), 32 * 1024, 0, {}});
         check(vfs.init(), "cpp_store init failed");
         vfs.add_key(0, key0);
+        // Nothing is mounted yet, so the version API must say 0 rather than inventing one.
+        check(vfs.current_version() == 0, "current_version must be 0 before anything is mounted");
         check(!vfs.in_update_session(), "session must be inactive initially");
         check(!vfs.end_update_session(), "unmatched end_update_session must return false");
 
@@ -11243,6 +11245,7 @@ void test_strict_update_session_and_target_cache() {
 
         // activate_manifest and run_gc are allowed outside session and keep Mode A unloaded.
         check(vfs.activate_manifest(m), "activate outside session must succeed");
+        check(vfs.current_version() == 600, "current_version must report the mounted release");
         check(!vfs.store().is_index_loaded(), "activate outside session must leave index unloaded");
         (void)vfs.run_gc(0.1, 10, f_main);
         check(!vfs.store().is_index_loaded(), "run_gc outside session must leave index unloaded");
@@ -11296,6 +11299,21 @@ void test_strict_update_session_and_target_cache() {
         // Activate target outside session (allowed!).
         check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate_target outside session failed");
         check(casvfs_is_file_ready(eng, "main/hero.bin") == 0, "main/hero.bin not downloaded yet");
+
+        // The cheap version query must agree with the expensive one and must not need a session.
+        // A host reads the mounted version at startup for its upgrade check; doing that through
+        // casvfs_target_from_mounted() would reload and parse the whole manifest, which is what
+        // this entry point exists to avoid.
+        check(casvfs_mounted_version(eng) == 600,
+              "casvfs_mounted_version must report the activated release");
+        check(casvfs_mounted_version(nullptr) == 0, "casvfs_mounted_version(NULL) must be 0");
+        {
+            casvfs_target_t* probe = casvfs_target_from_mounted(eng);
+            check(probe != nullptr, "target_from_mounted must still work");
+            check(casvfs_target_tip_version(probe) == casvfs_mounted_version(eng),
+                  "mounted_version must equal the tip version of target_from_mounted");
+            casvfs_target_destroy(probe);
+        }
 
         // Reusing a single casvfs_target_t across multiple plans inside an update session:
         check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session 3 failed");
