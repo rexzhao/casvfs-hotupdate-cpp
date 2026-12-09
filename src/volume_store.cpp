@@ -440,7 +440,8 @@ bool VolumeStore::init() {
 // index_) and the seed layer (seed_index_), so the two cannot drift apart: the seed was written by
 // this same code, and a second parser here would be a second chance to disagree.
 bool VolumeStore::parse_index_file(const std::string& path,
-                                   std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out) {
+                                   std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out,
+                                   Hash32* out_image_hash) {
     std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     const std::streamsize sz = ifs.tellg();
@@ -461,6 +462,11 @@ bool VolumeStore::parse_index_file(const std::string& path,
     if (static_cast<size_t>(count) > (buf.size() - 16) / 48) return false;
     const size_t expected_size = 12 + static_cast<size_t>(count) * 48 + 4;
     if (buf.size() != expected_size) return false;
+
+    // The digest of the bytes as they sit on disk, not of the parsed rows: it has to identify this
+    // file, so that swapping the seed underneath a store is detectable even when the new one
+    // happens to describe the same chunks.
+    if (out_image_hash != nullptr) *out_image_hash = blake3_hash(buf.data(), buf.size());
 
     out.clear();
     out.reserve(count);
@@ -656,7 +662,7 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     }
 
     const std::string idx = index_path_in(cfg_.seed_dir);
-    if (!parse_index_file(idx, seed_index_)) {
+    if (!parse_index_file(idx, seed_index_, &seed_fingerprint_)) {
         err = "seed_dir has no readable local_index.bin: " + idx;
         return false;
     }

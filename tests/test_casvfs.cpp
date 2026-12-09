@@ -9300,6 +9300,315 @@ void test_readonly_seed_overlay_lifecycle() {
     std::cout << "[PASS] test_readonly_seed_overlay_lifecycle\n";
 }
 
+// Cover-installing a storefront build is the case a seed layer makes complicated: the installer can
+// be newer, older, or the same version rebuilt, and the stored release is not necessarily still
+// mounted against the seed it was written for.
+//
+// The contract this pins: a release mounted from the seed is never copied into storage_dir, and a
+// storage_dir release is bound to the seed it was written against. When the seed changes underneath
+// it - in any direction - the stored release is discarded rather than served against chunks that
+// may no longer exist. The volumes are left alone either way, so their chunks stay reusable.
+void test_seed_rebinding_across_cover_installs() {
+    const fs::path dir = test_temp_root() / "casvfs_seed_rebind";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src", ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("SrSalt"), 6);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("SrKey0"), 6);
+    const std::string src = (dir / "src").string();
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 31 + i * 9);
+        return v;
+    };
+
+    struct Release {
+        uint32_t version = 0;
+        std::map<std::string, std::vector<uint8_t>> bytes;
+        std::map<std::string, std::vector<std::string>> tags;
+    };
+
+    // Publishes a release and materialises a store from it, the way `sync` + `activate` would.
+    // `only_tags` limits what goes into the store, which is how a seed ships starter content alone.
+    auto build_seed = [&](const Release& r, const std::string& out_dir,
+                          const std::vector<std::string>& only_tags) {
+        fs::remove_all(dir / "src", ec);
+        fs::create_directories(dir / "src", ec);
+        for (const auto& kv : r.bytes) write_file(dir / "src" / kv.first, kv.second);
+
+        const std::string cdn = (dir / ("cdn" + std::to_string(r.version) +
+                                        (only_tags.empty() ? "" : "s"))).string();
+        IngestOptions o{};
+        o.input_dir        = src;
+        o.output_dir       = cdn;
+        o.version          = r.version;
+        o.pack_id          = r.version;
+        o.pack_mode        = PackMode::Base;
+        o.global_salt      = salt;
+        o.salt_id          = 1;
+        o.envelope_keys[0] = key0;
+        const auto tag_map = r.tags;
+        o.tag_resolver     = [tag_map](const std::string& p, std::vector<std::string>& out) {
+            const auto it = tag_map.find(p);
+            if (it != tag_map.end()) out = it->second;
+            return true;
+        };
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err),
+              ("seed publish v" + std::to_string(r.version) + " failed: " + err).c_str());
+
+        Manifest m{};
+        check(load_manifest_file(rep.manifest_path, m), "seed manifest unreadable");
+
+        fs::remove_all(fsutf8::path_from_utf8(out_dir), ec);
+        VfsConfig cfg{};
+        cfg.storage_dir = out_dir;
+        CasVfs vfs(cfg);
+        check(vfs.init(), "seed builder init failed");
+        vfs.add_key(0, key0);
+        check(vfs.activate_manifest(m, nullptr), "seed builder activate failed");
+
+        SyncFilter f{};
+        f.tags = only_tags;
+        const auto need = vfs.compute_missing_chunks(m, f);
+        std::vector<VolumeStore::PendingChunk> pending;
+        for (const auto& dp : need) {
+            std::ifstream pfs(casvfs::fsutf8::path_from_utf8(
+                                  cdn + "/" + cdn_pack_name(dp.remote_pack_kind, dp.remote_pack_id,
+                                                            dp.remote_vol_id)),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "cannot open a seed source pack");
+            VolumeStore::PendingChunk c{};
+            c.chunk_id = dp.chunk_id;
+            c.ciphertext.resize(dp.comp_len);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(c.ciphertext.data()),
+                     static_cast<std::streamsize>(c.ciphertext.size()));
+            pending.push_back(std::move(c));
+        }
+        VolumeStore::CommitError ce{};
+        check(vfs.commit_downloaded_chunks(pending, true, &ce), "seed builder commit failed");
+        check(save_manifest_file((fs::path(out_dir) / "current_manifest.bin").string(), m),
+              "seed builder must record its release");
+        return rep.manifest_path;
+    };
+
+    auto is_readable = [&](CasVfs& vfs, const std::string& path,
+                           const std::vector<uint8_t>& want) {
+        auto h = vfs.open(path);
+        if (!h) return false;
+        std::vector<uint8_t> buf(static_cast<size_t>(h->entry->raw_size));
+        if (!vfs.read_at(*h, 0, buf.data(), buf.size())) return false;
+        return buf == want;
+    };
+
+    const fs::path storage = dir / "storage";
+    const fs::path seed_a = dir / "seed_v200";
+    const fs::path seed_b = dir / "seed_v100";
+
+    // The hot-update target, built once and reused by the scenarios that need to move past the
+    // seed's own release.
+    Release v105;
+    v105.version = 105;
+    v105.bytes["ab/a.bin"] = shaped(3, 64 * 1024);
+    v105.bytes["ab/c.bin"] = shaped(4, 32 * 1024);
+    v105.tags["ab/a.bin"]  = {"starter"};
+    v105.tags["ab/c.bin"]  = {"main"};
+    const std::string m105 =
+        build_seed(v105, (dir / "seed_unused").string(), {"starter", "main"});
+
+    // ---- 1. A fresh install mounts from the seed and writes no manifest at all ----
+    Release v200;
+    v200.version = 200;
+    v200.bytes["ab/a.bin"] = shaped(1, 64 * 1024);
+    v200.tags["ab/a.bin"]  = {"starter"};
+    const std::string m200 = build_seed(v200, seed_a.string(), {"starter"});
+
+    Release v100;
+    v100.version = 100;
+    v100.bytes["ab/b.bin"] = shaped(2, 64 * 1024);
+    v100.tags["ab/b.bin"]  = {"starter"};
+    build_seed(v100, seed_b.string(), {"starter"});
+
+    {
+        VfsConfig cfg{};
+        cfg.storage_dir = storage.string();
+        cfg.seed_dir    = seed_a.string();
+        auto vfs = std::make_unique<CasVfs>(cfg);
+        check(vfs->init(), "fresh install over seed_v200 failed");
+        vfs->add_key(0, key0);
+        check(vfs->current_version() == 200, "a fresh install must mount the seed's release");
+        check(is_readable(*vfs, "ab/a.bin", v200.bytes.at("ab/a.bin")),
+              "the seed's content must be readable");
+        check(!fs::exists(storage / "current_manifest.bin", ec),
+              "a seed-mounted release must not be copied into storage_dir");
+        check(!fs::exists(storage / "seed_binding.bin", ec),
+              "nothing is bound when nothing was stored");
+    }
+
+    // ---- 2. Downgrade: the same storage_dir with an older seed must follow the seed ----
+    {
+        VfsConfig cfg{};
+        cfg.storage_dir = storage.string();
+        cfg.seed_dir    = seed_b.string();
+        auto vfs = std::make_unique<CasVfs>(cfg);
+        check(vfs->init(), "downgrade to seed_v100 failed");
+        vfs->add_key(0, key0);
+        check(vfs->current_version() == 100,
+              ("an older seed must be mounted, not the previous release; got v" +
+               std::to_string(vfs->current_version())).c_str());
+        check(is_readable(*vfs, "ab/b.bin", v100.bytes.at("ab/b.bin")),
+              "the downgraded seed's content must be readable");
+    }
+
+    // ---- 3. A hot update binds the stored release to its seed ----
+    const fs::path storage2 = dir / "storage2";
+    {
+        VfsConfig cfg{};
+        cfg.storage_dir = storage2.string();
+        cfg.seed_dir    = seed_a.string();
+        auto vfs = std::make_unique<CasVfs>(cfg);
+        check(vfs->init(), "seed_v200 base failed");
+        vfs->add_key(0, key0);
+
+        // Activating the release the seed already carries is a no-op on disk: it is what the
+        // pending chunk download does, and rewriting the manifest would be pointless.
+        {
+            Manifest same{};
+            check(load_manifest_file(m200, same), "v200 manifest unreadable");
+            check(vfs->activate_manifest(same, nullptr), "re-activating the seed release failed");
+            check(!fs::exists(storage2 / "current_manifest.bin", ec),
+                  "activating the seed's own release must not copy it into storage_dir");
+        }
+
+        // Hot-updating to a different release is what writes to disk, and it binds that release to
+        // the seed it was written against.
+        Manifest hot{};
+        check(load_manifest_file(m105, hot), "v105 manifest unreadable");
+
+        // Actually fetch it, so the store has volumes of its own to preserve below.
+        {
+            SyncFilter all{};
+            const auto need = vfs->compute_missing_chunks(hot, all);
+            std::vector<VolumeStore::PendingChunk> pending;
+            for (const auto& dp : need) {
+                std::ifstream pfs(casvfs::fsutf8::path_from_utf8(
+                                      (dir / "cdn105s").string() + "/" +
+                                      cdn_pack_name(dp.remote_pack_kind, dp.remote_pack_id,
+                                                    dp.remote_vol_id)),
+                                  std::ios::binary);
+                check(static_cast<bool>(pfs), "cannot open the v105 pack");
+                VolumeStore::PendingChunk c{};
+                c.chunk_id = dp.chunk_id;
+                c.ciphertext.resize(dp.comp_len);
+                pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+                pfs.read(reinterpret_cast<char*>(c.ciphertext.data()),
+                         static_cast<std::streamsize>(c.ciphertext.size()));
+                pending.push_back(std::move(c));
+            }
+            VolumeStore::CommitError ce{};
+            check(vfs->commit_downloaded_chunks(pending, true, &ce), "v105 commit failed");
+        }
+
+        check(vfs->activate_manifest(hot, nullptr), "activate v105 failed");
+        check(fs::exists(storage2 / "current_manifest.bin", ec),
+              "a hot update must write current_manifest.bin");
+        check(fs::exists(storage2 / "seed_binding.bin", ec),
+              "a hot update against a seed must record the binding");
+        check(!fs::exists(storage / "seed_binding.bin", ec), "the other store stays untouched");
+    }
+
+    // ---- 4. Replacing the seed discards the stored release and its binding ----
+    {
+        // A cover install of an OLDER build. The stored release is v105; a version comparison
+        // alone would keep it, because 105 > 90. Only the seed having changed explains why it
+        // must go: the chunks v105 was built from are not in this installer.
+        Release v90;
+        v90.version = 90;
+        v90.bytes["ab/a.bin"] = shaped(7, 64 * 1024);
+        v90.tags["ab/a.bin"]  = {"starter"};
+        const fs::path seed_c = dir / "seed_v90";
+        build_seed(v90, seed_c.string(), {"starter"});
+
+        VfsConfig cfg{};
+        cfg.storage_dir = storage2.string();
+        cfg.seed_dir    = seed_c.string();
+        auto vfs = std::make_unique<CasVfs>(cfg);
+        check(vfs->init(), "rebind to an older seed failed");
+        vfs->add_key(0, key0);
+        check(vfs->current_version() == 90,
+              ("a replaced seed must win even when it is older; got v" +
+               std::to_string(vfs->current_version())).c_str());
+        check(is_readable(*vfs, "ab/a.bin", v90.bytes.at("ab/a.bin")),
+              "the new seed's content must be readable, not the stale stored one");
+        check(!fs::exists(storage2 / "current_manifest.bin", ec),
+              "a changed seed must clear the stored manifest");
+        check(!fs::exists(storage2 / "seed_binding.bin", ec),
+              "a changed seed must clear the stale binding");
+
+        // The volumes are kept: they are this install's own bytes and a later release may still
+        // reference them.
+        bool has_volume = false;
+        for (fs::directory_iterator it(storage2, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".dat") has_volume = true;
+        }
+        check(has_volume, "rebinding must not delete the store's own volumes");
+        check(fs::exists(storage2 / "local_index.bin", ec),
+              "rebinding must not delete the store's index");
+    }
+
+    // ---- 5. A restart with the same seed keeps the hot-updated release ----
+    //
+    // This is the ordinary case the binding must not break: the seed has not moved, and the store
+    // has advanced past it. Wiping the stored release here would undo every hot update.
+    {
+        const fs::path storage3 = dir / "storage3";
+        VfsConfig cfg{};
+        cfg.storage_dir = storage3.string();
+        cfg.seed_dir    = seed_b.string();  // v100: older than the hot update below
+
+        {
+            auto vfs = std::make_unique<CasVfs>(cfg);
+            check(vfs->init(), "same-seed base failed");
+            vfs->add_key(0, key0);
+            check(vfs->current_version() == 100, "the seed's release must be mounted first");
+
+            Manifest hot{};
+            check(load_manifest_file(m105, hot), "v105 manifest unreadable");
+            check(vfs->activate_manifest(hot, nullptr), "hot-update activate failed");
+        }
+        {
+            std::string listing;
+            std::error_code lec;
+            for (fs::directory_iterator it(storage3, lec), end; !lec && it != end; it.increment(lec)) {
+                listing += it->path().filename().string() + " ";
+            }
+            check(fs::exists(storage3 / "seed_binding.bin", ec),
+                  ("the binding must be written (storage3 has: " + listing + ")").c_str());
+        }
+        check(fs::exists(storage3 / "current_manifest.bin", ec), "the update must be stored");
+
+        auto vfs = std::make_unique<CasVfs>(cfg);
+        check(vfs->init(), "restart on the same seed failed");
+        vfs->add_key(0, key0);
+        check(vfs->current_version() == 105,
+              ("a restart on an unchanged seed must keep the hot update; got v" +
+               std::to_string(vfs->current_version())).c_str());
+        check(fs::exists(storage3 / "current_manifest.bin", ec),
+              "a same-seed restart must keep the stored manifest");
+    }
+
+    std::cout << "[PASS] test_seed_rebinding_across_cover_installs\n";
+}
+
 // Unit-level checks of the two pure hash functions, before the end-to-end test that drives them
 // through real packs.
 //
@@ -9818,6 +10127,7 @@ int main() {
     test_base_release_still_patches_from_its_predecessor();
     test_tag_exclude_filter_plan_gc_and_cli();
     test_readonly_seed_overlay_lifecycle();
+    test_seed_rebinding_across_cover_installs();
     test_retain_keeps_patches_that_lead_to_the_newest_manifest();
     test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest();
     test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step();

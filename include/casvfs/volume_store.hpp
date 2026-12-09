@@ -118,6 +118,8 @@ public:
     static std::string index_path_in(const std::string& dir);
     const std::string& root_dir() const noexcept { return cfg_.root_dir; }
     const std::string& seed_dir() const noexcept { return cfg_.seed_dir; }
+    bool has_seed() const noexcept { return seed_loaded_; }
+    const Hash32& seed_fingerprint() const noexcept { return seed_fingerprint_; }
 
 private:
     // Requires mu_ (shared for readers, exclusive for GC).
@@ -185,7 +187,11 @@ private:
     // the map is never mutated, so readers need no lock at all. Only the handle cache below needs
     // one, and it is a leaf like the writable side's.
     std::unordered_map<Hash32, IndexRecord, Hash32Hash> seed_index_;
-    bool seed_loaded_ = false;
+    bool   seed_loaded_ = false;
+    // BLAKE3 of the seed's local_index.bin, as read. Identifies the seed directory's contents
+    // without hashing gigabytes of volumes: swapping the seed changes this, and a caller that
+    // recorded it can tell that the store was built against a different one.
+    Hash32 seed_fingerprint_{};
     mutable std::mutex seed_read_handles_mu_;
     mutable std::unordered_map<uint32_t, std::shared_ptr<ReadHandle>> seed_read_handles_;
 
@@ -196,7 +202,8 @@ private:
     bool pread_handle(const ReadHandle& handle, uint64_t offset, uint8_t* dst, size_t len,
                       uint32_t vol_id) const;
     static bool parse_index_file(const std::string& path,
-                                 std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out);
+                                 std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out,
+                                 Hash32* out_image_hash = nullptr);
     bool load_seed_layer(std::string& err);
 
     // Why init() failed, for the caller that wants to say which directory is wrong.

@@ -48,6 +48,34 @@ ManifestLoad read_manifest_file(const std::string& path, Manifest& out) {
     return ManifestLoad::Unreadable;
 }
 
+// Records which seed a stored release was mounted against. A store that has drifted from its seed
+// - because the installer replaced it, upgraded or downgraded it - must not keep serving a release
+// whose chunks may no longer exist underneath.
+std::string seed_binding_path(const std::string& storage_dir) {
+    return storage_dir + "/seed_binding.bin";
+}
+
+enum class BindingState {
+    Missing,   // no record: a storage_dir from before this existed, or a plain no-seed store
+    Match,     // recorded and equal to the seed now loaded
+    Mismatch   // recorded but different, unreadable or the wrong length
+};
+
+BindingState read_seed_binding(const std::string& storage_dir, const Hash32& expected) {
+    const std::string path = seed_binding_path(storage_dir);
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary);
+    if (!ifs) return BindingState::Missing;
+
+    Hash32 recorded{};
+    ifs.read(reinterpret_cast<char*>(recorded.data()), static_cast<std::streamsize>(recorded.size()));
+    // A short or long file is not "missing": something is there and it is not what we wrote, which
+    // is exactly the state that means the seed underneath changed.
+    if (ifs.gcount() != static_cast<std::streamsize>(recorded.size())) return BindingState::Mismatch;
+    char extra = 0;
+    if (ifs.read(&extra, 1)) return BindingState::Mismatch;
+    return recorded == expected ? BindingState::Match : BindingState::Mismatch;
+}
+
 } // namespace
 
 CasVfs::CasVfs(const VfsConfig& cfg)
@@ -107,18 +135,51 @@ bool CasVfs::init() {
             // Fresh install: nothing is mounted yet, so the seed's release is simply what this
             // client has. Nothing is copied - the chunks are read from the seed in place.
             //
-            // Otherwise the seed wins only when it is strictly newer. Equal versions keep the
-            // storage copy: it is already mounted, and a reinstall of the same build is not a
-            // reason to rewrite current_manifest.bin.
-            adopt_seed = !has_next_release || seed_release.version > next_release.version;
+            // Otherwise the seed is authoritative whenever it is not the one this store was
+            // mounted against. An installer can be replaced by an older build (a downgrade), by a
+            // same-version rebuild, or by a newer one; in all three cases the stored release may
+            // reference chunks the new seed does not have, so keeping it would mount a release
+            // this install cannot read.
+            if (!has_next_release) {
+                adopt_seed = true;
+            } else {
+                switch (read_seed_binding(cfg_.storage_dir, store_.seed_fingerprint())) {
+                    case BindingState::Mismatch:
+                        adopt_seed = true;
+                        break;
+                    case BindingState::Match:
+                        // Same seed: a hot-updated store keeps its newer release, which is the
+                        // normal restart after downloading a tag.
+                        adopt_seed = seed_release.version > next_release.version;
+                        break;
+                    case BindingState::Missing:
+                        // A storage_dir written before bindings were recorded. Fall back to the
+                        // version comparison, which is what that store was built under.
+                        adopt_seed = seed_release.version > next_release.version;
+                        break;
+                }
+            }
         }
         if (adopt_seed) {
             next_release     = std::move(seed_release);
             has_next_release = true;
-            // Persist so the choice survives a restart, and so GC (which reads the same record)
-            // agrees with what is mounted. A failure here leaves the mount correct in memory and
-            // is reported through the usual uncertainty flag rather than refusing to start.
-            if (!save_manifest_file(current_manifest_path(cfg_.storage_dir), next_release)) {
+
+            // Deliberately not persisted. The mounted release now comes from the installer, and a
+            // copy of it in storage_dir outlives the seed it was taken from: that copy is what
+            // makes a later cover-install mount a release whose chunks are gone. Clearing it (and
+            // the binding that goes with it) leaves the seed as the single source for this
+            // release, and the volumes untouched so their chunks stay available for reuse.
+            std::error_code rm_ec;
+            bool removed = false;
+            removed |= fs::remove(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir)),
+                                  rm_ec);
+            rm_ec.clear();
+            removed |= fs::remove(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)),
+                                  rm_ec);
+            const bool still_there =
+                fs::exists(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir))) ||
+                fs::exists(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)));
+            if ((removed && !VolumeStore::fsync_directory(cfg_.storage_dir)) || still_there) {
                 persistence_uncertain = true;
             }
         }
@@ -480,6 +541,18 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
         has_current_release_ && current_manifest_.version == target.base.version &&
         serialize_manifest(current_manifest_) == serialize_manifest(target.base);
     if (!same_base) {
+        // Bind the stored release to the seed it was mounted against, before writing it. If the
+        // binding cannot be recorded, a later restart cannot tell that the seed changed and would
+        // keep serving this release against a seed that may no longer hold its chunks - so the
+        // write is refused rather than left half-done.
+        if (store_.has_seed()) {
+            const Hash32& fp = store_.seed_fingerprint();
+            if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
+                                                fp.size())) {
+                manifest_persistence_uncertain_ = true;
+                return fail("seed_binding.bin could not be written");
+            }
+        }
         if (!save_release_file(current_manifest_path(cfg_.storage_dir), target.base)) {
             manifest_persistence_uncertain_ = true;
             return fail("current_manifest.bin could not be written");
