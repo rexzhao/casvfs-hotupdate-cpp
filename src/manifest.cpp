@@ -1,4 +1,5 @@
 #include "casvfs/manifest.hpp"
+#include "compact_file_table.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
 #include "virtual_path.hpp"
@@ -319,7 +320,9 @@ bool deserialize_file_entries(const uint8_t* data, size_t len,
     // A duplicate in the table is not fatal (nothing references it twice), but it makes two
     // images describe the same entries differently, so the writer never emits one.
     {
-        std::vector<std::string> sorted_tags = tags;
+        std::vector<std::string_view> sorted_tags;
+        sorted_tags.reserve(tags.size());
+        for (const auto& t : tags) sorted_tags.emplace_back(t);
         std::sort(sorted_tags.begin(), sorted_tags.end());
         if (std::adjacent_find(sorted_tags.begin(), sorted_tags.end()) != sorted_tags.end()) {
             return false;
@@ -537,6 +540,186 @@ bool open_envelope(const ManifestEnvelope& env,
     return true;
 }
 
+namespace {
+
+bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
+                                      const std::vector<DownloadPlanEntry>& download_plan,
+                                      CompactEnvelopeData& out) {
+    if (!data && len > 0) return false;
+    BinReader r(data, len);
+
+    uint16_t tag_count = 0;
+    if (!r.read_u16(tag_count)) return false;
+    if (static_cast<size_t>(tag_count) > r.remaining() / 4) return false;
+    std::vector<std::string> tags(tag_count);
+    for (auto& tag : tags) {
+        if (!r.read_string(tag)) return false;
+        if (tag.empty()) return false;
+        if (tag.find('\n') != std::string::npos || tag.find('\0') != std::string::npos ||
+            tag.find('\r') != std::string::npos) {
+            return false;
+        }
+    }
+    {
+        std::vector<std::string_view> sorted_tags;
+        sorted_tags.reserve(tags.size());
+        for (const auto& t : tags) sorted_tags.emplace_back(t);
+        std::sort(sorted_tags.begin(), sorted_tags.end());
+        if (std::adjacent_find(sorted_tags.begin(), sorted_tags.end()) != sorted_tags.end()) {
+            return false;
+        }
+    }
+
+    uint32_t fcount = 0;
+    if (!r.read_u32(fcount)) return false;
+    if (static_cast<size_t>(fcount) > r.remaining() / kEmptyFileEntryBytes) return false;
+
+    CompactEnvelopeData tmp{};
+    tmp.tag_names = std::move(tags);
+    tmp.files.reserve(fcount);
+    tmp.path_arena.reserve(std::min<size_t>(len, static_cast<size_t>(fcount) * 48u));
+    tmp.tag_indices.reserve(fcount);
+    tmp.chunks.reserve(fcount * 2u);
+
+    // Open-addressing set of file indices for O(1) duplicate-path rejection with zero string copies.
+    const size_t seen_cap = std::max<size_t>(16u, (static_cast<size_t>(fcount) * 10u + 6u) / 7u);
+    std::vector<uint32_t> seen_slots(seen_cap, 0xFFFFFFFFu);
+    auto hash_sv = [](std::string_view sv) noexcept -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : sv) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    std::vector<uint32_t> tag_epoch(tmp.tag_names.size(), 0);
+    std::string path_scratch;
+    path_scratch.reserve(256);
+
+    for (uint32_t i = 0; i < fcount; ++i) {
+        CompactEnvelopeData::RawFile rf{};
+        uint16_t tcount = 0;
+        uint32_t ccount = 0;
+        if (!r.read_string(path_scratch) ||
+            !r.read_u64(rf.raw_size) ||
+            !r.read_u16(tcount)) {
+            return false;
+        }
+        if (!is_valid_virtual_path(path_scratch)) return false;
+        if (static_cast<size_t>(tcount) > r.remaining() / 2) return false;
+
+        rf.path_off = static_cast<uint32_t>(tmp.path_arena.size());
+        rf.path_len = static_cast<uint32_t>(path_scratch.size());
+        tmp.path_arena.append(path_scratch);
+
+        // Check path uniqueness against previously parsed entries in this envelope.
+        {
+            const std::string_view cur_sv(tmp.path_arena.data() + rf.path_off, rf.path_len);
+            size_t pos = static_cast<size_t>(hash_sv(cur_sv) % seen_cap);
+            for (;;) {
+                const uint32_t existing = seen_slots[pos];
+                if (existing == 0xFFFFFFFFu) {
+                    seen_slots[pos] = i;
+                    break;
+                }
+                const auto& ef = tmp.files[existing];
+                const std::string_view ex_sv(tmp.path_arena.data() + ef.path_off, ef.path_len);
+                if (ex_sv == cur_sv) return false;
+                if (++pos == seen_cap) pos = 0;
+            }
+        }
+
+        // Tags stay as compact uint16_t indices (2 B/ref == wire size), so multi-tag entries
+        // cannot amplify memory and never trip a string-expansion budget.
+        rf.tag_begin = static_cast<uint32_t>(tmp.tag_indices.size());
+        rf.tag_count = tcount;
+        for (uint16_t j = 0; j < tcount; ++j) {
+            uint16_t idx = 0;
+            if (!r.read_u16(idx)) return false;
+            if (idx >= tmp.tag_names.size()) return false;
+            if (tag_epoch[idx] == i + 1u) return false;
+            tag_epoch[idx] = i + 1u;
+            tmp.tag_indices.push_back(idx);
+        }
+
+        if (!r.read_u32(ccount)) return false;
+        if (static_cast<size_t>(ccount) > r.remaining() / kChunkRefWireBytes) return false;
+
+        rf.chunk_begin = static_cast<uint32_t>(tmp.chunks.size());
+        rf.chunk_count = ccount;
+        uint64_t raw_offset = 0;
+        for (uint32_t j = 0; j < ccount; ++j) {
+            CompactEnvelopeData::RawChunkRef rc{};
+            if (!r.read_u32(rc.plan_pos) ||
+                !r.read_u32(rc.raw_len) ||
+                !r.read_u8(rc.flags)) {
+                return false;
+            }
+            if (static_cast<size_t>(rc.plan_pos) >= download_plan.size()) return false;
+            if (rc.raw_len == 0 || rc.raw_len > kMaxChunkRawBytes) return false;
+            if ((rc.flags & static_cast<uint8_t>(~static_cast<uint8_t>(kChunkFlagCompressed |
+                                                                      kChunkFlagCodecMask))) != 0) {
+                return false;
+            }
+            raw_offset += rc.raw_len;
+            tmp.chunks.push_back(rc);
+        }
+        if (raw_offset != rf.raw_size) return false;
+        tmp.files.push_back(rf);
+    }
+    if (!r.at_end()) return false;
+    out = std::move(tmp);
+    return true;
+}
+
+} // namespace
+
+bool open_envelope_compact(const ManifestEnvelope& env,
+                           const Key32& key,
+                           const std::string& expected_aad,
+                           CompactEnvelopeData& out) {
+    if (env.aad != expected_aad) return false;
+    if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
+    if (env.plain_raw_len < kMinEnvelopePlainBytes ||
+        env.plain_raw_len > kMaxEnvelopePlainBytes) {
+        return false;
+    }
+
+    const uint8_t* nonce  = env.cipher_blob.data();
+    const uint8_t* ct     = env.cipher_blob.data() + kAeadNonceSize;
+    const size_t   ct_len = env.cipher_blob.size() - kAeadNonceSize;
+
+    const std::string meta_aad =
+        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len,
+                               env.download_plan);
+
+    std::vector<uint8_t> payload;
+    if (!chacha20_poly1305_decrypt(
+            key, nonce,
+            reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
+            ct, ct_len, payload)) {
+        return false;
+    }
+
+    std::vector<uint8_t> plain;
+    if (!smart_decompress(payload.data(), payload.size(), env.plain_flags,
+                          env.plain_raw_len, plain, kMaxEnvelopePlainBytes)) {
+        return false;
+    }
+    if (plain.size() != env.plain_raw_len) return false;
+    // Release ciphertext buffer early to reduce peak memory during decode.
+    std::vector<uint8_t>().swap(payload);
+
+    if (!deserialize_file_entries_compact(plain.data(), plain.size(), env.download_plan, out)) {
+        return false;
+    }
+    out.key_id        = env.key_id;
+    out.content_key   = derive_content_key(key);
+    out.download_plan = &env.download_plan;
+    return true;
+}
+
 // ============================================================================
 // Full Manifest Serialization
 // ============================================================================
@@ -683,44 +866,53 @@ bool load_manifest_file(const std::string& path, Manifest& out) {
 
 namespace {
 
-// Little-endian writers. Spelled out rather than reusing BinWriter because the hash has to be
-// stable across platforms and independent of the manifest's own framing: a reader that only ever
-// compares two hashes must not inherit any of the serialiser's layout decisions.
-void PutU8(std::vector<uint8_t>& buf, uint8_t v) {
-    buf.push_back(v);
+// Streaming little-endian writers into Blake3Hasher: zero intermediate buffer allocation even for
+// a 250k-file envelope (previously built a ~40 MB contiguous std::vector<uint8_t>).
+void HashU8(Blake3Hasher& h, uint8_t v) {
+    h.update(&v, 1);
 }
 
-void PutU32(std::vector<uint8_t>& buf, uint32_t v) {
-    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
+void HashU32(Blake3Hasher& h, uint32_t v) {
+    const uint8_t b[4] = {
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+    };
+    h.update(b, sizeof(b));
 }
 
-void PutU64(std::vector<uint8_t>& buf, uint64_t v) {
-    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>(v >> (8 * i)));
+void HashU64(Blake3Hasher& h, uint64_t v) {
+    const uint8_t b[8] = {
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+        static_cast<uint8_t>((v >> 32) & 0xFFu),
+        static_cast<uint8_t>((v >> 40) & 0xFFu),
+        static_cast<uint8_t>((v >> 48) & 0xFFu),
+        static_cast<uint8_t>((v >> 56) & 0xFFu),
+    };
+    h.update(b, sizeof(b));
 }
 
-void PutBytes(std::vector<uint8_t>& buf, const void* p, size_t n) {
-    const auto* b = static_cast<const uint8_t*>(p);
-    buf.insert(buf.end(), b, b + n);
+void HashBytes(Blake3Hasher& h, const void* p, size_t n) {
+    if (n > 0) h.update(static_cast<const uint8_t*>(p), n);
 }
 
-// Length-prefixed so that ("ab","c") and ("a","bc") cannot collide.
-void PutString(std::vector<uint8_t>& buf, const std::string& s) {
-    PutU32(buf, static_cast<uint32_t>(s.size()));
-    PutBytes(buf, s.data(), s.size());
+void HashString(Blake3Hasher& h, std::string_view s) {
+    HashU32(h, static_cast<uint32_t>(s.size()));
+    HashBytes(h, s.data(), s.size());
 }
 
-void PutDomain(std::vector<uint8_t>& buf, const char* domain) {
-    // Includes the terminator: the domain is a fixed literal, and hashing its NUL keeps the
-    // prefix unambiguous without a separate length.
-    PutBytes(buf, domain, std::strlen(domain) + 1);
+void HashDomain(Blake3Hasher& h, const char* domain) {
+    HashBytes(h, domain, std::strlen(domain) + 1);
 }
 
 } // namespace
 
 Hash32 compute_envelope_content_hash(uint32_t key_id,
                                      const std::vector<const FileEntry*>& entries) {
-    // Sort pointers, not entries: the caller's order is theirs to keep, and binning by key_id
-    // usually hands us a vector built in file-table order.
     std::vector<const FileEntry*> sorted;
     sorted.reserve(entries.size());
     for (const FileEntry* e : entries) {
@@ -730,55 +922,102 @@ Hash32 compute_envelope_content_hash(uint32_t key_id,
         return a->virtual_path < b->virtual_path;
     });
 
-    // A path appearing twice would make the digest depend on sort stability, which is not
-    // guaranteed. Refuse to guess: fold the duplicate's bytes in order instead of dropping one.
-    std::vector<uint8_t> buf;
-    PutDomain(buf, kEnvelopeContentHashDomain);
-    PutU32(buf, key_id);
-    PutU64(buf, static_cast<uint64_t>(sorted.size()));
+    Blake3Hasher h;
+    HashDomain(h, kEnvelopeContentHashDomain);
+    HashU32(h, key_id);
+    HashU64(h, static_cast<uint64_t>(sorted.size()));
 
-    std::vector<std::string> tags;
+    std::vector<std::string_view> tags;
     for (const FileEntry* e : sorted) {
-        PutString(buf, e->virtual_path);
-        PutU64(buf, e->raw_size);
+        HashString(h, e->virtual_path);
+        HashU64(h, e->raw_size);
 
-        // Empty means "the default tag" everywhere else in the library, so it has to mean that
-        // here too - otherwise a file with no tags would hash differently from the same file
-        // declared as {kDefaultTag}, while behaving identically at runtime.
         tags.clear();
         if (e->tags.empty()) {
             tags.emplace_back(kDefaultTag);
         } else {
-            tags = e->tags;
+            tags.reserve(e->tags.size());
+            for (const auto& t : e->tags) tags.emplace_back(t);
             std::sort(tags.begin(), tags.end());
             tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
         }
-        PutU32(buf, static_cast<uint32_t>(tags.size()));
-        for (const auto& t : tags) PutString(buf, t);
+        HashU32(h, static_cast<uint32_t>(tags.size()));
+        for (const auto& t : tags) HashString(h, t);
 
-        PutU32(buf, static_cast<uint32_t>(e->chunks.size()));
+        HashU32(h, static_cast<uint32_t>(e->chunks.size()));
         for (const auto& c : e->chunks) {
-            PutBytes(buf, c.chunk_id.data(), c.chunk_id.size());
-            PutU64(buf, c.raw_offset);
-            PutU32(buf, c.raw_len);
-            PutU32(buf, c.comp_len);
-            PutU8(buf, c.flags);
+            HashBytes(h, c.chunk_id.data(), c.chunk_id.size());
+            HashU64(h, c.raw_offset);
+            HashU32(h, c.raw_len);
+            HashU32(h, c.comp_len);
+            HashU8(h, c.flags);
         }
     }
 
-    return blake3_hash(buf.data(), buf.size());
+    return h.finalize();
+}
+
+Hash32 compute_compact_envelope_content_hash(uint32_t key_id,
+                                             const std::vector<CompactFileRef>& entries) {
+    std::vector<CompactFileRef> sorted = entries;
+    std::sort(sorted.begin(), sorted.end(), [](const CompactFileRef& a, const CompactFileRef& b) {
+        return a.env->file_path(a.env->files[a.file_idx]) <
+               b.env->file_path(b.env->files[b.file_idx]);
+    });
+
+    Blake3Hasher h;
+    HashDomain(h, kEnvelopeContentHashDomain);
+    HashU32(h, key_id);
+    HashU64(h, static_cast<uint64_t>(sorted.size()));
+
+    std::vector<std::string_view> tags;
+    for (const auto& ref : sorted) {
+        const auto& env = *ref.env;
+        const auto& f   = env.files[ref.file_idx];
+        HashString(h, env.file_path(f));
+        HashU64(h, f.raw_size);
+
+        tags.clear();
+        if (f.tag_count == 0) {
+            tags.emplace_back(kDefaultTag);
+        } else {
+            tags.reserve(f.tag_count);
+            for (uint16_t j = 0; j < f.tag_count; ++j) {
+                tags.emplace_back(env.tag_names[env.tag_indices[f.tag_begin + j]]);
+            }
+            std::sort(tags.begin(), tags.end());
+            tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+        }
+        HashU32(h, static_cast<uint32_t>(tags.size()));
+        for (const auto& t : tags) HashString(h, t);
+
+        HashU32(h, f.chunk_count);
+        uint64_t raw_offset = 0;
+        const auto& plan = *env.download_plan;
+        for (uint32_t j = 0; j < f.chunk_count; ++j) {
+            const auto& rc = env.chunks[f.chunk_begin + j];
+            const auto& dp = plan[rc.plan_pos];
+            HashBytes(h, dp.chunk_id.data(), dp.chunk_id.size());
+            HashU64(h, raw_offset);
+            HashU32(h, rc.raw_len);
+            HashU32(h, dp.comp_len);
+            HashU8(h, rc.flags);
+            raw_offset += rc.raw_len;
+        }
+    }
+
+    return h.finalize();
 }
 
 Hash32 compute_view_content_hash(const std::map<uint32_t, Hash32>& envelope_hashes) {
-    std::vector<uint8_t> buf;
-    PutDomain(buf, kViewContentHashDomain);
-    PutU32(buf, static_cast<uint32_t>(envelope_hashes.size()));
-    // std::map iterates in key_id order, so no sort is needed and no second copy is made.
+    Blake3Hasher h;
+    HashDomain(h, kViewContentHashDomain);
+    HashU32(h, static_cast<uint32_t>(envelope_hashes.size()));
     for (const auto& kv : envelope_hashes) {
-        PutU32(buf, kv.first);
-        PutBytes(buf, kv.second.data(), kv.second.size());
+        HashU32(h, kv.first);
+        HashBytes(h, kv.second.data(), kv.second.size());
     }
-    return blake3_hash(buf.data(), buf.size());
+    return h.finalize();
 }
 
 } // namespace casvfs

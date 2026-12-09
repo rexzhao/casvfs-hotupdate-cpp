@@ -23,21 +23,26 @@ public:
     using BufferPtr = std::shared_ptr<const std::vector<uint8_t>>;
 
     struct Key {
-        Hash32   chunk_id{};
-        uint8_t  flags   = 0;
+        uint64_t offset  = 0;
+        uint32_t vol_id  = 0;
         uint32_t raw_len = 0;
+        uint8_t  is_seed = 0;
+        uint8_t  flags   = 0;
 
         bool operator==(const Key& other) const noexcept {
-            return flags == other.flags && raw_len == other.raw_len &&
-                   chunk_id == other.chunk_id;
+            return offset == other.offset && vol_id == other.vol_id &&
+                   raw_len == other.raw_len && is_seed == other.is_seed &&
+                   flags == other.flags;
         }
     };
 
     struct KeyHash {
         size_t operator()(const Key& k) const noexcept {
-            size_t h = Hash32Hash{}(k.chunk_id);
+            size_t h = static_cast<size_t>(k.offset);
+            h ^= static_cast<size_t>(k.vol_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= static_cast<size_t>(k.raw_len) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            h ^= static_cast<size_t>(k.flags) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>((static_cast<uint32_t>(k.is_seed) << 8) | k.flags) +
+                 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             return h;
         }
     };

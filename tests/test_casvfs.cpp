@@ -10153,6 +10153,566 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
     std::cout << "[PASS] test_canonical_content_hash_across_base_delta_and_patch_chain\n";
 }
 
+// Mode A runtime verification:
+//   - After mounting, VolumeStore drops its Hash32 index (is_index_loaded() == false) and runtime
+//     reads keep it unloaded.
+//   - Downloading a new tag at runtime (both via C ABI plan and direct C++ commit) transparently
+//     reloads the index, rebinds the newly landed chunks, makes the files readable without
+//     re-activating, and unloads the index again.
+//   - GC reclaims unsubscribed tags, flips those files back to not-ready with accurate missing
+//     bytes, and unloads the index again.
+void test_mode_a_runtime_download_and_gc() {
+    const fs::path root = test_temp_root() / "casvfs_test_mode_a";
+    fs::remove_all(root);
+
+    const Key32 key0 = {0x11, 0x22, 0x33, 0x44};
+    std::vector<uint8_t> main_bytes(90000);
+    std::vector<uint8_t> dlc_bytes(110000);
+    std::vector<uint8_t> extra_bytes(4096);
+    for (size_t i = 0; i < main_bytes.size(); ++i)  main_bytes[i]  = static_cast<uint8_t>((i * 7 + 3) & 0xFFu);
+    for (size_t i = 0; i < dlc_bytes.size(); ++i)   dlc_bytes[i]   = static_cast<uint8_t>((i * 13 + 5) & 0xFFu);
+    for (size_t i = 0; i < extra_bytes.size(); ++i) extra_bytes[i] = static_cast<uint8_t>((i * 29 + 1) & 0xFFu);
+
+    write_file(root / "in/main/hero.bin", main_bytes);
+    write_file(root / "in/dlc/ch02.bin", dlc_bytes);
+    write_file(root / "in/extra/side.bin", extra_bytes);
+    write_file(root / "in/main/empty.bin", {});
+
+    IngestOptions opts{};
+    opts.input_dir = (root / "in").string();
+    opts.output_dir = (root / "cdn").string();
+    opts.version = 100;
+    opts.pack_id = 100;
+    opts.pack_mode = PackMode::Delta;
+    opts.envelope_keys[0] = key0;
+    std::unordered_map<std::string, std::vector<std::string>> tag_map;
+    tag_map["main/hero.bin"]  = {"main"};
+    tag_map["main/empty.bin"] = {"main"};
+    tag_map["dlc/ch02.bin"]   = {"dlc"};
+    tag_map["extra/side.bin"] = {"extra"};
+    opts.tag_resolver = [&](const std::string& vp, std::vector<std::string>& out_tags) {
+        auto it = tag_map.find(vp);
+        if (it != tag_map.end()) out_tags = it->second;
+        return true;
+    };
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("mode_a ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file((root / "cdn/manifest_v0100.bin").string(), m), "mode_a load manifest failed");
+    const auto pack_bytes = read_file(root / "cdn/pack_v0100_delta_000.bin");
+
+    auto stage_ranges = [&](const std::vector<MergedRangeRequest>& ranges) {
+        std::vector<VolumeStore::PendingChunk> out;
+        for (const auto& r : ranges) {
+            for (const auto& c : r.chunks) {
+                out.push_back({c.chunk_id,
+                               std::vector<uint8_t>(
+                                   pack_bytes.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                   pack_bytes.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+            }
+        }
+        return out;
+    };
+
+    // 1. Mount with ONLY tag "main" downloaded.
+    {
+        CasVfs vfs(VfsConfig{(root / "store").string(), 64 * 1024, 0, {}});
+        check(vfs.init(), "mode_a init failed");
+        vfs.add_key(0, key0);
+
+        SyncFilter f_main{};
+        f_main.tags = {"main"};
+        const auto r_main = vfs.build_range_sync_plan(m, f_main);
+        check(!r_main.empty(), "mode_a main plan should not be empty");
+        check(vfs.commit_downloaded_chunks(stage_ranges(r_main)), "mode_a main commit failed");
+        check(vfs.activate_manifest(m), "mode_a activate failed");
+
+        // Mode A: VolumeStore hash index must be unloaded right after activation.
+        check(!vfs.store().is_index_loaded(), "Mode A: store index should be unloaded after activate");
+        check(vfs.is_file_ready("main/hero.bin"), "main/hero.bin must be ready");
+        check(vfs.is_file_ready("main/empty.bin"), "0-chunk file must be ready");
+        check(!vfs.is_file_ready("dlc/ch02.bin"), "dlc/ch02.bin must not be ready yet");
+        check(vfs.file_missing_bytes("dlc/ch02.bin") > 0, "dlc missing bytes must be > 0");
+        check(!vfs.store().is_index_loaded(), "Mode A: readiness checks must not reload index");
+
+        // Runtime read of main file must work with index unloaded.
+        auto h_main = vfs.open("main/hero.bin");
+        check(h_main != nullptr && h_main->entry->raw_size == main_bytes.size(), "open main failed");
+        std::vector<uint8_t> got(main_bytes.size());
+        check(vfs.read_at(*h_main, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == main_bytes, "Mode A read main mismatch");
+        check(!vfs.store().is_index_loaded(), "Mode A: read_at must keep store index unloaded");
+
+        // Open dlc handle BEFORE downloading its chunks (tests read_at lazy rebind on pre-opened handle).
+        auto h_dlc_pre = vfs.open("dlc/ch02.bin");
+        check(h_dlc_pre != nullptr, "open missing dlc file should still return handle");
+        std::vector<uint8_t> dummy(16);
+        check(vfs.read_at(*h_dlc_pre, 0, dummy.data(), dummy.size()) < 0,
+              "reading missing file before download must fail");
+
+        // 2. Runtime download of tag "dlc" via direct C++ plan + commit WITHOUT re-activating.
+        SyncFilter f_dlc{};
+        f_dlc.tags = {"dlc"};
+        const auto r_dlc = vfs.build_range_sync_plan(m, f_dlc);
+        check(!r_dlc.empty(), "mode_a dlc plan should not be empty");
+        check(vfs.commit_downloaded_chunks(stage_ranges(r_dlc)), "mode_a dlc commit failed");
+
+        // Lazy rebind must make dlc immediately ready and readable, then unload index again.
+        check(vfs.is_file_ready("dlc/ch02.bin"), "dlc/ch02.bin must become ready after runtime commit");
+        check(vfs.file_missing_bytes("dlc/ch02.bin") == 0, "dlc missing bytes must be 0 after commit");
+        check(!vfs.store().is_index_loaded(), "Mode A: index must unload again after lazy rebind");
+
+        std::vector<uint8_t> got_dlc(dlc_bytes.size());
+        check(vfs.read_at(*h_dlc_pre, 0, got_dlc.data(), got_dlc.size()) == static_cast<int64_t>(got_dlc.size()) &&
+              got_dlc == dlc_bytes, "pre-opened handle read after runtime download failed");
+        h_dlc_pre.reset();
+
+        // 3. GC keeping only "main" must reclaim dlc chunks, mark dlc unready, and keep Mode A unloaded.
+        h_main.reset();
+        const GcStats gs = vfs.run_gc(0.1, 10, f_main);
+        check(gs.bytes_reclaimed > 0 || gs.volumes_compacted > 0 || gs.volumes_deleted > 0,
+              "mode_a GC should reclaim dlc data");
+        check(!vfs.store().is_index_loaded(), "Mode A: index must unload after GC");
+        check(vfs.is_file_ready("main/hero.bin"), "main must stay ready after GC");
+        check(!vfs.is_file_ready("dlc/ch02.bin"), "dlc must flip back to not-ready after GC");
+        check(vfs.file_missing_bytes("dlc/ch02.bin") > 0, "dlc missing bytes must be >0 after GC");
+
+        // Re-verify main file content after GC compaction.
+        auto h_main2 = vfs.open("main/hero.bin");
+        std::vector<uint8_t> got2(main_bytes.size());
+        check(h_main2 != nullptr &&
+              vfs.read_at(*h_main2, 0, got2.data(), got2.size()) == static_cast<int64_t>(got2.size()) &&
+              got2 == main_bytes, "main read after GC compaction failed");
+        check(!vfs.store().is_index_loaded(), "Mode A: index stays unloaded after post-GC read");
+    }
+
+    // 4. Runtime download via C ABI plan handle (casvfs_target_from_mounted -> plan -> commit -> flush -> destroy).
+    {
+        casvfs_engine_t* eng = casvfs_create((root / "store").string().c_str(), 64 * 1024, 0);
+        check(eng != nullptr, "mode_a C ABI create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "mode_a C ABI add_key failed");
+        check(casvfs_is_file_ready(eng, "extra/side.bin") == 0, "extra/side.bin should not be ready yet");
+
+        casvfs_target_t* target = casvfs_target_from_mounted(eng);
+        check(target != nullptr, "casvfs_target_from_mounted failed");
+        casvfs_plan_t* plan = casvfs_plan_create(eng, target);
+        check(plan != nullptr, "casvfs_plan_create failed");
+        check(casvfs_plan_add_tag(plan, "extra") == CASVFS_OK, "plan add_tag extra failed");
+        size_t n_ranges = 0;
+        check(casvfs_plan_build(plan, &n_ranges, nullptr) == CASVFS_OK && n_ranges > 0,
+              "plan build for extra failed");
+        for (size_t i = 0; i < n_ranges; ++i) {
+            uint64_t s = 0, e = 0;
+            check(casvfs_plan_get_range(plan, i, nullptr, nullptr, nullptr, &s, &e) == CASVFS_OK,
+                  "plan get_range failed");
+            check(casvfs_plan_commit_range(eng, plan, i, pack_bytes.data() + s,
+                                           static_cast<size_t>(e - s + 1)) == CASVFS_OK,
+                  "plan commit_range failed");
+        }
+        check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "plan flush failed");
+        casvfs_plan_destroy(plan);
+        casvfs_target_destroy(target);
+
+        check(casvfs_is_file_ready(eng, "extra/side.bin") == 1,
+              "extra/side.bin must be ready right after C ABI plan destroy");
+        casvfs_file_t* f = casvfs_open(eng, "extra/side.bin");
+        check(f != nullptr, "casvfs_open extra/side.bin failed");
+        std::vector<uint8_t> got(extra_bytes.size());
+        check(casvfs_read_at(eng, f, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == extra_bytes, "C ABI read extra/side.bin mismatch");
+        casvfs_close(f);
+        casvfs_destroy(eng);
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_mode_a_runtime_download_and_gc\n";
+}
+
+// Multi-tag stress test: each file carries 10 long (>15B, non-SSO) tags. Compact tag-set interning
+// must handle arbitrary multi-tag combinations without tripping string-expansion limits and keep
+// file_tags / list_files_by_tag / SyncFilter / GC semantics exact.
+void test_multi_tag_interning_and_filtering() {
+    const fs::path root = test_temp_root() / "casvfs_test_multi_tag";
+    fs::remove_all(root);
+
+    const Key32 key0 = {0x55, 0x66, 0x77, 0x88};
+    const std::vector<std::string> long_tags = {
+        "tag_campaign_chapter_01",
+        "tag_campaign_chapter_02",
+        "tag_campaign_chapter_03",
+        "tag_audio_voiceover_zh",
+        "tag_audio_voiceover_jp",
+        "tag_textures_high_res",
+        "tag_textures_ultra_hd",
+        "tag_event_anniversary_2025",
+        "tag_event_summer_festival",
+        "tag_system_shader_cache",
+        "tag_system_ui_common_core",
+        "tag_character_outfit_pack"
+    };
+
+    IngestOptions opts{};
+    opts.input_dir = (root / "in").string();
+    opts.output_dir = (root / "cdn").string();
+    opts.version = 200;
+    opts.pack_id = 200;
+    opts.pack_mode = PackMode::Delta;
+    opts.envelope_keys[0] = key0;
+
+    // 400 small files × 10 long tags each: previously would exceed tag_bytes_budget (4 * plain_len).
+    constexpr int kFileCount = 400;
+    std::unordered_map<std::string, std::vector<std::string>> path_tags;
+    for (int i = 0; i < kFileCount; ++i) {
+        std::ostringstream oss;
+        oss << "a/f_" << std::setw(4) << std::setfill('0') << i;
+        const std::string vp = oss.str();
+        std::vector<uint8_t> content(64, static_cast<uint8_t>(i & 0xFF));
+        write_file(root / "in" / vp, content);
+
+        std::vector<std::string> ftags;
+        for (int t = 0; t < 10; ++t) {
+            ftags.push_back(long_tags[static_cast<size_t>((i + t) % long_tags.size())]);
+        }
+        std::sort(ftags.begin(), ftags.end());
+        path_tags[vp] = ftags;
+    }
+    opts.tag_resolver = [&](const std::string& vp, std::vector<std::string>& out_tags) {
+        auto it = path_tags.find(vp);
+        if (it != path_tags.end()) out_tags = it->second;
+        return true;
+    };
+
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("multi_tag ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file((root / "cdn/manifest_v0200.bin").string(), m),
+          "multi_tag load manifest failed");
+    const auto pack = read_file(root / "cdn/pack_v0200_delta_000.bin");
+
+    CasVfs vfs(VfsConfig{(root / "store").string(), 16 * 1024, 0, {}});
+    check(vfs.init(), "multi_tag init failed");
+    vfs.add_key(0, key0);
+
+    std::vector<VolumeStore::PendingChunk> all_chunks;
+    m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+        all_chunks.push_back({dp.chunk_id,
+                              std::vector<uint8_t>(
+                                  pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                  pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+    });
+    check(vfs.commit_downloaded_chunks(all_chunks), "multi_tag commit failed");
+    check(vfs.activate_manifest(m), "multi_tag activate failed");
+
+    // Verify exact tags on several files and reverse listing by tag.
+    for (int i = 0; i < 20; ++i) {
+        std::ostringstream oss;
+        oss << "a/f_" << std::setw(4) << std::setfill('0') << i;
+        const std::string vp = oss.str();
+        check(vfs.file_tags(vp) == path_tags[vp], ("multi_tag file_tags mismatch on " + vp).c_str());
+    }
+
+    const auto by_tag = vfs.list_files_by_tag("tag_campaign_chapter_01");
+    size_t expected_count = 0;
+    for (const auto& kv : path_tags) {
+        if (std::find(kv.second.begin(), kv.second.end(), "tag_campaign_chapter_01") != kv.second.end()) {
+            ++expected_count;
+        }
+    }
+    check(by_tag.size() == expected_count && expected_count > 0, "multi_tag list_files_by_tag count mismatch");
+
+    // Verify GC with include + exclude on multi-tag files.
+    SyncFilter keep{};
+    keep.tags = {"tag_campaign_chapter_01"};
+    keep.exclude_tags = {"tag_campaign_chapter_02"};
+    vfs.run_gc(0.1, 20, keep);
+
+    // File 0 has tags [0..9] (includes both ch01 and ch02 -> excluded -> reclaimed).
+    // File 3 has tags [3..11, 0] (includes ch01, does NOT include ch02 -> kept!).
+    check(vfs.is_file_ready("a/f_0003"), "multi_tag file with ch01 and without ch02 must survive GC");
+    check(!vfs.is_file_ready("a/f_0000"), "multi_tag file excluded by ch02 must be reclaimed by GC");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_multi_tag_interning_and_filtering\n";
+}
+
+// Front-coded path store edge cases: multi-block boundaries (0, 15, 16, 17, 31, 32, 63),
+// paths exceeding the 512-byte stack decode buffer, and miss probes around every boundary.
+void test_front_coded_paths_edge_cases() {
+    const fs::path root = test_temp_root() / "casvfs_test_front_coded";
+    fs::remove_all(root);
+
+    const Key32 key0 = {0x99, 0xAA, 0xBB, 0xCC};
+    const std::string long_dir =
+        "long_prefix/" + std::string(140, 'a') + "/" + std::string(140, 'b') + "/" +
+        std::string(140, 'c') + "/" + std::string(140, 'd'); // > 570 bytes!
+
+    std::vector<std::string> paths;
+    for (int i = 0; i < 40; ++i) {
+        std::ostringstream oss;
+        oss << "dir/item_" << std::setw(3) << std::setfill('0') << i << ".bin";
+        paths.push_back(oss.str());
+    }
+    for (int i = 0; i < 24; ++i) {
+        std::ostringstream oss;
+        oss << long_dir << "/deep_" << std::setw(2) << std::setfill('0') << i << ".dat";
+        paths.push_back(oss.str());
+    }
+
+    // Build manifest directly so we don't hit Windows 260-char filesystem limits for the >570B virtual paths!
+    const Key32 content_key = derive_content_key(key0);
+    const Key32 nonce_salt{};
+    std::vector<FileEntry> entries;
+    std::vector<DownloadPlanEntry> plan;
+    std::vector<VolumeStore::PendingChunk> pending;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::vector<uint8_t> raw(32, static_cast<uint8_t>(i + 1));
+        const auto cr = smart_compress(raw.data(), raw.size(), 3);
+        const auto enc = mle_encrypt_chunk(content_key, nonce_salt,
+                                           cr.payload.data(), cr.payload.size());
+
+        DownloadPlanEntry dp{};
+        dp.chunk_id = enc.chunk_id;
+        dp.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+        plan.push_back(dp);
+        pending.push_back({enc.chunk_id, enc.ciphertext});
+
+        FileEntry fe{};
+        fe.virtual_path = paths[i];
+        fe.raw_size     = raw.size();
+        fe.tags         = {"main"};
+        ChunkRef c{};
+        c.chunk_id = enc.chunk_id;
+        c.raw_len  = static_cast<uint32_t>(raw.size());
+        c.comp_len = dp.comp_len;
+        c.flags    = cr.flags;
+        fe.chunks.push_back(c);
+        entries.push_back(std::move(fe));
+    }
+
+    Manifest m{};
+    m.version = 300;
+    m.envelopes.push_back(seal_envelope(0, "v300:key0", key0, entries, plan));
+
+    CasVfs vfs(VfsConfig{(root / "store").string(), 0, 0, {}});
+    check(vfs.init(), "front_coded init failed");
+    vfs.add_key(0, key0);
+    check(vfs.commit_downloaded_chunks(pending), "front_coded commit failed");
+    check(vfs.activate_manifest(m), "front_coded activate failed");
+
+    std::vector<std::string> sorted_paths = paths;
+    std::sort(sorted_paths.begin(), sorted_paths.end());
+    check(vfs.list_files() == sorted_paths, "front_coded list_files order/content mismatch");
+
+    for (size_t i = 0; i < paths.size(); ++i) {
+        uint64_t sz = 0;
+        check(vfs.file_exists(paths[i]), ("front_coded missing path: " + paths[i]).c_str());
+        check(vfs.file_size(paths[i], sz) && sz == 32, "front_coded size mismatch");
+        auto h = vfs.open(paths[i]);
+        check(h != nullptr, "front_coded open failed");
+        std::vector<uint8_t> got(32);
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == 32 &&
+              got == std::vector<uint8_t>(32, static_cast<uint8_t>(i + 1)),
+              "front_coded read mismatch");
+    }
+
+    // Miss probes before first, between blocks, and after last.
+    check(!vfs.file_exists("aaa/before_first"), "miss before first failed");
+    check(!vfs.file_exists("dir/item_015.bin_extra"), "miss at block boundary 15 failed");
+    check(!vfs.file_exists("dir/item_016.bi"), "miss at block boundary 16 failed");
+    check(!vfs.file_exists(long_dir + "/deep_99.dat"), "miss on >512B path failed");
+    check(!vfs.file_exists("zzz/after_last"), "miss after last failed");
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_front_coded_paths_edge_cases\n";
+}
+
+// High-frequency small-granularity runtime downloads:
+//   - Incremental rebind via missing_to_loc (plan -> commit -> ready -> GC -> re-download)
+//   - Off-lock fallback rebind when chunks commit without a prior plan (concurrent readers stay safe)
+//   - casvfs_target COW safety when add_patch mutates a target shared with an unbuilt plan
+void test_incremental_rebind_and_offlock_fallback() {
+    const fs::path root = test_temp_root() / "casvfs_test_inc_rebind";
+    fs::remove_all(root);
+
+    const Key32 key0 = {0x31, 0x41, 0x59, 0x26};
+    std::vector<uint8_t> b_main(50000, 0x11);
+    std::vector<uint8_t> b_a(40000, 0x22);
+    std::vector<uint8_t> b_b(45000, 0x33);
+    std::vector<uint8_t> b_c(35000, 0x44);
+    for (size_t i = 0; i < b_main.size(); ++i) b_main[i] = static_cast<uint8_t>((i * 5) & 0xFFu);
+    for (size_t i = 0; i < b_a.size(); ++i)    b_a[i]    = static_cast<uint8_t>((i * 7 + 1) & 0xFFu);
+    for (size_t i = 0; i < b_b.size(); ++i)    b_b[i]    = static_cast<uint8_t>((i * 11 + 2) & 0xFFu);
+    for (size_t i = 0; i < b_c.size(); ++i)    b_c[i]    = static_cast<uint8_t>((i * 17 + 3) & 0xFFu);
+
+    write_file(root / "in/main.bin", b_main);
+    write_file(root / "in/s/a.bin", b_a);
+    write_file(root / "in/s/b.bin", b_b);
+    write_file(root / "in/s/c.bin", b_c);
+
+    std::unordered_map<std::string, std::vector<std::string>> tmap = {
+        {"main.bin", {"main"}},
+        {"s/a.bin",  {"stream_a"}},
+        {"s/b.bin",  {"stream_b"}},
+        {"s/c.bin",  {"stream_c"}},
+    };
+    IngestOptions opts{};
+    opts.input_dir = (root / "in").string();
+    opts.output_dir = (root / "cdn").string();
+    opts.version = 500;
+    opts.pack_id = 500;
+    opts.pack_mode = PackMode::Delta;
+    opts.envelope_keys[0] = key0;
+    opts.tag_resolver = [&](const std::string& vp, std::vector<std::string>& out_tags) {
+        auto it = tmap.find(vp);
+        if (it != tmap.end()) out_tags = it->second;
+        return true;
+    };
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("inc_rebind ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file((root / "cdn/manifest_v0500.bin").string(), m), "inc_rebind load manifest failed");
+    const auto pack = read_file(root / "cdn/pack_v0500_delta_000.bin");
+
+    auto stage = [&](const std::vector<MergedRangeRequest>& ranges) {
+        std::vector<VolumeStore::PendingChunk> out;
+        for (const auto& r : ranges) {
+            for (const auto& c : r.chunks) {
+                out.push_back({c.chunk_id,
+                               std::vector<uint8_t>(
+                                   pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                   pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+            }
+        }
+        return out;
+    };
+
+    CasVfs vfs(VfsConfig{(root / "store").string(), 32 * 1024, 0, {}});
+    check(vfs.init(), "inc_rebind init failed");
+    vfs.add_key(0, key0);
+
+    // Mount with only main.bin present.
+    SyncFilter f_main{};
+    f_main.tags = {"main"};
+    check(vfs.commit_downloaded_chunks(stage(vfs.build_range_sync_plan(m, f_main))), "commit main failed");
+    check(vfs.activate_manifest(m), "activate failed");
+    check(!vfs.store().is_index_loaded(), "index should be unloaded after activate");
+
+    // 1. Small single-file runtime downloads via incremental rebind (s/a.bin then s/b.bin).
+    for (const auto& pair : std::vector<std::pair<std::string, const std::vector<uint8_t>*>>{
+             {"s/a.bin", &b_a}, {"s/b.bin", &b_b}}) {
+        SyncFilter f{};
+        f.virtual_paths = {pair.first};
+        const auto ranges = vfs.build_range_sync_plan(m, f);
+        check(!ranges.empty(), "streaming plan should have ranges");
+        check(vfs.commit_downloaded_chunks(stage(ranges)), "streaming commit failed");
+        check(!vfs.store().is_index_loaded(), "index must unload immediately after incremental bind");
+        check(vfs.is_file_ready(pair.first), "incrementally bound file must be ready");
+        check(vfs.file_missing_bytes(pair.first) == 0, "incrementally bound file missing bytes must be 0");
+        auto h = vfs.open(pair.first);
+        check(h != nullptr, "open incrementally bound file failed");
+        std::vector<uint8_t> got(pair.second->size());
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == *pair.second, "read incrementally bound file mismatch");
+    }
+
+    // 2. GC keeping main + stream_a must keep s/a.bin (via missing_to_loc!) and reclaim s/b.bin.
+    SyncFilter keep{};
+    keep.tags = {"main", "stream_a"};
+    vfs.run_gc(0.1, 10, keep);
+    check(vfs.is_file_ready("main.bin"), "main must survive GC");
+    check(vfs.is_file_ready("s/a.bin"), "incrementally bound s/a.bin must survive GC");
+    check(!vfs.is_file_ready("s/b.bin"), "s/b.bin must be reclaimed by GC");
+    check(vfs.file_missing_bytes("s/b.bin") > 0, "reclaimed s/b.bin must report missing bytes");
+
+    // 3. Re-download GC-reclaimed s/b.bin incrementally!
+    {
+        SyncFilter fb{};
+        fb.virtual_paths = {"s/b.bin"};
+        const auto rb = vfs.build_range_sync_plan(m, fb);
+        check(!rb.empty(), "re-download plan for reclaimed s/b.bin must not be empty");
+        check(vfs.commit_downloaded_chunks(stage(rb)), "re-download commit failed");
+        check(vfs.is_file_ready("s/b.bin"), "re-downloaded s/b.bin must be ready again");
+        auto hb = vfs.open("s/b.bin");
+        std::vector<uint8_t> got(b_b.size());
+        check(hb != nullptr &&
+              vfs.read_at(*hb, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == b_b, "re-downloaded s/b.bin content mismatch");
+    }
+
+    // 4. Off-lock fallback rebind: commit s/c.bin WITHOUT calling build_range_sync_plan first.
+    {
+        std::vector<VolumeStore::PendingChunk> raw_c;
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            if (!vfs.store().has_chunk(dp.chunk_id)) {
+                raw_c.push_back({dp.chunk_id,
+                                 std::vector<uint8_t>(
+                                     pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
+                                     pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
+            }
+        });
+        check(!raw_c.empty(), "s/c.bin chunks should be missing");
+        check(vfs.commit_downloaded_chunks(raw_c), "direct commit of s/c.bin failed");
+        check(vfs.is_file_ready("s/c.bin"), "off-lock fallback rebind must mark s/c.bin ready");
+        check(!vfs.store().is_index_loaded(), "index must unload after off-lock fallback rebind");
+        auto hc = vfs.open("s/c.bin");
+        std::vector<uint8_t> got(b_c.size());
+        check(hc != nullptr &&
+              vfs.read_at(*hc, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
+              got == b_c, "off-lock fallback read s/c.bin mismatch");
+    }
+
+    // 5. casvfs_target COW safety: plan created before target_add_patch must keep original base.
+    {
+        const auto m_bytes = serialize_manifest(m);
+        casvfs_engine_t* eng = casvfs_create((root / "store_cow").string().c_str(), 0, 0);
+        check(eng != nullptr, "cow engine create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "cow add_key failed");
+        casvfs_target_t* t = casvfs_target_create(m_bytes.data(), m_bytes.size());
+        check(t != nullptr, "cow target create failed");
+
+        casvfs_plan_t* p1 = casvfs_plan_create(eng, t);
+        check(p1 != nullptr, "cow plan1 create failed");
+
+        // Add a patch deleting s/c.bin to `t` AFTER p1 was created from `t`.
+        PatchManifest pm{};
+        pm.base_version   = 500;
+        pm.target_version = 501;
+        pm.patch_id       = 1;
+        pm.deleted_paths  = {"s/c.bin"};
+        pm.manifest.version = 500;
+        pm.manifest.salt_id = m.salt_id;
+        const auto pm_bytes = serialize_patch_manifest(pm);
+        check(casvfs_target_add_patch(t, pm_bytes.data(), pm_bytes.size()) == CASVFS_OK,
+              "cow add_patch failed");
+
+        casvfs_plan_t* p2 = casvfs_plan_create(eng, t);
+        check(p2 != nullptr, "cow plan2 create failed");
+
+        check(casvfs_plan_add_file(p1, "s/c.bin") == CASVFS_OK, "p1 add_file failed");
+        check(casvfs_plan_add_file(p2, "s/c.bin") == CASVFS_OK, "p2 add_file failed");
+
+        size_t n1 = 0, n2 = 0;
+        check(casvfs_plan_build(p1, &n1, nullptr) == CASVFS_OK, "p1 build failed");
+        check(casvfs_plan_build(p2, &n2, nullptr) == CASVFS_OK, "p2 build failed");
+        check(n1 > 0, "p1 (created before add_patch) must still plan s/c.bin");
+        check(n2 == 0, "p2 (created after add_patch) must see s/c.bin deleted");
+
+        casvfs_plan_destroy(p1);
+        casvfs_plan_destroy(p2);
+        casvfs_target_destroy(t);
+        casvfs_destroy(eng);
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_incremental_rebind_and_offlock_fallback\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -10229,6 +10789,10 @@ int main() {
     test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step();
     test_content_hash_normalisation_contract();
     test_canonical_content_hash_across_base_delta_and_patch_chain();
+    test_mode_a_runtime_download_and_gc();
+    test_multi_tag_interning_and_filtering();
+    test_front_coded_paths_edge_cases();
+    test_incremental_rebind_and_offlock_fallback();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

@@ -28,7 +28,9 @@ struct casvfs_file {
 // a handle into the engine's state - would make "assemble the target for a version I am not
 // serving" impossible, which is the whole reason the type exists.
 struct casvfs_target {
-    casvfs::ReleaseTarget value;
+    // Shared with any casvfs_plan created from this target (copy-on-write in add_patch), so
+    // creating small streaming plans never deep-copies a 35 MB base Manifest.
+    std::shared_ptr<casvfs::ReleaseTarget> value = std::make_shared<casvfs::ReleaseTarget>();
 };
 
 struct casvfs_plan {
@@ -42,8 +44,8 @@ struct casvfs_plan {
     bool                   built = false;
     casvfs::SyncFilter     filter{};
     casvfs::SyncPlanOptions opts{};
-    // Copied from the target at creation, so the caller may destroy the target immediately.
-    casvfs::ReleaseTarget  target{};
+    // Shared immutable reference to the target until build() finishes (then released).
+    std::shared_ptr<const casvfs::ReleaseTarget> target;
 
     // Verified chunks waiting to be written. See CASVFS_PLAN_FLUSH_BYTES for why they wait at all.
     // Guarded by commit_mu_: hosts download ranges in parallel and commit them as they finish.
@@ -219,7 +221,7 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* mani
         // A manifest that does not parse is a corrupt argument, and the constructor has no error
         // channel, so NULL is the whole report. A host that needs to tell that apart from an
         // allocation failure validates the bytes itself first.
-        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, t->value.base)) {
+        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, t->value->base)) {
             delete t;
             return nullptr;
         }
@@ -238,7 +240,7 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine
         if (mounted.base.version == 0) return nullptr;
         auto* t = new (std::nothrow) casvfs_target();
         if (t == nullptr) return nullptr;
-        t->value = std::move(mounted);
+        *t->value = std::move(mounted);
         return t;
     } catch (...) {
         return nullptr;
@@ -258,10 +260,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
         if (!casvfs::deserialize_patch_manifest(patch_bytes, patch_len, patch)) {
             return CASVFS_ERR_CORRUPT;
         }
-        const uint32_t tip = target->value.tip_version();
+        const uint32_t tip = target->value->tip_version();
         if (patch.base_version != tip) return CASVFS_ERR_INVALID_ARG;
         if (patch.target_version == patch.base_version) return CASVFS_ERR_INVALID_ARG;
-        target->value.patches.push_back(std::move(patch));
+        // Copy-on-write if an unbuilt plan currently shares this target.
+        if (target->value.use_count() > 1) {
+            target->value = std::make_shared<casvfs::ReleaseTarget>(*target->value);
+        }
+        target->value->patches.push_back(std::move(patch));
         return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
@@ -269,15 +275,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
 }
 
 CASVFS_API uint32_t CASVFS_CALL casvfs_target_base_version(const casvfs_target_t* target) {
-    return target == nullptr ? 0 : target->value.base.version;
+    return target == nullptr ? 0 : target->value->base.version;
 }
 
 CASVFS_API uint32_t CASVFS_CALL casvfs_target_tip_version(const casvfs_target_t* target) {
-    return target == nullptr ? 0 : target->value.tip_version();
+    return target == nullptr ? 0 : target->value->tip_version();
 }
 
 CASVFS_API size_t CASVFS_CALL casvfs_target_patch_count(const casvfs_target_t* target) {
-    return target == nullptr ? 0 : target->value.patches.size();
+    return target == nullptr ? 0 : target->value->patches.size();
 }
 
 CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target) { delete target; }
@@ -286,7 +292,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
                                                       const casvfs_target_t* target) {
     if (!engine || !engine->impl || target == nullptr) return CASVFS_ERR_INVALID_ARG;
     try {
-        return engine->impl->activate_target(target->value) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+        return engine->impl->activate_target(*target->value) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -299,12 +305,12 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
         std::unique_ptr<casvfs_plan_t> plan(new (std::nothrow) casvfs_plan());
         if (!plan) return nullptr;
         plan->engine = engine;
-        // Copied, not referenced: the caller may destroy the target as soon as the plan exists,
-        // and a build() that ran later against freed data would be the kind of bug that only shows
-        // up under load.
+        // Shared via shared_ptr (copy-on-write in add_patch): destroying the target immediately
+        // stays safe without copying 35 MB of parsed download_plan per small streaming plan.
         plan->target = target->value;
         plan->filter = casvfs::SyncFilter{};
         plan->opts   = casvfs::SyncPlanOptions{};
+        engine->impl->begin_update_session();
         return plan.release();
     } catch (...) {
         return nullptr;
@@ -393,20 +399,19 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         // cannot be planned is reported. Silently returning an empty range list for a target
         // whose envelope is damaged reads as "already up to date" - a host would mount a version
         // it never downloaded anything for.
+        if (!plan->target) return CASVFS_ERR_INVALID_ARG;
         std::string why;
-        auto ranges = plan->engine->impl->build_range_sync_plan(plan->target, plan->filter,
+        auto ranges = plan->engine->impl->build_range_sync_plan(*plan->target, plan->filter,
                                                                 plan->opts, &why);
         if (!why.empty()) {
             // A chain that does not join is the caller's mistake; an envelope that will not
             // authenticate is a damaged image. Hosts react differently, so the codes differ.
-            return plan->target.is_contiguous() ? CASVFS_ERR_CORRUPT : CASVFS_ERR_INVALID_ARG;
+            return plan->target->is_contiguous() ? CASVFS_ERR_CORRUPT : CASVFS_ERR_INVALID_ARG;
         }
         plan->ranges = std::move(ranges);
         plan->built  = true;
-        // The chain has been resolved into `ranges`, which is all the download loop needs. A
-        // 200k-file release is 25-30 MB of parsed envelopes, and holding it for the length of a
-        // multi-gigabyte download is pure waste on a phone: nothing below reads target_ again.
-        plan->target = casvfs::ReleaseTarget{};
+        // Release the shared reference to the target immediately after planning.
+        plan->target.reset();
         if (out_range_count != nullptr) *out_range_count = plan->ranges.size();
         if (out_total_bytes != nullptr) {
             uint64_t total = 0;
@@ -528,7 +533,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
     try {
         std::lock_guard<std::mutex> guard(plan->commit_mu);
         // A failed write leaves the buffer intact, so the caller can retry or free the handle.
-        return flush_pending(engine, *plan) ? CASVFS_OK : CASVFS_ERR_IO;
+        if (!flush_pending(engine, *plan)) return CASVFS_ERR_IO;
+        engine->impl->sync_runtime_bindings(false);
+        return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -544,8 +551,11 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     // is the last place it should be able to happen.
     try {
         if (plan->engine != nullptr && plan->engine->impl) {
-            std::lock_guard<std::mutex> guard(plan->commit_mu);
-            flush_pending(plan->engine, *plan);
+            {
+                std::lock_guard<std::mutex> guard(plan->commit_mu);
+                flush_pending(plan->engine, *plan);
+            }
+            plan->engine->impl->end_update_session(true);
         }
     } catch (...) {
         // Deliberately swallowed: there is no way to report it and the handle is going away

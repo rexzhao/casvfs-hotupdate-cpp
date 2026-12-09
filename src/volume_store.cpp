@@ -1,4 +1,5 @@
 #include "casvfs/volume_store.hpp"
+#include "compact_index.hpp"
 #include "fs_utf8.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
@@ -156,6 +157,68 @@ bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
     return true;
 }
 
+bool parse_index_file_raw(const std::string& path,
+                          std::vector<CompactIndexEntry>& out,
+                          Hash32* out_image_hash = nullptr) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    const std::streamsize sz = ifs.tellg();
+    if (sz < 16) return false;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+
+    const uint32_t magic = get_le32(buf.data());
+    const uint32_t ver   = get_le32(buf.data() + 4);
+    const uint32_t count = get_le32(buf.data() + 8);
+    const uint32_t stored_crc = get_le32(buf.data() + buf.size() - 4);
+    const uint32_t calc_crc   = crc32(buf.data(), buf.size() - 4);
+    if (magic != kIndexMagic || ver != kIndexVersion || stored_crc != calc_crc) {
+        return false;
+    }
+    // Each entry: 32B ChunkID + 4B VolID + 8B Offset + 4B CompLen = 48 bytes
+    if (static_cast<size_t>(count) > (buf.size() - 16) / 48) return false;
+    const size_t expected_size = 12 + static_cast<size_t>(count) * 48 + 4;
+    if (buf.size() != expected_size) return false;
+
+    if (out_image_hash != nullptr) *out_image_hash = blake3_hash(buf.data(), buf.size());
+
+    out.clear();
+    out.resize(count);
+    size_t pos = 12;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& e = out[i];
+        std::memcpy(e.chunk_id.data(), buf.data() + pos, 32);
+        e.vol_id   = get_le32(buf.data() + pos + 32);
+        e.offset   = get_le64(buf.data() + pos + 36);
+        e.comp_len = get_le32(buf.data() + pos + 44);
+        pos += 48;
+    }
+    return true;
+}
+
+bool parse_index_into_map(const std::string& path,
+                          CompactChunkMap& out,
+                          Hash32* out_image_hash = nullptr) {
+    std::vector<CompactIndexEntry> raw;
+    if (!parse_index_file_raw(path, raw, out_image_hash)) return false;
+    out.clear();
+    out.reserve(raw.size());
+    for (const auto& e : raw) {
+        out.insert_or_assign(e.chunk_id, e.to_record());
+    }
+    return true;
+}
+
+bool parse_index_into_seed(const std::string& path,
+                           CompactSeedIndex& out,
+                           Hash32* out_image_hash = nullptr) {
+    std::vector<CompactIndexEntry> raw;
+    if (!parse_index_file_raw(path, raw, out_image_hash)) return false;
+    out.build(std::move(raw));
+    return true;
+}
+
 } // namespace
 
 // Closes whatever the handle owns. Runs when the last reader lets go, which may be long after
@@ -243,7 +306,10 @@ void VolumeStore::close_read_handles() {
 }
 
 
-VolumeStore::VolumeStore(const VolumeStoreConfig& cfg) : cfg_(cfg) {
+VolumeStore::VolumeStore(const VolumeStoreConfig& cfg)
+    : cfg_(cfg),
+      seed_index_(std::make_unique<CompactSeedIndex>()),
+      index_(std::make_unique<CompactChunkMap>()) {
     if (cfg_.max_volume_size < 4096) {
         cfg_.max_volume_size = kDefaultMaxVolumeSize;
     }
@@ -423,6 +489,13 @@ bool VolumeStore::init() {
         lock.unlock();
         if (!rebuild_index_from_volumes()) return false;
         lock.lock();
+    } else {
+        index_loaded_ = true;
+        if (seed_loaded_ && !seed_index_loaded_) {
+            parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_);
+            seed_index_loaded_ = true;
+        }
+        update_cached_chunk_count_locked();
     }
 
     auto vols = list_volume_ids_locked();
@@ -436,68 +509,77 @@ bool VolumeStore::init() {
     return true;
 }
 
-// Parses an index image from disk into `out`. Shared by the writable layer (whose result becomes
-// index_) and the seed layer (seed_index_), so the two cannot drift apart: the seed was written by
-// this same code, and a second parser here would be a second chance to disagree.
-bool VolumeStore::parse_index_file(const std::string& path,
-                                   std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out,
-                                   Hash32* out_image_hash) {
-    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
-    const std::streamsize sz = ifs.tellg();
-    if (sz < 16) return false;
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
-
-    const uint32_t magic = get_le32(buf.data());
-    const uint32_t ver   = get_le32(buf.data() + 4);
-    const uint32_t count = get_le32(buf.data() + 8);
-    const uint32_t stored_crc = get_le32(buf.data() + buf.size() - 4);
-    const uint32_t calc_crc   = crc32(buf.data(), buf.size() - 4);
-    if (magic != kIndexMagic || ver != kIndexVersion || stored_crc != calc_crc) {
-        return false;
+bool VolumeStore::ensure_index_loaded_locked() const {
+    bool ok = true;
+    if (!index_loaded_) {
+        if (parse_index_into_map(index_path(), *index_)) {
+            index_loaded_ = true;
+        } else {
+            std::error_code ec;
+            if (!fs::exists(fsutf8::path_from_utf8(index_path()), ec) && !ec) {
+                index_->clear();
+                index_loaded_ = true;
+            } else {
+                ok = false;
+            }
+        }
     }
-    // Each entry: 32B ChunkID + 4B VolID + 8B Offset + 4B CompLen = 48 bytes
-    if (static_cast<size_t>(count) > (buf.size() - 16) / 48) return false;
-    const size_t expected_size = 12 + static_cast<size_t>(count) * 48 + 4;
-    if (buf.size() != expected_size) return false;
-
-    // The digest of the bytes as they sit on disk, not of the parsed rows: it has to identify this
-    // file, so that swapping the seed underneath a store is detectable even when the new one
-    // happens to describe the same chunks.
-    if (out_image_hash != nullptr) *out_image_hash = blake3_hash(buf.data(), buf.size());
-
-    out.clear();
-    out.reserve(count);
-    size_t pos = 12;
-    for (uint32_t i = 0; i < count; ++i) {
-        Hash32 cid{};
-        std::memcpy(cid.data(), buf.data() + pos, 32);
-        IndexRecord rec{};
-        rec.vol_id   = get_le32(buf.data() + pos + 32);
-        rec.offset   = get_le64(buf.data() + pos + 36);
-        rec.comp_len = get_le32(buf.data() + pos + 44);
-        out[cid]     = rec;
-        pos += 48;
+    if (seed_loaded_ && !seed_index_loaded_) {
+        if (parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
+            seed_index_loaded_ = true;
+        } else {
+            ok = false;
+        }
     }
-    return true;
+    if (ok) update_cached_chunk_count_locked();
+    return ok;
+}
+
+void VolumeStore::update_cached_chunk_count_locked() const {
+    if (!seed_loaded_ || !seed_index_loaded_ || seed_index_->empty()) {
+        cached_chunk_count_ = index_->size();
+        return;
+    }
+    size_t unique = seed_index_->size();
+    for (const auto& e : index_->entries()) {
+        if (seed_index_->find(e.chunk_id) == nullptr) ++unique;
+    }
+    cached_chunk_count_ = unique;
+}
+
+void VolumeStore::unload_index() {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (index_loaded_ && (!seed_loaded_ || seed_index_loaded_)) {
+        update_cached_chunk_count_locked();
+    }
+    index_->release_memory();
+    index_loaded_ = false;
+    if (seed_loaded_) {
+        seed_index_->release_memory();
+        seed_index_loaded_ = false;
+    }
+}
+
+bool VolumeStore::is_index_loaded() const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return index_loaded_ && (!seed_loaded_ || seed_index_loaded_);
 }
 
 bool VolumeStore::load_index_file() {
-    return parse_index_file(index_path(), index_);
+    if (!parse_index_into_map(index_path(), *index_)) return false;
+    index_loaded_ = true;
+    return true;
 }
 
 bool VolumeStore::index_matches_volumes_locked() const {
     // A cleanly committed append-only volume ends at an indexed frame boundary.
     // Checking lengths keeps the normal startup path free of full payload scans.
     std::unordered_map<uint32_t, uint64_t> indexed_ends;
-    for (const auto& kv : index_) {
-        const auto& rec = kv.second;
-        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(rec.comp_len);
-        if (rec.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) return false;
-        auto& end = indexed_ends[rec.vol_id];
-        end = std::max(end, rec.offset + frame_bytes);
+    for (const auto& e : index_->entries()) {
+        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(e.comp_len);
+        if (e.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) return false;
+        auto& end = indexed_ends[e.vol_id];
+        end = std::max(end, e.offset + frame_bytes);
     }
     for (uint32_t vid : list_volume_ids_locked()) {
         std::error_code ec;
@@ -512,17 +594,18 @@ bool VolumeStore::index_matches_volumes_locked() const {
 }
 
 bool VolumeStore::save_index_file_locked() {
-    const size_t total = 12 + index_.size() * 48 + 4;
+    const auto& entries = index_->entries();
+    const size_t total = 12 + entries.size() * 48 + 4;
     std::vector<uint8_t> buf(total);
     put_le32(buf.data() + 0, kIndexMagic);
     put_le32(buf.data() + 4, kIndexVersion);
-    put_le32(buf.data() + 8, static_cast<uint32_t>(index_.size()));
+    put_le32(buf.data() + 8, static_cast<uint32_t>(entries.size()));
     size_t pos = 12;
-    for (const auto& kv : index_) {
-        std::memcpy(buf.data() + pos, kv.first.data(), 32);
-        put_le32(buf.data() + pos + 32, kv.second.vol_id);
-        put_le64(buf.data() + pos + 36, kv.second.offset);
-        put_le32(buf.data() + pos + 44, kv.second.comp_len);
+    for (const auto& e : entries) {
+        std::memcpy(buf.data() + pos, e.chunk_id.data(), 32);
+        put_le32(buf.data() + pos + 32, e.vol_id);
+        put_le64(buf.data() + pos + 36, e.offset);
+        put_le32(buf.data() + pos + 44, e.comp_len);
         pos += 48;
     }
     const uint32_t c = crc32(buf.data(), total - 4);
@@ -531,34 +614,84 @@ bool VolumeStore::save_index_file_locked() {
 }
 
 bool VolumeStore::has_chunk(const Hash32& chunk_id) const {
-    // The seed map is immutable after init(), so it needs no lock: reading a map nobody writes is
-    // safe, and taking mu_ here would serialise a lookup that cannot conflict with anything.
-    if (!seed_index_.empty() && seed_index_.find(chunk_id) != seed_index_.end()) return true;
-    std::shared_lock<std::shared_mutex> lock(mu_);
-    return index_.find(chunk_id) != index_.end();
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (index_loaded_ && (!seed_loaded_ || seed_index_loaded_)) {
+            if (seed_loaded_ && seed_index_->find(chunk_id) != nullptr) return true;
+            return index_->find(chunk_id) != nullptr;
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ensure_index_loaded_locked()) return false;
+    if (seed_loaded_ && seed_index_->find(chunk_id) != nullptr) return true;
+    return index_->find(chunk_id) != nullptr;
 }
 
 bool VolumeStore::lookup(const Hash32& chunk_id, IndexRecord& out) const {
-    std::shared_lock<std::shared_mutex> lock(mu_);
-    auto it = index_.find(chunk_id);
-    if (it == index_.end()) return false;
-    out = it->second;
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (index_loaded_) {
+            const auto* e = index_->find(chunk_id);
+            if (e == nullptr) return false;
+            out = e->to_record();
+            return true;
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ensure_index_loaded_locked()) return false;
+    const auto* e = index_->find(chunk_id);
+    if (e == nullptr) return false;
+    out = e->to_record();
     return true;
+}
+
+bool VolumeStore::lookup_any(const Hash32& chunk_id, bool& out_is_seed, IndexRecord& out) const {
+    auto do_lookup = [&]() -> bool {
+        // Seed first: seed chunks are immutable, never relocated by GC, and read lock-free.
+        if (seed_loaded_) {
+            if (const auto* se = seed_index_->find(chunk_id)) {
+                out_is_seed = true;
+                out = se->to_record();
+                return true;
+            }
+        }
+        if (const auto* we = index_->find(chunk_id)) {
+            out_is_seed = false;
+            out = we->to_record();
+            return true;
+        }
+        return false;
+    };
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (index_loaded_ && (!seed_loaded_ || seed_index_loaded_)) {
+            return do_lookup();
+        }
+    }
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ensure_index_loaded_locked()) return false;
+    return do_lookup();
 }
 
 size_t VolumeStore::chunk_count() const {
     std::shared_lock<std::shared_mutex> lock(mu_);
-    // De-duplicated: a chunk can legitimately be in both layers (the writable copy is what GC is
-    // about to reclaim once the seed that supersedes it is mounted).
-    if (seed_index_.empty()) return index_.size();
-    size_t unique = seed_index_.size();
-    for (const auto& kv : index_) {
-        if (seed_index_.find(kv.first) == seed_index_.end()) ++unique;
-    }
-    return unique;
+    return cached_chunk_count_;
 }
 
 bool VolumeStore::read_chunk_by_record(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return read_chunk_by_record_locked(rec, out_cipher);
+}
+
+bool VolumeStore::read_chunk_by_loc(bool is_seed, uint32_t vol_id, uint64_t offset, uint32_t comp_len,
+                                    std::vector<uint8_t>& out_cipher) const {
+    IndexRecord rec{};
+    rec.vol_id   = vol_id;
+    rec.offset   = offset;
+    rec.comp_len = comp_len;
+    if (is_seed) {
+        return read_seed_chunk(rec, out_cipher);
+    }
     std::shared_lock<std::shared_mutex> lock(mu_);
     return read_chunk_by_record_locked(rec, out_cipher);
 }
@@ -662,7 +795,9 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     }
 
     const std::string idx = index_path_in(cfg_.seed_dir);
-    if (!parse_index_file(idx, seed_index_, &seed_fingerprint_)) {
+    CompactSeedIndex parsed;
+    Hash32 fp{};
+    if (!parse_index_into_seed(idx, parsed, &fp)) {
         err = "seed_dir has no readable local_index.bin: " + idx;
         return false;
     }
@@ -671,18 +806,18 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     // first read is the whole point of a seed layer: a store that is going to fail should fail at
     // startup, while the host can still show "reinstall", not in the middle of a play session.
     std::unordered_map<uint32_t, uint64_t> needs;
-    for (const auto& kv : seed_index_) {
-        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(kv.second.comp_len);
+    for (const auto& e : parsed.entries()) {
+        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(e.comp_len);
         // A crafted index could name an offset whose frame end wraps; saturating would then pass
         // the truncation check below against a small file. Reject instead: this store is ours, and
         // an offset that cannot be added to is corrupt, not merely unusual.
-        if (kv.second.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) {
+        if (e.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) {
             err = "seed_dir index has an out-of-range offset for a chunk in volume " +
-                  std::to_string(kv.second.vol_id);
+                  std::to_string(e.vol_id);
             return false;
         }
-        auto& want = needs[kv.second.vol_id];
-        want = std::max(want, kv.second.offset + frame_bytes);
+        auto& want = needs[e.vol_id];
+        want = std::max(want, e.offset + frame_bytes);
     }
     for (const auto& kv : needs) {
         const std::string path = volume_path_in(cfg_.seed_dir, kv.first);
@@ -696,7 +831,13 @@ bool VolumeStore::load_seed_layer(std::string& err) {
             return false;
         }
     }
-    seed_loaded_ = true;
+    {
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        *seed_index_ = std::move(parsed);
+        seed_fingerprint_ = fp;
+        seed_loaded_ = true;
+        seed_index_loaded_ = true;
+    }
     return true;
 }
 
@@ -735,18 +876,40 @@ bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vecto
 bool VolumeStore::read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const {
     // Keep the volume protected from compaction/deletion until pread finishes,
     // not merely until the index record has been copied.
+    bool seed_hit = false;
+    IndexRecord seed_rec{};
+    bool need_reload = false;
     {
         std::shared_lock<std::shared_mutex> lock(mu_);
-        auto it = index_.find(chunk_id);
-        if (it != index_.end()) return read_chunk_by_record_locked(it->second, out_cipher);
+        if (index_loaded_ && (!seed_loaded_ || seed_index_loaded_)) {
+            if (const auto* we = index_->find(chunk_id)) {
+                return read_chunk_by_record_locked(we->to_record(), out_cipher);
+            }
+            if (seed_loaded_) {
+                if (const auto* se = seed_index_->find(chunk_id)) {
+                    seed_hit = true;
+                    seed_rec = se->to_record();
+                }
+            }
+        } else {
+            need_reload = true;
+        }
     }
-    // Writable layer first, seed second: a chunk that was re-downloaded (because the seed did not
-    // have it) lives in root_dir, and after the seed is replaced by a newer one the writable copy
-    // is the stale one - but GC reclaims those, so preferring the writable layer is both correct
-    // and the fastest path for content this install fetched itself.
-    auto seed = seed_index_.find(chunk_id);
-    if (seed == seed_index_.end()) return false;
-    return read_seed_chunk(seed->second, out_cipher);
+    if (need_reload) {
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!ensure_index_loaded_locked()) return false;
+        if (const auto* we = index_->find(chunk_id)) {
+            return read_chunk_by_record_locked(we->to_record(), out_cipher);
+        }
+        if (seed_loaded_) {
+            if (const auto* se = seed_index_->find(chunk_id)) {
+                seed_hit = true;
+                seed_rec = se->to_record();
+            }
+        }
+    }
+    if (!seed_hit) return false;
+    return read_seed_chunk(seed_rec, out_cipher);
 }
 
 bool VolumeStore::ensure_active_volume_locked(uint64_t incoming_frame_bytes) {
@@ -864,6 +1027,7 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     }
 
     std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ensure_index_loaded_locked()) return fail(CommitFailure::IndexPersist);
     std::unordered_set<uint32_t> touched_vols;
     std::unordered_set<Hash32, Hash32Hash> batch_seen;
     std::vector<std::pair<Hash32, IndexRecord>> new_entries;
@@ -883,8 +1047,8 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     for (const auto& c : chunks) {
         // A chunk the seed already serves is never written again: copying it into root_dir would
         // spend the space twice and leave a duplicate that GC then has to reclaim.
-        if (index_.find(c.chunk_id) != index_.end() ||
-            (!seed_index_.empty() && seed_index_.find(c.chunk_id) != seed_index_.end()) ||
+        if (index_->find(c.chunk_id) != nullptr ||
+            (seed_loaded_ && seed_index_->find(c.chunk_id) != nullptr) ||
             !batch_seen.insert(c.chunk_id).second) {
             continue;
         }
@@ -930,9 +1094,10 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     std::vector<std::pair<Hash32, IndexRecord>> previous;
     previous.reserve(new_entries.size());
     for (const auto& kv : new_entries) {
-        const auto it = index_.find(kv.first);
-        if (it != index_.end()) previous.emplace_back(kv.first, it->second);
-        index_[kv.first] = kv.second;
+        if (const auto* existing = index_->find(kv.first)) {
+            previous.emplace_back(kv.first, existing->to_record());
+        }
+        index_->insert_or_assign(kv.first, kv.second);
     }
     // Same ordering as append_frame_locked() above: clear before, capture immediately after,
     // and only then do anything that touches files. Reporting errno *after* the rollback would
@@ -941,9 +1106,13 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     errno = 0;
     if (!save_index_file_locked()) {
         const int saved_errno = errno;
-        for (const auto& kv : new_entries) index_.erase(kv.first);
-        for (const auto& kv : previous) index_[kv.first] = kv.second;
+        for (const auto& kv : new_entries) index_->erase(kv.first);
+        for (const auto& kv : previous) index_->insert_or_assign(kv.first, kv.second);
         return fail(CommitFailure::IndexPersist, saved_errno);
+    }
+    update_cached_chunk_count_locked();
+    if (!new_entries.empty()) {
+        commit_epoch_.fetch_add(1, std::memory_order_release);
     }
     return true;
 }
@@ -956,7 +1125,7 @@ bool VolumeStore::rebuild_index_from_volumes() {
     // Build into a fresh map and swap at the end: clearing in place would leave the store
     // with a partial index if a volume fails to read halfway through, which reads back as
     // "everything on disk after this point was lost".
-    std::unordered_map<Hash32, IndexRecord, Hash32Hash> rebuilt;
+    CompactChunkMap rebuilt;
     const auto vols = list_volume_ids_locked();
     for (uint32_t vid : vols) {
         const std::string vpath = volume_path(vid);
@@ -1008,7 +1177,7 @@ bool VolumeStore::rebuild_index_from_volumes() {
                     break;
                 }
                 IndexRecord rec{vid, offset, comp_len};
-                rebuilt[cid] = rec;
+                rebuilt.insert_or_assign(cid, rec);
                 offset += kVolumeFrameHeaderSize + comp_len;
             }
         }
@@ -1021,7 +1190,13 @@ bool VolumeStore::rebuild_index_from_volumes() {
         }
     }
     // Only now is the scan known to be complete; publish it.
-    index_ = std::move(rebuilt);
+    *index_ = std::move(rebuilt);
+    index_loaded_ = true;
+    if (seed_loaded_ && !seed_index_loaded_) {
+        parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_);
+        seed_index_loaded_ = true;
+    }
+    update_cached_chunk_count_locked();
     if (!vols.empty()) {
         active_vol_id_   = vols.back();
         active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
@@ -1029,14 +1204,29 @@ bool VolumeStore::rebuild_index_from_volumes() {
         active_vol_id_   = 0;
         active_vol_size_ = 0;
     }
-    return save_index_file_locked();
+    if (!save_index_file_locked()) return false;
+    commit_epoch_.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_set,
                             double compaction_dead_ratio_threshold,
                             uint32_t max_volumes_to_compact) {
+    static const std::unordered_set<GcLocKey, GcLocKeyHash> empty_locs;
+    return run_gc_with_locs(live_set, empty_locs, compaction_dead_ratio_threshold,
+                            max_volumes_to_compact, nullptr, nullptr);
+}
+
+GcStats VolumeStore::run_gc_with_locs(
+    const std::unordered_set<Hash32, Hash32Hash>& live_hashes,
+    const std::unordered_set<GcLocKey, GcLocKeyHash>& live_locs,
+    double compaction_dead_ratio_threshold,
+    uint32_t max_volumes_to_compact,
+    std::vector<GcRelocation>* out_relocations,
+    std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs) {
     GcStats stats{};
     std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ensure_index_loaded_locked()) return stats;
     // Every cached read handle dies here: the volumes below are deleted, compacted and
     // truncated, and on Windows a handle to a deleted file still hands out its bytes.
     invalidate_read_handles();
@@ -1057,6 +1247,8 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         Hash32      chunk_id;
         IndexRecord rec;
         bool        alive = false;
+        bool        in_seed = false;
+        IndexRecord seed_rec{};
     };
     // A chunk the seed already serves counts as dead here even when the caller says it is live:
     // the seed is read-only and mounted, so the writable copy is pure duplication. That is what
@@ -1064,12 +1256,21 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
     // the new lower layer makes the downloaded copies redundant with no extra bookkeeping.
     std::unordered_map<uint32_t, std::vector<VolChunk>> by_vol;
     stats.chunks_in_seed = 0;
-    for (const auto& kv : index_) {
-        const bool in_seed =
-            !seed_index_.empty() && seed_index_.find(kv.first) != seed_index_.end();
+    for (const auto& entry : index_->entries()) {
+        const CompactIndexEntry* se = seed_loaded_ ? seed_index_->find(entry.chunk_id) : nullptr;
+        const bool in_seed = se != nullptr;
         if (in_seed) ++stats.chunks_in_seed;
-        const bool alive = !in_seed && live_set.find(kv.first) != live_set.end();
-        by_vol[kv.second.vol_id].push_back(VolChunk{kv.first, kv.second, alive});
+        const GcLocKey loc_key{entry.vol_id, entry.offset};
+        const bool alive = !in_seed &&
+            (live_hashes.find(entry.chunk_id) != live_hashes.end() ||
+             live_locs.find(loc_key) != live_locs.end());
+        VolChunk vc{};
+        vc.chunk_id = entry.chunk_id;
+        vc.rec      = entry.to_record();
+        vc.alive    = alive;
+        vc.in_seed  = in_seed;
+        if (in_seed) vc.seed_rec = se->to_record();
+        by_vol[entry.vol_id].push_back(vc);
     }
 
     struct DeadVol {
@@ -1118,10 +1319,23 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         for (const auto& dv : dead_vols) {
             for (const auto& e : by_vol[dv.vid]) {
                 backup.emplace_back(e.chunk_id, e.rec);
-                index_.erase(e.chunk_id);
+                index_->erase(e.chunk_id);
             }
         }
         if (save_index_file_locked()) {
+            for (const auto& dv : dead_vols) {
+                for (const auto& e : by_vol[dv.vid]) {
+                    if (e.in_seed) {
+                        if (out_relocations != nullptr) {
+                            out_relocations->push_back(GcRelocation{
+                                e.rec.vol_id, e.rec.offset,
+                                e.seed_rec.vol_id, e.seed_rec.offset, true});
+                        }
+                    } else if (out_deleted_locs != nullptr) {
+                        out_deleted_locs->insert(GcLocKey{e.rec.vol_id, e.rec.offset});
+                    }
+                }
+            }
             invalidate_read_handles();
             for (const auto& dv : dead_vols) {
                 std::error_code ec;
@@ -1145,7 +1359,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
             }
         } else {
             for (const auto& kv : backup) {
-                index_[kv.first] = kv.second;
+                index_->insert_or_assign(kv.first, kv.second);
             }
         }
     }
@@ -1170,7 +1384,12 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         if (compacted >= max_volumes_to_compact) break;
 
         const auto& entries = by_vol[cand.vid];
-        std::vector<std::pair<Hash32, IndexRecord>> relocated;
+        struct RelocPair {
+            Hash32      chunk_id;
+            IndexRecord old_rec;
+            IndexRecord new_rec;
+        };
+        std::vector<RelocPair> relocated;
         std::unordered_set<uint32_t> touched_vols;
         // Where each target volume stood before this relocation. A chunk that cannot be read or
         // written leaves every frame already appended to the new volumes unindexed - a dirty tail
@@ -1210,7 +1429,7 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
             }
             volume_start_size.emplace(new_rec.vol_id, new_rec.offset);
             touched_vols.insert(new_rec.vol_id);
-            relocated.emplace_back(e.chunk_id, new_rec);
+            relocated.push_back(RelocPair{e.chunk_id, e.rec, new_rec});
             cand_relocated_bytes += kVolumeFrameHeaderSize + cipher.size();
         }
         if (!ok) {
@@ -1237,17 +1456,36 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
 
         // Atomically update index: remove dead entries from old volume, point live entries to new locations
         for (const auto& e : entries) {
-            if (!e.alive) index_.erase(e.chunk_id);
+            if (!e.alive) index_->erase(e.chunk_id);
         }
         for (const auto& r : relocated) {
-            index_[r.first] = r.second;
+            index_->insert_or_assign(r.chunk_id, r.new_rec);
         }
         if (!save_index_file_locked()) {
             // Roll back in-memory index and keep old volume intact
             for (const auto& e : entries) {
-                index_[e.chunk_id] = e.rec;
+                index_->insert_or_assign(e.chunk_id, e.rec);
             }
             continue;
+        }
+        if (out_relocations != nullptr) {
+            for (const auto& r : relocated) {
+                out_relocations->push_back(GcRelocation{
+                    r.old_rec.vol_id, r.old_rec.offset,
+                    r.new_rec.vol_id, r.new_rec.offset, false});
+            }
+        }
+        for (const auto& e : entries) {
+            if (e.alive) continue;
+            if (e.in_seed) {
+                if (out_relocations != nullptr) {
+                    out_relocations->push_back(GcRelocation{
+                        e.rec.vol_id, e.rec.offset,
+                        e.seed_rec.vol_id, e.seed_rec.offset, true});
+                }
+            } else if (out_deleted_locs != nullptr) {
+                out_deleted_locs->insert(GcLocKey{e.rec.vol_id, e.rec.offset});
+            }
         }
 
         // Physically remove old volume only after index commit succeeded. Relocating its
@@ -1272,6 +1510,8 @@ GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_s
         ++compacted;
     }
 
+    index_->shrink_to_fit();
+    update_cached_chunk_count_locked();
     return stats;
 }
 

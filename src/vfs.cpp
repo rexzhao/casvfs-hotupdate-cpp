@@ -1,4 +1,5 @@
 #include "casvfs/vfs.hpp"
+#include "compact_file_table.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
 #include "casvfs/codec.hpp"
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -17,9 +19,6 @@ namespace casvfs {
 
 namespace {
 
-// The one file that records the mounted release. Everything else the store keeps is data
-// (vol_XXXX.dat + local_index.bin); what to download, what to keep and which keys exist are the
-// host's state, not the VFS's.
 std::string current_manifest_path(const std::string& storage_dir) {
     return storage_dir + "/current_manifest.bin";
 }
@@ -28,45 +27,37 @@ std::string expected_envelope_aad(uint32_t manifest_version, uint32_t key_id) {
     return "v" + std::to_string(manifest_version) + ":key" + std::to_string(key_id);
 }
 
-
-} // namespace
-
-namespace {
-
-// A manifest file that exists but cannot be parsed must not be treated like a
-// missing one. GC marks what the loaded manifests reference, so continuing with an
-// empty live set after a read error would reclaim every chunk the on-disk manifest
-// still points at. "Present but unreadable" (sharing violation on Windows,
-// permissions) and "present but corrupt" both land here.
 enum class ManifestLoad { Missing, Loaded, Unreadable };
 
-ManifestLoad read_manifest_file(const std::string& path, Manifest& out) {
-    if (load_manifest_file(path, out)) return ManifestLoad::Loaded;
-    std::error_code ec;
-    if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return ManifestLoad::Missing;
-    // exists() failed (ec set) or the path is there and unreadable.
-    return ManifestLoad::Unreadable;
+ManifestLoad read_manifest_file_with_hash(const std::string& path, Manifest& out, Hash32& out_hash) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        std::error_code ec;
+        if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return ManifestLoad::Missing;
+        return ManifestLoad::Unreadable;
+    }
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0) return ManifestLoad::Unreadable;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return ManifestLoad::Unreadable;
+    if (!deserialize_manifest(buf.data(), buf.size(), out)) return ManifestLoad::Unreadable;
+    out_hash = blake3_hash(buf.data(), buf.size());
+    return ManifestLoad::Loaded;
 }
 
-// Records which seed a stored release was mounted against. A store that has drifted from its seed
-// - because the installer replaced it, upgraded or downgraded it - must not keep serving a release
-// whose chunks may no longer exist underneath.
 std::string seed_binding_path(const std::string& storage_dir) {
     return storage_dir + "/seed_binding.bin";
 }
 
 enum class BindingState {
-    Missing,   // no record: a storage_dir from before this existed, or a plain no-seed store
-    Match,     // recorded and equal to the seed now loaded
-    Mismatch   // recorded but different, unreadable or the wrong length
+    Missing,
+    Match,
+    Mismatch
 };
 
 BindingState read_seed_binding(const std::string& storage_dir, const Hash32& expected) {
     const std::string path = seed_binding_path(storage_dir);
-    // "Cannot open" is not "absent". A binding that is there but unreadable - a permission change,
-    // a sharing conflict, a filesystem that stopped answering - must not be read as "this store was
-    // written before bindings existed", which would silently fall back to comparing versions and
-    // keep a release the seed no longer describes. Only a definite "no such file" is Missing.
     std::error_code ec;
     if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return BindingState::Missing;
     if (ec) return BindingState::Mismatch;
@@ -76,12 +67,54 @@ BindingState read_seed_binding(const std::string& storage_dir, const Hash32& exp
 
     Hash32 recorded{};
     ifs.read(reinterpret_cast<char*>(recorded.data()), static_cast<std::streamsize>(recorded.size()));
-    // A short or long file is not "missing": something is there and it is not what we wrote, which
-    // is exactly the state that means the seed underneath changed.
     if (ifs.gcount() != static_cast<std::streamsize>(recorded.size())) return BindingState::Mismatch;
     char extra = 0;
     if (ifs.read(&extra, 1)) return BindingState::Mismatch;
     return recorded == expected ? BindingState::Match : BindingState::Mismatch;
+}
+
+std::string describe_key_ids(const Manifest& manifest) {
+    std::string out;
+    for (size_t i = 0; i < manifest.envelopes.size(); ++i) {
+        if (i != 0) out += ", ";
+        out += std::to_string(manifest.envelopes[i].key_id);
+    }
+    return out;
+}
+
+// Helper to iterate a file's chunks in FileTableSnapshot regardless of 0-chunk / 1-chunk / multi-chunk.
+template <typename Fn>
+void for_each_file_chunk(const FileTableSnapshot& snap, uint32_t file_idx, Fn&& fn) {
+    const auto& rec = snap.files[file_idx];
+    if (rec.is_empty_file()) return;
+    if (rec.is_single_chunk()) {
+        const uint32_t rlen = rec.raw_size_lo;
+        fn(rec.chunk_or_span, rlen, rec.single_flags());
+        return;
+    }
+    const uint32_t begin = snap.multi_spans[rec.chunk_or_span];
+    const uint32_t end   = snap.multi_spans[rec.chunk_or_span + 1u];
+    for (uint32_t i = begin; i < end; ++i) {
+        const auto& c = snap.multi_chunks[i];
+        fn(c.loc_or_missing, c.raw_len(), c.flags());
+    }
+}
+
+// Helper to fetch the j-th chunk's `loc_or_missing` in FileTableSnapshot in O(1).
+bool get_file_chunk_slot(const FileTableSnapshot& snap, uint32_t file_idx, uint32_t chunk_pos,
+                         uint32_t& out_loc_or_missing) noexcept {
+    const auto& rec = snap.files[file_idx];
+    if (rec.is_empty_file()) return false;
+    if (rec.is_single_chunk()) {
+        if (chunk_pos != 0) return false;
+        out_loc_or_missing = rec.chunk_or_span;
+        return true;
+    }
+    const uint32_t begin = snap.multi_spans[rec.chunk_or_span];
+    const uint32_t end   = snap.multi_spans[rec.chunk_or_span + 1u];
+    if (chunk_pos >= end - begin) return false;
+    out_loc_or_missing = snap.multi_chunks[begin + chunk_pos].loc_or_missing;
+    return true;
 }
 
 } // namespace
@@ -89,65 +122,50 @@ BindingState read_seed_binding(const std::string& storage_dir, const Hash32& exp
 CasVfs::CasVfs(const VfsConfig& cfg)
     : cfg_(cfg),
       store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size, cfg.seed_dir}),
-      cache_(cfg.lru_cache_bytes) {}
+      cache_(cfg.lru_cache_bytes),
+      table_(std::make_shared<FileTableSnapshot>()) {}
 
 CasVfs::~CasVfs() = default;
 
+bool CasVfs::load_current_manifest_locked(Manifest& out) const {
+    if (!has_current_release_ || current_manifest_source_path_.empty()) return false;
+    return load_manifest_file(current_manifest_source_path_, out);
+}
+
 bool CasVfs::init() {
-    // VolumeStore::init() takes the store's own mutex, which run_gc() holds while it
-    // waits for update_mu_. Acquiring it outside update_mu_ keeps init() out of that
-    // cycle.
     bool store_ok = store_.init();
 
-    // Take update_mu_ first, before state_mu_, so every path in the class uses the
-    // documented update_mu_ -> state_mu_ order. Holding it for the whole load also
-    // makes the failure latch consistent: no GC or activation can observe a
-    // half-loaded state.
     std::lock_guard<std::mutex> update_lock(update_mu_);
-
-    // Every failure below latches init_failed_. The in-memory live set is then not a
-    // faithful picture of the disk, so GC must keep refusing to collect - even if the
-    // caller ignores this function's return value.
     auto fail = [this]() {
         init_failed_ = true;
         return false;
     };
     if (!store_ok) return fail();
 
-    // The only manifest the store keeps. A present but unreadable record fails init rather than
-    // starting empty: an empty mount would let GC reclaim everything the file still references.
     Manifest next_release{};
+    Hash32 next_hash{};
+    std::string next_source_path;
     bool has_next_release = false;
-    // Whether the mounted release failed to reach the disk. Carried to the end of init() rather
-    // than set on the member as it happens, because init() resets that member on success - and a
-    // seed adoption whose write failed is exactly the case where it must survive.
     bool persistence_uncertain = false;
     {
-        const ManifestLoad st = read_manifest_file(current_manifest_path(cfg_.storage_dir),
-                                                   next_release);
+        const std::string p = current_manifest_path(cfg_.storage_dir);
+        const ManifestLoad st = read_manifest_file_with_hash(p, next_release, next_hash);
         if (st == ManifestLoad::Unreadable) return fail();
-        has_next_release = st == ManifestLoad::Loaded;
+        if (st == ManifestLoad::Loaded) {
+            has_next_release = true;
+            next_source_path = p;
+        }
     }
 
-    // The seed layer may bring its own release record. Which side wins is a version comparison,
-    // and it is the whole point of shipping content in the installer: a store that was updated to
-    // v105 online must yield to an installer that carries v200, not the other way round.
     if (!cfg_.seed_dir.empty()) {
         Manifest seed_release{};
-        const ManifestLoad seed_st =
-            read_manifest_file(current_manifest_path(cfg_.seed_dir), seed_release);
+        Hash32 seed_hash{};
+        const std::string seed_p = current_manifest_path(cfg_.seed_dir);
+        const ManifestLoad seed_st = read_manifest_file_with_hash(seed_p, seed_release, seed_hash);
         if (seed_st == ManifestLoad::Unreadable) return fail();
 
         bool adopt_seed = false;
         if (seed_st == ManifestLoad::Loaded) {
-            // Fresh install: nothing is mounted yet, so the seed's release is simply what this
-            // client has. Nothing is copied - the chunks are read from the seed in place.
-            //
-            // Otherwise the seed is authoritative whenever it is not the one this store was
-            // mounted against. An installer can be replaced by an older build (a downgrade), by a
-            // same-version rebuild, or by a newer one; in all three cases the stored release may
-            // reference chunks the new seed does not have, so keeping it would mount a release
-            // this install cannot read.
             if (!has_next_release) {
                 adopt_seed = true;
             } else {
@@ -156,13 +174,9 @@ bool CasVfs::init() {
                         adopt_seed = true;
                         break;
                     case BindingState::Match:
-                        // Same seed: a hot-updated store keeps its newer release, which is the
-                        // normal restart after downloading a tag.
                         adopt_seed = seed_release.version > next_release.version;
                         break;
                     case BindingState::Missing:
-                        // A storage_dir written before bindings were recorded. Fall back to the
-                        // version comparison, which is what that store was built under.
                         adopt_seed = seed_release.version > next_release.version;
                         break;
                 }
@@ -170,13 +184,10 @@ bool CasVfs::init() {
         }
         if (adopt_seed) {
             next_release     = std::move(seed_release);
+            next_hash        = seed_hash;
+            next_source_path = seed_p;
             has_next_release = true;
 
-            // Deliberately not persisted. The mounted release now comes from the installer, and a
-            // copy of it in storage_dir outlives the seed it was taken from: that copy is what
-            // makes a later cover-install mount a release whose chunks are gone. Clearing it (and
-            // the binding that goes with it) leaves the seed as the single source for this
-            // release, and the volumes untouched so their chunks stay available for reuse.
             std::error_code rm_ec;
             bool removed = false;
             removed |= fs::remove(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir)),
@@ -184,10 +195,6 @@ bool CasVfs::init() {
             rm_ec.clear();
             removed |= fs::remove(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)),
                                   rm_ec);
-            // Every filesystem call below takes an error_code: this runs under init(), which a
-            // caller reaches through the C ABI, and an exception thrown here would cross that
-            // boundary and terminate the process. A stat that fails is treated as "the file is
-            // still there", which errs toward not collecting.
             std::error_code ex1;
             std::error_code ex2;
             const bool still_there =
@@ -201,15 +208,19 @@ bool CasVfs::init() {
         }
     }
 
-    // Publish in one step. Keys are memory-only and stay untouched: a reload of the store does not
-    // forget what the host handed this engine.
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
-        current_manifest_    = std::move(next_release);
-        has_current_release_ = has_next_release;
+        current_version_              = has_next_release ? next_release.version : 0u;
+        current_manifest_image_hash_  = next_hash;
+        current_manifest_source_path_ = std::move(next_source_path);
+        has_current_release_          = has_next_release;
         applied_patches_.clear();
         applied_patch_unreadable_keys_.clear();
-        rebuild_file_table_locked();
+        if (has_current_release_) {
+            rebuild_file_table_from_manifest_locked(next_release);
+        } else {
+            publish_compact_layers_locked({});
+        }
     }
     init_failed_ = false;
     manifest_persistence_uncertain_ = persistence_uncertain;
@@ -228,9 +239,6 @@ void CasVfs::remove_key(uint32_t key_id) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     keyring_.remove_key(key_id);
     if (has_current_release_) {
-        // Files whose envelope can no longer be opened disappear from the table,
-        // exactly as if the key had never been added. Chunks unrelated to them
-        // (and any open snapshot) are unaffected.
         rebuild_file_table_locked();
     }
 }
@@ -242,152 +250,474 @@ std::vector<uint32_t> CasVfs::key_ids() const {
     return ids;
 }
 
-void CasVfs::rebuild_file_table_locked() {
-    // Builds the layers from the mounted state, authenticating as it goes. Activation does not
-    // come through here: it has already decrypted the same envelopes and hands the entries over
-    // directly, which is what keeps a 200k-file mount to one pass.
-    std::vector<OpenedLayer> layers;
+void CasVfs::rebuild_file_table_locked() const {
+    if (!has_current_release_) {
+        publish_compact_layers_locked({});
+        return;
+    }
+    Manifest base_manifest{};
+    if (!load_current_manifest_locked(base_manifest)) {
+        publish_compact_layers_locked({});
+        return;
+    }
+    rebuild_file_table_from_manifest_locked(base_manifest);
+}
 
+void CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const {
+    std::vector<CompactOpenedLayer> layers;
     current_unreadable_keys_.clear();
+    current_locked_keys_.clear();
+
     if (has_current_release_) {
-        OpenedLayer base;
-        for (const auto& env : current_manifest_.envelopes) {
+        CompactOpenedLayer base;
+        for (const auto& env : base_manifest.envelopes) {
             Key32 k{};
-            // Locked, not unreadable: these chunks contribute nothing to file_table_, so run_gc()
-            // protects them through the per-envelope rule instead.
-            if (!keyring_.get_key(env.key_id, k)) continue;
-            std::vector<FileEntry> entries;
-            // open_envelope() verifies the version-bound AAD, so a spliced envelope is rejected
-            // exactly where a wrong key is.
-            if (!open_envelope(env, k,
-                               expected_envelope_aad(current_manifest_.version, env.key_id),
-                               entries)) {
+            if (!keyring_.get_key(env.key_id, k)) {
+                base.locked_keys.insert(env.key_id);
+                continue;
+            }
+            CompactEnvelopeData data;
+            if (!open_envelope_compact(env, k,
+                                       expected_envelope_aad(base_manifest.version, env.key_id),
+                                       data)) {
                 current_unreadable_keys_.insert(env.key_id);
                 base.unreadable_keys.insert(env.key_id);
                 continue;
             }
-            for (auto& fe : entries) base.by_key[env.key_id].push_back(std::move(fe));
+            base.envelopes.push_back(std::move(data));
         }
         layers.push_back(std::move(base));
 
-        // A patch for another release must not be merged. apply_patch() refuses that, but a
-        // release switch can happen afterwards; merging then would show files belonging to a
-        // version this install no longer has.
         if (!applied_patches_.empty() &&
-            applied_patches_.front().base_version == current_manifest_.version) {
+            applied_patches_.front().base_version == base_manifest.version) {
             for (const auto& patch : applied_patches_) {
-                OpenedLayer layer;
+                CompactOpenedLayer layer;
                 layer.tombstones = &patch.deleted_paths;
-                // Envelope by envelope: a patch may span several key_ids, and one damaged event
-                // envelope must not unpublish the public entries beside it.
                 for (const auto& env : patch.manifest.envelopes) {
                     Key32 key{};
-                    if (!keyring_.get_key(env.key_id, key)) continue;
-                    std::vector<FileEntry> entries;
-                    if (!open_envelope(env, key,
-                                       patch_envelope_aad(patch.base_version, patch.target_version,
-                                                          patch.patch_id, env.key_id),
-                                       entries)) {
+                    if (!keyring_.get_key(env.key_id, key)) {
+                        layer.locked_keys.insert(env.key_id);
+                        continue;
+                    }
+                    CompactEnvelopeData data;
+                    if (!open_envelope_compact(env, key,
+                                               patch_envelope_aad(patch.base_version,
+                                                                  patch.target_version,
+                                                                  patch.patch_id, env.key_id),
+                                               data)) {
                         layer.unreadable_keys.insert(env.key_id);
                         continue;
                     }
-                    for (auto& fe : entries) layer.by_key[env.key_id].push_back(std::move(fe));
+                    layer.envelopes.push_back(std::move(data));
                 }
                 layers.push_back(std::move(layer));
             }
         }
     }
-    publish_layers_locked(std::move(layers));
+    publish_compact_layers_locked(std::move(layers));
 }
 
-void CasVfs::publish_layers_locked(std::vector<OpenedLayer> layers) {
-    // This is the only place the table is published, so it is the only place it can be replaced.
-    // Clearing here rather than in the callers: a version switch that kept the previous version's
-    // files - deleted ones included - in the table until the next restart is exactly the bug that
-    // put the clear here in the first place.
-    file_table_.clear();
-    // Snapshots whose handle is gone go too; otherwise they accumulate until the next GC pass.
-    auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
-        [](const std::weak_ptr<const FileEntry>& weak) { return weak.expired(); });
-    file_snapshots_.erase(expired, file_snapshots_.end());
-
-    applied_patch_unreadable_keys_.clear();
-    // Which envelope each published path came from. Only needed while publishing - the hash is
-    // cached at the end, and the table itself stays key_id-free.
-    published_key_ids_.clear();
-    if (layers.empty()) {
-        compute_publish_hashes_locked();
-        return;
-    }
-    published_key_ids_.reserve(file_table_.size());
-
-    // Base first, then each patch in order. Every layer runs, not just the last: a chain is
-    // sequential by definition, and a file patch1 changed but patch2 did not touch has to come
-    // from patch1.
-    for (auto& layer : layers) {
-        // Tombstones before the layer's own entries, so a patch that both hides a release file and
-        // provides its replacement ends up providing it - the order a reader would assume.
-        if (layer.tombstones != nullptr) {
-            for (const auto& del : *layer.tombstones) {
-                file_table_.erase(del);
-                published_key_ids_.erase(del);
-            }
-            applied_patch_unreadable_keys_.push_back(std::move(layer.unreadable_keys));
-        }
-        for (auto& group : layer.by_key) {
-            const uint32_t key_id = group.first;
-            for (auto& fe : group.second) {
-                std::string path = fe.virtual_path;
-                // Moved, not copied: an activation publishes every entry of the release, and a
-                // 200k-file table copied once per switch is the largest allocation in this path.
-                auto snapshot = std::make_shared<const FileEntry>(std::move(fe));
-                file_snapshots_.emplace_back(snapshot);
-                // A later layer overwrites the path, so its envelope takes ownership of it.
-                published_key_ids_[path] = key_id;
-                file_table_[std::move(path)] = std::move(snapshot);
-            }
-        }
-    }
-
-    compute_publish_hashes_locked();
+void CasVfs::clear_rebind_hints() const {
+    std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+    rebind_hints_.clear();
+    rebind_hints_gen_ = 0;
 }
 
-void CasVfs::compute_publish_hashes_locked() {
-    // Called from publish_layers_locked, which is the only writer of file_table_. Recomputing
-    // from scratch is correct here precisely because the table was just rebuilt: there is no
-    // incremental case to get wrong.
+std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
+    const std::vector<CompactOpenedLayer>& layers,
+    std::map<uint32_t, Hash32>* out_env_hashes) const {
+    auto snap = std::make_shared<FileTableSnapshot>();
+    snap->bound_commit_epoch = store_.commit_epoch();
+
+    if (layers.empty()) return snap;
+
+    // Collect final surviving files as CompactFileRef sorted by virtual_path.
+    std::vector<CompactFileRef> final_files;
+    if (layers.size() == 1 && layers[0].envelopes.size() == 1) {
+        const auto& env = layers[0].envelopes[0];
+        const uint32_t n = static_cast<uint32_t>(env.files.size());
+        final_files.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            final_files[i] = CompactFileRef{&env, i};
+        }
+    } else {
+        size_t est = 0;
+        for (const auto& layer : layers) {
+            for (const auto& env : layer.envelopes) est += env.files.size();
+        }
+        std::unordered_map<std::string_view, CompactFileRef> merged;
+        merged.reserve(est);
+        for (const auto& layer : layers) {
+            if (layer.tombstones != nullptr) {
+                for (const auto& del : *layer.tombstones) {
+                    merged.erase(std::string_view(del));
+                }
+            }
+            for (const auto& env : layer.envelopes) {
+                const uint32_t n = static_cast<uint32_t>(env.files.size());
+                for (uint32_t i = 0; i < n; ++i) {
+                    const std::string_view p = env.file_path(env.files[i]);
+                    merged[p] = CompactFileRef{&env, i};
+                }
+            }
+        }
+        final_files.reserve(merged.size());
+        for (const auto& kv : merged) {
+            final_files.push_back(kv.second);
+        }
+    }
+
+    if (final_files.empty()) return snap;
+
+    std::sort(final_files.begin(), final_files.end(),
+              [](const CompactFileRef& a, const CompactFileRef& b) {
+                  return a.env->file_path(a.env->files[a.file_idx]) <
+                         b.env->file_path(b.env->files[b.file_idx]);
+              });
+
+    // 1. Canonical content hashes (only when requested, skipped on pure chunk-location rebinds).
+    if (out_env_hashes != nullptr) {
+        if (layers.size() == 1 && layers[0].envelopes.size() == 1) {
+            const uint32_t kid = layers[0].envelopes[0].key_id;
+            (*out_env_hashes)[kid] = compute_compact_envelope_content_hash(kid, final_files);
+        } else {
+            std::map<uint32_t, std::vector<CompactFileRef>> by_key;
+            for (const auto& ref : final_files) {
+                by_key[ref.env->key_id].push_back(ref);
+            }
+            for (const auto& kv : by_key) {
+                if (kv.second.empty()) continue;
+                (*out_env_hashes)[kv.first] =
+                    compute_compact_envelope_content_hash(kv.first, kv.second);
+            }
+        }
+    }
+
+    // 2. Build P1 Front-Coded sorted path store.
+    {
+        std::vector<std::string_view> path_views;
+        path_views.reserve(final_files.size());
+        for (const auto& ref : final_files) {
+            path_views.push_back(ref.env->file_path(ref.env->files[ref.file_idx]));
+        }
+        snap->paths.build(path_views);
+    }
+
+    // 3. Map each unique envelope key_id -> content_key slot, and pre-remap each envelope's
+    //    local tag IDs into the global CompactTagStore (zero per-file string hashing).
+    std::unordered_map<uint32_t, uint32_t> key_id_to_slot;
+    std::unordered_map<const CompactEnvelopeData*, uint32_t> env_to_key_slot;
+    std::unordered_map<const CompactEnvelopeData*, std::vector<uint16_t>> env_tag_remaps;
+    CompactTagStore::Builder tag_builder(snap->tags);
+
+    for (const auto& layer : layers) {
+        for (const auto& env : layer.envelopes) {
+            auto kit = key_id_to_slot.find(env.key_id);
+            uint32_t slot = 0;
+            if (kit == key_id_to_slot.end()) {
+                slot = static_cast<uint32_t>(snap->envelope_content_keys.size());
+                snap->envelope_content_keys.push_back(env.content_key);
+                key_id_to_slot.emplace(env.key_id, slot);
+            } else {
+                slot = kit->second;
+            }
+            env_to_key_slot.emplace(&env, slot);
+
+            std::vector<uint16_t> remap;
+            remap.reserve(env.tag_names.size());
+            for (const auto& t : env.tag_names) {
+                remap.push_back(snap->tags.intern_tag(t));
+            }
+            env_tag_remaps.emplace(&env, std::move(remap));
+        }
+    }
+
+    // 4. Bind chunks directly to VolumeStore locations (or missing_comp_lens) and pack files.
+    const uint32_t nfiles = static_cast<uint32_t>(final_files.size());
+    snap->files.resize(nfiles);
+
+    size_t est_multi_files = 0;
+    size_t est_multi_chunks = 0;
+    size_t est_total_plan = 0;
+    for (const auto& layer : layers) {
+        for (const auto& env : layer.envelopes) {
+            if (env.download_plan) est_total_plan += env.download_plan->size();
+        }
+    }
+    for (const auto& ref : final_files) {
+        const uint32_t cc = ref.env->files[ref.file_idx].chunk_count;
+        if (cc > 1) {
+            ++est_multi_files;
+            est_multi_chunks += cc;
+        }
+    }
+    snap->multi_spans.reserve(est_multi_files + 1u);
+    snap->multi_chunks.reserve(est_multi_chunks);
+
+    std::unordered_map<Hash32, uint32_t, Hash32Hash> chunk_bind_map;
+    chunk_bind_map.reserve(est_total_plan);
+
+    auto bind_chunk = [&](const DownloadPlanEntry& dp) -> uint32_t {
+        auto it = chunk_bind_map.find(dp.chunk_id);
+        if (it != chunk_bind_map.end()) return it->second;
+        bool is_seed = false;
+        IndexRecord rec{};
+        uint32_t encoded = 0;
+        if (store_.lookup_any(dp.chunk_id, is_seed, rec)) {
+            const uint32_t loc_idx = static_cast<uint32_t>(snap->chunk_locs.size());
+            snap->chunk_locs.push_back(CompactChunkLoc{});
+            snap->set_loc(loc_idx, true, is_seed, rec.vol_id, rec.offset, dp.comp_len);
+            encoded = loc_idx;
+        } else {
+            const uint32_t miss_idx = static_cast<uint32_t>(snap->missing_comp_lens.size());
+            snap->missing_comp_lens.push_back(dp.comp_len);
+            snap->has_missing_chunks = true;
+            encoded = CompactChunkRef::kMissingBit | miss_idx;
+        }
+        chunk_bind_map.emplace(dp.chunk_id, encoded);
+        return encoded;
+    };
+
+    std::vector<uint16_t> tag_scratch;
+    for (uint32_t fi = 0; fi < nfiles; ++fi) {
+        const auto& ref = final_files[fi];
+        const auto& env = *ref.env;
+        const auto& rf  = env.files[ref.file_idx];
+        const auto& plan = *env.download_plan;
+
+        CompactFileRecord out{};
+        const uint64_t hi = rf.raw_size >> 32;
+        uint8_t hi_field = 0;
+        if (hi < CompactFileRecord::kRawSizeHiMask) {
+            out.raw_size_lo = static_cast<uint32_t>(rf.raw_size & 0xFFFFFFFFull);
+            hi_field        = static_cast<uint8_t>(hi);
+        } else {
+            out.raw_size_lo = 0;
+            hi_field        = CompactFileRecord::kRawSizeHiMask;
+            snap->raw_size_overflow[fi] = rf.raw_size;
+        }
+
+        const uint32_t kslot = env_to_key_slot[&env];
+        uint8_t kslot_field = 0;
+        if (kslot < CompactFileRecord::kKeySlotMask) {
+            kslot_field = static_cast<uint8_t>(kslot);
+        } else {
+            kslot_field = CompactFileRecord::kKeySlotMask;
+            snap->key_slot_overflow[fi] = kslot;
+        }
+
+        tag_scratch.clear();
+        if (rf.tag_count > 0) {
+            const auto& remap = env_tag_remaps[&env];
+            tag_scratch.reserve(rf.tag_count);
+            for (uint16_t j = 0; j < rf.tag_count; ++j) {
+                tag_scratch.push_back(remap[env.tag_indices[rf.tag_begin + j]]);
+            }
+        }
+        out.tag_set_id = tag_builder.assign_file_tags(fi, tag_scratch);
+
+        uint16_t meta = static_cast<uint16_t>(
+            (static_cast<uint16_t>(kslot_field) << CompactFileRecord::kKeySlotShift) |
+            static_cast<uint16_t>(hi_field));
+        if (rf.chunk_count == 0) {
+            out.chunk_or_span = CompactFileRecord::kEmptyChunks;
+        } else if (rf.chunk_count == 1) {
+            const auto& rc = env.chunks[rf.chunk_begin];
+            const uint32_t bound = bind_chunk(plan[rc.plan_pos]);
+            out.chunk_or_span = bound;
+            meta |= CompactFileRecord::kSingleChunkBit;
+            meta |= static_cast<uint16_t>(
+                (static_cast<uint16_t>(rc.flags) & CompactFileRecord::kSingleFlagsMask)
+                << CompactFileRecord::kSingleFlagsShift);
+        } else {
+            const uint32_t span_idx = static_cast<uint32_t>(snap->multi_spans.size());
+            snap->multi_spans.push_back(static_cast<uint32_t>(snap->multi_chunks.size()));
+            for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+                const auto& rc = env.chunks[rf.chunk_begin + j];
+                const uint32_t bound = bind_chunk(plan[rc.plan_pos]);
+                snap->multi_chunks.push_back(CompactChunkRef::make(bound, rc.raw_len, rc.flags));
+            }
+            out.chunk_or_span = span_idx;
+        }
+        out.meta = meta;
+        snap->files[fi] = out;
+    }
+    snap->multi_spans.push_back(static_cast<uint32_t>(snap->multi_chunks.size()));
+
+    snap->files.shrink_to_fit();
+    snap->multi_spans.shrink_to_fit();
+    snap->multi_chunks.shrink_to_fit();
+    snap->chunk_locs.shrink_to_fit();
+    snap->missing_comp_lens.shrink_to_fit();
+    snap->envelope_content_keys.shrink_to_fit();
+    snap->tags.shrink_to_fit();
+
+    snap->bound_commit_epoch = store_.commit_epoch();
+    return snap;
+}
+
+void CasVfs::publish_compact_layers_locked(std::vector<CompactOpenedLayer> layers) const {
     current_envelope_content_hashes_.clear();
-    current_content_hash_ = Hash32{};
+    current_content_hash_     = Hash32{};
     has_current_content_hash_ = false;
+    applied_patch_unreadable_keys_.clear();
+    current_locked_keys_.clear();
+    current_unreadable_keys_.clear();
+    clear_rebind_hints();
 
-    if (!has_current_release_ || file_table_.empty()) {
-        published_key_ids_.clear();
-        published_key_ids_.rehash(0);
+    {
+        std::lock_guard<std::mutex> guard(open_pins_mu_);
+        auto expired = std::remove_if(open_pins_.begin(), open_pins_.end(),
+            [](const std::weak_ptr<OpenEntryBox>& w) { return w.expired(); });
+        open_pins_.erase(expired, open_pins_.end());
+    }
+
+    if (layers.empty() || !has_current_release_) {
+        auto empty_snap = std::make_shared<FileTableSnapshot>();
+        empty_snap->table_generation   = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        empty_snap->bound_commit_epoch = store_.commit_epoch();
+        table_ = std::move(empty_snap);
         return;
     }
 
-    // Group the published table by envelope. A key_id whose files were all deleted, or all
-    // covered by a later layer, simply does not appear - which is what lets a patched client
-    // agree with a fresh release that never carried those files.
-    std::map<uint32_t, std::vector<const FileEntry*>> by_key;
-    for (const auto& kv : file_table_) {
-        if (!kv.second) continue;
-        const auto it = published_key_ids_.find(kv.first);
-        if (it == published_key_ids_.end()) continue;
-        by_key[it->second].push_back(kv.second.get());
+    current_locked_keys_     = layers[0].locked_keys;
+    current_unreadable_keys_ = layers[0].unreadable_keys;
+    for (size_t i = 1; i < layers.size(); ++i) {
+        applied_patch_unreadable_keys_.push_back(std::move(layers[i].unreadable_keys));
     }
 
-    for (const auto& kv : by_key) {
-        if (kv.second.empty()) continue;
-        current_envelope_content_hashes_[kv.first] = compute_envelope_content_hash(kv.first, kv.second);
+    auto snap = build_snapshot_from_layers(layers, &current_envelope_content_hashes_);
+    if (!current_envelope_content_hashes_.empty()) {
+        current_content_hash_     = compute_view_content_hash(current_envelope_content_hashes_);
+        has_current_content_hash_ = true;
     }
-    // Scratch from here on; the cached hashes are what callers read.
-    published_key_ids_.clear();
-    published_key_ids_.rehash(0);
-    if (current_envelope_content_hashes_.empty()) return;
+    snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const bool has_files = !snap->files.empty();
+    table_ = std::move(snap);
 
-    current_content_hash_ = compute_view_content_hash(current_envelope_content_hashes_);
-    has_current_content_hash_ = true;
+    if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        store_.unload_index();
+    }
+}
+
+bool CasVfs::ensure_fresh_binding_for_missing() const {
+    // Snapshot lightweight state under shared_lock, then perform all disk I/O, decryption and
+    // table construction OFF state_mu_ so concurrent open()/read_at()/file_size() never block.
+    uint64_t expected_gen = 0;
+    uint32_t snap_version = 0;
+    Hash32 snap_hash{};
+    std::string snap_source;
+    std::vector<PatchManifest> snap_patches;
+    Keyring snap_keyring;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (!has_current_release_ || !table_ || !table_->has_missing_chunks) return false;
+        if (store_.commit_epoch() == table_->bound_commit_epoch) return false;
+        expected_gen = table_->table_generation;
+        snap_version = current_version_;
+        snap_hash    = current_manifest_image_hash_;
+        snap_source  = current_manifest_source_path_;
+        snap_patches = applied_patches_;
+        snap_keyring = keyring_;
+    }
+
+    if (snap_source.empty()) return false;
+    Manifest base_manifest{};
+    if (!load_manifest_file(snap_source, base_manifest)) return false;
+
+    std::vector<CompactOpenedLayer> layers;
+    {
+        CompactOpenedLayer base;
+        for (const auto& env : base_manifest.envelopes) {
+            Key32 k{};
+            if (!snap_keyring.get_key(env.key_id, k)) {
+                base.locked_keys.insert(env.key_id);
+                continue;
+            }
+            CompactEnvelopeData data;
+            if (!open_envelope_compact(env, k,
+                                       expected_envelope_aad(base_manifest.version, env.key_id),
+                                       data)) {
+                base.unreadable_keys.insert(env.key_id);
+                continue;
+            }
+            base.envelopes.push_back(std::move(data));
+        }
+        layers.push_back(std::move(base));
+
+        if (!snap_patches.empty() && snap_patches.front().base_version == base_manifest.version) {
+            for (const auto& patch : snap_patches) {
+                CompactOpenedLayer layer;
+                layer.tombstones = &patch.deleted_paths;
+                for (const auto& env : patch.manifest.envelopes) {
+                    Key32 key{};
+                    if (!snap_keyring.get_key(env.key_id, key)) {
+                        layer.locked_keys.insert(env.key_id);
+                        continue;
+                    }
+                    CompactEnvelopeData data;
+                    if (!open_envelope_compact(env, key,
+                                               patch_envelope_aad(patch.base_version,
+                                                                  patch.target_version,
+                                                                  patch.patch_id, env.key_id),
+                                               data)) {
+                        layer.unreadable_keys.insert(env.key_id);
+                        continue;
+                    }
+                    layer.envelopes.push_back(std::move(data));
+                }
+                layers.push_back(std::move(layer));
+            }
+        }
+    }
+
+    // Pure chunk-location rebind: manifest content did not change, so skip recomputing content hashes.
+    auto new_snap = build_snapshot_from_layers(layers, nullptr);
+
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        if (!has_current_release_ || !table_ ||
+            table_->table_generation != expected_gen ||
+            current_version_ != snap_version ||
+            current_manifest_image_hash_ != snap_hash) {
+            return false;
+        }
+        new_snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        table_ = std::move(new_snap);
+        clear_rebind_hints();
+        if (active_update_sessions_.load(std::memory_order_acquire) == 0 && !table_->files.empty()) {
+            store_.unload_index();
+        }
+    }
+    return true;
+}
+
+void CasVfs::begin_update_session() const {
+    active_update_sessions_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void CasVfs::end_update_session(bool rebind_if_stale) const {
+    const uint32_t prev = active_update_sessions_.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) {
+        if (rebind_if_stale) {
+            sync_runtime_bindings(true);
+        } else {
+            clear_rebind_hints();
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (table_ && !table_->files.empty()) store_.unload_index();
+        }
+    }
+}
+
+void CasVfs::sync_runtime_bindings(bool unload_after) const {
+    ensure_fresh_binding_for_missing();
+    if (unload_after && active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        clear_rebind_hints();
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (table_ && !table_->files.empty()) {
+            store_.unload_index();
+        }
+    }
 }
 
 bool CasVfs::current_content_hash(Hash32& out) const {
@@ -406,35 +736,20 @@ bool CasVfs::current_envelope_content_hash(uint32_t key_id, Hash32& out) const {
 }
 
 CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
-    // No selector means "everything": the default filter is what plan/sync/activate/gc use when
-    // the caller says nothing, and it has to agree with compute_missing_chunks(), where the same
-    // filter means the whole plan.
     if (!filter.has_selector()) {
         all = true;
         return;
     }
-    // A locked_key_ids-only filter selects *some* envelopes and no files by tag or path, so a
-    // readable envelope contributes nothing: `all` must stay false or the public release would be
-    // planned in full alongside the event the caller actually asked for. An empty tags/paths set
-    // then simply matches no entry, which is exactly the intent.
     tags.insert(filter.tags.begin(), filter.tags.end());
     exclude.insert(filter.exclude_tags.begin(), filter.exclude_tags.end());
     paths.insert(filter.virtual_paths.begin(), filter.virtual_paths.end());
-
-    // Exclusions and nothing else: "everything I can read, minus these". Unlike the locked-only
-    // case above this does select public files - that is the whole point of a denylist - so it
-    // cannot rely on the empty-set fallthrough.
     exclude_only = tags.empty() && paths.empty() && !exclude.empty();
 }
 
 bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     if (all) return true;
-    // A path the caller named is an explicit request and outranks any tag decision, exclusion
-    // included: naming a file says more than a tag list can.
     if (paths.find(entry.virtual_path) != paths.end()) return true;
 
-    // An untagged entry answers for the default tag: that is the tag the packer assigns to
-    // unclassified files, so a caller asking for - or excluding - that name means them too.
     const auto tag_present = [&](const std::unordered_set<std::string>& set) {
         if (entry.tags.empty()) return set.find(kDefaultTag) != set.end();
         for (const auto& tag : entry.tags) {
@@ -447,18 +762,6 @@ bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     if (!tags.empty()) return tag_present(tags);
     return exclude_only;
 }
-
-namespace {
-// "0, 20101" - what a refusal message can point at without dumping the whole manifest.
-std::string describe_key_ids(const Manifest& manifest) {
-    std::string out;
-    for (size_t i = 0; i < manifest.envelopes.size(); ++i) {
-        if (i != 0) out += ", ";
-        out += std::to_string(manifest.envelopes[i].key_id);
-    }
-    return out;
-}
-} // namespace
 
 bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
@@ -481,86 +784,71 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
         return fail("the patch chain is not contiguous");
     }
 
-    // One lock for the whole thing: authenticate, record the mount, publish the table. Splitting
-    // this into a preflight under one lock and a rebuild under another left a window where
-    // add_key/remove_key could change the keyring between them, so a target that had just passed
-    // its checks could be published from a keyring that no longer opened it.
-    //
-    // It is also one decryption pass. The entries come out of the checks and go straight into the
-    // table; the earlier shape discarded them and re-opened every envelope in
-    // rebuild_file_table_locked(), doubling the cost of mounting a 200k-file release.
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
-    std::vector<OpenedLayer> layers;
+    std::vector<CompactOpenedLayer> layers;
     size_t envelopes_seen   = 0;
     size_t envelopes_opened = 0;
 
-    OpenedLayer base;
+    CompactOpenedLayer base;
     for (const auto& env : target.base.envelopes) {
         ++envelopes_seen;
         Key32 key{};
-        // A locked envelope is skipped, not refused: its files are simply not visible yet.
-        if (!keyring_.get_key(env.key_id, key)) continue;
-        std::vector<FileEntry> entries;
-        if (!open_envelope(env, key, expected_envelope_aad(target.base.version, env.key_id),
-                           entries)) {
-            // The key IS held and the envelope still will not authenticate: damaged, or sealed for
-            // another version. Publishing a table the plan disagrees with is worse than refusing.
+        if (!keyring_.get_key(env.key_id, key)) {
+            base.locked_keys.insert(env.key_id);
+            continue;
+        }
+        CompactEnvelopeData data;
+        if (!open_envelope_compact(env, key,
+                                   expected_envelope_aad(target.base.version, env.key_id),
+                                   data)) {
             return fail("the base release has an envelope for key " + std::to_string(env.key_id) +
                         " that failed to authenticate");
         }
         ++envelopes_opened;
-        for (auto& fe : entries) base.by_key[env.key_id].push_back(std::move(fe));
+        base.envelopes.push_back(std::move(data));
     }
     layers.push_back(std::move(base));
 
     for (const auto& p : target.patches) {
-        OpenedLayer layer;
+        CompactOpenedLayer layer;
         layer.tombstones = &p.deleted_paths;
         for (const auto& env : p.manifest.envelopes) {
             ++envelopes_seen;
             Key32 key{};
-            if (!keyring_.get_key(env.key_id, key)) continue;
-            std::vector<FileEntry> entries;
-            if (!open_envelope(env, key,
-                               patch_envelope_aad(p.base_version, p.target_version, p.patch_id,
-                                                  env.key_id),
-                               entries)) {
+            if (!keyring_.get_key(env.key_id, key)) {
+                layer.locked_keys.insert(env.key_id);
+                continue;
+            }
+            CompactEnvelopeData data;
+            if (!open_envelope_compact(env, key,
+                                       patch_envelope_aad(p.base_version, p.target_version,
+                                                          p.patch_id, env.key_id),
+                                       data)) {
                 return fail("patch p" + std::to_string(p.patch_id) + " has an envelope for key " +
                             std::to_string(env.key_id) + " that failed to authenticate");
             }
             ++envelopes_opened;
-            for (auto& fe : entries) layer.by_key[env.key_id].push_back(std::move(fe));
+            layer.envelopes.push_back(std::move(data));
         }
         layers.push_back(std::move(layer));
     }
 
-    // Envelopes exist but not one of them opened: no usable key was ever delivered. Mounting here
-    // would publish an empty file table, which reads like a store that lost its data rather than a
-    // host that has not sent any key yet.
     if (envelopes_seen > 0 && envelopes_opened == 0) {
-        // Name the ids: "none of the keys is here" is only actionable if the host can see which
-        // ones it was supposed to deliver.
         return fail("no usable envelope key: none of the target's key ids (" +
                     describe_key_ids(target.base) + ") is in the keyring");
     }
 
-    // The mount record follows the base only. A chain is runtime state, like a single patch was: a
-    // restart returns to the release current_manifest.bin names, and the host re-assembles the
-    // target if it still wants the hotfix. Writing the chain would create a second source of truth
-    // nothing else reads.
-    //
-    // A version number is not an identity: the same version can be re-packed, so "the numbers
-    // match" must not be what decides to skip the write. The images are compared instead - both
-    // are in memory, and this runs once per version switch.
+    const std::vector<uint8_t> target_base_bytes = serialize_manifest(target.base);
+    if (target_base_bytes.empty()) {
+        return fail("target base manifest could not be serialized");
+    }
+    const Hash32 target_base_hash = blake3_hash(target_base_bytes.data(), target_base_bytes.size());
+
     const bool same_base =
-        has_current_release_ && current_manifest_.version == target.base.version &&
-        serialize_manifest(current_manifest_) == serialize_manifest(target.base);
+        has_current_release_ && current_version_ == target.base.version &&
+        current_manifest_image_hash_ == target_base_hash;
     if (!same_base) {
-        // Bind the stored release to the seed it was mounted against, before writing it. If the
-        // binding cannot be recorded, a later restart cannot tell that the seed changed and would
-        // keep serving this release against a seed that may no longer hold its chunks - so the
-        // write is refused rather than left half-done.
         if (store_.has_seed()) {
             const Hash32& fp = store_.seed_fingerprint();
             if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
@@ -569,29 +857,23 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
                 return fail("seed_binding.bin could not be written");
             }
         }
-        if (!save_release_file(current_manifest_path(cfg_.storage_dir), target.base)) {
+        const std::string dst = current_manifest_path(cfg_.storage_dir);
+        if (!VolumeStore::atomic_write_file(dst, target_base_bytes.data(), target_base_bytes.size())) {
             manifest_persistence_uncertain_ = true;
             return fail("current_manifest.bin could not be written");
         }
-        current_manifest_    = target.base;
-        has_current_release_ = true;
+        current_version_              = target.base.version;
+        current_manifest_image_hash_  = target_base_hash;
+        current_manifest_source_path_ = dst;
+        has_current_release_          = true;
     }
-    // Every openable envelope of target.base just authenticated above, so even when the base
-    // image did not change on disk no stale unreadable-key record may survive this activation.
-    current_unreadable_keys_.clear();
 
     applied_patches_ = target.patches;
-    // Rebuilt from scratch rather than layered on top: the target may share its base with what is
-    // mounted but not its patches, and a table built by adding would keep entries the new chain
-    // deleted. Readers keep their handles; only the lookup changes.
-    publish_layers_locked(std::move(layers));
+    publish_compact_layers_locked(std::move(layers));
     return true;
 }
 
 bool CasVfs::activate_manifest(const Manifest& manifest, std::string* why) {
-    // A single manifest is a target with no patches, so there is one activation path. Keeping a
-    // second implementation beside it is how the two drift: every guard added to one had to be
-    // added to the other, and aaaa7e9f's missing-envelope rule was written twice for that reason.
     ReleaseTarget target{};
     target.base = manifest;
     return activate_target(target, why);
@@ -609,8 +891,6 @@ bool CasVfs::save_release_file(const std::string& path, const Manifest& manifest
 
 bool CasVfs::merge_target(const ReleaseTarget& target, std::vector<TargetEntry>& out,
                           std::string* why) const {
-    // merge_target_locked() reads keyring_, which add_key/remove_key mutate under state_mu_. This
-    // is a public entry point, so it has to take the lock itself rather than assume a caller did.
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     return merge_target_locked(target, out, why);
 }
@@ -623,9 +903,6 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
         return false;
     };
     if (target.base.version == 0) return fail("the target has no base release");
-    // A gap in the chain means it describes a release that was never produced. Merging it anyway
-    // would apply a step to content it was not built against, which is worse than refusing: the
-    // result would look like a valid release.
     if (!target.is_contiguous()) {
         uint32_t expected = target.base.version;
         for (const auto& p : target.patches) {
@@ -639,13 +916,8 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
         return fail("the patch chain is not contiguous");
     }
 
-    // Path -> entry, folded in place. Ordered so the result is deterministic regardless of the
-    // order envelopes happen to be stored in.
     std::map<std::string, TargetEntry> merged;
 
-    // One layer: an envelope set plus the tombstones that belong with it. A release has no
-    // tombstones; a patch's apply before its own entries, so a patch that both deletes and
-    // provides a path ends up providing it.
     const auto absorb = [&](const std::vector<ManifestEnvelope>& envelopes, uint32_t version,
                             const std::vector<std::string>* tombstones,
                             bool is_patch, uint32_t target_version, uint32_t patch_id) -> bool {
@@ -654,16 +926,12 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
         }
         for (const auto& env : envelopes) {
             Key32 key{};
-            // A locked envelope contributes nothing: there is no readable file table, and its
-            // bytes are planned wholesale instead of through tags/paths.
             if (!keyring_.get_key(env.key_id, key)) continue;
             const std::string aad =
                 is_patch ? patch_envelope_aad(version, target_version, patch_id, env.key_id)
                          : expected_envelope_aad(version, env.key_id);
             std::vector<FileEntry> entries;
             if (!open_envelope(env, key, aad, entries)) {
-                // The key is here and the envelope still would not open: damaged, or sealed for
-                // another version. Both mean this layer cannot be trusted to describe its files.
                 return false;
             }
             for (auto& fe : entries) {
@@ -696,12 +964,137 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
     std::vector<DownloadPlanEntry> missing;
     std::unordered_set<Hash32, Hash32Hash> seen;
 
-    // Where every chunk the merged view references lives. Each layer's own plan is consulted, so
-    // a file the chain left untouched keeps pointing at the pack that originally held it.
-    //
-    // Later layers overwrite earlier ones on the same chunk id: a repack that moved a chunk updates
-    // where it lives, and the newest layer is the one that knows. Assigning rather than emplace() is
-    // what makes that true - emplace keeps the first entry it sees, which would pin the oldest pack.
+    // Fast compact path when planning a base release without patches (the common hot-update and
+    // runtime streaming-download shape): avoids building a 572k locations map and avoids
+    // expanding 250k FileEntry nodes into a std::map, cutting latency ~6x and peak RAM ~5x.
+    if (target.patches.empty()) {
+        if (target.base.version == 0) {
+            if (why) *why = "the target has no base release";
+            return missing;
+        }
+        const bool has_selector = filter.has_selector();
+        const CompiledFilter compiled(filter);
+        std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
+                                                   filter.locked_key_ids.end());
+
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        const bool can_record_hints =
+            has_current_release_ && applied_patches_.empty() && table_ &&
+            table_->has_missing_chunks && target.base.version == current_version_;
+        const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
+        std::vector<std::pair<Hash32, uint32_t>> new_hints;
+
+        for (const auto& env : target.base.envelopes) {
+            Key32 key{};
+            if (!keyring_.get_key(env.key_id, key)) {
+                const bool take_locked =
+                    !has_selector || locked_wanted.find(env.key_id) != locked_wanted.end();
+                if (!take_locked) continue;
+                for (const auto& dp : env.download_plan) {
+                    if (!seen.insert(dp.chunk_id).second) continue;
+                    if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+                }
+                continue;
+            }
+
+            CompactEnvelopeData data;
+            if (!open_envelope_compact(env, key,
+                                       expected_envelope_aad(target.base.version, env.key_id),
+                                       data)) {
+                if (why) *why = "the base release has an envelope that failed to authenticate";
+                missing.clear();
+                return missing;
+            }
+
+            // Precompute tag inclusion/exclusion once over this envelope's tag table (~711 tags).
+            std::vector<uint8_t> tag_inc;
+            std::vector<uint8_t> tag_exc;
+            const bool default_inc = has_selector && compiled.tags.find(kDefaultTag) != compiled.tags.end();
+            const bool default_exc = has_selector && compiled.exclude.find(kDefaultTag) != compiled.exclude.end();
+            if (has_selector && !compiled.all) {
+                tag_inc.assign(data.tag_names.size(), 0u);
+                tag_exc.assign(data.tag_names.size(), 0u);
+                for (size_t tid = 0; tid < data.tag_names.size(); ++tid) {
+                    if (compiled.tags.find(data.tag_names[tid]) != compiled.tags.end()) {
+                        tag_inc[tid] = 1u;
+                    }
+                    if (compiled.exclude.find(data.tag_names[tid]) != compiled.exclude.end()) {
+                        tag_exc[tid] = 1u;
+                    }
+                }
+            }
+
+            std::string path_probe;
+            for (const auto& rf : data.files) {
+                const std::string_view psv = data.file_path(rf);
+                if (has_selector && !compiled.all) {
+                    bool matched = false;
+                    if (!compiled.paths.empty()) {
+                        path_probe.assign(psv.data(), psv.size());
+                        if (compiled.paths.find(path_probe) != compiled.paths.end()) {
+                            matched = true;
+                        }
+                    }
+                    if (!matched) {
+                        bool excluded = false;
+                        bool included = false;
+                        if (rf.tag_count == 0) {
+                            excluded = default_exc;
+                            included = default_inc;
+                        } else {
+                            for (uint16_t j = 0; j < rf.tag_count; ++j) {
+                                const uint16_t tid = data.tag_indices[rf.tag_begin + j];
+                                if (tag_exc[tid]) {
+                                    excluded = true;
+                                    break;
+                                }
+                                if (tag_inc[tid]) included = true;
+                            }
+                        }
+                        if (excluded) continue;
+                        if (!compiled.tags.empty()) {
+                            if (!included) continue;
+                        } else if (!compiled.exclude_only) {
+                            continue;
+                        }
+                    }
+                }
+
+                uint32_t fi = FrontCodedPaths::kNotFound;
+                if (can_record_hints) fi = table_->paths.find(psv);
+
+                for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+                    const auto& rc = data.chunks[rf.chunk_begin + j];
+                    const auto& dp = env.download_plan[rc.plan_pos];
+                    if (!seen.insert(dp.chunk_id).second) continue;
+                    if (!store_.has_chunk(dp.chunk_id)) {
+                        missing.push_back(dp);
+                        if (fi != FrontCodedPaths::kNotFound) {
+                            uint32_t slot = 0;
+                            if (get_file_chunk_slot(*table_, fi, j, slot)) {
+                                new_hints.emplace_back(dp.chunk_id, slot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (can_record_hints && !new_hints.empty()) {
+            std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+            if (rebind_hints_gen_ != hint_gen) {
+                rebind_hints_.clear();
+                rebind_hints_gen_ = hint_gen;
+            }
+            constexpr size_t kMaxHints = 262144u;
+            for (const auto& kv : new_hints) {
+                if (rebind_hints_.size() >= kMaxHints) break;
+                rebind_hints_[kv.first] = kv.second;
+            }
+        }
+        return missing;
+    }
+
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> locations;
     const auto index_layer = [&](const Manifest& m) {
         m.for_each_plan_entry(
@@ -711,29 +1104,49 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
     for (const auto& p : target.patches) index_layer(p.manifest);
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const bool can_record_hints =
+        has_current_release_ && table_ && table_->has_missing_chunks &&
+        target.base.version == current_version_ &&
+        target.patches.size() == applied_patches_.size();
+    const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
+    std::vector<std::pair<Hash32, uint32_t>> new_hints;
 
-    // Unfiltered: everything the tip actually references. Not "every chunk any layer mentions" -
-    // in a chain that would re-download what a later patch overwrote or deleted, which is exactly
-    // the waste merging exists to avoid. Locked envelopes are added below, since their content is
-    // unknown rather than absent and the silent pre-download path needs no key for it either.
-    //
-    // The merged view is the answer; there is no fallback. Returning "every chunk any layer
-    // mentions" when the merge fails would download a superset and call it a plan, hiding the
-    // damage behind a large number. A target that cannot be read cannot be planned, and saying so
-    // is the only honest answer.
+    auto flush_hints = [&]() {
+        if (!can_record_hints || new_hints.empty()) return;
+        std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+        if (rebind_hints_gen_ != hint_gen) {
+            rebind_hints_.clear();
+            rebind_hints_gen_ = hint_gen;
+        }
+        constexpr size_t kMaxHints = 262144u;
+        for (const auto& kv : new_hints) {
+            if (rebind_hints_.size() >= kMaxHints) break;
+            rebind_hints_[kv.first] = kv.second;
+        }
+    };
+
     if (!filter.has_selector()) {
         std::vector<TargetEntry> all;
         if (!merge_target_locked(target, all, why)) return missing;
         for (const auto& te : all) {
-            for (const auto& c : te.entry.chunks) {
+            uint32_t fi = FrontCodedPaths::kNotFound;
+            if (can_record_hints) fi = table_->paths.find(te.entry.virtual_path);
+            for (uint32_t j = 0; j < static_cast<uint32_t>(te.entry.chunks.size()); ++j) {
+                const auto& c = te.entry.chunks[j];
                 if (!seen.insert(c.chunk_id).second) continue;
                 const auto it = locations.find(c.chunk_id);
                 if (it == locations.end()) continue;
-                if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
+                if (!store_.has_chunk(c.chunk_id)) {
+                    missing.push_back(it->second);
+                    if (fi != FrontCodedPaths::kNotFound) {
+                        uint32_t slot = 0;
+                        if (get_file_chunk_slot(*table_, fi, j, slot)) {
+                            new_hints.emplace_back(c.chunk_id, slot);
+                        }
+                    }
+                }
             }
         }
-        // Locked envelopes contribute wholesale: their file table is unreadable, so the merged
-        // view above has nothing to say about them.
         const auto add_locked_all = [&](const Manifest& m) {
             for (const auto& env : m.envelopes) {
                 Key32 key{};
@@ -746,12 +1159,10 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
         };
         add_locked_all(target.base);
         for (const auto& p : target.patches) add_locked_all(p.manifest);
+        flush_hints();
         return missing;
     }
 
-    // Filtered. The merged view answers "which files does the tip have" - a file patch2 deleted
-    // is absent, so its chunks are never planned even though patch1 published them. That is the
-    // saving a chain buys over downloading each step.
     const CompiledFilter compiled(filter);
     std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
                                                filter.locked_key_ids.end());
@@ -760,23 +1171,29 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
     if (!merge_target_locked(target, view, why)) return missing;
     for (const auto& te : view) {
         if (!compiled.matches(te.entry)) continue;
-        for (const auto& c : te.entry.chunks) {
+        uint32_t fi = FrontCodedPaths::kNotFound;
+        if (can_record_hints) fi = table_->paths.find(te.entry.virtual_path);
+        for (uint32_t j = 0; j < static_cast<uint32_t>(te.entry.chunks.size()); ++j) {
+            const auto& c = te.entry.chunks[j];
             if (!seen.insert(c.chunk_id).second) continue;
             const auto it = locations.find(c.chunk_id);
-            // The merged view can only name chunks some layer's plan describes, so a miss means an
-            // internally inconsistent target; skipping leaves a file incomplete after a
-            // "successful" sync, which is the failure this path must not have.
             if (it == locations.end()) continue;
-            if (!store_.has_chunk(c.chunk_id)) missing.push_back(it->second);
+            if (!store_.has_chunk(c.chunk_id)) {
+                missing.push_back(it->second);
+                if (fi != FrontCodedPaths::kNotFound) {
+                    uint32_t slot = 0;
+                    if (get_file_chunk_slot(*table_, fi, j, slot)) {
+                        new_hints.emplace_back(c.chunk_id, slot);
+                    }
+                }
+            }
         }
     }
 
-    // Locked envelopes are planned wholesale, from every layer: a key_id named here means "take
-    // this content", and with no readable table there is nothing finer to ask for.
     const auto add_locked = [&](const Manifest& m) {
         for (const auto& env : m.envelopes) {
             Key32 key{};
-            if (keyring_.get_key(env.key_id, key)) continue; // readable: tags/paths decided above
+            if (keyring_.get_key(env.key_id, key)) continue;
             if (locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
             for (const auto& dp : env.download_plan) {
                 if (!seen.insert(dp.chunk_id).second) continue;
@@ -786,6 +1203,7 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
     };
     add_locked(target.base);
     for (const auto& p : target.patches) add_locked(p.manifest);
+    flush_hints();
 
     return missing;
 }
@@ -803,7 +1221,11 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const ReleaseTarge
 ReleaseTarget CasVfs::current_target() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     ReleaseTarget t{};
-    if (has_current_release_) t.base = current_manifest_;
+    if (has_current_release_) {
+        if (!load_current_manifest_locked(t.base)) {
+            return ReleaseTarget{};
+        }
+    }
     t.patches = applied_patches_;
     return t;
 }
@@ -814,17 +1236,12 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifes
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const PatchManifest& patch,
                                                               const SyncFilter& filter) const {
-    // One patch on top of what is mounted is a target like any other, so the answer comes from the
-    // same merge the chain path uses. A separate implementation here meant a patch's plan and a
-    // chain's plan were computed by different code that had to be kept in agreement.
     ReleaseTarget target = current_target();
     target.patches.push_back(patch);
     return compute_missing_chunks(target, filter);
 }
 
 bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
-    // One step onto the mounted chain. activate_target owns every check - identity, contiguity,
-    // envelope authentication, the "no usable key" refusal - so this is the whole implementation.
     ReleaseTarget target = current_target();
     if (target.base.version == 0) {
         if (why) *why = "no release is mounted to patch";
@@ -842,8 +1259,6 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
 }
 
 bool CasVfs::revert_patch() {
-    // Back to the release alone. Same path, so the table is rebuilt by the one implementation
-    // rather than by a second block of state cleanup that has to remember every field.
     ReleaseTarget target = current_target();
     if (target.base.version == 0) return true;
     target.patches.clear();
@@ -878,9 +1293,6 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     return merge_missing_into_ranges(missing, opts);
 }
 
-// Merging is a pure function of the sorted entry list, shared by every plan flavour. Keeping it
-// in one place is what makes a patch stack's ranges identical in shape to a release's: the
-// alternative (a second implementation) drifts the moment one of them learns a new guard.
 std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
     std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts) {
     if (missing.empty()) return {};
@@ -900,9 +1312,6 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
 
     std::vector<MergedRangeRequest> ranges;
     for (const auto& c : missing) {
-        // A zero-length chunk cannot be fetched; a corrupt plan can also carry offsets whose
-        // end wraps around, which would make the merged range cover the whole file (or
-        // nothing). Reject the pair instead of merging it into a bogus request.
         if (c.comp_len == 0) continue;
         if (c.remote_offset > std::numeric_limits<uint64_t>::max() - c.comp_len) return {};
         const uint64_t c_start = c.remote_offset;
@@ -913,8 +1322,6 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
             ranges.back().remote_pack_id == c.remote_pack_id &&
             ranges.back().remote_vol_id == c.remote_vol_id) {
             auto& cur = ranges.back();
-            // cur.end_offset + 1 would wrap when it is UINT64_MAX; such a range already
-            // covers everything after the chunk, so treat the gap as zero.
             const uint64_t gap =
                 (cur.end_offset == std::numeric_limits<uint64_t>::max() || c_start <= cur.end_offset + 1)
                     ? 0
@@ -943,102 +1350,321 @@ bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChun
                                       bool verify_hash,
                                       VolumeStore::CommitError* out_error) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    // Append + fsync + persist index. Nothing else: mounting is a separate decision with its own
-    // filter, and folding it in here would mean reporting "the bytes are on disk" and "the version
-    // did not switch" through one return value.
-    return store_.append_and_commit_chunks(chunks, verify_hash, out_error);
+    const uint64_t prev_epoch = store_.commit_epoch();
+    if (!store_.append_and_commit_chunks(chunks, verify_hash, out_error)) {
+        return false;
+    }
+    const uint64_t new_epoch = store_.commit_epoch();
+    if (new_epoch == prev_epoch || chunks.empty()) {
+        return true;
+    }
+
+    // Fast incremental rebind (<0.1 ms, 0 disk manifest read): if compute_missing_chunks()
+    // recorded table-slot hints for these chunks on the currently mounted table, patch only
+    // those missing slots in place and advance bound_commit_epoch so readers never trigger a
+    // full manifest re-decrypt.
+    struct PatchOp {
+        Hash32      chunk_id;
+        uint32_t    slot;
+        bool        is_seed;
+        IndexRecord rec;
+    };
+    std::vector<PatchOp> patch_ops;
+    uint64_t hints_gen = 0;
+    bool all_covered = true;
+    {
+        std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+        if (rebind_hints_.empty()) {
+            all_covered = false;
+        } else {
+            hints_gen = rebind_hints_gen_;
+            patch_ops.reserve(chunks.size());
+            for (const auto& c : chunks) {
+                const auto it = rebind_hints_.find(c.chunk_id);
+                if (it != rebind_hints_.end()) {
+                    patch_ops.push_back(PatchOp{c.chunk_id, it->second, false, IndexRecord{}});
+                } else {
+                    all_covered = false;
+                }
+            }
+        }
+    }
+
+    if (!patch_ops.empty()) {
+        for (auto& op : patch_ops) {
+            if (!store_.lookup_any(op.chunk_id, op.is_seed, op.rec)) {
+                all_covered = false;
+                op.slot = CompactFileRecord::kEmptyChunks;
+            }
+        }
+
+        bool applied_to_table = false;
+        {
+            std::unique_lock<std::shared_mutex> lock(state_mu_);
+            if (table_ && table_->table_generation == hints_gen) {
+                for (const auto& op : patch_ops) {
+                    if (op.slot == CompactFileRecord::kEmptyChunks) continue;
+                    if ((op.slot & CompactChunkRef::kMissingBit) != 0) {
+                        const uint32_t midx = op.slot & ~CompactChunkRef::kMissingBit;
+                        const auto mit = table_->missing_to_loc.find(midx);
+                        if (mit != table_->missing_to_loc.end()) {
+                            table_->set_loc(mit->second, true, op.is_seed,
+                                            op.rec.vol_id, op.rec.offset, op.rec.comp_len);
+                        } else {
+                            const uint32_t loc_idx = static_cast<uint32_t>(table_->chunk_locs.size());
+                            table_->chunk_locs.push_back(CompactChunkLoc{});
+                            table_->set_loc(loc_idx, true, op.is_seed,
+                                            op.rec.vol_id, op.rec.offset, op.rec.comp_len);
+                            table_->missing_to_loc[midx] = loc_idx;
+                        }
+                    } else if (op.slot < table_->chunk_locs.size()) {
+                        table_->set_loc(op.slot, true, op.is_seed,
+                                        op.rec.vol_id, op.rec.offset, op.rec.comp_len);
+                    }
+                }
+                if (all_covered && table_->bound_commit_epoch == prev_epoch) {
+                    table_->bound_commit_epoch = new_epoch;
+                }
+                applied_to_table = true;
+            }
+        }
+
+        if (applied_to_table) {
+            bool hints_now_empty = false;
+            {
+                std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+                if (rebind_hints_gen_ == hints_gen) {
+                    for (const auto& op : patch_ops) rebind_hints_.erase(op.chunk_id);
+                    hints_now_empty = rebind_hints_.empty();
+                }
+            }
+            if (hints_now_empty && all_covered &&
+                active_update_sessions_.load(std::memory_order_acquire) == 0) {
+                store_.unload_index();
+            }
+        }
+    }
+    return true;
 }
 
 std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path) const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    auto it = file_table_.find(virtual_path);
-    if (it == file_table_.end()) return nullptr;
-    auto h = std::make_shared<VirtualFileHandle>();
-    h->entry = it->second;
-    return h;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool need_rebind = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (!table_ || table_->paths.empty()) return nullptr;
+            const uint32_t fi = table_->paths.find(virtual_path);
+            if (fi == FrontCodedPaths::kNotFound) return nullptr;
+
+            // Check if any chunk of this file is marked missing while newer commits landed.
+            if (attempt == 0 && table_->has_missing_chunks &&
+                store_.commit_epoch() != table_->bound_commit_epoch) {
+                for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
+                    uint32_t loc_idx = 0, miss_clen = 0;
+                    if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen) ||
+                        !table_->chunk_locs[loc_idx].is_present()) {
+                        need_rebind = true;
+                    }
+                });
+            }
+            if (!need_rebind) {
+                auto box = std::make_shared<OpenEntryBox>();
+                box->entry.virtual_path = virtual_path;
+                box->entry.raw_size     = table_->file_raw_size(fi);
+                box->entry.tags         = table_->tags.get_tags(fi, table_->files[fi].tag_set_id);
+                box->entry.content_key  = table_->file_content_key(fi);
+                box->bound_commit_epoch = table_->bound_commit_epoch;
+
+                uint64_t raw_offset = 0;
+                for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t rlen, uint8_t flags) {
+                    OpenEntryBox::ChunkState cs{};
+                    cs.raw_len    = rlen;
+                    cs.flags      = flags;
+                    cs.raw_offset = raw_offset;
+
+                    ChunkRef cref{};
+                    cref.raw_offset = raw_offset;
+                    cref.raw_len    = rlen;
+                    cref.flags      = flags;
+
+                    uint32_t loc_idx = 0, miss_clen = 0;
+                    if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) {
+                        cs.present    = false;
+                        cs.comp_len   = miss_clen;
+                        cref.comp_len = miss_clen;
+                    } else {
+                        table_->resolve_loc(loc_idx, cs.present, cs.is_seed,
+                                            cs.vol_id, cs.offset, cs.comp_len);
+                        cref.comp_len = cs.comp_len;
+                    }
+                    box->chunks.push_back(cs);
+                    box->entry.chunks.push_back(cref);
+                    raw_offset += rlen;
+                });
+
+                {
+                    std::lock_guard<std::mutex> guard(open_pins_mu_);
+                    if (open_pins_.size() >= 256u) {
+                        auto expired = std::remove_if(open_pins_.begin(), open_pins_.end(),
+                            [](const std::weak_ptr<OpenEntryBox>& w) { return w.expired(); });
+                        open_pins_.erase(expired, open_pins_.end());
+                    }
+                    open_pins_.emplace_back(box);
+                }
+
+                auto h = std::make_shared<VirtualFileHandle>();
+                h->entry = std::shared_ptr<const FileEntry>(box, &box->entry);
+                h->pin   = box;
+                return h;
+            }
+        }
+        if (!ensure_fresh_binding_for_missing()) break;
+    }
+    return nullptr;
 }
 
 bool CasVfs::file_exists(const std::string& virtual_path) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    return file_table_.find(virtual_path) != file_table_.end();
+    if (!table_ || table_->paths.empty()) return false;
+    return table_->paths.find(virtual_path) != FrontCodedPaths::kNotFound;
 }
 
 bool CasVfs::file_size(const std::string& virtual_path, uint64_t& out_size) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    const auto it = file_table_.find(virtual_path);
-    if (it == file_table_.end() || !it->second) return false;
-    out_size = it->second->raw_size;
+    if (!table_ || table_->paths.empty()) return false;
+    const uint32_t fi = table_->paths.find(virtual_path);
+    if (fi == FrontCodedPaths::kNotFound) return false;
+    out_size = table_->file_raw_size(fi);
     return true;
 }
 
 std::vector<std::string> CasVfs::list_files() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     std::vector<std::string> out;
-    out.reserve(file_table_.size());
-    for (const auto& kv : file_table_) out.push_back(kv.first);
-    std::sort(out.begin(), out.end());
+    if (!table_ || table_->paths.empty()) return out;
+    out.reserve(table_->paths.size());
+    table_->paths.for_each_path([&](uint32_t, std::string_view p) {
+        out.emplace_back(p.data(), p.size());
+    });
     return out;
 }
 
 bool CasVfs::is_file_ready(const std::string& virtual_path) const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    const auto it = file_table_.find(virtual_path);
-    if (it == file_table_.end()) return false;
-    for (const auto& c : it->second->chunks) {
-        if (!store_.has_chunk(c.chunk_id)) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool ready = true;
+        bool need_rebind = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (!table_ || table_->paths.empty()) return false;
+            const uint32_t fi = table_->paths.find(virtual_path);
+            if (fi == FrontCodedPaths::kNotFound) return false;
+
+            for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
+                if (!ready) return;
+                uint32_t loc_idx = 0, miss_clen = 0;
+                if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen) ||
+                    !table_->chunk_locs[loc_idx].is_present()) {
+                    ready = false;
+                }
+            });
+            if (ready) return true;
+            if (attempt == 0 && table_->has_missing_chunks &&
+                store_.commit_epoch() != table_->bound_commit_epoch) {
+                need_rebind = true;
+            }
+        }
+        if (!need_rebind || !ensure_fresh_binding_for_missing()) return false;
     }
-    return true;
+    return false;
 }
 
 uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    const auto it = file_table_.find(virtual_path);
-    if (it == file_table_.end()) return 0;
-    // Count each distinct chunk once: a file may reference the same chunk twice, and the
-    // download only pays for it once.
-    uint64_t missing = 0;
-    std::unordered_set<Hash32, Hash32Hash> seen;
-    for (const auto& c : it->second->chunks) {
-        if (!seen.insert(c.chunk_id).second) continue;
-        if (!store_.has_chunk(c.chunk_id)) missing += c.comp_len;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint64_t missing = 0;
+        bool need_rebind = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (!table_ || table_->paths.empty()) return 0;
+            const uint32_t fi = table_->paths.find(virtual_path);
+            if (fi == FrontCodedPaths::kNotFound) return 0;
+
+            std::vector<uint32_t> seen_missing;
+            for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
+                uint32_t loc_idx = 0, miss_clen = 0;
+                uint32_t clen = 0;
+                bool is_miss = false;
+                if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) {
+                    is_miss = true;
+                    clen = miss_clen;
+                } else if (!table_->chunk_locs[loc_idx].is_present()) {
+                    is_miss = true;
+                    clen = table_->chunk_locs[loc_idx].comp_len;
+                }
+                if (!is_miss) return;
+                // Deduplicate repeated chunk references within the same file.
+                if (std::find(seen_missing.begin(), seen_missing.end(), loc_or_miss) !=
+                    seen_missing.end()) {
+                    return;
+                }
+                seen_missing.push_back(loc_or_miss);
+                missing += clen;
+            });
+            if (missing == 0) return 0;
+            if (attempt == 0 && table_->has_missing_chunks &&
+                store_.commit_epoch() != table_->bound_commit_epoch) {
+                need_rebind = true;
+            }
+        }
+        if (!need_rebind || !ensure_fresh_binding_for_missing()) return missing;
     }
-    return missing;
+    return 0;
 }
 
 std::vector<std::string> CasVfs::file_tags(const std::string& virtual_path) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    const auto it = file_table_.find(virtual_path);
-    if (it == file_table_.end()) return {};
-    // Untagged entries are reported as the default tag rather than as an empty list: that is how
-    // GC and the planner treat them, so every query has to agree.
-    if (it->second->tags.empty()) return {kDefaultTag};
-    return it->second->tags;
+    if (!table_ || table_->paths.empty()) return {};
+    const uint32_t fi = table_->paths.find(virtual_path);
+    if (fi == FrontCodedPaths::kNotFound) return {};
+    return table_->tags.get_tags(fi, table_->files[fi].tag_set_id);
 }
 
 std::vector<std::string> CasVfs::list_files_by_tag(const std::string& tag) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     std::vector<std::string> out;
-    for (const auto& kv : file_table_) {
-        const auto& tags = kv.second->tags;
-        const bool hit = tags.empty() ? (tag == kDefaultTag)
-                                      : std::find(tags.begin(), tags.end(), tag) != tags.end();
-        if (hit) out.push_back(kv.first);
+    if (!table_ || table_->paths.empty()) return out;
+    const auto mask = table_->tags.build_single_tag_mask(tag);
+    if (mask.empty()) return out;
+
+    bool any_match = false;
+    for (uint8_t m : mask) {
+        if (m) {
+            any_match = true;
+            break;
+        }
     }
-    std::sort(out.begin(), out.end());
+    if (!any_match) return out;
+
+    table_->paths.for_each_path([&](uint32_t fi, std::string_view p) {
+        const uint32_t sid = table_->tags.resolve_set_id(fi, table_->files[fi].tag_set_id);
+        if (sid < mask.size() && mask[sid]) {
+            out.emplace_back(p.data(), p.size());
+        }
+    });
     return out;
 }
 
-std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(
-    const ChunkRef& ref, const Key32& content_key) const {
-    // Key on everything the decompressor needs, not just the ChunkID: the same
-    // ciphertext is a compressed frame in one file and a Raw payload in another.
-    const ChunkLruCache::Key cache_key{ref.chunk_id, ref.flags, ref.raw_len};
+std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk_by_loc(
+    bool is_seed, uint32_t vol_id, uint64_t offset, uint32_t comp_len,
+    uint32_t raw_len, uint8_t flags, const Key32& content_key) const {
+    const ChunkLruCache::Key cache_key{offset, vol_id, raw_len,
+                                       static_cast<uint8_t>(is_seed ? 1 : 0), flags};
     if (auto cached = cache_.get(cache_key)) {
         return cached;
     }
 
     std::vector<uint8_t> cipher;
-    if (!store_.read_chunk_ciphertext(ref.chunk_id, cipher) || cipher.size() != ref.comp_len) {
+    if (!store_.read_chunk_by_loc(is_seed, vol_id, offset, comp_len, cipher) ||
+        cipher.size() != comp_len) {
         return nullptr;
     }
 
@@ -1048,7 +1674,7 @@ std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk(
     }
 
     auto raw = std::make_shared<std::vector<uint8_t>>();
-    if (!smart_decompress(payload.data(), payload.size(), ref.flags, ref.raw_len, *raw,
+    if (!smart_decompress(payload.data(), payload.size(), flags, raw_len, *raw,
                           kMaxChunkRawBytes)) {
         return nullptr;
     }
@@ -1061,35 +1687,112 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
     if (!handle.entry || (!dst && len > 0)) return -1;
     const FileEntry& fe = *handle.entry;
 
-    // Unity 2019 requirement: graceful EOF truncation (never error on out-of-bounds read)
     if (pos >= fe.raw_size || len == 0) {
         return 0;
     }
-    // Clamp to INT64_MAX as well: the return value is the byte count as int64_t, and a
-    // caller passing SIZE_MAX would otherwise make it negative, which reads as an error.
     const size_t to_read = static_cast<size_t>(std::min<uint64_t>(
         std::min<uint64_t>(len, fe.raw_size - pos),
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
     if (fe.chunks.empty()) return 0;
 
-    // Binary search for the first chunk containing `pos`
-    auto it = std::upper_bound(
-        fe.chunks.begin(), fe.chunks.end(), pos,
-        [](uint64_t target, const ChunkRef& c) { return target < c.raw_offset; });
-    if (it != fe.chunks.begin()) {
-        --it;
-    }
-
+    auto box = std::static_pointer_cast<const OpenEntryBox>(handle.pin.lock());
     uint8_t* out_ptr = static_cast<uint8_t*>(dst);
     size_t remaining = to_read;
     uint64_t cur_pos = pos;
+
+    if (box != nullptr && !box->chunks.empty()) {
+        auto it = std::upper_bound(
+            box->chunks.begin(), box->chunks.end(), pos,
+            [](uint64_t target, const OpenEntryBox::ChunkState& c) { return target < c.raw_offset; });
+        if (it != box->chunks.begin()) --it;
+
+        size_t chunk_idx = static_cast<size_t>(it - box->chunks.begin());
+        while (remaining > 0 && chunk_idx < box->chunks.size()) {
+            std::shared_ptr<const std::vector<uint8_t>> plain;
+            uint64_t c_raw_offset = 0;
+            uint32_t c_raw_len    = 0;
+
+            bool need_rebind = false;
+            {
+                // Shared lock against GC relocating box->chunks or deleting volumes mid-read.
+                std::shared_lock<std::shared_mutex> lock(state_mu_);
+                const auto& c = box->chunks[chunk_idx];
+                c_raw_offset = c.raw_offset;
+                c_raw_len    = c.raw_len;
+                if (cur_pos < c_raw_offset || cur_pos >= c_raw_offset + c_raw_len) {
+                    return -1;
+                }
+                if (c.present) {
+                    plain = load_plaintext_chunk_by_loc(c.is_seed, c.vol_id, c.offset,
+                                                        c.comp_len, c.raw_len, c.flags,
+                                                        box->entry.content_key);
+                } else if (store_.commit_epoch() != box->bound_commit_epoch) {
+                    need_rebind = true;
+                } else {
+                    return -1;
+                }
+            }
+            if (need_rebind) {
+                ensure_fresh_binding_for_missing();
+                std::shared_lock<std::shared_mutex> lock(state_mu_);
+                if (!table_) return -1;
+                const uint32_t fi = table_->paths.find(box->entry.virtual_path);
+                if (fi == FrontCodedPaths::kNotFound) return -1;
+                bool found = false;
+                size_t cur_ci = 0;
+                bool p = false, s = false;
+                uint32_t vid = 0, clen = 0, rlen = 0;
+                uint64_t off = 0;
+                uint8_t flg = 0;
+                for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t rl, uint8_t f) {
+                    if (cur_ci++ != chunk_idx) return;
+                    rlen = rl;
+                    flg  = f;
+                    uint32_t loc_idx = 0, miss_clen = 0;
+                    if (table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) {
+                        table_->resolve_loc(loc_idx, p, s, vid, off, clen);
+                        found = p;
+                    }
+                });
+                if (!found) return -1;
+                plain = load_plaintext_chunk_by_loc(s, vid, off, clen, rlen, flg,
+                                                    box->entry.content_key);
+            }
+
+            if (!plain || plain->size() != c_raw_len) {
+                return -1;
+            }
+            const size_t in_chunk_off = static_cast<size_t>(cur_pos - c_raw_offset);
+            const size_t copy_n = std::min<size_t>(remaining, c_raw_len - in_chunk_off);
+            std::memcpy(out_ptr, plain->data() + in_chunk_off, copy_n);
+
+            out_ptr   += copy_n;
+            cur_pos   += copy_n;
+            remaining -= copy_n;
+            ++chunk_idx;
+        }
+        return static_cast<int64_t>(to_read - remaining);
+    }
+
+    // Fallback for externally constructed VirtualFileHandles without an OpenEntryBox pin.
+    auto it = std::upper_bound(
+        fe.chunks.begin(), fe.chunks.end(), pos,
+        [](uint64_t target, const ChunkRef& c) { return target < c.raw_offset; });
+    if (it != fe.chunks.begin()) --it;
 
     while (remaining > 0 && it != fe.chunks.end()) {
         const ChunkRef& c = *it;
         if (cur_pos < c.raw_offset || cur_pos >= c.raw_offset + c.raw_len) {
             return -1;
         }
-        auto plain = load_plaintext_chunk(c, fe.content_key);
+        bool is_seed = false;
+        IndexRecord rec{};
+        if (!store_.lookup_any(c.chunk_id, is_seed, rec) || rec.comp_len != c.comp_len) {
+            return -1;
+        }
+        auto plain = load_plaintext_chunk_by_loc(is_seed, rec.vol_id, rec.offset,
+                                                 rec.comp_len, c.raw_len, c.flags,
+                                                 fe.content_key);
         if (!plain || plain->size() != c.raw_len) {
             return -1;
         }
@@ -1113,16 +1816,11 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     std::error_code ec;
     auto parent = fsutf8::path_from_utf8(dest_path).parent_path();
     if (!parent.empty()) {
-        // Persist the new destination directory the same way the store does.
-        // create_directories_durable() takes a UTF-8 path; path::string() would hand it the
-        // local ANSI form on Windows and mangle a non-ASCII destination.
         if (!VolumeStore::create_directories_durable(fsutf8::utf8_from_path(parent))) {
             return false;
         }
     }
 
-    // Per-writer staging name: concurrent exports to the same destination must
-    // not interleave into one shared file.
     const std::string tmp_path = VolumeStore::staging_path_for(dest_path);
     {
         std::ofstream ofs(fsutf8::path_from_utf8(tmp_path), std::ios::binary | std::ios::trunc);
@@ -1159,12 +1857,6 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
         }
     }
 
-    // Content integrity is already established chunk by chunk: every chunk id is
-    // BLAKE3(ciphertext) and every chunk is AEAD-authenticated on the way out, so a
-    // whole-file digest would only re-hash bytes that have already been verified.
-
-    // fsync the payload, then replace atomically with the store's transient-
-    // contention retry, and finally persist the parent directory entry.
     return VolumeStore::atomic_replace_file(tmp_path, dest_path);
 }
 
@@ -1172,158 +1864,219 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                        const SyncFilter& keep_filter,
                        const std::vector<Manifest>& extra_live_manifests) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    // An unreadable manifest during init leaves the live set incomplete; collecting then would
-    // delete chunks the on-disk manifest still references. Same after a manifest write whose
-    // directory fsync failed: the disk state is unknown until a fresh init() re-reads it.
     if (init_failed_) return {};
     if (manifest_persistence_uncertain_) return {};
 
-    // Joint Mark phase. The mounted release is marked selectively, so a tag the caller no longer
-    // wants can actually be reclaimed; everything the caller names in extra_live_manifests is
-    // marked wholesale, because the VFS is not the one deciding it is still needed.
-    // Compiled before taking the lock: the index is built from the caller's filter, not from any
-    // state, so a GC holding the lock never pays for it.
     const CompiledFilter compiled(keep_filter);
-    std::unordered_set<Hash32, Hash32Hash> live_set;
+    std::unordered_set<Hash32, Hash32Hash> live_hashes;
+    std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> live_locs;
+
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
 
-        if (has_current_release_) {
-            // file_table_ is exactly the set of files this store can currently read (one entry
-            // per unlocked envelope), so no envelope is decrypted for this pass. Marking is by
-            // the caller's keep filter alone: a file the filter excludes contributes nothing, and
-            // its envelope's remaining chunks are decided below.
-            std::unordered_set<const FileEntry*> current_entries;
-            for (const auto& kv : file_table_) {
-                const FileEntry& fe = *kv.second;
-                current_entries.insert(&fe);
-                if (!compiled.matches(fe)) continue;
-                for (const auto& c : fe.chunks) live_set.insert(c.chunk_id);
-            }
-            // Envelopes the file table cannot explain are marked from their own plan. The answer
-            // is per envelope and needs no decryption: the two facts that decide it were recorded
-            // when the table was built (rebuild_file_table_locked).
-            //
-            // Two reasons mean "keep this envelope's whole plan":
-            //   * no key - genuinely locked, the everyday pre-download case. The VFS cannot
-            //     decrypt it and cannot know which tags the host would accept losing.
-            //   * key present, authentication failed - damaged or spliced, recorded per key_id.
-            //
-            // Recomputing either here would mean opening every envelope again under the state
-            // write lock: a second full decryption of a 200k-file table, for an answer the marking
-            // pass above already has.
-            for (const auto& env : current_manifest_.envelopes) {
-                Key32 key{};
-                const bool locked = !keyring_.get_key(env.key_id, key);
-                if (!locked && current_unreadable_keys_.find(env.key_id) ==
-                                   current_unreadable_keys_.end()) {
-                    continue;
+        // If chunks were committed since the table was last bound, rebind first so live_locs
+        // sees every chunk belonging to kept files in the mounted table.
+        if (has_current_release_ && table_ && table_->has_missing_chunks &&
+            store_.commit_epoch() != table_->bound_commit_epoch) {
+            rebuild_file_table_locked();
+        }
+
+        if (has_current_release_ && table_ && !table_->files.empty()) {
+            const auto tag_mask = table_->tags.build_filter_mask(
+                compiled.tags, compiled.exclude, compiled.all, compiled.exclude_only);
+
+            std::unordered_set<uint32_t> explicit_path_indices;
+            if (!compiled.all && !compiled.paths.empty()) {
+                for (const auto& p : compiled.paths) {
+                    const uint32_t fi = table_->paths.find(p);
+                    if (fi != FrontCodedPaths::kNotFound) explicit_path_indices.insert(fi);
                 }
-                for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
             }
 
-            // A patch is runtime only: a restart drops it and serves current_manifest.bin's own
-            // file table again. So while one is applied, the release's wanted files have to be
-            // marked from the release as well - the patch may delete a file whose chunks are also
-            // referenced by an unwanted one, and marking only the merged view would then collect
-            // bytes the next start needs. Skipped when no patch is applied, where the merged view
-            // already is the release and the extra decrypt pass buys nothing.
-            const bool chain_on_release =
-                !applied_patches_.empty() &&
-                applied_patches_.front().base_version == current_manifest_.version;
-            if (chain_on_release) {
-                for (const auto& env : current_manifest_.envelopes) {
+            const uint32_t nfiles = static_cast<uint32_t>(table_->files.size());
+            for (uint32_t fi = 0; fi < nfiles; ++fi) {
+                bool keep = compiled.all;
+                if (!keep && !explicit_path_indices.empty() &&
+                    explicit_path_indices.find(fi) != explicit_path_indices.end()) {
+                    keep = true;
+                }
+                if (!keep) {
+                    const uint32_t sid = table_->tags.resolve_set_id(fi, table_->files[fi].tag_set_id);
+                    keep = (sid < tag_mask.size() && tag_mask[sid] != 0);
+                }
+                if (!keep) continue;
+
+                for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
+                    uint32_t loc_idx = 0, miss_clen = 0;
+                    if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) return;
+                    bool present = false, is_seed = false;
+                    uint32_t vol_id = 0, comp_len = 0;
+                    uint64_t offset = 0;
+                    table_->resolve_loc(loc_idx, present, is_seed, vol_id, offset, comp_len);
+                    if (present && !is_seed) {
+                        live_locs.insert(VolumeStore::GcLocKey{vol_id, offset});
+                    }
+                });
+            }
+        }
+
+        // Only reload current_manifest.bin when there are locked/unreadable envelopes or applied
+        // patches that need base-release / plan-level marking.
+        const bool chain_on_release =
+            has_current_release_ && !applied_patches_.empty() &&
+            applied_patches_.front().base_version == current_version_;
+        const bool need_disk_manifest =
+            has_current_release_ &&
+            (!current_locked_keys_.empty() || !current_unreadable_keys_.empty() || chain_on_release);
+
+        if (need_disk_manifest) {
+            Manifest base_manifest{};
+            if (load_current_manifest_locked(base_manifest)) {
+                for (const auto& env : base_manifest.envelopes) {
                     Key32 key{};
-                    if (!keyring_.get_key(env.key_id, key)) continue;
-                    std::vector<FileEntry> entries;
-                    if (!open_envelope(env, key,
-                                       expected_envelope_aad(current_manifest_.version, env.key_id),
-                                       entries)) {
+                    const bool locked = !keyring_.get_key(env.key_id, key);
+                    if (!locked && current_unreadable_keys_.find(env.key_id) ==
+                                       current_unreadable_keys_.end()) {
                         continue;
                     }
-                    for (const auto& fe : entries) {
-                        if (!compiled.matches(fe)) continue;
-                        for (const auto& c : fe.chunks) live_set.insert(c.chunk_id);
-                    }
+                    for (const auto& dp : env.download_plan) live_hashes.insert(dp.chunk_id);
                 }
-            }
 
-            // Each applied patch follows the same rule, layer by layer and from its own recorded
-            // state: a sealed envelope keeps its whole plan, a readable one is decided above from
-            // the merged table, and a damaged one pins only itself. Layers that a later patch
-            // overwrote are still marked here - their unreadable envelopes are unknown content,
-            // not garbage - while their readable files have already been collected by the filter.
-            if (chain_on_release) {
-                for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
-                    // The per-layer unreadable sets are maintained alongside applied_patches_ by
-                    // whoever publishes the table. A length mismatch would mean that invariant
-                    // broke; treating the layer as unknown (conservatively keep every envelope's
-                    // plan) is the safe reading.
-                    const bool layer_unknown = layer >= applied_patch_unreadable_keys_.size();
-                    for (const auto& env : applied_patches_[layer].manifest.envelopes) {
+                if (chain_on_release) {
+                    for (const auto& env : base_manifest.envelopes) {
                         Key32 key{};
-                        const bool locked = !keyring_.get_key(env.key_id, key);
-                        const bool unreadable =
-                            layer_unknown ||
-                            applied_patch_unreadable_keys_[layer].find(env.key_id) !=
-                                applied_patch_unreadable_keys_[layer].end();
-                        if (!locked && !unreadable) {
+                        if (!keyring_.get_key(env.key_id, key)) continue;
+                        std::vector<FileEntry> entries;
+                        if (!open_envelope(env, key,
+                                           expected_envelope_aad(base_manifest.version, env.key_id),
+                                           entries)) {
                             continue;
                         }
-                        for (const auto& dp : env.download_plan) live_set.insert(dp.chunk_id);
+                        for (const auto& fe : entries) {
+                            if (!compiled.matches(fe)) continue;
+                            for (const auto& c : fe.chunks) live_hashes.insert(c.chunk_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (chain_on_release) {
+            for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
+                const bool layer_unknown = layer >= applied_patch_unreadable_keys_.size();
+                for (const auto& env : applied_patches_[layer].manifest.envelopes) {
+                    Key32 key{};
+                    const bool locked = !keyring_.get_key(env.key_id, key);
+                    const bool unreadable =
+                        layer_unknown ||
+                        applied_patch_unreadable_keys_[layer].find(env.key_id) !=
+                            applied_patch_unreadable_keys_[layer].end();
+                    if (!locked && !unreadable) continue;
+                    for (const auto& dp : env.download_plan) live_hashes.insert(dp.chunk_id);
+                }
+            }
+        }
+
+        // Pin chunks held by any currently open VirtualFileHandle (even from evicted versions or
+        // unsubscribed tags).
+        std::vector<std::shared_ptr<OpenEntryBox>> live_boxes;
+        {
+            std::lock_guard<std::mutex> guard(open_pins_mu_);
+            auto expired = std::remove_if(open_pins_.begin(), open_pins_.end(),
+                [&](const std::weak_ptr<OpenEntryBox>& weak) {
+                    auto box = weak.lock();
+                    if (!box) return true;
+                    live_boxes.push_back(std::move(box));
+                    return false;
+                });
+            open_pins_.erase(expired, open_pins_.end());
+        }
+        for (const auto& box : live_boxes) {
+            for (const auto& c : box->chunks) {
+                if (c.present && !c.is_seed) {
+                    live_locs.insert(VolumeStore::GcLocKey{c.vol_id, c.offset});
+                }
+            }
+        }
+
+        for (const auto& m : extra_live_manifests) {
+            m.for_each_plan_entry(
+                [&](const DownloadPlanEntry& dp) { live_hashes.insert(dp.chunk_id); });
+        }
+
+        std::vector<VolumeStore::GcRelocation> relocations;
+        std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> deleted_locs;
+        GcStats stats = store_.run_gc_with_locs(
+            live_hashes, live_locs, compaction_threshold, max_volumes,
+            &relocations, &deleted_locs);
+
+        // Apply relocations and deletions in place to the mounted table and all open handles.
+        if (!relocations.empty() || !deleted_locs.empty()) {
+            std::unordered_map<VolumeStore::GcLocKey, VolumeStore::GcRelocation,
+                               VolumeStore::GcLocKeyHash> reloc_map;
+            reloc_map.reserve(relocations.size());
+            for (const auto& r : relocations) {
+                reloc_map.emplace(VolumeStore::GcLocKey{r.old_vol_id, r.old_offset}, r);
+            }
+
+            if (table_ && !table_->chunk_locs.empty()) {
+                const uint32_t nlocs = static_cast<uint32_t>(table_->chunk_locs.size());
+                for (uint32_t li = 0; li < nlocs; ++li) {
+                    bool present = false, is_seed = false;
+                    uint32_t vol_id = 0, comp_len = 0;
+                    uint64_t offset = 0;
+                    table_->resolve_loc(li, present, is_seed, vol_id, offset, comp_len);
+                    if (!present || is_seed) continue;
+
+                    const VolumeStore::GcLocKey key{vol_id, offset};
+                    const auto rit = reloc_map.find(key);
+                    if (rit != reloc_map.end()) {
+                        table_->set_loc(li, true, rit->second.new_is_seed,
+                                        rit->second.new_vol_id, rit->second.new_offset, comp_len);
+                    } else if (deleted_locs.find(key) != deleted_locs.end()) {
+                        table_->chunk_locs[li].mark_missing();
+                        table_->has_missing_chunks = true;
                     }
                 }
             }
 
-            // Snapshots normally cover entries evicted from the table by a version switch, which
-            // are not considered above. An entry still in the table has already been decided:
-            // only an extra holder (an open handle) can still need an unwanted file's chunks,
-            // e.g. a track that is playing while its tag stops being requested.
-            auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
-                [&](const std::weak_ptr<const FileEntry>& weak) {
-                    auto snapshot = weak.lock();
-                    if (!snapshot) return true;
-                    // lock() itself holds one reference, the table holds another.
-                    const bool held_by_handle =
-                        snapshot.use_count() > 2 ||
-                        current_entries.find(snapshot.get()) == current_entries.end();
-                    if (held_by_handle) {
-                        for (const auto& chunk : snapshot->chunks) live_set.insert(chunk.chunk_id);
+            for (const auto& box : live_boxes) {
+                for (auto& c : box->chunks) {
+                    if (!c.present || c.is_seed) continue;
+                    const VolumeStore::GcLocKey key{c.vol_id, c.offset};
+                    const auto rit = reloc_map.find(key);
+                    if (rit != reloc_map.end()) {
+                        c.is_seed = rit->second.new_is_seed;
+                        c.vol_id  = rit->second.new_vol_id;
+                        c.offset  = rit->second.new_offset;
+                    } else if (deleted_locs.find(key) != deleted_locs.end()) {
+                        c.present = false;
                     }
-                    return false;
-                });
-            file_snapshots_.erase(expired, file_snapshots_.end());
-        } else {
-            auto expired = std::remove_if(file_snapshots_.begin(), file_snapshots_.end(),
-                [&](const std::weak_ptr<const FileEntry>& weak) {
-                    auto snapshot = weak.lock();
-                    if (!snapshot) return true;
-                    for (const auto& chunk : snapshot->chunks) live_set.insert(chunk.chunk_id);
-                    return false;
-                });
-            file_snapshots_.erase(expired, file_snapshots_.end());
-        }
+                }
+            }
 
-        // Whatever the caller says it still needs: a pre-downloaded release it has not mounted, a
-        // version it keeps for rollback. Marked wholesale on purpose - the VFS cannot tell which
-        // chunks of a manifest the host would accept losing.
-        for (const auto& m : extra_live_manifests) {
-            m.for_each_plan_entry(
-                [&](const DownloadPlanEntry& dp) { live_set.insert(dp.chunk_id); });
+            cache_.clear();
         }
+        clear_rebind_hints();
 
-        // Sweep while still holding the state lock. Releasing it here leaves a window where
-        // open() can publish a handle for a file that was not marked (an unwanted tag is the
-        // everyday case): the handle is legitimate, the sweep then deletes its chunks, and the
-        // read fails mid-stream. GC is exclusive by definition, so readers wait for it instead of
-        // racing it.
-        return store_.run_gc(live_set, compaction_threshold, max_volumes);
+        if (active_update_sessions_.load(std::memory_order_acquire) == 0 &&
+            table_ && !table_->files.empty()) {
+            store_.unload_index();
+        }
+        return stats;
     }
 }
 
 bool CasVfs::rebuild_index() {
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    return store_.rebuild_index_from_volumes();
+    const bool ok = store_.rebuild_index_from_volumes();
+    if (ok) {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        if (has_current_release_ && table_ && !table_->files.empty()) {
+            rebuild_file_table_locked();
+        }
+    }
+    return ok;
 }
 
 size_t CasVfs::indexed_chunk_count() const {
@@ -1331,13 +2084,17 @@ size_t CasVfs::indexed_chunk_count() const {
 }
 
 size_t CasVfs::tracked_snapshot_count() const {
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    return file_snapshots_.size();
+    std::lock_guard<std::mutex> guard(open_pins_mu_);
+    size_t alive = 0;
+    for (const auto& w : open_pins_) {
+        if (!w.expired()) ++alive;
+    }
+    return alive;
 }
 
 uint32_t CasVfs::current_version() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    return has_current_release_ ? current_manifest_.version : 0;
+    return has_current_release_ ? current_version_ : 0;
 }
 
 } // namespace casvfs

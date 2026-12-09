@@ -27,7 +27,10 @@ struct VolumeStoreConfig {
     std::string seed_dir;
 };
 
-// Append-only chunk volume container (vol_XXXX.dat) + in-memory HashMap index + persistence & scan rebuild.
+class CompactChunkMap;
+class CompactSeedIndex;
+
+// Append-only chunk volume container (vol_XXXX.dat) + compact in-memory index + persistence & scan rebuild.
 class VolumeStore {
 public:
     explicit VolumeStore(const VolumeStoreConfig& cfg);
@@ -40,16 +43,31 @@ public:
     // frames or partial tails even when the previous index snapshot is intact.
     bool init();
 
-    // Thread-safe lookup
+    // Thread-safe lookup (lazily reloads the index if it was unloaded for runtime mode)
     bool has_chunk(const Hash32& chunk_id) const;
     bool lookup(const Hash32& chunk_id, IndexRecord& out) const;
+    // Looks up in seed layer first (immutable, lock-free reads), then writable layer.
+    bool lookup_any(const Hash32& chunk_id, bool& out_is_seed, IndexRecord& out) const;
     size_t chunk_count() const;
+
+    // Releases the in-memory Hash32 -> IndexRecord tables to reclaim runtime RAM. Subsequent
+    // hash-based lookups, commits or GC transparently reload local_index.bin on demand.
+    // Direct reads via read_chunk_by_loc() never trigger a reload.
+    void unload_index();
+    bool is_index_loaded() const;
+    // Monotonic counter bumped whenever new chunks are durably committed or the index is rebuilt.
+    uint64_t commit_epoch() const noexcept {
+        return commit_epoch_.load(std::memory_order_acquire);
+    }
 
     // Thread-safe pread of raw ciphertext payload from volume container
     bool read_chunk_ciphertext(const Hash32& chunk_id, std::vector<uint8_t>& out_cipher) const;
     // Low-level record read: caller must ensure rec has not been invalidated by
     // GC since lookup. Prefer read_chunk_ciphertext for atomic lookup + read.
     bool read_chunk_by_record(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
+    // Direct-bound read by (is_seed, vol_id, offset, comp_len). Does not touch the hash index.
+    bool read_chunk_by_loc(bool is_seed, uint32_t vol_id, uint64_t offset, uint32_t comp_len,
+                           std::vector<uint8_t>& out_cipher) const;
 
     // Phase 1 & 2 of 3-phase crash-safe commit:
     // Verifies BLAKE3(cipher) == chunk_id, appends to active volume (rolling over at max_volume_size),
@@ -80,11 +98,42 @@ public:
     // Rebuild index from scratch by scanning all vol_XXXX.dat 44-byte frame headers + CRC32
     bool rebuild_index_from_volumes();
 
+    struct GcLocKey {
+        uint32_t vol_id = 0;
+        uint64_t offset = 0;
+        bool operator==(const GcLocKey& o) const noexcept {
+            return vol_id == o.vol_id && offset == o.offset;
+        }
+    };
+    struct GcLocKeyHash {
+        size_t operator()(const GcLocKey& k) const noexcept {
+            size_t h = std::hash<uint64_t>{}(k.offset);
+            h ^= std::hash<uint32_t>{}(k.vol_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct GcRelocation {
+        uint32_t old_vol_id  = 0;
+        uint64_t old_offset  = 0;
+        uint32_t new_vol_id  = 0;
+        uint64_t new_offset  = 0;
+        bool     new_is_seed = false;
+    };
+
     // Mark-Sweep-Compact GC:
     // live_set must be the union of current_manifest (+ optional rollback) AND all pending manifests' download_plan.
     GcStats run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_set,
                    double compaction_dead_ratio_threshold = 0.35,
                    uint32_t max_volumes_to_compact = 3);
+
+    // Extended GC supporting direct location marking and reporting relocations/deletions back to
+    // CasVfs's direct-bound runtime file table.
+    GcStats run_gc_with_locs(const std::unordered_set<Hash32, Hash32Hash>& live_hashes,
+                             const std::unordered_set<GcLocKey, GcLocKeyHash>& live_locs,
+                             double compaction_dead_ratio_threshold = 0.35,
+                             uint32_t max_volumes_to_compact = 3,
+                             std::vector<GcRelocation>* out_relocations = nullptr,
+                             std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs = nullptr);
 
     // Create the directory tree and persist newly created entries on POSIX.
     // Already-existing ancestors are assumed to have been prepared by the caller/OS.
@@ -183,11 +232,11 @@ private:
 
     // ---- read-only seed layer ----
     //
-    // Loaded once by init() and immutable afterwards, which is what makes reading it lock-free:
-    // the map is never mutated, so readers need no lock at all. Only the handle cache below needs
-    // one, and it is a leaf like the writable side's.
-    std::unordered_map<Hash32, IndexRecord, Hash32Hash> seed_index_;
+    // Loaded by init() and may be unloaded by unload_index() once CasVfs has direct-bound its
+    // runtime table; transparently reloaded under mu_ on the next hash lookup / update / GC.
+    mutable std::unique_ptr<CompactSeedIndex> seed_index_;
     bool   seed_loaded_ = false;
+    mutable bool seed_index_loaded_ = false;
     // BLAKE3 of the seed's local_index.bin, as read. Identifies the seed directory's contents
     // without hashing gigabytes of volumes: swapping the seed changes this, and a caller that
     // recorded it can tell that the store was built against a different one.
@@ -201,9 +250,8 @@ private:
     // supply.
     bool pread_handle(const ReadHandle& handle, uint64_t offset, uint8_t* dst, size_t len,
                       uint32_t vol_id) const;
-    static bool parse_index_file(const std::string& path,
-                                 std::unordered_map<Hash32, IndexRecord, Hash32Hash>& out,
-                                 Hash32* out_image_hash = nullptr);
+    bool ensure_index_loaded_locked() const;
+    void update_cached_chunk_count_locked() const;
     bool load_seed_layer(std::string& err);
 
     // Why init() failed, for the caller that wants to say which directory is wrong.
@@ -215,7 +263,10 @@ public:
 private:
     bool read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
     mutable std::atomic<uint32_t> volume_generation_{0};
-    std::unordered_map<Hash32, IndexRecord, Hash32Hash> index_;
+    mutable std::atomic<uint64_t> commit_epoch_{0};
+    mutable std::unique_ptr<CompactChunkMap> index_;
+    mutable bool index_loaded_ = false;
+    mutable size_t cached_chunk_count_ = 0;
     uint32_t active_vol_id_   = 0;
     uint64_t active_vol_size_ = 0;
     // Only used while mu_ is held exclusively (the append path). write_stream_vol_ names the

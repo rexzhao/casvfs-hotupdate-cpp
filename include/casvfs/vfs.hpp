@@ -5,6 +5,7 @@
 #include "casvfs/patch.hpp"
 #include "casvfs/types.hpp"
 #include "casvfs/volume_store.hpp"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -110,10 +111,17 @@ struct ReleaseTarget {
     }
 };
 
+struct FileTableSnapshot;
+struct OpenEntryBox;
+struct CompactEnvelopeData;
+
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
 // Handles may be destroyed after the VFS, but reads require a live originating VFS.
 struct VirtualFileHandle {
     std::shared_ptr<const FileEntry> entry;
+    // Non-owning handle to internal OpenEntryBox (same control block as `entry` via aliasing),
+    // so resetting `entry` releases the GC pin immediately.
+    std::weak_ptr<const void>        pin;
 };
 
 class CasVfs {
@@ -317,65 +325,58 @@ public:
     // Maintenance & diagnostics
     bool rebuild_index();
     size_t indexed_chunk_count() const;
-    // Weak file snapshots retained for GC pinning (pruned on rebuild and GC).
+    // Active open-handle snapshots retained for GC pinning (pruned on GC).
     size_t tracked_snapshot_count() const;
     uint32_t current_version() const;
+    // Hot-update session scoping (used by casvfs_plan_t): keeps VolumeStore's hash index loaded
+    // across multi-range commits and rebinds/unloads back to compact runtime mode on session end.
+    void begin_update_session() const;
+    void end_update_session(bool rebind_if_stale = true) const;
+    // Forces a one-time rebind if new chunks landed while the mounted table still has missing chunks.
+    void sync_runtime_bindings(bool unload_after = true) const;
     // Low-level access: callers must externally serialize direct store mutations
     // with VFS updates/GC. Prefer the coordinated CasVfs methods below/above.
     VolumeStore& store() noexcept { return store_; }
     const ChunkLruCache& cache() const noexcept { return cache_; }
 
 private:
-    // Reads a persisted manifest back. A release is one file, so this is just a load.
+    // Reads a persisted manifest back from current_manifest_source_path_.
+    bool load_current_manifest_locked(Manifest& out) const;
     bool save_release_file(const std::string& path, const Manifest& manifest);
-    void rebuild_file_table_locked();
-    // One already-decrypted layer of a target. Produced by whoever authenticated it, consumed by
-    // publish_layers_locked(), which does no crypto at all.
-    struct OpenedLayer {
-        // Grouped by key_id, because the canonical content hash is per envelope and the table
-        // itself does not record which envelope a file came from. Keying here is cheaper than
-        // widening FileEntry: the grouping is needed only when the table is published, and the
-        // entry type is what 200k of them cost the client.
-        std::map<uint32_t, std::vector<FileEntry>> by_key;
+    void rebuild_file_table_locked() const;
+    void rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const;
+    bool ensure_fresh_binding_for_missing() const;
+    // One already-decrypted compact layer of a target. Produced by whoever authenticated it,
+    // consumed by publish_compact_layers_locked(), which does no crypto at all.
+    struct CompactOpenedLayer {
+        std::vector<CompactEnvelopeData> envelopes;
         // A patch's tombstones; null for the base release, which has none.
-        const std::vector<std::string>*           tombstones = nullptr;
-        // key_ids whose envelope had a key and still would not authenticate. GC keeps exactly
-        // these envelopes' plans alive.
-        std::unordered_set<uint32_t>              unreadable_keys;
+        const std::vector<std::string>*  tombstones = nullptr;
+        // key_ids whose envelope had a key and still would not authenticate.
+        std::unordered_set<uint32_t>     unreadable_keys;
+        // key_ids whose envelope had no key (locked).
+        std::unordered_set<uint32_t>     locked_keys;
     };
-    // Publishes file_table_ from layers that are already authenticated: clears the previous table,
-    // then applies base and each patch in order (a layer's tombstones before its own entries).
-    //
-    // Requires state_mu_, and takes entries by value so they can be moved into snapshots - a
-    // 200k-file table copied once per switch is the largest allocation on this path.
-    void publish_layers_locked(std::vector<OpenedLayer> layers);
+    void publish_compact_layers_locked(std::vector<CompactOpenedLayer> layers) const;
+    // Builds a FileTableSnapshot from already-opened compact layers without requiring state_mu_.
+    // When `out_env_hashes` is non-null, streams canonical envelope content hashes at the same time.
+    std::shared_ptr<FileTableSnapshot> build_snapshot_from_layers(
+        const std::vector<CompactOpenedLayer>& layers,
+        std::map<uint32_t, Hash32>* out_env_hashes) const;
+    // Clears transient plan-to-table rebind hints.
+    void clear_rebind_hints() const;
     // merge_target's body. Requires state_mu_: it reads keyring_, which add_key/remove_key mutate
     // under the same lock.
     bool merge_target_locked(const ReleaseTarget& target, std::vector<TargetEntry>& out,
                              std::string* why) const;
-    // `content_key` comes from the FileEntry: it is derived from the envelope key that
-    // opened that entry, so the chunk itself carries no key.
-    std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk(const ChunkRef& ref,
-                                                                     const Key32& content_key) const;
+    std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk_by_loc(
+        bool is_seed, uint32_t vol_id, uint64_t offset, uint32_t comp_len,
+        uint32_t raw_len, uint8_t flags, const Key32& content_key) const;
 
     // Digest of what the currently published table serves, valid only when has_current_release_.
-    // Cached at publish time: computing it on demand would re-sort ~200k entries per call, and a
-    // caller that asks "am I up to date?" asks after every release check.
-    //
-    // Per-envelope hashes cover only key_ids that still hold at least one file. A patch that
-    // deleted an envelope's last file therefore removes that key_id entirely, which is what makes
-    // the digest agree with a fresh release that never had those files.
-    std::map<uint32_t, Hash32> current_envelope_content_hashes_;
-    Hash32                     current_content_hash_{};
-    bool                       has_current_content_hash_ = false;
-
-    // Which envelope each published path came from, filled while publishing and consumed by
-    // compute_publish_hashes_locked(). Released afterwards: it is a scratch index for one
-    // computation, not state worth keeping for a 200k-file table.
-    std::unordered_map<std::string, uint32_t> published_key_ids_;
-
-    // Reads the cached digest under a shared lock.
-    void compute_publish_hashes_locked();
+    mutable std::map<uint32_t, Hash32> current_envelope_content_hashes_;
+    mutable Hash32                     current_content_hash_{};
+    mutable bool                       has_current_content_hash_ = false;
 
 public:
     // Canonical content digest of the currently mounted view. False when nothing is mounted, or
@@ -413,49 +414,39 @@ private:
     };
 
     VfsConfig cfg_;
-    VolumeStore store_;
+    mutable VolumeStore store_;
     mutable ChunkLruCache cache_;
 
     // Lock order: update_mu_ -> state_mu_ -> VolumeStore's mutex. update_mu_ spans all commit
     // phases and the complete GC mark/sweep transaction.
     mutable std::mutex update_mu_;
-    // A manifest rename may succeed before its directory fsync fails. The disk state is then
-    // unknown, so only a fresh init() re-reading it may clear this.
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
-    // init() could not load the on-disk manifest. The in-memory live set is then incomplete, so GC
-    // must never run: it would reclaim chunks the disk still references. Callers are expected to
-    // stop on a failed init(); this flag keeps a caller that ignores the return value from
-    // destroying data anyway.
     bool init_failed_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
-    Manifest current_manifest_;
-    bool has_current_release_ = false;
-    std::unordered_map<std::string, std::shared_ptr<const FileEntry>> file_table_;
-    // key_ids whose envelope had a key but still failed to authenticate: that envelope is
-    // damaged or spliced, so file_table_ says nothing about which of its files matter and GC
-    // keeps its whole plan.
-    //
-    // Per envelope, not one flag for the manifest: with a single flag one bad envelope forced
-    // every other envelope to be protected too, so a corrupt event lock could pin the whole
-    // releasable release. A merely locked envelope appears in neither set - its files are simply
-    // absent from file_table_, and GC decides it by the ordinary per-envelope rule.
-    std::unordered_set<uint32_t> current_unreadable_keys_;
-    // The patches applied on top of current_manifest_, in chain order (the one touching the
-    // release first). Guarded by state_mu_. Runtime only: the merged file table is rebuilt from
-    // this plus the release, and nothing about it is persisted - a restart returns to the release
-    // current_manifest.bin names.
-    //
-    // A stack rather than one patch because a target is a chain: v100 plus two steps is v102, and
-    // the intermediate versions never have to exist as releases.
+    // Lightweight metadata for the mounted base release (current_manifest.bin is NOT kept in RAM;
+    // reloaded transiently from current_manifest_source_path_ only on key change, patch, or GC
+    // with locked/unreadable envelopes or applied patches).
+    uint32_t    current_version_ = 0;
+    Hash32      current_manifest_image_hash_{};
+    std::string current_manifest_source_path_;
+    bool        has_current_release_ = false;
+    // Compact runtime file table (P1 Front-Coding + 12B CompactFileRecord + 12B CompactChunkLoc).
+    mutable std::shared_ptr<FileTableSnapshot> table_;
+    mutable std::unordered_set<uint32_t> current_unreadable_keys_;
+    mutable std::unordered_set<uint32_t> current_locked_keys_;
     std::vector<PatchManifest> applied_patches_;
-    // Envelope key_ids of each applied patch whose envelope had a key and still would not
-    // authenticate, one set per patch, parallel to applied_patches_. GC protects exactly those
-    // envelopes' plans, and only that patch's - a damaged layer must not pin the others.
-    std::vector<std::unordered_set<uint32_t>> applied_patch_unreadable_keys_;
-    // Weak references do not prolong handle lifetimes or require callbacks into
-    // a potentially destroyed VFS. GC prunes expired snapshots under state_mu_.
-    std::vector<std::weak_ptr<const FileEntry>> file_snapshots_;
+    mutable std::vector<std::unordered_set<uint32_t>> applied_patch_unreadable_keys_;
+    // Only currently open VirtualFileHandles are pinned here (0 bytes for unopened files).
+    mutable std::mutex open_pins_mu_;
+    mutable std::vector<std::weak_ptr<OpenEntryBox>> open_pins_;
+    mutable std::atomic<uint32_t> active_update_sessions_{0};
+    mutable std::atomic<uint64_t> table_generation_{0};
+    // Leaf-locked transient hints mapping planned missing chunk_id -> table slot for <0.1 ms
+    // incremental binding in commit_downloaded_chunks() without re-decrypting current_manifest.bin.
+    mutable std::mutex rebind_hints_mu_;
+    mutable uint64_t rebind_hints_gen_ = 0;
+    mutable std::unordered_map<Hash32, uint32_t, Hash32Hash> rebind_hints_;
 };
 
 } // namespace casvfs
