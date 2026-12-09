@@ -850,6 +850,10 @@ bool read_cdn_slice(const std::string& cdn_dir, uint8_t pack_kind, uint32_t pack
 // --locked-key-id addition is the most recent - had to be written twice and kept in step by hand.
 struct TargetArgs {
     std::string seed_dir;
+    // sync only: mount the release once its chunks are on disk. Off by default because mounting is
+    // a decision - a client that downloads a tag at a time is not finished when the first one
+    // lands, and switching then would serve a half-present release.
+    bool activate_after = false;
     std::string                                     store_dir;
     std::string                                     cdn_dir;
     std::string                                     manifest_path;
@@ -934,6 +938,8 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     } else if (a == "--seed") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.seed_dir = v;
+    } else if (a == "--activate") {
+        out.activate_after = true;
     } else if (a == "--manifest") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.manifest_path = v;
@@ -1297,7 +1303,9 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>...] [--tag T...] [--exclude-tag T...] [--file P...] [--locked-key-id N...] "
                      "[--key id:64hex...] [--max-vol N] [--max-gap N] [--max-range N] "
-                     "[--delay ms]\n";
+                     "[--delay ms] [--seed <dir>] [--activate]\n"
+                     "  --activate mounts the release when the download finishes. Without it sync\n"
+                     "  only writes bytes; the mounted version stays what it was.\n";
         return 1;
     }
 
@@ -1314,6 +1322,11 @@ int cmd_sync(int argc, char** argv) {
             return 1;
         }
         for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+        // --activate is meaningless here: a patch is an overlay that applies to the mounted release
+        // immediately, so there is nothing left to switch to.
+        if (targs.activate_after) {
+            std::cout << "note: --activate has no effect with --patch; the patch is already applied\n";
+        }
         return sync_patch_chain(vfs, cdn_dir, patch_paths, filter, plan_opts);
     }
 
@@ -1408,9 +1421,26 @@ int cmd_sync(int argc, char** argv) {
     // Step 1: land whatever is still buffered. Only a real commit failure is reported as such.
     if (!batcher.flush()) return 1;
 
-    // Step 2: the patch, on top of the release this run's chunks belong to. A patch is an overlay
+    // Step 2: mount, when asked. Before the patch step, because a patch chains onto whatever is
+    // mounted - applying it to the previous version and then switching would leave the chain
+    // describing a release that is no longer active.
+    //
+    // A refusal is reported as "not ready", not as a failure of the download: the bytes really did
+    // land, and the usual cause is a filter that fetched only part of the release.
+    bool activated = false;
+    if (targs.activate_after) {
+        std::string why;
+        if (vfs.activate_manifest(target, &why)) {
+            activated = true;
+        } else {
+            std::cerr << "Downloaded, but not mounted: " << why << "\n"
+                      << "  The chunks are on disk; run activate once the rest is in.\n";
+        }
+    }
+
+    // Step 3: the patch, on top of the release this run's chunks belong to. A patch is an overlay
     // on whatever is already mounted, not a version of its own, so it is applied here; mounting the
-    // release itself is `activate`'s job.
+    // release itself is `activate`'s job unless --activate asked for it above.
     if (!patch_paths.empty()) {
         return sync_patch_chain(vfs, cdn_dir, patch_paths, filter, plan_opts);
     }
@@ -1420,8 +1450,9 @@ int cmd_sync(int argc, char** argv) {
 
     // Said explicitly, because "Sync succeeded" alone suggests the new version is being served.
     const std::string mode =
-        first_install ? "downloaded (nothing is mounted yet; run activate to switch)"
-                      : "downloaded (the mounted version is unchanged until you activate)";
+        activated     ? "downloaded and activated"
+        : first_install ? "downloaded (nothing is mounted yet; run activate to switch)"
+                        : "downloaded (the mounted version is unchanged until you activate)";
 
     std::cout << "Sync succeeded (manifest v"
               << release.version << ")\n"

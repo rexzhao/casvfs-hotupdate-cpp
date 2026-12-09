@@ -3834,6 +3834,28 @@ void test_cli_filtered_sync_end_to_end() {
     check(out.find("active v0") != std::string::npos,
           ("a filtered sync must leave the store unmounted: " + out).c_str());
 
+    // 1b. --activate mounts once the bytes are down, so the caller does not need a second command
+    //     for the common "fetch this tag and use it" case.
+    {
+        const std::string auto_store = (root / "store_auto").string();
+        check(run_cli(exe, {"sync", "--store", auto_store, "--cdn", cdn, "--manifest", manifest,
+                            "--key", "0:" + key_hex, "--tag", "core", "--activate"}, &out) == 0,
+              ("sync --activate failed: " + out).c_str());
+        check(out.find("downloaded and activated") != std::string::npos,
+              ("sync --activate must say it mounted: " + out).c_str());
+        check(run_cli(exe, {"ls", "--store", auto_store, "--key", "0:" + key_hex}, &out) == 0,
+              "ls after sync --activate failed");
+        check(out.find("active v12") != std::string::npos,
+              ("sync --activate must leave the release mounted: " + out).c_str());
+
+        // A file whose chunks were not fetched is still unreadable - mounting does not claim
+        // otherwise, which is why the mode line says "activated" and not "complete".
+        check(run_cli(exe, {"dump", "--store", auto_store, "--file", "ab/ch3.ab",
+                            "--key", "0:" + key_hex,
+                            "--out", (root / "auto_dump.ab").string()}, &out) != 0,
+              "a tag that was not fetched must not become readable through --activate");
+    }
+
     // 2. A --file sync fetches exactly that file, and activating with the same filter accepts it
     //    even though the other tag's chunks were never downloaded.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
