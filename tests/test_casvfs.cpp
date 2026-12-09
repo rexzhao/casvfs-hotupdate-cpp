@@ -9627,6 +9627,81 @@ void test_seed_rebinding_across_cover_installs() {
               "a same-seed restart must keep the stored manifest");
     }
 
+    // ---- 6. A storefront upgrade reuses the chunks the hot update already downloaded ----
+    //
+    // This is what the volumes being preserved is for. The client had v105 with `main` downloaded;
+    // the installer now ships v200, whose `main` content is unchanged but whose seed carries only
+    // starter data. Planning v200's `main` must find nothing to fetch - the chunks are already in
+    // storage_dir from the earlier update.
+    {
+        Release v200full = v200;
+        v200full.version = 200;
+        // Same bytes as v105's c.bin, so the chunk id matches; a.bin differs, so it does not.
+        v200full.bytes["ab/c.bin"] = shaped(4, 32 * 1024);
+        v200full.tags["ab/c.bin"]  = {"main"};
+
+        Release v105full = v105;
+        v105full.bytes = {{"ab/a.bin", shaped(3, 64 * 1024)},
+                          {"ab/c.bin", shaped(4, 32 * 1024)}};
+        v105full.tags  = {{"ab/a.bin", {"starter"}}, {"ab/c.bin", {"main"}}};
+
+        // A store that already holds everything v105 ships, downloaded into its own volumes -
+        // build_seed writes a plain writable store when given no seed, which is this case.
+        const fs::path storage4 = dir / "storage4";
+        build_seed(v105full, storage4.string(), {"starter", "main"});
+        {
+            bool has_volume = false;
+            for (fs::directory_iterator it(storage4, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it->path().extension() == ".dat") has_volume = true;
+            }
+            check(has_volume, "the v105 store must own volumes, or the reuse below proves nothing");
+        }
+
+        // The installer's v200: a complete manifest, starter data only.
+        const std::string m200s = build_seed(v200full, (dir / "seed_v200_starter").string(),
+                                            {"starter"});
+
+        VfsConfig cfg{};
+        cfg.storage_dir = storage4.string();
+        cfg.seed_dir    = (dir / "seed_v200_starter").string();
+        auto vfs = std::make_unique<CasVfs>(cfg);
+        check(vfs->init(), "storefront upgrade to v200 failed");
+        vfs->add_key(0, key0);
+        check(vfs->current_version() == 200,
+              ("the installer's v200 must be mounted; got v" +
+               std::to_string(vfs->current_version())).c_str());
+
+        Manifest m{};
+        check(load_manifest_file(m200s, m), "v200 manifest unreadable");
+
+        // main: unchanged content, already in storage from v105 - nothing to fetch.
+        SyncFilter main_only{};
+        main_only.tags = {"main"};
+        const auto main_missing = vfs->compute_missing_chunks(m, main_only);
+        check(main_missing.empty(),
+              ("v200's unchanged main chunks must be reused from storage_dir, not re-downloaded ("
+               + std::to_string(main_missing.size()) + " missing)").c_str());
+
+        // starter: changed content, and the seed carries it - also nothing to fetch.
+        SyncFilter starter_only{};
+        starter_only.tags = {"starter"};
+        const auto starter_missing = vfs->compute_missing_chunks(m, starter_only);
+        check(starter_missing.empty(),
+              ("v200's starter chunks come from the seed (" +
+               std::to_string(starter_missing.size()) + " missing)").c_str());
+
+        // And the whole release plans to nothing: between the seed and the preserved volumes, a
+        // client on v105 needs no download at all to reach v200.
+        SyncFilter all{};
+        check(vfs->compute_missing_chunks(m, all).empty(),
+              "a storefront upgrade over a fully-downloaded line must need no download");
+
+        // The reuse is real, not a plan that skipped something: c.bin reads back with v105's bytes,
+        // which are v200's too.
+        check(is_readable(*vfs, "ab/c.bin", v200full.bytes.at("ab/c.bin")),
+              "the reused main content must read back correctly");
+    }
+
     std::cout << "[PASS] test_seed_rebinding_across_cover_installs\n";
 }
 

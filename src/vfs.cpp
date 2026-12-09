@@ -63,8 +63,16 @@ enum class BindingState {
 
 BindingState read_seed_binding(const std::string& storage_dir, const Hash32& expected) {
     const std::string path = seed_binding_path(storage_dir);
+    // "Cannot open" is not "absent". A binding that is there but unreadable - a permission change,
+    // a sharing conflict, a filesystem that stopped answering - must not be read as "this store was
+    // written before bindings existed", which would silently fall back to comparing versions and
+    // keep a release the seed no longer describes. Only a definite "no such file" is Missing.
+    std::error_code ec;
+    if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return BindingState::Missing;
+    if (ec) return BindingState::Mismatch;
+
     std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary);
-    if (!ifs) return BindingState::Missing;
+    if (!ifs) return BindingState::Mismatch;
 
     Hash32 recorded{};
     ifs.read(reinterpret_cast<char*>(recorded.data()), static_cast<std::streamsize>(recorded.size()));
@@ -176,9 +184,17 @@ bool CasVfs::init() {
             rm_ec.clear();
             removed |= fs::remove(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)),
                                   rm_ec);
+            // Every filesystem call below takes an error_code: this runs under init(), which a
+            // caller reaches through the C ABI, and an exception thrown here would cross that
+            // boundary and terminate the process. A stat that fails is treated as "the file is
+            // still there", which errs toward not collecting.
+            std::error_code ex1;
+            std::error_code ex2;
             const bool still_there =
-                fs::exists(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir))) ||
-                fs::exists(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)));
+                fs::exists(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir)), ex1) ||
+                ex1 ||
+                fs::exists(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)), ex2) ||
+                ex2;
             if ((removed && !VolumeStore::fsync_directory(cfg_.storage_dir)) || still_there) {
                 persistence_uncertain = true;
             }
