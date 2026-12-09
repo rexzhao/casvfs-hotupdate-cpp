@@ -204,7 +204,20 @@ endif
 
 # The CLI end-to-end cases exec the real binary. On Windows that goes through cmd.exe,
 # which does not understand an MSYS '/f/work/...' path, so hand it a native one.
-CLI_BIN_ABS := $(shell cygpath -w "$(CURDIR)/$(CLI_BIN)" 2>/dev/null || echo "$(CURDIR)/$(CLI_BIN)")
+#
+# The .exe has to be appended here rather than left to cygpath: cygpath only adds it when the file
+# already exists, so on a clean tree - where CLI_BIN has not been built yet at parse time - it
+# would hand back a name that cli_bin() cannot stat, and the three CLI end-to-end cases would
+# print [SKIP] and pass without running a single command.
+#
+# Detected from uname rather than $(OS): make does not inherit that variable here, so an OS check
+# would silently evaluate to the non-Windows branch.
+ifneq (, $(filter MINGW% MSYS% CYGWIN%, $(shell uname -s 2>/dev/null)))
+CLI_EXE := .exe
+else
+CLI_EXE :=
+endif
+CLI_BIN_ABS := $(shell cygpath -w "$(CURDIR)/$(CLI_BIN)$(CLI_EXE)" 2>/dev/null || echo "$(CURDIR)/$(CLI_BIN)$(CLI_EXE)")
 
 test: $(TEST_BINS) $(CLI_TEST_BIN) $(CLI_BIN) $(PLUGIN_TEST_BIN) $(DUMMY_LIBS)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(TEST_BIN)
