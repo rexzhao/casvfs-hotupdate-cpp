@@ -221,7 +221,11 @@ int main() {
     second.version = 2;
     // A real chunk, so the store has a volume to scan. Without it "GC did not run" and "GC found
     // nothing" are the same number, and the assertion below would pass for the wrong reason.
-    check(vfs.commit_downloaded_chunks({alive}), "Durability VFS data commit failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(static_cast<bool>(session), "Durability VFS update session failed");
+        check(vfs.commit_downloaded_chunks({alive}), "Durability VFS data commit failed");
+    }
     check(vfs.activate_manifest(first), "Initial activation failed");
     fail_after_rename = (vfs_dir / "current_manifest.bin").string();
     check(!vfs.activate_manifest(second), "Activation ignored current-manifest durability failure");
@@ -249,7 +253,11 @@ int main() {
         const auto dir = root / "mounted";
         CasVfs rt({dir.string(), 4096, 0, ""});
         check(rt.init(), "Mount setup failed");
-        check(rt.commit_downloaded_chunks({alive}), "Mount data commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(rt);
+            check(static_cast<bool>(session), "Mount update session failed");
+            check(rt.commit_downloaded_chunks({alive}), "Mount data commit failed");
+        }
         check(rt.activate_manifest(first), "v1 mount failed");
         Manifest persisted_rt{};
         check(load_manifest_file((dir / "current_manifest.bin").string(), persisted_rt) &&

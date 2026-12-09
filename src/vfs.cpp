@@ -698,11 +698,20 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     return true;
 }
 
-void CasVfs::begin_update_session() const {
+bool CasVfs::begin_update_session() const {
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    if (active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        if (!store_.ensure_index_loaded()) return false;
+    }
     active_update_sessions_.fetch_add(1, std::memory_order_acq_rel);
+    return true;
 }
 
-void CasVfs::end_update_session(bool rebind_if_stale) const {
+bool CasVfs::end_update_session(bool rebind_if_stale) const {
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    if (active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
     const uint32_t prev = active_update_sessions_.fetch_sub(1, std::memory_order_acq_rel);
     if (prev == 1) {
         if (rebind_if_stale) {
@@ -713,6 +722,7 @@ void CasVfs::end_update_session(bool rebind_if_stale) const {
             if (table_ && !table_->files.empty()) store_.unload_index();
         }
     }
+    return true;
 }
 
 void CasVfs::sync_runtime_bindings(bool unload_after) const {
@@ -969,6 +979,10 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
                                                               const SyncFilter& filter,
                                                               std::string* why) const {
     std::vector<DownloadPlanEntry> missing;
+    if (!in_update_session()) {
+        if (why) *why = "update session is not active";
+        return missing;
+    }
     std::unordered_set<Hash32, Hash32Hash> seen;
 
     // Fast compact path when planning a base release without patches (the common hot-update and
@@ -1225,6 +1239,330 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const ReleaseTarge
     return merge_missing_into_ranges(std::move(missing), opts);
 }
 
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::mutex& cache_mu,
+    const SyncFilter& filter,
+    const SyncPlanOptions& opts,
+    std::string* why) const {
+    auto fail = [&](std::string msg) -> std::vector<MergedRangeRequest> {
+        if (why) *why = std::move(msg);
+        return {};
+    };
+    if (!in_update_session()) return fail("update session is not active");
+    if (target.base.version == 0) return fail("the target has no base release");
+    if (!target.is_contiguous()) {
+        uint32_t expected = target.base.version;
+        for (const auto& p : target.patches) {
+            if (p.base_version != expected) {
+                return fail("patch p" + std::to_string(p.patch_id) + " applies to v" +
+                            std::to_string(p.base_version) + " but the chain is at v" +
+                            std::to_string(expected));
+            }
+            expected = p.target_version;
+        }
+        return fail("the patch chain is not contiguous");
+    }
+
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+
+    // Compute a digest of the keyring state for every key_id present in `target`, so adding or
+    // removing a relevant key automatically invalidates the cached decoded table.
+    std::set<uint32_t> target_key_ids;
+    for (const auto& env : target.base.envelopes) target_key_ids.insert(env.key_id);
+    for (const auto& p : target.patches) {
+        for (const auto& env : p.manifest.envelopes) target_key_ids.insert(env.key_id);
+    }
+    Hash32 keyring_digest{};
+    {
+        Blake3Hasher h;
+        for (uint32_t kid : target_key_ids) {
+            const uint8_t le[4] = {
+                static_cast<uint8_t>(kid & 0xFFu),
+                static_cast<uint8_t>((kid >> 8) & 0xFFu),
+                static_cast<uint8_t>((kid >> 16) & 0xFFu),
+                static_cast<uint8_t>((kid >> 24) & 0xFFu),
+            };
+            h.update(le, sizeof(le));
+            Key32 k{};
+            if (keyring_.get_key(kid, k)) {
+                const uint8_t one = 1;
+                h.update(&one, 1);
+                h.update(k.data(), k.size());
+            } else {
+                const uint8_t zero = 0;
+                h.update(&zero, 1);
+            }
+        }
+        keyring_digest = h.finalize();
+    }
+
+    // Fetch or lazily build the decoded TargetPlanCache.
+    std::shared_ptr<TargetPlanCache> cache;
+    {
+        std::lock_guard<std::mutex> cg(cache_mu);
+        if (cache_slot &&
+            cache_slot->base_version == target.base.version &&
+            cache_slot->patch_count == target.patches.size() &&
+            cache_slot->keyring_digest == keyring_digest) {
+            cache = cache_slot;
+        }
+    }
+
+    if (!cache) {
+        auto built = std::make_shared<TargetPlanCache>();
+        built->base_version   = target.base.version;
+        built->patch_count    = target.patches.size();
+        built->keyring_digest = keyring_digest;
+
+        struct LayerSpan {
+            uint32_t env_begin = 0;
+            uint32_t env_end   = 0;
+            const std::vector<std::string>* tombstones = nullptr;
+        };
+        std::vector<LayerSpan> layer_spans;
+        layer_spans.reserve(1 + target.patches.size());
+
+        // Open base envelopes.
+        {
+            LayerSpan sp{};
+            sp.env_begin = static_cast<uint32_t>(built->envelopes.size());
+            for (const auto& env : target.base.envelopes) {
+                Key32 k{};
+                if (!keyring_.get_key(env.key_id, k)) continue;
+                CompactEnvelopeData data;
+                if (!open_envelope_compact(env, k,
+                                           expected_envelope_aad(target.base.version, env.key_id),
+                                           data)) {
+                    return fail("the base release has an envelope that failed to authenticate");
+                }
+                built->envelopes.push_back(std::move(data));
+            }
+            sp.env_end = static_cast<uint32_t>(built->envelopes.size());
+            layer_spans.push_back(sp);
+        }
+
+        // Open patch envelopes.
+        for (const auto& p : target.patches) {
+            LayerSpan sp{};
+            sp.env_begin  = static_cast<uint32_t>(built->envelopes.size());
+            sp.tombstones = &p.deleted_paths;
+            for (const auto& env : p.manifest.envelopes) {
+                Key32 k{};
+                if (!keyring_.get_key(env.key_id, k)) continue;
+                CompactEnvelopeData data;
+                if (!open_envelope_compact(env, k,
+                                           patch_envelope_aad(p.base_version, p.target_version,
+                                                              p.patch_id, env.key_id),
+                                           data)) {
+                    return fail("patch p" + std::to_string(p.patch_id) +
+                                " has an envelope that failed to authenticate");
+                }
+                built->envelopes.push_back(std::move(data));
+            }
+            sp.env_end = static_cast<uint32_t>(built->envelopes.size());
+            layer_spans.push_back(sp);
+        }
+
+        // Merge surviving files and sort by virtual_path for O(log N) single-file queries.
+        if (layer_spans.size() == 1 && built->envelopes.size() == 1) {
+            const uint32_t n = static_cast<uint32_t>(built->envelopes[0].files.size());
+            built->sorted_files.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                built->sorted_files[i] = TargetPlanCache::MergedEntry{0u, i};
+            }
+        } else if (!built->envelopes.empty()) {
+            size_t est = 0;
+            for (const auto& env : built->envelopes) est += env.files.size();
+            std::unordered_map<std::string_view, TargetPlanCache::MergedEntry> merged;
+            merged.reserve(est);
+            for (const auto& sp : layer_spans) {
+                if (sp.tombstones != nullptr) {
+                    for (const auto& del : *sp.tombstones) merged.erase(std::string_view(del));
+                }
+                for (uint32_t ei = sp.env_begin; ei < sp.env_end; ++ei) {
+                    const auto& env = built->envelopes[ei];
+                    const uint32_t n = static_cast<uint32_t>(env.files.size());
+                    for (uint32_t fi = 0; fi < n; ++fi) {
+                        merged[env.file_path(env.files[fi])] = TargetPlanCache::MergedEntry{ei, fi};
+                    }
+                }
+            }
+            built->sorted_files.reserve(merged.size());
+            for (const auto& kv : merged) built->sorted_files.push_back(kv.second);
+        }
+
+        std::sort(built->sorted_files.begin(), built->sorted_files.end(),
+                  [&](const TargetPlanCache::MergedEntry& a, const TargetPlanCache::MergedEntry& b) {
+                      return built->entry_path(a) < built->entry_path(b);
+                  });
+
+        if (!target.patches.empty()) {
+            auto index_layer = [&](const Manifest& m) {
+                m.for_each_plan_entry(
+                    [&](const DownloadPlanEntry& dp) { built->patch_locations[dp.chunk_id] = dp; });
+            };
+            index_layer(target.base);
+            for (const auto& p : target.patches) index_layer(p.manifest);
+        }
+
+        {
+            std::lock_guard<std::mutex> cg(cache_mu);
+            cache_slot = built;
+        }
+        cache = std::move(built);
+    }
+
+    // Query the warm TargetPlanCache.
+    std::vector<DownloadPlanEntry> missing;
+    std::unordered_set<Hash32, Hash32Hash> seen;
+    const bool has_selector = filter.has_selector();
+    const CompiledFilter compiled(filter);
+    std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
+                                               filter.locked_key_ids.end());
+
+    const bool can_record_hints =
+        has_current_release_ && table_ && table_->has_missing_chunks &&
+        target.base.version == current_version_ &&
+        target.patches.size() == applied_patches_.size();
+    const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
+    std::vector<std::pair<Hash32, uint32_t>> new_hints;
+
+    auto collect_file_chunks = [&](const TargetPlanCache::MergedEntry& me) {
+        const auto& env  = cache->envelopes[me.env_idx];
+        const auto& rf   = env.files[me.file_idx];
+        const auto& plan = *env.download_plan;
+        uint32_t table_fi = FrontCodedPaths::kNotFound;
+        if (can_record_hints) table_fi = table_->paths.find(env.file_path(rf));
+
+        for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+            const auto& rc = env.chunks[rf.chunk_begin + j];
+            const DownloadPlanEntry* dp_ptr = &plan[rc.plan_pos];
+            if (!cache->patch_locations.empty()) {
+                const auto lit = cache->patch_locations.find(dp_ptr->chunk_id);
+                if (lit == cache->patch_locations.end()) continue;
+                dp_ptr = &lit->second;
+            }
+            if (!seen.insert(dp_ptr->chunk_id).second) continue;
+            if (!store_.has_chunk(dp_ptr->chunk_id)) {
+                missing.push_back(*dp_ptr);
+                if (table_fi != FrontCodedPaths::kNotFound) {
+                    uint32_t slot = 0;
+                    if (get_file_chunk_slot(*table_, table_fi, j, slot)) {
+                        new_hints.emplace_back(dp_ptr->chunk_id, slot);
+                    }
+                }
+            }
+        }
+    };
+
+    const bool pure_path_query =
+        has_selector && !compiled.all && compiled.tags.empty() &&
+        compiled.exclude.empty() && !compiled.paths.empty();
+
+    if (pure_path_query) {
+        // O(K * log N) binary search over sorted_files: < 0.05 ms for 1-50 files!
+        for (const auto& vp : filter.virtual_paths) {
+            const std::string_view q(vp);
+            auto it = std::lower_bound(
+                cache->sorted_files.begin(), cache->sorted_files.end(), q,
+                [&](const TargetPlanCache::MergedEntry& me, std::string_view target_sv) {
+                    return cache->entry_path(me) < target_sv;
+                });
+            if (it != cache->sorted_files.end() && cache->entry_path(*it) == q) {
+                collect_file_chunks(*it);
+            }
+        }
+    } else if (!has_selector || compiled.all) {
+        for (const auto& me : cache->sorted_files) collect_file_chunks(me);
+    } else {
+        // Precompute tag inclusion/exclusion masks once per envelope (~711 tags).
+        std::vector<std::vector<uint8_t>> env_tag_inc(cache->envelopes.size());
+        std::vector<std::vector<uint8_t>> env_tag_exc(cache->envelopes.size());
+        const bool default_inc = compiled.tags.find(kDefaultTag) != compiled.tags.end();
+        const bool default_exc = compiled.exclude.find(kDefaultTag) != compiled.exclude.end();
+        for (size_t ei = 0; ei < cache->envelopes.size(); ++ei) {
+            const auto& tnames = cache->envelopes[ei].tag_names;
+            env_tag_inc[ei].assign(tnames.size(), 0u);
+            env_tag_exc[ei].assign(tnames.size(), 0u);
+            for (size_t tid = 0; tid < tnames.size(); ++tid) {
+                if (compiled.tags.find(tnames[tid]) != compiled.tags.end()) env_tag_inc[ei][tid] = 1u;
+                if (compiled.exclude.find(tnames[tid]) != compiled.exclude.end()) env_tag_exc[ei][tid] = 1u;
+            }
+        }
+
+        std::string path_probe;
+        for (const auto& me : cache->sorted_files) {
+            const auto& env = cache->envelopes[me.env_idx];
+            const auto& rf  = env.files[me.file_idx];
+            bool matched = false;
+            if (!compiled.paths.empty()) {
+                const std::string_view psv = env.file_path(rf);
+                path_probe.assign(psv.data(), psv.size());
+                if (compiled.paths.find(path_probe) != compiled.paths.end()) matched = true;
+            }
+            if (!matched) {
+                bool excluded = false;
+                bool included = false;
+                if (rf.tag_count == 0) {
+                    excluded = default_exc;
+                    included = default_inc;
+                } else {
+                    const auto& inc = env_tag_inc[me.env_idx];
+                    const auto& exc = env_tag_exc[me.env_idx];
+                    for (uint16_t j = 0; j < rf.tag_count; ++j) {
+                        const uint16_t tid = env.tag_indices[rf.tag_begin + j];
+                        if (exc[tid]) {
+                            excluded = true;
+                            break;
+                        }
+                        if (inc[tid]) included = true;
+                    }
+                }
+                if (excluded) continue;
+                if (!compiled.tags.empty()) {
+                    if (!included) continue;
+                } else if (!compiled.exclude_only) {
+                    continue;
+                }
+            }
+            collect_file_chunks(me);
+        }
+    }
+
+    // Locked envelopes (wholesale when unfiltered, or named in locked_key_ids).
+    auto add_locked = [&](const Manifest& m) {
+        for (const auto& env : m.envelopes) {
+            Key32 key{};
+            if (keyring_.get_key(env.key_id, key)) continue;
+            if (has_selector && locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
+            for (const auto& dp : env.download_plan) {
+                if (!seen.insert(dp.chunk_id).second) continue;
+                if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+            }
+        }
+    };
+    add_locked(target.base);
+    for (const auto& p : target.patches) add_locked(p.manifest);
+
+    if (can_record_hints && !new_hints.empty()) {
+        std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+        if (rebind_hints_gen_ != hint_gen) {
+            rebind_hints_.clear();
+            rebind_hints_gen_ = hint_gen;
+        }
+        constexpr size_t kMaxHints = 262144u;
+        for (const auto& kv : new_hints) {
+            if (rebind_hints_.size() >= kMaxHints) break;
+            rebind_hints_[kv.first] = kv.second;
+        }
+    }
+
+    if (missing.empty()) return {};
+    return merge_missing_into_ranges(std::move(missing), opts);
+}
+
 ReleaseTarget CasVfs::current_target() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     ReleaseTarget t{};
@@ -1356,6 +1694,13 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
 bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                       bool verify_hash,
                                       VolumeStore::CommitError* out_error) {
+    if (!in_update_session()) {
+        if (out_error != nullptr) {
+            out_error->reason    = VolumeStore::CommitFailure::SessionInactive;
+            out_error->sys_errno = 0;
+        }
+        return false;
+    }
     std::lock_guard<std::mutex> update_lock(update_mu_);
     const uint64_t prev_epoch = store_.commit_epoch();
     if (!store_.append_and_commit_chunks(chunks, verify_hash, out_error)) {

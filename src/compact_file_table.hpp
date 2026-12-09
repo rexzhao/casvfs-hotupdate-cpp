@@ -676,4 +676,28 @@ struct OpenEntryBox {
     uint64_t                view_epoch         = 0;
 };
 
+// Reusable decoded file table cached on casvfs_target_t during an active update/streaming window.
+// Built lazily on the first casvfs_plan_build() for a target, validated against the keyring digest
+// on every reuse, and discarded on casvfs_target_add_patch / casvfs_target_release_cache / destroy.
+struct TargetPlanCache {
+    struct MergedEntry {
+        uint32_t env_idx  = 0;
+        uint32_t file_idx = 0;
+    };
+
+    uint32_t                         base_version = 0;
+    size_t                           patch_count  = 0;
+    Hash32                           keyring_digest{};
+    std::vector<CompactEnvelopeData> envelopes;
+    // Surviving files after applying patch tombstones & overrides, sorted ascending by path.
+    std::vector<MergedEntry>         sorted_files;
+    // Populated only when patch_count > 0; maps chunk_id -> newest layer's DownloadPlanEntry.
+    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> patch_locations;
+
+    std::string_view entry_path(const MergedEntry& me) const noexcept {
+        const auto& env = envelopes[me.env_idx];
+        return env.file_path(env.files[me.file_idx]);
+    }
+};
+
 } // namespace casvfs

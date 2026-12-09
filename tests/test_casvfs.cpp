@@ -280,6 +280,7 @@ void test_end_to_end_lifecycle() {
         auto mbytes = read_file(man_path);
         casvfs_target_t* target = casvfs_target_create(mbytes.data(), mbytes.size());
         check(target != nullptr, "casvfs_target_create failed");
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, target);
         check(plan != nullptr, "casvfs_plan_create failed");
         check(casvfs_plan_set_range_limits(plan, 64 * 1024, 4 * 1024 * 1024) == CASVFS_OK,
@@ -316,6 +317,7 @@ void test_end_to_end_lifecycle() {
         // only surface much later, as a read failing on a version that looked downloaded.
         check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "casvfs_plan_flush failed");
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end_update_session failed");
 
         if (activate) {
             // Downloading and switching are separate calls: the switch needs the filter that says
@@ -666,8 +668,11 @@ void test_security_and_crash_hardening() {
         // Activation preflights every plan chunk, so the forged version's chunk has to
         // be in the store first; otherwise the switch would be refused before the AAD
         // check this case is about is even reached.
-        check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}),
-              "Replay test chunk commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext}}),
+                  "Replay test chunk commit failed");
+        }
         // The replay is refused at the mount now, not silently mounted with the file hidden: a
         // key IS held for that envelope and it still will not authenticate, which is a damaged
         // manifest rather than content waiting for a future key.
@@ -763,8 +768,11 @@ void test_non_ascii_storage_path() {
         casvfs::CasVfs vfs(cfg);
         check(vfs.init(), "init() failed under a UTF-8 storage path");
         vfs.add_key(0, blake3_hash(reinterpret_cast<const uint8_t*>("k"), 1));
-        check(vfs.commit_downloaded_chunks({chunk}, false),
-              "committing a chunk under a UTF-8 path failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({chunk}, false),
+                  "committing a chunk under a UTF-8 path failed");
+        }
         check(vfs.store().has_chunk(chunk.chunk_id),
               "the committed chunk is not in the store right after the commit");
     }
@@ -907,7 +915,10 @@ void test_gc_concurrent_commits() {
             std::lock_guard<std::mutex> guard(pending_mu);
             pending.push_back(data.manifest);
         }
-        check(vfs.commit_downloaded_chunks({data.chunk}), "Concurrent commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({data.chunk}), "Concurrent commit failed");
+        }
         check(vfs.activate_manifest(data.manifest), "Concurrent activation failed");
         // The release is mounted now, so the table protects it and the extra root is no longer
         // needed - dropping it here is what keeps the test honest about which one is doing the work.
@@ -989,7 +1000,10 @@ void test_gc_preserves_open_file_snapshots() {
     const auto a = make_test_version(1, 1);
     const auto b = make_test_version(2, 2);
     const auto c = make_test_version(3, 3);
-    check(vfs.commit_downloaded_chunks({a.chunk}), "Snapshot v1 commit failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks({a.chunk}), "Snapshot v1 commit failed");
+    }
     check(vfs.activate_manifest(a.manifest), "Snapshot v1 activation failed");
     auto first = vfs.open("asset.bin");
     check(first != nullptr, "Snapshot first open failed");
@@ -998,9 +1012,15 @@ void test_gc_preserves_open_file_snapshots() {
     vfs.add_key(0, Key32{}); // Rebuild the file table while the old snapshot is held.
     auto second = vfs.open("asset.bin");
     check(second != nullptr, "Snapshot second open failed");
-    check(vfs.commit_downloaded_chunks({b.chunk}), "Snapshot v2 commit failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks({b.chunk}), "Snapshot v2 commit failed");
+    }
     check(vfs.activate_manifest(b.manifest), "Snapshot v2 activation failed");
-    check(vfs.commit_downloaded_chunks({c.chunk}), "Snapshot v3 commit failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks({c.chunk}), "Snapshot v3 commit failed");
+    }
     check(vfs.activate_manifest(c.manifest), "Snapshot v3 activation failed");
     auto read_a = [&](const VirtualFileHandle& handle) {
         std::vector<uint8_t> got(a.plaintext.size());
@@ -1215,7 +1235,10 @@ void test_review_regressions() {
                                  pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len));
             chunks.push_back(std::move(pc));
         }
-        check(vfs.commit_downloaded_chunks(chunks), "cache regression commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(chunks), "cache regression commit failed");
+        }
         check(vfs.activate_manifest(m), "cache regression activation failed");
 
         auto a = vfs.open("a");
@@ -1267,9 +1290,15 @@ void test_review_regressions() {
             CasVfs vfs({store, 0, 0, {}});
             check(vfs.init(), "activation init failed");
             vfs.add_key(0, Key32{});
-            check(vfs.commit_downloaded_chunks({v1.chunk}), "v1 commit failed");
+            {
+                CasVfs::UpdateSessionGuard session(vfs);
+                check(vfs.commit_downloaded_chunks({v1.chunk}), "v1 commit failed");
+            }
             check(vfs.activate_manifest(v1.manifest), "v1 activation failed");
-            check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "chunks commit failed");
+            {
+                CasVfs::UpdateSessionGuard session(vfs);
+                check(vfs.commit_downloaded_chunks({v2.chunk, v3.chunk}), "chunks commit failed");
+            }
             check(vfs.activate_manifest(v2.manifest), "v2 mount failed");
             check(vfs.activate_manifest(v3.manifest), "v3 mount failed");
             check(vfs.current_version() == 3, "mount did not switch");
@@ -1333,11 +1362,14 @@ void test_review_regressions() {
         CasVfs vfs({store, 0, 0, {}});
         check(vfs.init(), "incomplete init failed");
         vfs.add_key(0, Key32{});
-        check(vfs.commit_downloaded_chunks(
-                  {VolumeStore::PendingChunk{enc1.chunk_id, enc1.ciphertext}}),
-              "incomplete v1 commit failed");
-        check(vfs.activate_manifest(v1), "incomplete v1 activation failed");
-        check(vfs.compute_missing_chunks(v2).size() == 1, "test setup: v2 should miss one chunk");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(
+                      {VolumeStore::PendingChunk{enc1.chunk_id, enc1.ciphertext}}),
+                  "incomplete v1 commit failed");
+            check(vfs.activate_manifest(v1), "incomplete v1 activation failed");
+            check(vfs.compute_missing_chunks(v2).size() == 1, "test setup: v2 should miss one chunk");
+        }
 
         // The library mounts what the manifest describes; it does not audit the store. Whether
         // every chunk is present is the caller's policy, because a client that fetched one tag has
@@ -1397,7 +1429,10 @@ void test_reinit_and_gc_do_not_deadlock() {
         CasVfs vfs({store, 0, 0, {}});
         check(vfs.init(), "reinit/gc setup init failed");
         vfs.add_key(0, Key32{});
-        check(vfs.commit_downloaded_chunks({chunk}), "reinit/gc setup commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({chunk}), "reinit/gc setup commit failed");
+        }
         check(vfs.activate_manifest(m), "reinit/gc setup activation failed");
     }
 
@@ -1911,27 +1946,30 @@ void test_tag_filtered_sync_and_readiness() {
     // Core only: the voice chunks are deliberately left behind.
     casvfs::SyncFilter core_only{};
     core_only.tags = {"core"};
-    const auto core_ranges = vfs.build_range_sync_plan(m, core_only);
-    check(core_ranges.size() == 1, "core-only plan should be a single range");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        const auto core_ranges = vfs.build_range_sync_plan(m, core_only);
+        check(core_ranges.size() == 1, "core-only plan should be a single range");
 
-    std::vector<VolumeStore::PendingChunk> core_chunks;
-    for (const auto& r : core_ranges) {
-        const auto pack = read_file(cdn / "pack_v0021_delta_000.bin");
-        for (const auto& c : r.chunks) {
-            core_chunks.push_back({c.chunk_id,
-                                   std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
-                                                        pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+        std::vector<VolumeStore::PendingChunk> core_chunks;
+        for (const auto& r : core_ranges) {
+            const auto pack = read_file(cdn / "pack_v0021_delta_000.bin");
+            for (const auto& c : r.chunks) {
+                core_chunks.push_back({c.chunk_id,
+                                       std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                                            pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+            }
         }
-    }
-    check(vfs.commit_downloaded_chunks(core_chunks),
-          "core-only commit failed");
+        check(vfs.commit_downloaded_chunks(core_chunks),
+              "core-only commit failed");
 
-    // The per-tag first install: only `core` was fetched, and the mount still succeeds. The
-    // library authenticates the manifest and serves what the store holds; the planner says what is
-    // still absent, and is_file_ready() tells the caller per file. Requiring the whole release here
-    // would make a tag-by-tag install impossible - the client could never start playing.
-    check(vfs.compute_missing_chunks(m, core_only).empty(),
-          "the planner must report nothing missing for the tag that was downloaded");
+        // The per-tag first install: only `core` was fetched, and the mount still succeeds. The
+        // library authenticates the manifest and serves what the store holds; the planner says what is
+        // still absent, and is_file_ready() tells the caller per file. Requiring the whole release here
+        // would make a tag-by-tag install impossible - the client could never start playing.
+        check(vfs.compute_missing_chunks(m, core_only).empty(),
+              "the planner must report nothing missing for the tag that was downloaded");
+    }
     check(vfs.activate_manifest(m), "activation must mount a partially fetched release");
     check(vfs.current_version() == 21, "the mount did not switch the version");
     check(vfs.is_file_ready("ab/core.ab"), "the fetched file should be ready");
@@ -1956,6 +1994,7 @@ void test_tag_filtered_sync_and_readiness() {
         fresh.add_key(0, key0);
         casvfs::SyncFilter one_file{};
         one_file.virtual_paths = {"audio/vo_jp.ab"};
+        CasVfs::UpdateSessionGuard session(fresh);
         const auto file_ranges = fresh.build_range_sync_plan(m, one_file);
         check(file_ranges.size() == 1, "single-file plan should be a single range");
         std::vector<VolumeStore::PendingChunk> file_chunks;
@@ -2089,7 +2128,10 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         pc.ciphertext = std::move(bytes);
         staged.push_back(std::move(pc));
     });
-    check(vfs.commit_downloaded_chunks(staged, true), "staging failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(staged, true), "staging failed");
+    }
     check(vfs.activate_manifest(m), "activate failed");
 
     // Every chunk is here, and only `kept.bin` is readable (the sealed envelope's files are not
@@ -2366,7 +2408,10 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
               "cannot read a planned chunk");
         staged.push_back({dp.chunk_id, std::move(bytes)});
     });
-    check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(staged), "staging failed");
+    }
     check(vfs.activate_manifest(base), "activation failed");
     check(vfs.file_exists("pub/keep.txt"), "the public envelope must be readable");
     check(!vfs.file_exists("event/a.bin"), "the event envelope must be locked, not readable");
@@ -2571,7 +2616,10 @@ void test_patch_review_regressions() {
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
         });
-        check(vfs.commit_downloaded_chunks(staged, true), "staging failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(staged, true), "staging failed");
+        }
         check(vfs.activate_manifest(m), "activate failed");
 
         // Reverting with nothing applied is a success, not an error: a host calls it on every
@@ -2938,11 +2986,17 @@ void test_activation_replaces_the_file_table() {
     check(vfs.init(), "store init failed");
     vfs.add_key(0, key0);
 
-    check(vfs.commit_downloaded_chunks(stage(m1, dir / "cdn_a")), "v1 staging failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(stage(m1, dir / "cdn_a")), "v1 staging failed");
+    }
     check(vfs.activate_manifest(m1), "v1 activation failed");
     check(vfs.file_exists("a.txt") && vfs.file_exists("b.txt"), "v1 must expose both its files");
 
-    check(vfs.commit_downloaded_chunks(stage(m2, dir / "cdn_b")), "v2 staging failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(stage(m2, dir / "cdn_b")), "v2 staging failed");
+    }
     check(vfs.activate_manifest(m2), "v2 activation failed");
 
     // The deleted file must be gone from every query, not merely unreadable.
@@ -3079,7 +3133,10 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         return staged;
     };
 
-    check(vfs.commit_downloaded_chunks(stage(base)), "base staging failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(stage(base)), "base staging failed");
+    }
     check(vfs.activate_manifest(base), "base activation failed");
 
     std::vector<VolumeStore::PendingChunk> patch_chunks;
@@ -3091,7 +3148,10 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
         }
         patch_chunks.push_back({dp.chunk_id, std::move(bytes)});
     });
-    check(vfs.commit_downloaded_chunks(patch_chunks), "patch staging failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(patch_chunks), "patch staging failed");
+    }
     check(vfs.apply_patch(patch, &err), ("apply failed: " + err).c_str());
     check(vfs.store().has_chunk(shared_id), "test setup: the shared chunk must be present");
 
@@ -3146,6 +3206,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
             again.push_back({dp.chunk_id, std::move(bytes)});
         }
         check(!again.empty(), "the fixture must be able to restore the hd chunk");
+        CasVfs::UpdateSessionGuard session(vfs);
         check(vfs.commit_downloaded_chunks(again), "staging the hd chunk back failed");
     }
     check(vfs.store().has_chunk(hd_id), "test setup: the hd chunk must be back before the second GC");
@@ -3254,7 +3315,9 @@ void test_patch_equals_release() {
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
         }
-        return staged.empty() || vfs.commit_downloaded_chunks(staged, true);
+        if (staged.empty()) return true;
+        CasVfs::UpdateSessionGuard session(vfs);
+        return vfs.commit_downloaded_chunks(staged, true);
     };
 
     // Client A: the old release, then the patch.
@@ -3475,6 +3538,7 @@ void test_commit_failure_reasons() {
         pc.chunk_id   = key0;                       // deliberately not the hash of the bytes
         pc.ciphertext = {1, 2, 3, 4, 5};
         casvfs::VolumeStore::CommitError why{};
+        CasVfs::UpdateSessionGuard session(vfs);
         check(!vfs.commit_downloaded_chunks({pc}, true, &why),
               "a chunk with a wrong id must not commit");
         check(why.reason == casvfs::VolumeStore::CommitFailure::HashMismatch,
@@ -3497,6 +3561,7 @@ void test_commit_failure_reasons() {
         pc.ciphertext = {9, 8, 7, 6};
         pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
         casvfs::VolumeStore::CommitError why{};
+        CasVfs::UpdateSessionGuard session(vfs);
         check(!vfs.commit_downloaded_chunks({pc}, true, &why),
               "a chunk must not commit into an unwritable store");
         check(why.reason == casvfs::VolumeStore::CommitFailure::VolumeWrite,
@@ -3516,6 +3581,7 @@ void test_commit_failure_reasons() {
         pc.chunk_id   = blake3_hash(pc.ciphertext.data(), pc.ciphertext.size());
         casvfs::VolumeStore::CommitError why{};
         why.reason = casvfs::VolumeStore::CommitFailure::IndexPersist; // stale value
+        CasVfs::UpdateSessionGuard session(vfs);
         check(vfs.commit_downloaded_chunks({pc}, true, &why), "a valid chunk must commit");
         check(why.reason == casvfs::VolumeStore::CommitFailure::None,
               "a successful commit must reset the failure reason");
@@ -3530,6 +3596,7 @@ void test_commit_failure_reasons() {
         casvfs::CasVfs vfs(cfg);
         check(vfs.init(), "store init failed");
         vfs.add_key(0, key0);
+        CasVfs::UpdateSessionGuard session(vfs);
 
         casvfs::VolumeStore::PendingChunk pc{};
         pc.ciphertext = {6, 6, 6, 6};
@@ -3650,6 +3717,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
             pc.ciphertext = std::move(bytes);
             staged.push_back(std::move(pc));
         });
+        CasVfs::UpdateSessionGuard session(vfs);
         check(vfs.commit_downloaded_chunks(staged, true), "staging chunks failed");
     }
     check(vfs.activate_manifest(manifest), "activate failed");
@@ -4059,6 +4127,7 @@ void test_locked_key_ids_plan_exactly_that_envelope() {
     vfs.add_key(0, k0);
 
     const auto plan_chunks = [&](const SyncFilter& f) {
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto missing = vfs.compute_missing_chunks(m, f);
         std::set<std::string> ids;
         for (const auto& dp : missing) ids.insert(to_hex(dp.chunk_id));
@@ -4746,9 +4815,13 @@ void test_full_pack_tail_clustering() {
                                std::vector<uint8_t>(v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                     v1_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
         });
-        check(vfs.commit_downloaded_chunks(v1_data), "tail-cluster v1 commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(v1_data), "tail-cluster v1 commit failed");
+        }
         check(vfs.activate_manifest(v1_manifest), "tail-cluster v1 activation failed");
 
+        CasVfs::UpdateSessionGuard session2(vfs);
         const auto ranges = vfs.build_range_sync_plan(v2_manifest);
         check(ranges.size() == 1,
               ("a clustered full pack should need one range, got " +
@@ -4801,7 +4874,10 @@ void test_full_pack_tail_clustering() {
                               std::vector<uint8_t>(pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                    pack_bytes.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
         });
-        check(vfs.commit_downloaded_chunks(chunks), "tail-cluster fresh commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(chunks), "tail-cluster fresh commit failed");
+        }
         check(vfs.activate_manifest(v2_manifest), "tail-cluster fresh activation failed");
 
         std::vector<FileEntry> entries;
@@ -4973,9 +5049,13 @@ void test_base_and_delta_modes() {
                             std::vector<uint8_t>(base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                                  base_pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
         });
-        check(vfs.commit_downloaded_chunks(boot), "base install commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(boot), "base install commit failed");
+        }
         check(vfs.activate_manifest(base_manifest), "base install activation failed");
 
+        CasVfs::UpdateSessionGuard session2(vfs);
         const auto ranges = vfs.build_range_sync_plan(delta_manifest);
         check(!ranges.empty(), "the update should need at least one range");
         for (const auto& r : ranges) {
@@ -5094,6 +5174,7 @@ void test_planning_a_damaged_envelope_fails_loudly() {
         const auto bytes = serialize_manifest(m);
         casvfs_target_t* t = casvfs_target_create(bytes.data(), bytes.size());
         check(t != nullptr, "target create failed");
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, t);
         check(plan != nullptr, "plan create failed");
         if (!f.tags.empty()) {
@@ -5101,6 +5182,7 @@ void test_planning_a_damaged_envelope_fails_loudly() {
         }
         rc     = casvfs_plan_build(plan, &ranges, nullptr);
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end_update_session failed");
         casvfs_target_destroy(t);
     };
 
@@ -5195,7 +5277,10 @@ void test_reactivation_notices_a_repacked_same_version() {
             pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             staged.push_back({dp.chunk_id, std::move(bytes)});
         });
-        if (!staged.empty()) check(vfs.commit_downloaded_chunks(staged), "staging failed");
+        if (!staged.empty()) {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(staged), "staging failed");
+        }
     };
 
     const std::string store = (dir / "store").string();
@@ -5327,6 +5412,7 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         SyncFilter f{};
         f.tags           = {"core"};
         f.locked_key_ids = {9};
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto missing = vfs.compute_missing_chunks(target, f);
         check(!missing.empty(), "the locked layer must be planned wholesale");
 
@@ -5361,6 +5447,7 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     {
         SyncFilter f{};
         f.tags = {"core"};
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto missing = vfs.compute_missing_chunks(target, f);
         for (const auto& env : patch.manifest.envelopes) {
             if (env.key_id != 9) continue;
@@ -5376,6 +5463,7 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     // Stage everything the chain needs, activate, then collect. The sealed event layer has no key,
     // so GC must keep both layers' event plans alive - including the one in the patch.
     {
+        CasVfs::UpdateSessionGuard session(vfs);
         std::vector<VolumeStore::PendingChunk> staged;
         SyncFilter all_locked{};
         all_locked.locked_key_ids = {9};
@@ -5483,6 +5571,7 @@ void test_plan_two_phase_state_machine() {
     casvfs_target_t* target = casvfs_target_create(mbytes.data(), mbytes.size());
     check(target != nullptr, "target create failed");
 
+    check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin_update_session failed");
     casvfs_plan_t* plan = casvfs_plan_create(eng, target);
     check(plan != nullptr, "plan create failed");
 
@@ -5558,6 +5647,7 @@ void test_plan_two_phase_state_machine() {
     }
 
     casvfs_plan_destroy(plan);
+    check(casvfs_end_update_session(eng) == CASVFS_OK, "end_update_session failed");
     casvfs_target_destroy(target);
     casvfs_destroy(eng);
     fs::remove_all(dir, ec);
@@ -5757,7 +5847,10 @@ void test_chain_gc_collects_intermediate_versions() {
             pfs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             staged.push_back({dp.chunk_id, std::move(bytes)});
         });
-        if (!staged.empty()) check(vfs.commit_downloaded_chunks(staged), "staging failed");
+        if (!staged.empty()) {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(staged), "staging failed");
+        }
     };
     stage(v300);
     stage(v301);
@@ -5887,6 +5980,7 @@ void test_c_abi_target_chain_end_to_end() {
         for (const auto& p : patches) {
             check(casvfs_target_add_patch(t, p.data(), p.size()) == CASVFS_OK, "add_patch failed");
         }
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, t);
         check(plan != nullptr, "plan create failed");
         size_t n = 0;
@@ -5911,6 +6005,7 @@ void test_c_abi_target_chain_end_to_end() {
         }
         check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end_update_session failed");
         return t;
     };
 
@@ -5946,6 +6041,7 @@ void test_c_abi_target_chain_end_to_end() {
     // The plan for the chain must ask only for what v202 needs, and A must still read as v200
     // until activate_target is called.
     {
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "chain begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, from_mounted);
         check(plan != nullptr, "chain plan create failed");
         size_t n = 0;
@@ -5965,6 +6061,7 @@ void test_c_abi_target_chain_end_to_end() {
               "A must still read as v200's content before activate_target");
         casvfs_close(f);
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "chain end_update_session failed");
     }
 
     check(casvfs_activate_target(eng, from_mounted) == CASVFS_OK, "activate chain failed");
@@ -6016,6 +6113,7 @@ void test_c_abi_target_chain_end_to_end() {
         check(t != nullptr, "v202 target");
         check(casvfs_target_base_version(t) == 202 && casvfs_target_tip_version(t) == 202,
               "a manifest-only target starts and ends at its own version");
+        check(casvfs_begin_update_session(fresh) == CASVFS_OK, "fresh begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(fresh, t);
         size_t n = 0;
         check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_OK, "fresh build");
@@ -6037,6 +6135,7 @@ void test_c_abi_target_chain_end_to_end() {
                   "fresh commit");
         }
         check(casvfs_plan_flush(fresh, plan) == CASVFS_OK, "fresh flush");
+        check(casvfs_end_update_session(fresh) == CASVFS_OK, "fresh end_update_session failed");
         check(casvfs_activate_target(fresh, t) == CASVFS_OK, "fresh activate");
         casvfs_plan_destroy(plan);
         casvfs_target_destroy(t);
@@ -6149,6 +6248,7 @@ void test_target_chain_plans_only_the_tip() {
                      static_cast<std::streamsize>(bytes.size()));
             staged.push_back({dp.chunk_id, std::move(bytes)});
         });
+        CasVfs::UpdateSessionGuard session(vfs);
         check(vfs.commit_downloaded_chunks(staged), "staging failed");
     };
 
@@ -6180,6 +6280,7 @@ void test_target_chain_plans_only_the_tip() {
     // Planning must ask only for what v102 needs.
     {
         SyncFilter everything{};
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto missing = vfs.compute_missing_chunks(target, everything);
         std::set<std::string> wanted;
         for (const auto& dp : missing) wanted.insert(to_hex(dp.chunk_id));
@@ -6207,7 +6308,10 @@ void test_target_chain_plans_only_the_tip() {
         broken.patches.push_back(p2); // v101 -> v102 offered on top of v100
         check(!broken.is_contiguous(), "the fixture must be a broken chain");
         SyncFilter everything{};
-        (void)vfs.compute_missing_chunks(broken, everything);
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            (void)vfs.compute_missing_chunks(broken, everything);
+        }
         std::string why;
         check(!vfs.activate_target(broken, &why), "a broken chain must be refused");
         check(!why.empty(), "the refusal must say why");
@@ -6537,6 +6641,7 @@ void test_plan_handle_rejects_bad_range_bytes() {
 
     casvfs_target_t* target = casvfs_target_create(mbytes.data(), mbytes.size());
     check(target != nullptr, "casvfs_target_create failed");
+    check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin_update_session failed");
     casvfs_plan_t* plan = casvfs_plan_create(eng, target);
     check(plan != nullptr, "casvfs_plan_create failed");
     check(casvfs_plan_range_count(plan) == 0, "an unbuilt plan must report no ranges");
@@ -6617,6 +6722,7 @@ void test_plan_handle_rejects_bad_range_bytes() {
           "get_range must accept NULL outputs");
 
     casvfs_plan_destroy(plan);
+    check(casvfs_end_update_session(eng) == CASVFS_OK, "end_update_session failed");
     casvfs_target_destroy(target);
     check(casvfs_plan_range_count(nullptr) == 0, "a NULL plan must report zero ranges");
     casvfs_plan_destroy(nullptr); // must not crash
@@ -7391,6 +7497,7 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         mm.version = 100;
         mm.salt_id = 1;
         mm.envelopes.push_back(seal_envelope(0, "v100:key0", key0, {f}, multi_plan));
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto ranges = vfs.build_range_sync_plan(mm);
         check(ranges.size() == 3,
               ("ranges across (kind, pack_id, vol_id) must stay separate, got " +
@@ -7968,6 +8075,7 @@ void test_pack_auto_patch_and_client_release_index() {
             check(casvfs_target_add_patch(t, p.data(), p.size()) == CASVFS_OK,
                   "the chain's patches must apply in order");
         }
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "mount begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, t);
         check(plan != nullptr, "plan create failed");
         size_t n = 0;
@@ -7991,6 +8099,7 @@ void test_pack_auto_patch_and_client_release_index() {
         }
         check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "mount end_update_session failed");
         check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate failed");
         casvfs_target_destroy(t);
     };
@@ -8561,6 +8670,7 @@ void test_base_release_still_patches_from_its_predecessor() {
     }
     check(casvfs_target_tip_version(t) == 201, "the chain must reach this release");
 
+    check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin_update_session failed");
     casvfs_plan_t* plan = casvfs_plan_create(eng, t);
     check(plan != nullptr, "plan create failed");
     size_t n = 0;
@@ -8583,6 +8693,7 @@ void test_base_release_still_patches_from_its_predecessor() {
     }
     check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
     casvfs_plan_destroy(plan);
+    check(casvfs_end_update_session(eng) == CASVFS_OK, "end_update_session failed");
     check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate failed");
     casvfs_target_destroy(t);
 
@@ -8676,6 +8787,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
         check(vfs->init(), "count vfs init failed");
         vfs->add_key(0, key0);
         if (with_event_key) vfs->add_key(9, key9);
+        CasVfs::UpdateSessionGuard session(*vfs);
         return vfs->compute_missing_chunks(m, f).size();
     };
 
@@ -8738,6 +8850,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
         auto ranges_for = [&](bool exclude_starter) {
             casvfs_target_t* t = casvfs_target_create(mbytes.data(), mbytes.size());
             check(t != nullptr, "abi target create failed");
+            check(casvfs_begin_update_session(eng) == CASVFS_OK, "abi begin_update_session failed");
             casvfs_plan_t* plan = casvfs_plan_create(eng, t);
             check(plan != nullptr, "abi plan create failed");
             check(casvfs_plan_add_tag(plan, "main") == CASVFS_OK, "abi add_tag failed");
@@ -8751,6 +8864,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
             check(casvfs_plan_exclude_tag(plan, "starter") == CASVFS_ERR_INVALID_ARG,
                   "excluding after build must be refused");
             casvfs_plan_destroy(plan);
+            check(casvfs_end_update_session(eng) == CASVFS_OK, "abi end_update_session failed");
             casvfs_target_destroy(t);
             return bytes;
         };
@@ -8764,12 +8878,14 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
                " vs " + std::to_string(bytes_denied)).c_str());
 
         casvfs_target_t* t = casvfs_target_create(mbytes.data(), mbytes.size());
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "abi p2 begin_update_session failed");
         casvfs_plan_t* p2 = casvfs_plan_create(eng, t);
         check(casvfs_plan_exclude_tag(p2, "") == CASVFS_ERR_INVALID_ARG,
               "an empty tag must be refused");
         check(casvfs_plan_exclude_tag(nullptr, "x") == CASVFS_ERR_INVALID_ARG,
               "a null plan must be refused");
         casvfs_plan_destroy(p2);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "abi p2 end_update_session failed");
         casvfs_target_destroy(t);
         casvfs_destroy(eng);
     }
@@ -8784,6 +8900,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
         check(vfs->activate_manifest(m, nullptr), "gc activate failed");
         // Fetch everything first so the sweep has something to collect.
         SyncFilter all{};
+        CasVfs::UpdateSessionGuard session(*vfs);
         const auto need = vfs->compute_missing_chunks(m, all);
         std::vector<VolumeStore::PendingChunk> pending;
         for (const auto& dp : need) {
@@ -8980,6 +9097,7 @@ void test_readonly_seed_overlay_lifecycle() {
 
         SyncFilter only_starter{};
         only_starter.tags = {"starter"};
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto need = vfs.compute_missing_chunks(m, only_starter);
         std::vector<VolumeStore::PendingChunk> pending;
         for (const auto& dp : need) {
@@ -9026,6 +9144,7 @@ void test_readonly_seed_overlay_lifecycle() {
         check(svfs.activate_manifest(m, nullptr), "seed builder activate failed");
 
         SyncFilter all{};
+        CasVfs::UpdateSessionGuard session(svfs);
         const auto need = svfs.compute_missing_chunks(m, all);
         std::vector<VolumeStore::PendingChunk> pending;
         for (const auto& dp : need) {
@@ -9092,6 +9211,7 @@ void test_readonly_seed_overlay_lifecycle() {
         check(load_manifest_file((dir / "seed_cdn" / "manifest_v0100.bin").string(), m),
               "seed manifest unreadable");
         SyncFilter all{};
+        CasVfs::UpdateSessionGuard session(*vfs);
         check(vfs->compute_missing_chunks(m, all).empty(),
               "a seed that already holds the release must leave nothing to download");
     }
@@ -9121,6 +9241,7 @@ void test_readonly_seed_overlay_lifecycle() {
         }
 
         SyncFilter all{};
+        CasVfs::UpdateSessionGuard session(*vfs);
         const auto need = vfs->compute_missing_chunks(m101, all);
         check(!need.empty(), "the changed file must need downloading");
         std::vector<VolumeStore::PendingChunk> pending;
@@ -9399,6 +9520,7 @@ void test_seed_rebinding_across_cover_installs() {
 
         SyncFilter f{};
         f.tags = only_tags;
+        CasVfs::UpdateSessionGuard session(vfs);
         const auto need = vfs.compute_missing_chunks(m, f);
         std::vector<VolumeStore::PendingChunk> pending;
         for (const auto& dp : need) {
@@ -9518,6 +9640,7 @@ void test_seed_rebinding_across_cover_installs() {
         // Actually fetch it, so the store has volumes of its own to preserve below.
         {
             SyncFilter all{};
+            CasVfs::UpdateSessionGuard session(*vfs);
             const auto need = vfs->compute_missing_chunks(hot, all);
             std::vector<VolumeStore::PendingChunk> pending;
             for (const auto& dp : need) {
@@ -9675,26 +9798,29 @@ void test_seed_rebinding_across_cover_installs() {
         check(load_manifest_file(m200s, m), "v200 manifest unreadable");
 
         // main: unchanged content, already in storage from v105 - nothing to fetch.
-        SyncFilter main_only{};
-        main_only.tags = {"main"};
-        const auto main_missing = vfs->compute_missing_chunks(m, main_only);
-        check(main_missing.empty(),
-              ("v200's unchanged main chunks must be reused from storage_dir, not re-downloaded ("
-               + std::to_string(main_missing.size()) + " missing)").c_str());
+        {
+            CasVfs::UpdateSessionGuard session(*vfs);
+            SyncFilter main_only{};
+            main_only.tags = {"main"};
+            const auto main_missing = vfs->compute_missing_chunks(m, main_only);
+            check(main_missing.empty(),
+                  ("v200's unchanged main chunks must be reused from storage_dir, not re-downloaded ("
+                   + std::to_string(main_missing.size()) + " missing)").c_str());
 
-        // starter: changed content, and the seed carries it - also nothing to fetch.
-        SyncFilter starter_only{};
-        starter_only.tags = {"starter"};
-        const auto starter_missing = vfs->compute_missing_chunks(m, starter_only);
-        check(starter_missing.empty(),
-              ("v200's starter chunks come from the seed (" +
-               std::to_string(starter_missing.size()) + " missing)").c_str());
+            // starter: changed content, and the seed carries it - also nothing to fetch.
+            SyncFilter starter_only{};
+            starter_only.tags = {"starter"};
+            const auto starter_missing = vfs->compute_missing_chunks(m, starter_only);
+            check(starter_missing.empty(),
+                  ("v200's starter chunks come from the seed (" +
+                   std::to_string(starter_missing.size()) + " missing)").c_str());
 
-        // And the whole release plans to nothing: between the seed and the preserved volumes, a
-        // client on v105 needs no download at all to reach v200.
-        SyncFilter all{};
-        check(vfs->compute_missing_chunks(m, all).empty(),
-              "a storefront upgrade over a fully-downloaded line must need no download");
+            // And the whole release plans to nothing: between the seed and the preserved volumes, a
+            // client on v105 needs no download at all to reach v200.
+            SyncFilter all{};
+            check(vfs->compute_missing_chunks(m, all).empty(),
+                  "a storefront upgrade over a fully-downloaded line must need no download");
+        }
 
         // The reuse is real, not a plan that skipped something: c.bin reads back with v105's bytes,
         // which are v200's too.
@@ -9999,6 +10125,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
             check(casvfs_target_add_patch(t, p.data(), p.size()) == CASVFS_OK,
                   "add_patch failed");
         }
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "stage begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, t);
         check(plan != nullptr, "plan create failed");
         size_t n = 0;
@@ -10023,6 +10150,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
         }
         check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush failed");
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "stage end_update_session failed");
         check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate failed");
         casvfs_target_destroy(t);
     };
@@ -10224,9 +10352,12 @@ void test_mode_a_runtime_download_and_gc() {
 
         SyncFilter f_main{};
         f_main.tags = {"main"};
-        const auto r_main = vfs.build_range_sync_plan(m, f_main);
-        check(!r_main.empty(), "mode_a main plan should not be empty");
-        check(vfs.commit_downloaded_chunks(stage_ranges(r_main)), "mode_a main commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            const auto r_main = vfs.build_range_sync_plan(m, f_main);
+            check(!r_main.empty(), "mode_a main plan should not be empty");
+            check(vfs.commit_downloaded_chunks(stage_ranges(r_main)), "mode_a main commit failed");
+        }
         check(vfs.activate_manifest(m), "mode_a activate failed");
 
         // Mode A: VolumeStore hash index must be unloaded right after activation.
@@ -10255,9 +10386,12 @@ void test_mode_a_runtime_download_and_gc() {
         // 2. Runtime download of tag "dlc" via direct C++ plan + commit WITHOUT re-activating.
         SyncFilter f_dlc{};
         f_dlc.tags = {"dlc"};
-        const auto r_dlc = vfs.build_range_sync_plan(m, f_dlc);
-        check(!r_dlc.empty(), "mode_a dlc plan should not be empty");
-        check(vfs.commit_downloaded_chunks(stage_ranges(r_dlc)), "mode_a dlc commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            const auto r_dlc = vfs.build_range_sync_plan(m, f_dlc);
+            check(!r_dlc.empty(), "mode_a dlc plan should not be empty");
+            check(vfs.commit_downloaded_chunks(stage_ranges(r_dlc)), "mode_a dlc commit failed");
+        }
 
         // Lazy rebind must make dlc immediately ready and readable, then unload index again.
         check(vfs.is_file_ready("dlc/ch02.bin"), "dlc/ch02.bin must become ready after runtime commit");
@@ -10297,6 +10431,7 @@ void test_mode_a_runtime_download_and_gc() {
 
         casvfs_target_t* target = casvfs_target_from_mounted(eng);
         check(target != nullptr, "casvfs_target_from_mounted failed");
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "mode_a begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng, target);
         check(plan != nullptr, "casvfs_plan_create failed");
         check(casvfs_plan_add_tag(plan, "extra") == CASVFS_OK, "plan add_tag extra failed");
@@ -10313,6 +10448,7 @@ void test_mode_a_runtime_download_and_gc() {
         }
         check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "plan flush failed");
         casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "mode_a end_update_session failed");
         casvfs_target_destroy(target);
 
         check(casvfs_is_file_ready(eng, "extra/side.bin") == 1,
@@ -10404,7 +10540,10 @@ void test_multi_tag_interning_and_filtering() {
                                   pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset),
                                   pack.begin() + static_cast<std::ptrdiff_t>(dp.remote_offset + dp.comp_len))});
     });
-    check(vfs.commit_downloaded_chunks(all_chunks), "multi_tag commit failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(all_chunks), "multi_tag commit failed");
+    }
     check(vfs.activate_manifest(m), "multi_tag activate failed");
 
     // Verify exact tags on several files and reverse listing by tag.
@@ -10500,7 +10639,10 @@ void test_front_coded_paths_edge_cases() {
     CasVfs vfs(VfsConfig{(root / "store").string(), 0, 0, {}});
     check(vfs.init(), "front_coded init failed");
     vfs.add_key(0, key0);
-    check(vfs.commit_downloaded_chunks(pending), "front_coded commit failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(pending), "front_coded commit failed");
+    }
     check(vfs.activate_manifest(m), "front_coded activate failed");
 
     std::vector<std::string> sorted_paths = paths;
@@ -10599,7 +10741,10 @@ void test_incremental_rebind_and_offlock_fallback() {
     // Mount with only main.bin present.
     SyncFilter f_main{};
     f_main.tags = {"main"};
-    check(vfs.commit_downloaded_chunks(stage(vfs.build_range_sync_plan(m, f_main))), "commit main failed");
+    {
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(stage(vfs.build_range_sync_plan(m, f_main))), "commit main failed");
+    }
     check(vfs.activate_manifest(m), "activate failed");
     check(!vfs.store().is_index_loaded(), "index should be unloaded after activate");
 
@@ -10608,9 +10753,12 @@ void test_incremental_rebind_and_offlock_fallback() {
              {"s/a.bin", &b_a}, {"s/b.bin", &b_b}}) {
         SyncFilter f{};
         f.virtual_paths = {pair.first};
-        const auto ranges = vfs.build_range_sync_plan(m, f);
-        check(!ranges.empty(), "streaming plan should have ranges");
-        check(vfs.commit_downloaded_chunks(stage(ranges)), "streaming commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            const auto ranges = vfs.build_range_sync_plan(m, f);
+            check(!ranges.empty(), "streaming plan should have ranges");
+            check(vfs.commit_downloaded_chunks(stage(ranges)), "streaming commit failed");
+        }
         check(!vfs.store().is_index_loaded(), "index must unload immediately after incremental bind");
         check(vfs.is_file_ready(pair.first), "incrementally bound file must be ready");
         check(vfs.file_missing_bytes(pair.first) == 0, "incrementally bound file missing bytes must be 0");
@@ -10634,9 +10782,12 @@ void test_incremental_rebind_and_offlock_fallback() {
     {
         SyncFilter fb{};
         fb.virtual_paths = {"s/b.bin"};
-        const auto rb = vfs.build_range_sync_plan(m, fb);
-        check(!rb.empty(), "re-download plan for reclaimed s/b.bin must not be empty");
-        check(vfs.commit_downloaded_chunks(stage(rb)), "re-download commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            const auto rb = vfs.build_range_sync_plan(m, fb);
+            check(!rb.empty(), "re-download plan for reclaimed s/b.bin must not be empty");
+            check(vfs.commit_downloaded_chunks(stage(rb)), "re-download commit failed");
+        }
         check(vfs.is_file_ready("s/b.bin"), "re-downloaded s/b.bin must be ready again");
         auto hb = vfs.open("s/b.bin");
         std::vector<uint8_t> got(b_b.size());
@@ -10657,7 +10808,10 @@ void test_incremental_rebind_and_offlock_fallback() {
             }
         });
         check(!raw_c.empty(), "s/c.bin chunks should be missing");
-        check(vfs.commit_downloaded_chunks(raw_c), "direct commit of s/c.bin failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks(raw_c), "direct commit of s/c.bin failed");
+        }
         check(vfs.is_file_ready("s/c.bin"), "off-lock fallback rebind must mark s/c.bin ready");
         check(!vfs.store().is_index_loaded(), "index must unload after off-lock fallback rebind");
         auto hc = vfs.open("s/c.bin");
@@ -10675,6 +10829,7 @@ void test_incremental_rebind_and_offlock_fallback() {
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "cow add_key failed");
         casvfs_target_t* t = casvfs_target_create(m_bytes.data(), m_bytes.size());
         check(t != nullptr, "cow target create failed");
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "cow begin_update_session failed");
 
         casvfs_plan_t* p1 = casvfs_plan_create(eng, t);
         check(p1 != nullptr, "cow plan1 create failed");
@@ -10705,6 +10860,7 @@ void test_incremental_rebind_and_offlock_fallback() {
 
         casvfs_plan_destroy(p1);
         casvfs_plan_destroy(p2);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "cow end_update_session failed");
         casvfs_target_destroy(t);
         casvfs_destroy(eng);
     }
@@ -10781,7 +10937,10 @@ void test_review_hardening_fixes() {
         CasVfs vfs(VfsConfig{store_dir.string(), 4096, 0, {}});
         check(vfs.init(), "gc_abort init failed");
         vfs.add_key(0, key0); // key1 intentionally NOT added (locked envelope!)
-        check(vfs.commit_downloaded_chunks({pub_c, lock_c}), "gc_abort commit failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({pub_c, lock_c}), "gc_abort commit failed");
+        }
         check(vfs.activate_manifest(m), "gc_abort activate failed");
 
         // Remove current_manifest.bin on disk to simulate an unreadable manifest during GC.
@@ -10835,7 +10994,10 @@ void test_review_hardening_fixes() {
         check(h100 != nullptr, "cross_ver open v100 handle failed");
 
         // Now download c101 and activate v101!
-        check(vfs.commit_downloaded_chunks({c101}), "cross_ver commit c101 failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({c101}), "cross_ver commit c101 failed");
+        }
         check(vfs.activate_manifest(m101), "cross_ver activate v101 failed");
 
         // Reading the old v100 handle must FAIL (-1), never silently return v101's bytes!
@@ -10878,7 +11040,10 @@ void test_review_hardening_fixes() {
         CasVfs vfs(VfsConfig{store_dir.string(), 0, 4u * 1024u * 1024u, {}});
         check(vfs.init(), "cache_rebuild init failed");
         vfs.add_key(0, key0);
-        check(vfs.commit_downloaded_chunks({ca}), "cache_rebuild commit ca failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({ca}), "cache_rebuild commit ca failed");
+        }
         check(vfs.activate_manifest(build_m(1, ca, fa)), "cache_rebuild activate v1 failed");
 
         // Warm the cache at (vol_1, offset 0).
@@ -10896,7 +11061,10 @@ void test_review_hardening_fixes() {
             ofs.write(junk, sizeof(junk));
         }
         check(vfs.rebuild_index(), "cache_rebuild rebuild_index failed");
-        check(vfs.commit_downloaded_chunks({cb}), "cache_rebuild commit cb failed");
+        {
+            CasVfs::UpdateSessionGuard session(vfs);
+            check(vfs.commit_downloaded_chunks({cb}), "cache_rebuild commit cb failed");
+        }
         check(vfs.activate_manifest(build_m(2, cb, fb)), "cache_rebuild activate v2 failed");
         auto hb = vfs.open("data.bin");
         check(hb != nullptr && vfs.read_at(*hb, 0, got.data(), got.size()) == 256 && got == raw_b,
@@ -10929,7 +11097,11 @@ void test_review_hardening_fixes() {
         // Seed store A with the chunk.
         {
             CasVfs prep(VfsConfig{(root / "cabi_a").string(), 0, 0, {}});
-            check(prep.init() && prep.commit_downloaded_chunks({c}), "cabi_a prep failed");
+            check(prep.init(), "cabi_a prep init failed");
+            {
+                CasVfs::UpdateSessionGuard session(prep);
+                check(prep.commit_downloaded_chunks({c}), "cabi_a prep commit failed");
+            }
             prep.add_key(0, key0);
             check(prep.activate_manifest(m), "cabi_a activate failed");
         }
@@ -10951,6 +11123,7 @@ void test_review_hardening_fixes() {
         // Destroy engine BEFORE destroying plan created from it: must not crash or UAF.
         casvfs_target_t* target = casvfs_target_create(m_bytes.data(), m_bytes.size());
         check(target != nullptr, "cabi target create failed");
+        check(casvfs_begin_update_session(eng_b) == CASVFS_OK, "cabi_b begin_update_session failed");
         casvfs_plan_t* plan = casvfs_plan_create(eng_b, target);
         check(plan != nullptr, "cabi plan create failed");
         casvfs_destroy(eng_b);
@@ -10964,6 +11137,233 @@ void test_review_hardening_fixes() {
 
     fs::remove_all(root);
     std::cout << "[PASS] test_review_hardening_fixes\n";
+}
+
+void test_strict_update_session_and_target_cache() {
+    const fs::path root = test_temp_root() / "casvfs_test_strict_session_cache";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 key0 = {0x10, 0x20, 0x30, 0x40};
+    const Key32 key1 = {0x50, 0x60, 0x70, 0x80};
+
+    std::vector<uint8_t> b_main(24000), b_dlc(22000), b_evt(20000);
+    for (size_t i = 0; i < b_main.size(); ++i) b_main[i] = static_cast<uint8_t>((i * 3 + 1) & 0xFFu);
+    for (size_t i = 0; i < b_dlc.size(); ++i)  b_dlc[i]  = static_cast<uint8_t>((i * 5 + 2) & 0xFFu);
+    for (size_t i = 0; i < b_evt.size(); ++i)  b_evt[i]  = static_cast<uint8_t>((i * 7 + 3) & 0xFFu);
+
+    write_file(root / "in/main/hero.bin", b_main);
+    write_file(root / "in/dlc/map.bin",   b_dlc);
+    write_file(root / "in/evt/boss.bin",  b_evt);
+
+    IngestOptions opts{};
+    opts.input_dir = (root / "in").string();
+    opts.output_dir = (root / "cdn").string();
+    opts.version = 600;
+    opts.pack_id = 600;
+    opts.pack_mode = PackMode::Delta;
+    opts.envelope_keys[0] = key0;
+    opts.envelope_keys[1] = key1;
+    opts.rules.push_back(EnvelopeRule{"evt/", 1u});
+    opts.tag_resolver = [](const std::string& vp, std::vector<std::string>& out_tags) {
+        if (vp.rfind("main/", 0) == 0) out_tags = {"main"};
+        else if (vp.rfind("dlc/", 0) == 0) out_tags = {"dlc"};
+        else out_tags = {"event"};
+        return true;
+    };
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("strict_session ingest failed: " + err).c_str());
+
+    Manifest m{};
+    check(load_manifest_file((root / "cdn/manifest_v0600.bin").string(), m), "load manifest failed");
+    const auto m_bytes = read_file(root / "cdn/manifest_v0600.bin");
+    const auto pack    = read_file(root / "cdn/pack_v0600_delta_000.bin");
+
+    // 1. C++ API strict session enforcement + nested refcounting + activate/GC outside session.
+    {
+        CasVfs vfs(VfsConfig{(root / "cpp_store").string(), 32 * 1024, 0, {}});
+        check(vfs.init(), "cpp_store init failed");
+        vfs.add_key(0, key0);
+        check(!vfs.in_update_session(), "session must be inactive initially");
+        check(!vfs.end_update_session(), "unmatched end_update_session must return false");
+
+        // Outside update_session: plan and commit MUST fail cleanly.
+        ReleaseTarget rt{};
+        rt.base = m;
+        std::string why;
+        check(vfs.compute_missing_chunks(rt, SyncFilter{}, &why).empty() && !why.empty(),
+              "compute_missing_chunks outside update_session must fail with reason");
+        why.clear();
+        check(vfs.build_range_sync_plan(rt, SyncFilter{}, SyncPlanOptions{}, &why).empty() && !why.empty(),
+              "build_range_sync_plan outside update_session must fail with reason");
+
+        VolumeStore::PendingChunk dummy{};
+        dummy.ciphertext = {1, 2, 3, 4};
+        dummy.chunk_id   = blake3_hash(dummy.ciphertext.data(), dummy.ciphertext.size());
+        VolumeStore::CommitError ce{};
+        check(!vfs.commit_downloaded_chunks({dummy}, true, &ce),
+              "commit_downloaded_chunks outside update_session must fail");
+        check(ce.reason == VolumeStore::CommitFailure::SessionInactive,
+              "commit outside update_session must report CommitFailure::SessionInactive");
+
+        // Nested update sessions: index stays loaded until outermost exits.
+        check(vfs.begin_update_session(), "outer begin_update_session failed");
+        check(vfs.in_update_session(), "in_update_session must be true");
+        check(vfs.begin_update_session(), "inner begin_update_session failed");
+
+        SyncFilter f_main{};
+        f_main.tags = {"main"};
+        why.clear();
+        const auto ranges_main = vfs.build_range_sync_plan(rt, f_main, SyncPlanOptions{}, &why);
+        check(why.empty() && !ranges_main.empty(), "plan inside session must succeed");
+
+        std::vector<VolumeStore::PendingChunk> pending;
+        for (const auto& r : ranges_main) {
+            for (const auto& c : r.chunks) {
+                pending.push_back({c.chunk_id,
+                                   std::vector<uint8_t>(
+                                       pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
+                                       pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset + c.comp_len))});
+            }
+        }
+        check(vfs.commit_downloaded_chunks(pending, true, &ce), "commit inside session failed");
+        check(vfs.activate_manifest(m), "activate inside session must succeed");
+        check(vfs.store().is_index_loaded(), "index must remain loaded while session is active");
+
+        // Inner end must keep session active and index loaded.
+        check(vfs.end_update_session(), "inner end_update_session failed");
+        check(vfs.in_update_session(), "session must still be active after inner end");
+        check(vfs.store().is_index_loaded(), "index must remain loaded until outermost end");
+
+        // Outer end must unload index back to Mode A.
+        check(vfs.end_update_session(), "outer end_update_session failed");
+        check(!vfs.in_update_session(), "session must be inactive after outer end");
+        check(!vfs.store().is_index_loaded(), "index must unload when outermost session ends");
+
+        // activate_manifest and run_gc are allowed outside session and keep Mode A unloaded.
+        check(vfs.activate_manifest(m), "activate outside session must succeed");
+        check(!vfs.store().is_index_loaded(), "activate outside session must leave index unloaded");
+        (void)vfs.run_gc(0.1, 10, f_main);
+        check(!vfs.store().is_index_loaded(), "run_gc outside session must leave index unloaded");
+        check(vfs.is_file_ready("main/hero.bin"), "main/hero.bin must remain ready");
+    }
+
+    // 2. C ABI strict session enforcement + TargetPlanCache reuse/invalidation.
+    {
+        casvfs_engine_t* eng = casvfs_create((root / "cabi_store").string().c_str(), 32 * 1024, 0);
+        check(eng != nullptr, "cabi_store create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0 failed");
+
+        casvfs_target_t* t = casvfs_target_create(m_bytes.data(), m_bytes.size());
+        check(t != nullptr, "target create failed");
+
+        // Outside session: plan_create returns NULL, end_update_session returns INVALID_ARG.
+        check(casvfs_plan_create(eng, t) == nullptr,
+              "casvfs_plan_create outside update_session must return NULL");
+        check(casvfs_end_update_session(eng) == CASVFS_ERR_INVALID_ARG,
+              "unmatched casvfs_end_update_session must return INVALID_ARG");
+
+        // Ending session while a plan is open must reject build / commit_range / flush.
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session 1 failed");
+        casvfs_plan_t* p_stale = casvfs_plan_create(eng, t);
+        check(p_stale != nullptr, "plan create inside session failed");
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end session 1 failed");
+        size_t n_stale = 0;
+        check(casvfs_plan_build(p_stale, &n_stale, nullptr) == CASVFS_ERR_INVALID_ARG,
+              "casvfs_plan_build after session ended must return INVALID_ARG");
+        check(casvfs_plan_flush(eng, p_stale) == CASVFS_ERR_INVALID_ARG,
+              "casvfs_plan_flush after session ended must return INVALID_ARG");
+        casvfs_plan_destroy(p_stale);
+
+        // Ending session AFTER build must also reject commit_range and flush.
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session 2 failed");
+        casvfs_plan_t* p_built = casvfs_plan_create(eng, t);
+        check(p_built != nullptr, "p_built create failed");
+        check(casvfs_plan_add_file(p_built, "main/hero.bin") == CASVFS_OK, "p_built add_file failed");
+        size_t n_built = 0;
+        check(casvfs_plan_build(p_built, &n_built, nullptr) == CASVFS_OK && n_built > 0,
+              "p_built build failed");
+        uint64_t s0 = 0, e0 = 0;
+        check(casvfs_plan_get_range(p_built, 0, nullptr, nullptr, nullptr, &s0, &e0) == CASVFS_OK,
+              "p_built get_range failed");
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end session 2 failed");
+        check(casvfs_plan_commit_range(eng, p_built, 0, pack.data() + s0,
+                                       static_cast<size_t>(e0 - s0 + 1)) == CASVFS_ERR_INVALID_ARG,
+              "casvfs_plan_commit_range after session ended must return INVALID_ARG");
+        casvfs_plan_destroy(p_built);
+
+        // Activate target outside session (allowed!).
+        check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate_target outside session failed");
+        check(casvfs_is_file_ready(eng, "main/hero.bin") == 0, "main/hero.bin not downloaded yet");
+
+        // Reusing a single casvfs_target_t across multiple plans inside an update session:
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session 3 failed");
+
+        auto run_plan_and_commit = [&](const char* file_or_null, const char* tag_or_null) -> size_t {
+            casvfs_plan_t* p = casvfs_plan_create(eng, t);
+            check(p != nullptr, "plan create failed");
+            if (file_or_null) check(casvfs_plan_add_file(p, file_or_null) == CASVFS_OK, "add_file failed");
+            if (tag_or_null)  check(casvfs_plan_add_tag(p, tag_or_null) == CASVFS_OK, "add_tag failed");
+            size_t nr = 0;
+            check(casvfs_plan_build(p, &nr, nullptr) == CASVFS_OK, "plan build failed");
+            for (size_t i = 0; i < nr; ++i) {
+                uint64_t s = 0, e = 0;
+                check(casvfs_plan_get_range(p, i, nullptr, nullptr, nullptr, &s, &e) == CASVFS_OK,
+                      "get_range failed");
+                check(casvfs_plan_commit_range(eng, p, i, pack.data() + s,
+                                               static_cast<size_t>(e - s + 1)) == CASVFS_OK,
+                      "commit_range failed");
+            }
+            check(casvfs_plan_flush(eng, p) == CASVFS_OK, "flush failed");
+            casvfs_plan_destroy(p);
+            return nr;
+        };
+
+        // 1st plan populates TargetPlanCache and downloads main/hero.bin.
+        check(run_plan_and_commit("main/hero.bin", nullptr) > 0, "1st plan for hero.bin must fetch");
+        // 2nd plan hits TargetPlanCache and sees hero.bin already committed -> 0 ranges.
+        check(run_plan_and_commit("main/hero.bin", nullptr) == 0, "2nd plan for hero.bin must be empty");
+
+        // Keyring invalidation: evt/boss.bin is locked (key1 absent) -> 0 ranges.
+        check(run_plan_and_commit("evt/boss.bin", nullptr) == 0, "locked evt/boss.bin must plan 0 ranges");
+        check(casvfs_add_key(eng, 1, key1.data()) == CASVFS_OK, "add key1 failed");
+        // Same target MUST detect keyring change, refresh TargetPlanCache, and plan evt/boss.bin!
+        check(run_plan_and_commit("evt/boss.bin", nullptr) > 0, "unlocked evt/boss.bin must plan >0 ranges");
+
+        // Explicit cache release + rebuild via tag query.
+        casvfs_target_release_cache(t);
+        casvfs_target_release_cache(nullptr); // safe no-op
+        check(run_plan_and_commit(nullptr, "dlc") > 0, "plan after release_cache must fetch dlc");
+        check(run_plan_and_commit(nullptr, "dlc") == 0, "2nd dlc plan must be empty");
+
+        // Patch invalidation: adding a tombstone patch resets TargetPlanCache.
+        PatchManifest pm{};
+        pm.base_version     = 600;
+        pm.target_version   = 601;
+        pm.patch_id         = 1;
+        pm.deleted_paths    = {"dlc/map.bin"};
+        pm.manifest.version = 600;
+        pm.manifest.salt_id = m.salt_id;
+        const auto pm_bytes = serialize_patch_manifest(pm);
+        check(casvfs_target_add_patch(t, pm_bytes.data(), pm_bytes.size()) == CASVFS_OK,
+              "target_add_patch failed");
+        check(run_plan_and_commit("dlc/map.bin", nullptr) == 0,
+              "deleted path after target_add_patch must plan 0 ranges");
+
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end session 3 failed");
+
+        // Verify all 3 downloaded files became ready and readable after session ended!
+        check(casvfs_is_file_ready(eng, "main/hero.bin") == 1, "main/hero.bin must be ready");
+        check(casvfs_is_file_ready(eng, "dlc/map.bin") == 1,   "dlc/map.bin must be ready");
+        check(casvfs_is_file_ready(eng, "evt/boss.bin") == 1,  "evt/boss.bin must be ready");
+
+        casvfs_target_destroy(t);
+        casvfs_destroy(eng);
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_strict_update_session_and_target_cache\n";
 }
 
 int main() {
@@ -11047,6 +11447,7 @@ int main() {
     test_front_coded_paths_edge_cases();
     test_incremental_rebind_and_offlock_fallback();
     test_review_hardening_fixes();
+    test_strict_update_session_and_target_cache();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

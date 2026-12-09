@@ -171,9 +171,10 @@ casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len);
 casvfs_target_add_patch(t, p100_101, len1);       /* 可选：串上一步热修 */
 casvfs_target_add_patch(t, p101_102, len2);       /* v100 -> v101 -> v102 */
 
+casvfs_begin_update_session(e);                   /* 进入更新会话（加载索引，支持嵌套） */
 casvfs_plan_t* plan = casvfs_plan_create(e, t);
 casvfs_plan_add_tag(plan, "core");                /* 可选：按 tag 收窄 */
-casvfs_plan_build(plan, &n, NULL);
+casvfs_plan_build(plan, &n, NULL);                /* 复用 target 内的索引缓存，高频按需规划极快 */
 
 for (size_t i = 0; i < n; ++i) {
     uint32_t pack; uint16_t vol; uint8_t kind; uint64_t start, end;
@@ -186,10 +187,11 @@ for (size_t i = 0; i < n; ++i) {
     casvfs_plan_commit_range(e, plan, i, buf, len); /* 切片 + BLAKE3 + 落盘 */
 }
 casvfs_plan_flush(e, plan);                         /* 检查最后一批是否落盘成功 */
-
-casvfs_activate_target(e, t);                       /* 切换是独立的一步 */
 casvfs_plan_destroy(plan);
-casvfs_target_destroy(t);
+casvfs_end_update_session(e);                       /* 退出会话：同步绑定并卸载索引回低内存态 */
+
+casvfs_activate_target(e, t);                       /* 切换是独立的一步（会话内外均可调用） */
+casvfs_target_destroy(t);                           /* 销毁 target 同时释放其规划缓存 */
 ```
 
 串一条链的价值在于**计划只覆盖链的末端**：patch1 改过、patch2 又改的文件只按 v102 的块下载；patch1 加了、patch2 删了的文件一块都不下。分两次下载会重复取这些中间版本。

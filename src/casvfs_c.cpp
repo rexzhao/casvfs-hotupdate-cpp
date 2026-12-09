@@ -3,6 +3,7 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/vfs.hpp"
+#include "compact_file_table.hpp"
 #include <algorithm>
 #include <cstring>
 #include <sstream>
@@ -29,10 +30,18 @@ struct casvfs_file {
 // A plain value: building one costs a few copies of already-parsed manifests, and the alternative -
 // a handle into the engine's state - would make "assemble the target for a version I am not
 // serving" impossible, which is the whole reason the type exists.
+struct TargetPlanCacheBox {
+    std::mutex                                mu;
+    std::shared_ptr<casvfs::TargetPlanCache>  cache;
+};
+
 struct casvfs_target {
     // Shared with any casvfs_plan created from this target (copy-on-write in add_patch), so
     // creating small streaming plans never deep-copies a 35 MB base Manifest.
     std::shared_ptr<casvfs::ReleaseTarget> value = std::make_shared<casvfs::ReleaseTarget>();
+    // Lazily populated decoded file table reused across repeated casvfs_plan_build() calls on the
+    // same target. Cleared on add_patch, release_cache, and target destruction.
+    std::shared_ptr<TargetPlanCacheBox>    cache_box = std::make_shared<TargetPlanCacheBox>();
 };
 
 struct casvfs_plan {
@@ -47,8 +56,9 @@ struct casvfs_plan {
     bool                   built = false;
     casvfs::SyncFilter     filter{};
     casvfs::SyncPlanOptions opts{};
-    // Shared immutable reference to the target until build() finishes (then released).
+    // Shared immutable reference to the target and its plan cache until build() finishes.
     std::shared_ptr<const casvfs::ReleaseTarget> target;
+    std::shared_ptr<TargetPlanCacheBox>          target_cache;
 
     // Verified chunks waiting to be written. See CASVFS_PLAN_FLUSH_BYTES for why they wait at all.
     // Guarded by commit_mu_: hosts download ranges in parallel and commit them as they finish.
@@ -268,7 +278,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
         if (patch.target_version == patch.base_version) return CASVFS_ERR_INVALID_ARG;
         // Copy-on-write if an unbuilt plan currently shares this target.
         if (target->value.use_count() > 1) {
-            target->value = std::make_shared<casvfs::ReleaseTarget>(*target->value);
+            target->value     = std::make_shared<casvfs::ReleaseTarget>(*target->value);
+            target->cache_box = std::make_shared<TargetPlanCacheBox>();
+        } else if (target->cache_box) {
+            std::lock_guard<std::mutex> cg(target->cache_box->mu);
+            target->cache_box->cache.reset();
         }
         target->value->patches.push_back(std::move(patch));
         return CASVFS_OK;
@@ -289,7 +303,34 @@ CASVFS_API size_t CASVFS_CALL casvfs_target_patch_count(const casvfs_target_t* t
     return target == nullptr ? 0 : target->value->patches.size();
 }
 
+CASVFS_API void CASVFS_CALL casvfs_target_release_cache(casvfs_target_t* target) {
+    if (target == nullptr || !target->cache_box) return;
+    try {
+        std::lock_guard<std::mutex> cg(target->cache_box->mu);
+        target->cache_box->cache.reset();
+    } catch (...) {
+    }
+}
+
 CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target) { delete target; }
+
+CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engine) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return engine->impl->begin_update_session() ? CASVFS_OK : CASVFS_ERR_IO;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine) {
+    if (!engine || !engine->impl) return CASVFS_ERR_INVALID_ARG;
+    try {
+        return engine->impl->end_update_session(true) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
 
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
                                                       const casvfs_target_t* target) {
@@ -304,17 +345,18 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
 CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine,
                                                          const casvfs_target_t* target) {
     if (!engine || !engine->impl || target == nullptr) return nullptr;
+    if (!engine->impl->in_update_session()) return nullptr;
     try {
         std::unique_ptr<casvfs_plan_t> plan(new (std::nothrow) casvfs_plan());
         if (!plan) return nullptr;
-        plan->engine    = engine;
-        plan->impl_weak = engine->impl;
+        plan->engine       = engine;
+        plan->impl_weak    = engine->impl;
         // Shared via shared_ptr (copy-on-write in add_patch): destroying the target immediately
         // stays safe without copying 35 MB of parsed download_plan per small streaming plan.
-        plan->target = target->value;
-        plan->filter = casvfs::SyncFilter{};
-        plan->opts   = casvfs::SyncPlanOptions{};
-        engine->impl->begin_update_session();
+        plan->target       = target->value;
+        plan->target_cache = target->cache_box;
+        plan->filter       = casvfs::SyncFilter{};
+        plan->opts         = casvfs::SyncPlanOptions{};
         return plan.release();
     } catch (...) {
         return nullptr;
@@ -398,7 +440,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
                                                  uint64_t* out_total_bytes) {
     if (plan == nullptr || plan->built) return CASVFS_ERR_INVALID_ARG;
     auto impl = plan->impl_weak.lock();
-    if (!impl) return CASVFS_ERR_INVALID_ARG;
+    if (!impl || !impl->in_update_session()) return CASVFS_ERR_INVALID_ARG;
     try {
         // The merge happens here, once, against the whole chain, and this is where a chain that
         // cannot be planned is reported. Silently returning an empty range list for a target
@@ -406,17 +448,26 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         // it never downloaded anything for.
         if (!plan->target) return CASVFS_ERR_INVALID_ARG;
         std::string why;
-        auto ranges = impl->build_range_sync_plan(*plan->target, plan->filter,
-                                                  plan->opts, &why);
+        std::vector<casvfs::MergedRangeRequest> ranges;
+        if (plan->target_cache) {
+            ranges = impl->build_range_sync_plan_cached(
+                *plan->target, plan->target_cache->cache, plan->target_cache->mu,
+                plan->filter, plan->opts, &why);
+        } else {
+            ranges = impl->build_range_sync_plan(*plan->target, plan->filter,
+                                                 plan->opts, &why);
+        }
         if (!why.empty()) {
-            // A chain that does not join is the caller's mistake; an envelope that will not
-            // authenticate is a damaged image. Hosts react differently, so the codes differ.
+            // A chain that does not join (or inactive session) is INVALID_ARG; an envelope that
+            // will not authenticate is a damaged image (CORRUPT).
+            if (!impl->in_update_session()) return CASVFS_ERR_INVALID_ARG;
             return plan->target->is_contiguous() ? CASVFS_ERR_CORRUPT : CASVFS_ERR_INVALID_ARG;
         }
         plan->ranges = std::move(ranges);
         plan->built  = true;
-        // Release the shared reference to the target immediately after planning.
+        // Release the shared references immediately after planning.
         plan->target.reset();
+        plan->target_cache.reset();
         if (out_range_count != nullptr) *out_range_count = plan->ranges.size();
         if (out_total_bytes != nullptr) {
             uint64_t total = 0;
@@ -481,7 +532,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
     // A plan's chunk ids were resolved against the engine that built it. Writing them into another
     // store would land bytes that engine cannot describe, and the caller would never see an error.
     auto impl = plan->impl_weak.lock();
-    if (plan->engine != engine || !impl || impl.get() != engine->impl.get()) {
+    if (plan->engine != engine || !impl || impl.get() != engine->impl.get() ||
+        !impl->in_update_session()) {
         return CASVFS_ERR_INVALID_ARG;
     }
     if (!plan->built || range_index >= plan->ranges.size()) return CASVFS_ERR_INVALID_ARG;
@@ -538,7 +590,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan) {
     if (!engine || !engine->impl || plan == nullptr) return CASVFS_ERR_INVALID_ARG;
     auto impl = plan->impl_weak.lock();
-    if (plan->engine != engine || !impl || impl.get() != engine->impl.get()) {
+    if (plan->engine != engine || !impl || impl.get() != engine->impl.get() ||
+        !impl->in_update_session()) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {
@@ -554,16 +607,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
 
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     if (plan == nullptr) return;
-    // Anything still buffered is written before the handle goes away, so a host that never called
-    // casvfs_plan_flush does not lose the tail. If the owning engine was already destroyed, the
-    // weak_ptr has expired and we skip flushing rather than dereferencing freed memory.
+    // Anything still buffered is written before the handle goes away if the engine is still alive
+    // and inside an active update session. Session lifetime belongs to the caller.
     try {
         if (auto impl = plan->impl_weak.lock()) {
-            {
+            if (impl->in_update_session()) {
                 std::lock_guard<std::mutex> guard(plan->commit_mu);
                 flush_pending(*impl, *plan);
             }
-            impl->end_update_session(true);
         }
     } catch (...) {
         // Deliberately swallowed: there is no way to report it and the handle is going away

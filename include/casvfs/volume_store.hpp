@@ -54,6 +54,9 @@ public:
     // hash-based lookups, commits or GC transparently reload local_index.bin on demand.
     // Direct reads via read_chunk_by_loc() never trigger a reload.
     void unload_index();
+    // Eagerly loads local_index.bin (and seed/local_index.bin if configured). Returns false if
+    // an existing index file on disk cannot be parsed.
+    bool ensure_index_loaded() const;
     bool is_index_loaded() const;
     // Monotonic counter bumped whenever new chunks are durably committed or the index is rebuilt.
     uint64_t commit_epoch() const noexcept {
@@ -82,9 +85,10 @@ public:
     // errno is meaningful (0 = unknown).
     enum class CommitFailure {
         None = 0,
-        HashMismatch,   // a chunk's ciphertext does not hash to its chunk_id
-        VolumeWrite,    // appending a frame or fsyncing a volume failed
-        IndexPersist,   // the chunks landed but local_index.bin could not be saved
+        HashMismatch,    // a chunk's ciphertext does not hash to its chunk_id
+        VolumeWrite,     // appending a frame or fsyncing a volume failed
+        IndexPersist,    // the chunks landed but local_index.bin could not be saved
+        SessionInactive, // CasVfs::commit_downloaded_chunks called outside an update session
     };
     struct CommitError {
         CommitFailure reason = CommitFailure::None;

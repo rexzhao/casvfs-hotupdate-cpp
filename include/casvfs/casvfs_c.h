@@ -120,7 +120,31 @@ CASVFS_API uint32_t CASVFS_CALL casvfs_target_tip_version(const casvfs_target_t*
  * checks to decide whether an undo is worth offering. */
 CASVFS_API size_t CASVFS_CALL casvfs_target_patch_count(const casvfs_target_t* target);
 
+/* Releases any cached decrypted file table held inside `target` (populated lazily on the first
+ * casvfs_plan_build() to accelerate repeated streaming plans on the same target). Safe to call at
+ * any time; the next build repopulates the cache on demand. */
+CASVFS_API void CASVFS_CALL casvfs_target_release_cache(casvfs_target_t* target);
+
 CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target);
+
+/* Update session lifecycle (reference-counted; calls may be nested).
+ *
+ * Entering a session loads the local chunk hash index needed for planning and committing
+ * downloads. Outside an active update session, casvfs_plan_create(), casvfs_plan_build(),
+ * casvfs_plan_commit_range() and casvfs_plan_flush() fail (NULL / CASVFS_ERR_INVALID_ARG).
+ * Runtime reads, casvfs_activate_target() and casvfs_run_gc() work both inside and outside a
+ * session.
+ *
+ * For high-frequency streaming downloads, keep one session open and reuse one casvfs_target_t
+ * across a burst of small plans so both the local chunk index and the target's decrypted file
+ * table stay warm, then call casvfs_end_update_session() and casvfs_target_destroy() when idle
+ * to return to minimal runtime memory. */
+CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engine);
+
+/* Leaves an update session. When the outermost session ends, pending runtime bindings are
+ * synchronized and the local chunk hash index is unloaded. Returns CASVFS_ERR_INVALID_ARG if no
+ * session is active. */
+CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine);
 
 /* Publishes a target: its base becomes the mounted release and its patches become the overlay.
  *
@@ -139,6 +163,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
  * Two phases: configure, build once, then fetch and commit. Nothing about the pack format reaches
  * the caller - no chunk ids, no offsets within a range, no nested pointer arrays.
  *
+ *     casvfs_begin_update_session(engine);
  *     casvfs_plan_t* plan = casvfs_plan_create(engine, target);
  *     casvfs_plan_add_tag(plan, "core");
  *     size_t n = 0;
@@ -151,6 +176,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
  *     }
  *     casvfs_plan_flush(engine, plan);
  *     casvfs_plan_destroy(plan);
+ *     casvfs_end_update_session(engine);
  *
  * A plan is bound to the engine that created it and copies the target, so the target may be
  * destroyed first. Plans should be destroyed before their engine; if an engine is destroyed first,

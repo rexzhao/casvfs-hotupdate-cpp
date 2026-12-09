@@ -574,6 +574,15 @@ void VolumeStore::unload_index() {
     }
 }
 
+bool VolumeStore::ensure_index_loaded() const {
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        if (index_loaded_ && (!seed_loaded_ || seed_index_loaded_)) return true;
+    }
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    return ensure_index_loaded_locked();
+}
+
 bool VolumeStore::is_index_loaded() const {
     std::shared_lock<std::shared_mutex> lock(mu_);
     return index_loaded_ && (!seed_loaded_ || seed_index_loaded_);

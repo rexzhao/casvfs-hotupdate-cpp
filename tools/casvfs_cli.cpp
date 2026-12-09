@@ -252,6 +252,9 @@ static void explain_commit_failure(const casvfs::VolumeStore::CommitError& why,
         case casvfs::VolumeStore::CommitFailure::IndexPersist:
             std::cerr << "chunks were written but local_index.bin could not be saved" << '\n';
             break;
+        case casvfs::VolumeStore::CommitFailure::SessionInactive:
+            std::cerr << "no update session is active" << '\n';
+            break;
         case casvfs::VolumeStore::CommitFailure::None:
             std::cerr << "unknown error" << '\n';
             break;
@@ -1040,6 +1043,12 @@ int cmd_plan(int argc, char** argv) {
     }
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
+    casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
+    if (!update_session) {
+        std::cerr << "Failed to load local store index for planning\n";
+        return 1;
+    }
+
     // Every run is narrowed by what the command line says and nothing else: the store keeps no
     // notion of what it "owns", so there is nothing to fall back to.
     const std::string default_filter;
@@ -1227,6 +1236,12 @@ int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
         target.patches.push_back(std::move(patch));
     }
 
+    casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
+    if (!update_session) {
+        std::cerr << "Failed to load local store index for patch sync\n";
+        return 1;
+    }
+
     const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
     std::vector<casvfs::VolumeStore::PendingChunk> chunks;
     uint64_t fetched = 0;
@@ -1351,6 +1366,12 @@ int cmd_sync(int argc, char** argv) {
     }
     for (const auto& kv : keys) {
         vfs.add_key(kv.first, kv.second);
+    }
+
+    casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
+    if (!update_session) {
+        std::cerr << "Failed to load local store index for sync\n";
+        return 1;
     }
 
     // Chunks land in bounded batches: a first install is 12-43 GB, and buffering the whole
@@ -1717,6 +1738,12 @@ int cmd_activate(int argc, char** argv) {
         // Always checked. An earlier version skipped this when the store already had a version
         // mounted and no selector was given - which is exactly the upgrade case, the one where an
         // operator most needs to be told the download is incomplete.
+        casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
+        if (!update_session) {
+            std::cerr << "Cannot activate v" << m.version
+                      << ": failed to load local store index.\n";
+            return 1;
+        }
         const auto missing = vfs.compute_missing_chunks(m, filter);
         if (!missing.empty()) {
             std::cerr << "Cannot activate v" << m.version << ": " << missing.size()

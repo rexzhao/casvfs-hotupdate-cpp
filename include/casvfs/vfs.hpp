@@ -114,6 +114,7 @@ struct ReleaseTarget {
 struct FileTableSnapshot;
 struct OpenEntryBox;
 struct CompactEnvelopeData;
+struct TargetPlanCache;
 
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
 // Handles may be destroyed after the VFS, but reads require a live originating VFS.
@@ -255,6 +256,16 @@ public:
         const SyncFilter& filter,
         const SyncPlanOptions& opts = SyncPlanOptions{},
         std::string* why = nullptr) const;
+    // Same as build_range_sync_plan(), reusing (or lazily populating) a TargetPlanCache owned by
+    // the caller (e.g., casvfs_target_t) so repeated single-file / small-tag plans on the same
+    // target skip re-decrypting the manifest (< 0.1 ms per single-file plan).
+    std::vector<MergedRangeRequest> build_range_sync_plan_cached(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::mutex& cache_mu,
+        const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{},
+        std::string* why = nullptr) const;
 
     // Publishes a target: the base becomes the mounted release and the patches become its overlay.
     // Atomic from a reader's point of view - the table is built from the merged view and swapped
@@ -328,10 +339,36 @@ public:
     // Active open-handle snapshots retained for GC pinning (pruned on GC).
     size_t tracked_snapshot_count() const;
     uint32_t current_version() const;
-    // Hot-update session scoping (used by casvfs_plan_t): keeps VolumeStore's hash index loaded
-    // across multi-range commits and rebinds/unloads back to compact runtime mode on session end.
-    void begin_update_session() const;
-    void end_update_session(bool rebind_if_stale = true) const;
+    // Explicit update session lifecycle. Calls may be nested (reference-counted).
+    // Outside an active session, compute_missing_chunks(), build_range_sync_plan() and
+    // commit_downloaded_chunks() fail; runtime reads, activate_target() and run_gc() remain
+    // available both inside and outside a session.
+    bool begin_update_session() const;
+    bool end_update_session(bool rebind_if_stale = true) const;
+    bool in_update_session() const noexcept {
+        return active_update_sessions_.load(std::memory_order_acquire) > 0;
+    }
+
+    // RAII guard for C++ callers around plan/commit work.
+    class UpdateSessionGuard {
+    public:
+        explicit UpdateSessionGuard(const CasVfs& vfs)
+            : vfs_(&vfs), active_(vfs.begin_update_session()) {}
+        ~UpdateSessionGuard() { release(); }
+        UpdateSessionGuard(const UpdateSessionGuard&) = delete;
+        UpdateSessionGuard& operator=(const UpdateSessionGuard&) = delete;
+        explicit operator bool() const noexcept { return active_; }
+        void release() {
+            if (active_ && vfs_) {
+                vfs_->end_update_session(true);
+                active_ = false;
+            }
+        }
+    private:
+        const CasVfs* vfs_ = nullptr;
+        bool          active_ = false;
+    };
+
     // Forces a one-time rebind if new chunks landed while the mounted table still has missing chunks.
     void sync_runtime_bindings(bool unload_after = true) const;
     // Low-level access: callers must externally serialize direct store mutations
@@ -440,6 +477,9 @@ private:
     // Only currently open VirtualFileHandles are pinned here (0 bytes for unopened files).
     mutable std::mutex open_pins_mu_;
     mutable std::vector<std::weak_ptr<OpenEntryBox>> open_pins_;
+    // Serializes begin_update_session() / end_update_session() transitions (lock order:
+    // session_mu_ -> state_mu_ -> VolumeStore::mu_).
+    mutable std::mutex session_mu_;
     mutable std::atomic<uint32_t> active_update_sessions_{0};
     mutable std::atomic<uint64_t> table_generation_{0};
     // Monotonic counter bumped only when the logical mounted view changes (init, activate_target,
