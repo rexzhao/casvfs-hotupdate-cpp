@@ -340,6 +340,30 @@ void test_end_to_end_lifecycle() {
         check(f != nullptr, "casvfs_open v1 scene_01 failed");
         check(casvfs_file_size(f) == scene_v1.size(), "v1 file_size mismatch");
 
+        // The by-path form must agree with the handle form, and must not need one.
+        {
+            uint64_t by_path = 0;
+            check(casvfs_file_size_by_path(eng, "ab/scene_01.ab", &by_path) == CASVFS_OK,
+                  "file_size_by_path must succeed for a served path");
+            check(by_path == scene_v1.size(), "file_size_by_path must match the handle form");
+            check(by_path == casvfs_file_size(f),
+                  "the two size calls must never disagree");
+
+            by_path = 0;
+            check(casvfs_file_size_by_path(eng, "ab/no_such_file.ab", &by_path) ==
+                      CASVFS_ERR_NOT_FOUND,
+                  "an unserved path must report NOT_FOUND");
+            check(by_path == 0, "a failed lookup must not write the output");
+            check(casvfs_file_size_by_path(eng, "ab/scene_01.ab", nullptr) ==
+                      CASVFS_ERR_INVALID_ARG,
+                  "a null output must be rejected");
+            check(casvfs_file_size_by_path(nullptr, "ab/scene_01.ab", &by_path) ==
+                      CASVFS_ERR_INVALID_ARG,
+                  "a null engine must be rejected");
+            check(casvfs_file_size_by_path(eng, nullptr, &by_path) == CASVFS_ERR_INVALID_ARG,
+                  "a null path must be rejected");
+        }
+
         std::vector<std::thread> threads;
         for (int t = 0; t < 4; ++t) {
             threads.emplace_back([&, t]() {
@@ -8050,6 +8074,16 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
 
     std::string out;
     // v100 base, then a three-step delta line.
+    //
+    // A batch of files that never changes, so the manifest is far larger than any single step's
+    // patch. Without them the manifest is one entry (a few hundred bytes) and the size-budget rule
+    // cuts the chain immediately - the fixture would then be measuring that rule instead of the
+    // reachability this test is about. The margin also keeps the outcome stable across compilers,
+    // whose metadata differs by a few bytes.
+    for (int i = 0; i < 400; ++i) {
+        block[0] = static_cast<uint8_t>(i);
+        write_file(dir / "src" / "ab" / ("stable" + std::to_string(i) + ".bin"), block);
+    }
     seed(1);
     write_file(dir / "src" / "ab" / "f.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
@@ -8120,18 +8154,16 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
         // 103->300 reaches the newest release, so a client on v103 can use it. Whether its packs are
         // counted depends on the budget rule below: this fixture's manifests are a few hundred
         // bytes and the patch is comparable, so a chain of one may already exceed the manifest it
-        // replaces. Assert the decision is *made* (the release stays shippable either way) rather
-        // than asserting a particular side of a size comparison that the fixture does not control.
-        // These fixtures build manifests of a few hundred bytes, so a single patch is already
-        // comparable to the manifest it would replace and the budget rule fires immediately. What
-        // must hold either way is that retain reached a decision and printed it, and that the
-        // baseline itself is never dropped.
-        check(out.find("stopping the patch chain") != std::string::npos ||
-                  out.find("manifest_patch_v0103_to_v0300") != std::string::npos,
-              ("retain must decide about the chain: " + out).c_str());
-        check(out.find("pack_v0300_base_000.bin") != std::string::npos,
-              "the baseline pack must be kept regardless of the patch decision");
-        (void)keep_part;
+        // The 103->300 patch reaches the newest release and costs a few hundred bytes against a
+        // manifest of kilobytes, so it is kept - and so is the pre-baseline pack it consumes. A
+        // client on v103 can still move; the versions below it are stranded and reclaimed.
+        check(keep_part.find("pack_v0103_delta_000.bin") != std::string::npos,
+              ("the pack a live patch consumes must be kept: " + keep_part).c_str());
+        check(keep_part.find("pack_v0300_base_000.bin") != std::string::npos,
+              "the baseline pack must be kept");
+        const std::string drop_part = out.substr(drop_at);
+        check(drop_part.find("pack_v0101_delta_000.bin") != std::string::npos,
+              ("a pack nothing can reach must be reclaimable: " + drop_part).c_str());
     }
 
     std::cout << "[PASS] test_retain_keeps_patches_that_lead_to_the_newest_manifest\n";

@@ -574,6 +574,21 @@ CASVFS_API uint64_t CASVFS_CALL casvfs_file_size(const casvfs_file_t* file) {
     return file->handle->entry->raw_size;
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_path(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    uint64_t* out_size) {
+    if (!engine || !engine->impl || !virtual_path || !out_size) return CASVFS_ERR_INVALID_ARG;
+    try {
+        uint64_t size = 0;
+        if (!engine->impl->file_size(virtual_path, size)) return CASVFS_ERR_NOT_FOUND;
+        *out_size = size;
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
     casvfs_engine_t* engine,
     const casvfs_file_t* file,

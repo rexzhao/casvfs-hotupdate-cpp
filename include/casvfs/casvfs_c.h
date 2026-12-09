@@ -289,7 +289,24 @@ CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
     casvfs_engine_t* engine,
     const char* virtual_path);
 
+/* Size of the file `file` was opened for. 0 for a NULL or closed handle. */
 CASVFS_API uint64_t CASVFS_CALL casvfs_file_size(const casvfs_file_t* file);
+
+/* Size of a served file, without opening it.
+ *
+ * Same answer as casvfs_open + casvfs_file_size + casvfs_close, minus the handle: opening allocates
+ * a reference-counted node for a value the file table already holds. Callers that poll a batch of
+ * paths per frame should use this one.
+ *
+ *   CASVFS_OK             - *out_size written
+ *   CASVFS_ERR_INVALID_ARG - engine, virtual_path or out_size is NULL
+ *   CASVFS_ERR_NOT_FOUND  - this engine serves no such path (locked envelope, not in this release,
+ *                           or never activated)
+ */
+CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_path(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    uint64_t* out_size);
 
 /* Returns bytes read (>=0; 0 at/past EOF with graceful truncation), or negative error code */
 CASVFS_API int64_t CASVFS_CALL casvfs_read_at(

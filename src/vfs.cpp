@@ -874,6 +874,14 @@ bool CasVfs::file_exists(const std::string& virtual_path) const {
     return file_table_.find(virtual_path) != file_table_.end();
 }
 
+bool CasVfs::file_size(const std::string& virtual_path, uint64_t& out_size) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const auto it = file_table_.find(virtual_path);
+    if (it == file_table_.end() || !it->second) return false;
+    out_size = it->second->raw_size;
+    return true;
+}
+
 std::vector<std::string> CasVfs::list_files() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     std::vector<std::string> out;

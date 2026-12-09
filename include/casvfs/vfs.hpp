@@ -288,6 +288,11 @@ public:
     // Graceful EOF truncation: returns 0 at/past EOF, clamps to raw_size - pos, <0 on error
     int64_t read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst, size_t len) const;
     bool file_exists(const std::string& virtual_path) const;
+    // Size of a served file, without opening it. Returns false for a path this engine does not
+    // serve - the same answer open() gives by returning null, but without the handle allocation.
+    // Callers that poll for readiness do this thousands of times per frame; open() there would be
+    // a make_shared per file for a value the table already holds.
+    bool file_size(const std::string& virtual_path, uint64_t& out_size) const;
     std::vector<std::string> list_files() const;
 
     // Exception helper for VideoPlayer / SQLite native plugins requiring a physical file path
