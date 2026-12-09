@@ -219,6 +219,54 @@ bool parse_index_into_seed(const std::string& path,
     return true;
 }
 
+enum class AtomicReplaceStatus { Ok, FailedBeforeRename, FailedAfterRename };
+
+AtomicReplaceStatus atomic_replace_file_status(const std::string& staging_path,
+                                               const std::string& dst_path) {
+    std::error_code ec;
+    if (!fsync_file_path(staging_path)) {
+        fs::remove(fsutf8::path_from_utf8(staging_path), ec);
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+    if (!atomic_rename_path(staging_path, dst_path)) {
+        fs::remove(fsutf8::path_from_utf8(staging_path), ec);
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+    // The file fsync above does not make the renamed directory entry durable.
+    if (!fsync_directory_path(fsutf8::path_from_utf8(dst_path).parent_path())) {
+        return AtomicReplaceStatus::FailedAfterRename;
+    }
+    return AtomicReplaceStatus::Ok;
+}
+
+AtomicReplaceStatus atomic_write_file_status(const std::string& path,
+                                             const uint8_t* data, size_t len) {
+    const std::string tmp = make_staging_path(path);
+    std::error_code ec;
+    {
+        std::ofstream ofs(fsutf8::path_from_utf8(tmp), std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            fs::remove(fsutf8::path_from_utf8(tmp), ec);
+            return AtomicReplaceStatus::FailedBeforeRename;
+        }
+        if (len > 0) {
+            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+            if (!ofs) {
+                ofs.close();
+                fs::remove(fsutf8::path_from_utf8(tmp), ec);
+                return AtomicReplaceStatus::FailedBeforeRename;
+            }
+        }
+        ofs.flush();
+        if (!ofs) {
+            ofs.close();
+            fs::remove(fsutf8::path_from_utf8(tmp), ec);
+            return AtomicReplaceStatus::FailedBeforeRename;
+        }
+    }
+    return atomic_replace_file_status(tmp, path);
+}
+
 } // namespace
 
 // Closes whatever the handle owns. Runs when the last reader lets go, which may be long after
@@ -401,33 +449,7 @@ bool VolumeStore::create_directories_durable(const std::string& path) {
 }
 
 bool VolumeStore::atomic_write_file(const std::string& path, const uint8_t* data, size_t len) {
-    // Never share one staging name between writers: two concurrent saves of the
-    // same destination would truncate each other's partial output and both
-    // attempt the same rename, publishing a torn file or a spurious failure.
-    const std::string tmp = make_staging_path(path);
-    std::error_code ec;
-    {
-        std::ofstream ofs(fsutf8::path_from_utf8(tmp), std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            fs::remove(fsutf8::path_from_utf8(tmp), ec);
-            return false;
-        }
-        if (len > 0) {
-            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-            if (!ofs) {
-                ofs.close();
-                fs::remove(fsutf8::path_from_utf8(tmp), ec);
-                return false;
-            }
-        }
-        ofs.flush();
-        if (!ofs) {
-            ofs.close();
-            fs::remove(fsutf8::path_from_utf8(tmp), ec);
-            return false;
-        }
-    }
-    return atomic_replace_file(tmp, path);
+    return atomic_write_file_status(path, data, len) == AtomicReplaceStatus::Ok;
 }
 
 std::string VolumeStore::staging_path_for(const std::string& dst_path) {
@@ -436,17 +458,7 @@ std::string VolumeStore::staging_path_for(const std::string& dst_path) {
 
 bool VolumeStore::atomic_replace_file(const std::string& staging_path,
                                       const std::string& dst_path) {
-    std::error_code ec;
-    if (!fsync_file_path(staging_path)) {
-        fs::remove(fsutf8::path_from_utf8(staging_path), ec);
-        return false;
-    }
-    if (!atomic_rename_path(staging_path, dst_path)) {
-        fs::remove(fsutf8::path_from_utf8(staging_path), ec);
-        return false;
-    }
-    // The file fsync above does not make the renamed directory entry durable.
-    return fsync_directory_path(fsutf8::path_from_utf8(dst_path).parent_path());
+    return atomic_replace_file_status(staging_path, dst_path) == AtomicReplaceStatus::Ok;
 }
 
 bool VolumeStore::fsync_directory(const std::string& dir_path) {
@@ -492,7 +504,9 @@ bool VolumeStore::init() {
     } else {
         index_loaded_ = true;
         if (seed_loaded_ && !seed_index_loaded_) {
-            parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_);
+            if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
+                return false;
+            }
             seed_index_loaded_ = true;
         }
         update_cached_chunk_count_locked();
@@ -593,7 +607,7 @@ bool VolumeStore::index_matches_volumes_locked() const {
     return indexed_ends.empty(); // No index references to missing volumes.
 }
 
-bool VolumeStore::save_index_file_locked() {
+VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked() {
     const auto& entries = index_->entries();
     const size_t total = 12 + entries.size() * 48 + 4;
     std::vector<uint8_t> buf(total);
@@ -610,7 +624,16 @@ bool VolumeStore::save_index_file_locked() {
     }
     const uint32_t c = crc32(buf.data(), total - 4);
     put_le32(buf.data() + total - 4, c);
-    return atomic_write_file(index_path(), buf.data(), buf.size());
+    switch (atomic_write_file_status(index_path(), buf.data(), buf.size())) {
+        case AtomicReplaceStatus::Ok:                 return PersistResult::Ok;
+        case AtomicReplaceStatus::FailedBeforeRename: return PersistResult::FailedBeforeRename;
+        case AtomicReplaceStatus::FailedAfterRename:  return PersistResult::FailedAfterRename;
+    }
+    return PersistResult::FailedBeforeRename;
+}
+
+bool VolumeStore::save_index_file_locked() {
+    return save_index_file_detailed_locked() == PersistResult::Ok;
 }
 
 bool VolumeStore::has_chunk(const Hash32& chunk_id) const {
@@ -1037,6 +1060,23 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     // index entry points at - an unindexed tail the next start would either silently drop or
     // rebuild from. Rolled back below instead of left for the disk to fill up with.
     std::map<uint32_t, uint64_t> volume_start_size;
+    const uint32_t prev_active_vol_id   = active_vol_id_;
+    const uint64_t prev_active_vol_size = active_vol_size_;
+
+    // Safe to call ONLY before local_index.bin has been renamed to reference these frames.
+    auto roll_back_appends = [&]() {
+        close_write_stream_locked();
+        for (const auto& kv : volume_start_size) {
+            std::error_code ec;
+            if (kv.second == 0) {
+                fs::remove(fsutf8::path_from_utf8(volume_path(kv.first)), ec);
+            } else {
+                fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
+            }
+        }
+        active_vol_id_   = prev_active_vol_id;
+        active_vol_size_ = prev_active_vol_size;
+    };
 
     // Phase 1: Append verified ciphertext chunks to active volume(s).
     //
@@ -1059,18 +1099,9 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         errno = 0;
         if (!append_frame_locked(c.chunk_id, c.ciphertext.data(),
                                  static_cast<uint32_t>(c.ciphertext.size()), rec)) {
-            // Read errno before closing: close_write_stream_locked() does its own file
-            // operations and is free to overwrite it, which would report the wrong cause
-            // (or none) for the failure that actually happened.
+            // Read errno before rollback: closing/truncating files can overwrite it.
             const int saved_errno = errno;
-            close_write_stream_locked();
-            // append_frame_locked() already truncated the volume it was writing; the earlier
-            // volumes of this batch still hold frames nothing will ever reference.
-            for (const auto& kv : volume_start_size) {
-                std::error_code ec;
-                fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
-                if (kv.first == active_vol_id_) active_vol_size_ = kv.second;
-            }
+            roll_back_appends();
             return fail(CommitFailure::VolumeWrite, saved_errno);
         }
         touched_vols.insert(rec.vol_id);
@@ -1083,7 +1114,11 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
 
     for (uint32_t vid : touched_vols) {
         errno = 0;
-        if (!fsync_volume_locked(vid)) return fail(CommitFailure::VolumeWrite, errno);
+        if (!fsync_volume_locked(vid)) {
+            const int saved_errno = errno;
+            roll_back_appends();
+            return fail(CommitFailure::VolumeWrite, saved_errno);
+        }
     }
 
     // Phase 2: Batch-update local index & persist atomically.
@@ -1104,10 +1139,17 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     // report 0 every time, because the `errno = 0` meant to clear a stale value would instead
     // wipe the one the failure just set.
     errno = 0;
-    if (!save_index_file_locked()) {
+    const PersistResult persist = save_index_file_detailed_locked();
+    if (persist != PersistResult::Ok) {
         const int saved_errno = errno;
         for (const auto& kv : new_entries) index_->erase(kv.first);
         for (const auto& kv : previous) index_->insert_or_assign(kv.first, kv.second);
+        // Only truncate volume tails if the index rename itself never happened. If the rename
+        // already succeeded and only directory fsync failed, the on-disk local_index.bin already
+        // references those frames - truncating them would corrupt the store.
+        if (persist == PersistResult::FailedBeforeRename) {
+            roll_back_appends();
+        }
         return fail(CommitFailure::IndexPersist, saved_errno);
     }
     update_cached_chunk_count_locked();
@@ -1193,7 +1235,9 @@ bool VolumeStore::rebuild_index_from_volumes() {
     *index_ = std::move(rebuilt);
     index_loaded_ = true;
     if (seed_loaded_ && !seed_index_loaded_) {
-        parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_);
+        if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
+            return false;
+        }
         seed_index_loaded_ = true;
     }
     update_cached_chunk_count_locked();
@@ -1461,10 +1505,17 @@ GcStats VolumeStore::run_gc_with_locs(
         for (const auto& r : relocated) {
             index_->insert_or_assign(r.chunk_id, r.new_rec);
         }
-        if (!save_index_file_locked()) {
-            // Roll back in-memory index and keep old volume intact
+        const PersistResult persist = save_index_file_detailed_locked();
+        if (persist != PersistResult::Ok) {
+            // Roll back in-memory index and keep old volume intact.
             for (const auto& e : entries) {
                 index_->insert_or_assign(e.chunk_id, e.rec);
+            }
+            // Only remove/truncate relocated frames when the index rename never took effect.
+            // If rename succeeded and only dir-fsync failed, local_index.bin on disk already
+            // points at the relocated frames.
+            if (persist == PersistResult::FailedBeforeRename) {
+                roll_back_appends();
             }
             continue;
         }

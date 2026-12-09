@@ -40,9 +40,22 @@ std::string last_load_error() {
 
 void* open_library(const std::string& path) {
 #if defined(_WIN32)
-    // No AddDllDirectory games: the plugin sits next to the CLI, and its own dependencies are the
-    // plugin author's problem to co-locate.
-    return reinterpret_cast<void*>(LoadLibraryExA(path.c_str(), nullptr, 0));
+    // Convert UTF-8 path (e.g. from executable_directory() or CLI argv) to UTF-16 so non-ASCII
+    // directories work regardless of the Windows ANSI code page. Keep flags=0 so relative paths
+    // stay valid and the plugin's co-located dependencies follow normal Windows search rules.
+    if (path.empty()) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                      path.data(), static_cast<int>(path.size()), nullptr, 0);
+    if (n <= 0) return nullptr;
+    std::wstring wide(static_cast<size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            path.data(), static_cast<int>(path.size()), wide.data(), n) <= 0) {
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(LoadLibraryExW(wide.c_str(), nullptr, 0));
 #else
     return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif

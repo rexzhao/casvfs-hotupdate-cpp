@@ -189,6 +189,8 @@ private:
     void close_read_handles();
     bool load_index_file();
     bool index_matches_volumes_locked() const;
+    enum class PersistResult { Ok, FailedBeforeRename, FailedAfterRename };
+    PersistResult save_index_file_detailed_locked();
     bool save_index_file_locked();
     bool ensure_active_volume_locked(uint64_t incoming_frame_bytes);
     bool append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher, uint32_t comp_len,

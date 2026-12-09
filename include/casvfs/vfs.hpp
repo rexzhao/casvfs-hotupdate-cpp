@@ -343,7 +343,7 @@ private:
     // Reads a persisted manifest back from current_manifest_source_path_.
     bool load_current_manifest_locked(Manifest& out) const;
     bool save_release_file(const std::string& path, const Manifest& manifest);
-    void rebuild_file_table_locked() const;
+    bool rebuild_file_table_locked() const;
     void rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const;
     bool ensure_fresh_binding_for_missing() const;
     // One already-decrypted compact layer of a target. Produced by whoever authenticated it,
@@ -442,6 +442,9 @@ private:
     mutable std::vector<std::weak_ptr<OpenEntryBox>> open_pins_;
     mutable std::atomic<uint32_t> active_update_sessions_{0};
     mutable std::atomic<uint64_t> table_generation_{0};
+    // Monotonic counter bumped only when the logical mounted view changes (init, activate_target,
+    // add_key, remove_key), NOT on pure chunk-location rebinds. Guarded by state_mu_.
+    mutable uint64_t view_epoch_ = 0;
     // Leaf-locked transient hints mapping planned missing chunk_id -> table slot for <0.1 ms
     // incremental binding in commit_downloaded_chunks() without re-decrypting current_manifest.bin.
     mutable std::mutex rebind_hints_mu_;

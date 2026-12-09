@@ -210,6 +210,8 @@ bool CasVfs::init() {
 
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
+        ++view_epoch_;
+        cache_.clear();
         current_version_              = has_next_release ? next_release.version : 0u;
         current_manifest_image_hash_  = next_hash;
         current_manifest_source_path_ = std::move(next_source_path);
@@ -229,6 +231,7 @@ bool CasVfs::init() {
 
 void CasVfs::add_key(uint32_t key_id, const Key32& key) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
+    ++view_epoch_;
     keyring_.set_key(key_id, key);
     if (has_current_release_) {
         rebuild_file_table_locked();
@@ -237,6 +240,7 @@ void CasVfs::add_key(uint32_t key_id, const Key32& key) {
 
 void CasVfs::remove_key(uint32_t key_id) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
+    ++view_epoch_;
     keyring_.remove_key(key_id);
     if (has_current_release_) {
         rebuild_file_table_locked();
@@ -250,17 +254,19 @@ std::vector<uint32_t> CasVfs::key_ids() const {
     return ids;
 }
 
-void CasVfs::rebuild_file_table_locked() const {
+bool CasVfs::rebuild_file_table_locked() const {
     if (!has_current_release_) {
         publish_compact_layers_locked({});
-        return;
+        return true;
     }
     Manifest base_manifest{};
     if (!load_current_manifest_locked(base_manifest)) {
-        publish_compact_layers_locked({});
-        return;
+        // Keep the previous table intact on a transient disk-read error rather than wiping it
+        // (which would make a subsequent GC treat all live chunks as garbage).
+        return false;
     }
     rebuild_file_table_from_manifest_locked(base_manifest);
+    return true;
 }
 
 void CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const {
@@ -868,6 +874,7 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
         has_current_release_          = true;
     }
 
+    ++view_epoch_;
     applied_patches_ = target.patches;
     publish_compact_layers_locked(std::move(layers));
     return true;
@@ -1474,6 +1481,7 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
                 box->entry.tags         = table_->tags.get_tags(fi, table_->files[fi].tag_set_id);
                 box->entry.content_key  = table_->file_content_key(fi);
                 box->bound_commit_epoch = table_->bound_commit_epoch;
+                box->view_epoch         = view_epoch_;
 
                 uint64_t raw_offset = 0;
                 for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t rlen, uint8_t flags) {
@@ -1726,7 +1734,8 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
                     plain = load_plaintext_chunk_by_loc(c.is_seed, c.vol_id, c.offset,
                                                         c.comp_len, c.raw_len, c.flags,
                                                         box->entry.content_key);
-                } else if (store_.commit_epoch() != box->bound_commit_epoch) {
+                } else if (view_epoch_ == box->view_epoch &&
+                           store_.commit_epoch() != box->bound_commit_epoch) {
                     need_rebind = true;
                 } else {
                     return -1;
@@ -1735,7 +1744,9 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
             if (need_rebind) {
                 ensure_fresh_binding_for_missing();
                 std::shared_lock<std::shared_mutex> lock(state_mu_);
-                if (!table_) return -1;
+                // Refuse cross-version rebind: if another release/patch/key view was published
+                // since this handle was opened, the path in `table_` may point to different bytes.
+                if (!table_ || view_epoch_ != box->view_epoch) return -1;
                 const uint32_t fi = table_->paths.find(box->entry.virtual_path);
                 if (fi == FrontCodedPaths::kNotFound) return -1;
                 bool found = false;
@@ -1875,10 +1886,11 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         std::unique_lock<std::shared_mutex> lock(state_mu_);
 
         // If chunks were committed since the table was last bound, rebind first so live_locs
-        // sees every chunk belonging to kept files in the mounted table.
+        // sees every chunk belonging to kept files in the mounted table. Abort GC if the
+        // on-disk manifest cannot be read rather than sweeping with an incomplete live set.
         if (has_current_release_ && table_ && table_->has_missing_chunks &&
             store_.commit_epoch() != table_->bound_commit_epoch) {
-            rebuild_file_table_locked();
+            if (!rebuild_file_table_locked()) return {};
         }
 
         if (has_current_release_ && table_ && !table_->files.empty()) {
@@ -1931,31 +1943,33 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
 
         if (need_disk_manifest) {
             Manifest base_manifest{};
-            if (load_current_manifest_locked(base_manifest)) {
+            // Locked/unreadable envelopes or an applied patch chain require current_manifest.bin
+            // to build a complete live set. Never sweep on a read failure: collecting without
+            // those chunks would delete live locked-event or base-release data.
+            if (!load_current_manifest_locked(base_manifest)) return {};
+            for (const auto& env : base_manifest.envelopes) {
+                Key32 key{};
+                const bool locked = !keyring_.get_key(env.key_id, key);
+                if (!locked && current_unreadable_keys_.find(env.key_id) ==
+                                   current_unreadable_keys_.end()) {
+                    continue;
+                }
+                for (const auto& dp : env.download_plan) live_hashes.insert(dp.chunk_id);
+            }
+
+            if (chain_on_release) {
                 for (const auto& env : base_manifest.envelopes) {
                     Key32 key{};
-                    const bool locked = !keyring_.get_key(env.key_id, key);
-                    if (!locked && current_unreadable_keys_.find(env.key_id) ==
-                                       current_unreadable_keys_.end()) {
+                    if (!keyring_.get_key(env.key_id, key)) continue;
+                    std::vector<FileEntry> entries;
+                    if (!open_envelope(env, key,
+                                       expected_envelope_aad(base_manifest.version, env.key_id),
+                                       entries)) {
                         continue;
                     }
-                    for (const auto& dp : env.download_plan) live_hashes.insert(dp.chunk_id);
-                }
-
-                if (chain_on_release) {
-                    for (const auto& env : base_manifest.envelopes) {
-                        Key32 key{};
-                        if (!keyring_.get_key(env.key_id, key)) continue;
-                        std::vector<FileEntry> entries;
-                        if (!open_envelope(env, key,
-                                           expected_envelope_aad(base_manifest.version, env.key_id),
-                                           entries)) {
-                            continue;
-                        }
-                        for (const auto& fe : entries) {
-                            if (!compiled.matches(fe)) continue;
-                            for (const auto& c : fe.chunks) live_hashes.insert(c.chunk_id);
-                        }
+                    for (const auto& fe : entries) {
+                        if (!compiled.matches(fe)) continue;
+                        for (const auto& c : fe.chunks) live_hashes.insert(c.chunk_id);
                     }
                 }
             }
@@ -2072,6 +2086,9 @@ bool CasVfs::rebuild_index() {
     const bool ok = store_.rebuild_index_from_volumes();
     if (ok) {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
+        // Truncating corrupt volume tails allows subsequent appends to reuse the same
+        // (vol_id, offset), so drop location-keyed plaintext cache entries.
+        cache_.clear();
         if (has_current_release_ && table_ && !table_->files.empty()) {
             rebuild_file_table_locked();
         }

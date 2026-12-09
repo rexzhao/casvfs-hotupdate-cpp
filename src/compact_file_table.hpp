@@ -673,6 +673,7 @@ struct OpenEntryBox {
     FileEntry               entry;
     std::vector<ChunkState> chunks;
     uint64_t                bound_commit_epoch = 0;
+    uint64_t                view_epoch         = 0;
 };
 
 } // namespace casvfs

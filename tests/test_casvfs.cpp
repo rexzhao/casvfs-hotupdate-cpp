@@ -10713,6 +10713,259 @@ void test_incremental_rebind_and_offlock_fallback() {
     std::cout << "[PASS] test_incremental_rebind_and_offlock_fallback\n";
 }
 
+// Regression suite for review hardening fixes:
+//   1. run_gc() aborts without sweeping when current_manifest.bin is unreadable while a locked
+//      envelope exists.
+//   2. read_at() on an old-version handle whose chunk was missing refuses cross-version rebind
+//      after activating a new release with the same path and raw_len.
+//   3. rebuild_index() clears ChunkLruCache so a reused (vol_id, offset) never serves stale bytes.
+//   4. casvfs_plan_destroy() after casvfs_destroy(engine) does not UAF; casvfs_plan_build() fails
+//      cleanly with CASVFS_ERR_INVALID_ARG.
+//   5. casvfs_read_at() rejects a file handle opened on a different engine.
+void test_review_hardening_fixes() {
+    const fs::path root = test_temp_root() / "casvfs_test_review_hardening";
+    fs::remove_all(root);
+
+    const Key32 key0 = {0x42, 0x43, 0x44, 0x45};
+    const Key32 key1 = {0x91, 0x92, 0x93, 0x94};
+    const Key32 content_key0 = derive_content_key(key0);
+    const Key32 content_key1 = derive_content_key(key1);
+    const Key32 salt{};
+
+    auto make_chunk = [&](const Key32& ck, const std::vector<uint8_t>& raw,
+                          uint8_t& out_flags) -> VolumeStore::PendingChunk {
+        const auto cr = smart_compress(raw.data(), raw.size(), 3);
+        out_flags = cr.flags;
+        const auto enc = mle_encrypt_chunk(ck, salt, cr.payload.data(), cr.payload.size());
+        return VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
+    };
+
+    // --- 1. GC aborts when current_manifest.bin is unreadable with a locked envelope ---
+    {
+        const fs::path store_dir = root / "gc_abort";
+        uint8_t f0 = 0, f1 = 0;
+        const std::vector<uint8_t> pub_raw(128, 0xAA);
+        const std::vector<uint8_t> lock_raw(128, 0xBB);
+        const auto pub_c  = make_chunk(content_key0, pub_raw, f0);
+        const auto lock_c = make_chunk(content_key1, lock_raw, f1);
+
+        auto mk_entry = [](const std::string& p, size_t rlen, const VolumeStore::PendingChunk& c,
+                           uint8_t flags) {
+            FileEntry fe{};
+            fe.virtual_path = p;
+            fe.raw_size     = rlen;
+            fe.tags         = {"main"};
+            ChunkRef r{};
+            r.chunk_id = c.chunk_id;
+            r.raw_len  = static_cast<uint32_t>(rlen);
+            r.comp_len = static_cast<uint32_t>(c.ciphertext.size());
+            r.flags    = flags;
+            fe.chunks.push_back(r);
+            return fe;
+        };
+
+        DownloadPlanEntry dp0{};
+        dp0.chunk_id = pub_c.chunk_id;
+        dp0.comp_len = static_cast<uint32_t>(pub_c.ciphertext.size());
+        DownloadPlanEntry dp1{};
+        dp1.chunk_id = lock_c.chunk_id;
+        dp1.comp_len = static_cast<uint32_t>(lock_c.ciphertext.size());
+
+        Manifest m{};
+        m.version = 10;
+        m.envelopes.push_back(seal_envelope(0, "v10:key0", key0,
+                                            {mk_entry("pub.bin", pub_raw.size(), pub_c, f0)}, {dp0}));
+        m.envelopes.push_back(seal_envelope(1, "v10:key1", key1,
+                                            {mk_entry("secret.bin", lock_raw.size(), lock_c, f1)}, {dp1}));
+
+        CasVfs vfs(VfsConfig{store_dir.string(), 4096, 0, {}});
+        check(vfs.init(), "gc_abort init failed");
+        vfs.add_key(0, key0); // key1 intentionally NOT added (locked envelope!)
+        check(vfs.commit_downloaded_chunks({pub_c, lock_c}), "gc_abort commit failed");
+        check(vfs.activate_manifest(m), "gc_abort activate failed");
+
+        // Remove current_manifest.bin on disk to simulate an unreadable manifest during GC.
+        fs::remove(store_dir / "current_manifest.bin");
+        const GcStats gs = vfs.run_gc(0.01, 10);
+        check(gs.volumes_scanned == 0 && gs.volumes_deleted == 0,
+              "GC must abort without scanning/sweeping when locked-envelope manifest is unreadable");
+        check(vfs.store().has_chunk(lock_c.chunk_id),
+              "locked envelope chunk must not be deleted when manifest reload fails");
+    }
+
+    // --- 2. read_at() refuses cross-version rebind on an old handle with a missing chunk ---
+    {
+        const fs::path store_dir = root / "cross_ver";
+        uint8_t f100 = 0, f101 = 0;
+        const std::vector<uint8_t> raw100(256, 0x11);
+        const std::vector<uint8_t> raw101(256, 0x22); // Same path, same raw_len, same key0!
+        const auto c100 = make_chunk(content_key0, raw100, f100);
+        const auto c101 = make_chunk(content_key0, raw101, f101);
+
+        auto build_single = [&](uint32_t ver, const VolumeStore::PendingChunk& c, uint8_t flags) {
+            DownloadPlanEntry dp{};
+            dp.chunk_id = c.chunk_id;
+            dp.comp_len = static_cast<uint32_t>(c.ciphertext.size());
+            FileEntry fe{};
+            fe.virtual_path = "asset.bin";
+            fe.raw_size     = 256;
+            fe.tags         = {"main"};
+            ChunkRef r{};
+            r.chunk_id = c.chunk_id;
+            r.raw_len  = 256;
+            r.comp_len = dp.comp_len;
+            r.flags    = flags;
+            fe.chunks.push_back(r);
+            Manifest m{};
+            m.version = ver;
+            m.envelopes.push_back(seal_envelope(0, "v" + std::to_string(ver) + ":key0",
+                                                key0, {fe}, {dp}));
+            return m;
+        };
+
+        const Manifest m100 = build_single(100, c100, f100);
+        const Manifest m101 = build_single(101, c101, f101);
+
+        CasVfs vfs(VfsConfig{store_dir.string(), 0, 0, {}});
+        check(vfs.init(), "cross_ver init failed");
+        vfs.add_key(0, key0);
+        // Activate v100 while c100 is still missing, and open a handle on v100.
+        check(vfs.activate_manifest(m100), "cross_ver activate v100 failed");
+        auto h100 = vfs.open("asset.bin");
+        check(h100 != nullptr, "cross_ver open v100 handle failed");
+
+        // Now download c101 and activate v101!
+        check(vfs.commit_downloaded_chunks({c101}), "cross_ver commit c101 failed");
+        check(vfs.activate_manifest(m101), "cross_ver activate v101 failed");
+
+        // Reading the old v100 handle must FAIL (-1), never silently return v101's bytes!
+        std::vector<uint8_t> buf(256, 0);
+        check(vfs.read_at(*h100, 0, buf.data(), buf.size()) < 0,
+              "old-version handle with missing chunk must not cross-read new version data");
+    }
+
+    // --- 3. rebuild_index() clears location-keyed ChunkLruCache ---
+    {
+        const fs::path store_dir = root / "cache_rebuild";
+        uint8_t fa = 0, fb = 0;
+        const std::vector<uint8_t> raw_a(256, 0x33);
+        const std::vector<uint8_t> raw_b(256, 0x77);
+        const auto ca = make_chunk(content_key0, raw_a, fa);
+        const auto cb = make_chunk(content_key0, raw_b, fb);
+
+        auto build_m = [&](uint32_t ver, const VolumeStore::PendingChunk& c, uint8_t flags) {
+            DownloadPlanEntry dp{};
+            dp.chunk_id = c.chunk_id;
+            dp.comp_len = static_cast<uint32_t>(c.ciphertext.size());
+            FileEntry fe{};
+            fe.virtual_path = "data.bin";
+            fe.raw_size     = 256;
+            fe.tags         = {"main"};
+            ChunkRef r{};
+            r.chunk_id = c.chunk_id;
+            r.raw_len  = 256;
+            r.comp_len = dp.comp_len;
+            r.flags    = flags;
+            fe.chunks.push_back(r);
+            Manifest m{};
+            m.version = ver;
+            m.envelopes.push_back(seal_envelope(0, "v" + std::to_string(ver) + ":key0",
+                                                key0, {fe}, {dp}));
+            return m;
+        };
+
+        // Enable LRU cache (4 MB) so reads populate it.
+        CasVfs vfs(VfsConfig{store_dir.string(), 0, 4u * 1024u * 1024u, {}});
+        check(vfs.init(), "cache_rebuild init failed");
+        vfs.add_key(0, key0);
+        check(vfs.commit_downloaded_chunks({ca}), "cache_rebuild commit ca failed");
+        check(vfs.activate_manifest(build_m(1, ca, fa)), "cache_rebuild activate v1 failed");
+
+        // Warm the cache at (vol_1, offset 0).
+        auto ha = vfs.open("data.bin");
+        std::vector<uint8_t> got(256);
+        check(ha != nullptr && vfs.read_at(*ha, 0, got.data(), got.size()) == 256 && got == raw_a,
+              "cache_rebuild initial read failed");
+        ha.reset();
+
+        // Corrupt vol_0001.dat header so rebuild_index() truncates it to offset 0, then write cb
+        // at the exact same (vol_1, offset 0) and verify cache does NOT return stale raw_a!
+        {
+            std::ofstream ofs(store_dir / "vol_0001.dat", std::ios::binary | std::ios::trunc);
+            const char junk[8] = {'B', 'A', 'D', '!', 0, 0, 0, 0};
+            ofs.write(junk, sizeof(junk));
+        }
+        check(vfs.rebuild_index(), "cache_rebuild rebuild_index failed");
+        check(vfs.commit_downloaded_chunks({cb}), "cache_rebuild commit cb failed");
+        check(vfs.activate_manifest(build_m(2, cb, fb)), "cache_rebuild activate v2 failed");
+        auto hb = vfs.open("data.bin");
+        check(hb != nullptr && vfs.read_at(*hb, 0, got.data(), got.size()) == 256 && got == raw_b,
+              "rebuild_index() must clear ChunkLruCache to prevent stale plaintext at reused offset");
+    }
+
+    // --- 4 & 5. C ABI: plan outliving engine (no UAF) + cross-engine file handle rejection ---
+    {
+        uint8_t f0 = 0;
+        const std::vector<uint8_t> raw(128, 0x5A);
+        const auto c = make_chunk(content_key0, raw, f0);
+        DownloadPlanEntry dp{};
+        dp.chunk_id = c.chunk_id;
+        dp.comp_len = static_cast<uint32_t>(c.ciphertext.size());
+        FileEntry fe{};
+        fe.virtual_path = "item.bin";
+        fe.raw_size     = raw.size();
+        fe.tags         = {"main"};
+        ChunkRef r{};
+        r.chunk_id = c.chunk_id;
+        r.raw_len  = static_cast<uint32_t>(raw.size());
+        r.comp_len = dp.comp_len;
+        r.flags    = f0;
+        fe.chunks.push_back(r);
+        Manifest m{};
+        m.version = 1;
+        m.envelopes.push_back(seal_envelope(0, "v1:key0", key0, {fe}, {dp}));
+        const auto m_bytes = serialize_manifest(m);
+
+        // Seed store A with the chunk.
+        {
+            CasVfs prep(VfsConfig{(root / "cabi_a").string(), 0, 0, {}});
+            check(prep.init() && prep.commit_downloaded_chunks({c}), "cabi_a prep failed");
+            prep.add_key(0, key0);
+            check(prep.activate_manifest(m), "cabi_a activate failed");
+        }
+
+        casvfs_engine_t* eng_a = casvfs_create((root / "cabi_a").string().c_str(), 0, 0);
+        casvfs_engine_t* eng_b = casvfs_create((root / "cabi_b").string().c_str(), 0, 0);
+        check(eng_a != nullptr && eng_b != nullptr, "cabi engines create failed");
+        check(casvfs_add_key(eng_a, 0, key0.data()) == CASVFS_OK, "cabi_a add_key failed");
+
+        casvfs_file_t* fa = casvfs_open(eng_a, "item.bin");
+        check(fa != nullptr, "cabi_a open failed");
+        std::vector<uint8_t> buf(raw.size());
+        check(casvfs_read_at(eng_b, fa, 0, buf.data(), buf.size()) == CASVFS_ERR_INVALID_ARG,
+              "casvfs_read_at must reject a file handle owned by a different engine");
+        check(casvfs_read_at(eng_a, fa, 0, buf.data(), buf.size()) == static_cast<int64_t>(buf.size()) &&
+              buf == raw, "casvfs_read_at on owning engine failed");
+        casvfs_close(fa);
+
+        // Destroy engine BEFORE destroying plan created from it: must not crash or UAF.
+        casvfs_target_t* target = casvfs_target_create(m_bytes.data(), m_bytes.size());
+        check(target != nullptr, "cabi target create failed");
+        casvfs_plan_t* plan = casvfs_plan_create(eng_b, target);
+        check(plan != nullptr, "cabi plan create failed");
+        casvfs_destroy(eng_b);
+        size_t n = 0;
+        check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_ERR_INVALID_ARG,
+              "casvfs_plan_build after engine destroy must fail cleanly");
+        casvfs_plan_destroy(plan);
+        casvfs_target_destroy(target);
+        casvfs_destroy(eng_a);
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_review_hardening_fixes\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -10793,6 +11046,7 @@ int main() {
     test_multi_tag_interning_and_filtering();
     test_front_coded_paths_edge_cases();
     test_incremental_rebind_and_offlock_fallback();
+    test_review_hardening_fixes();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

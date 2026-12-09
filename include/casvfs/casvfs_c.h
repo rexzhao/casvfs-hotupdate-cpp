@@ -153,8 +153,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
  *     casvfs_plan_destroy(plan);
  *
  * A plan is bound to the engine that created it and copies the target, so the target may be
- * destroyed first. get_range is pure reads and may be called from several download threads;
- * commit_range and flush must not run concurrently with each other. */
+ * destroyed first. Plans should be destroyed before their engine; if an engine is destroyed first,
+ * casvfs_plan_destroy() safely releases the plan without flushing pending chunks. get_range is pure
+ * reads and may be called from several download threads; commit_range and flush must not run
+ * concurrently with each other. */
 typedef struct casvfs_plan casvfs_plan_t;
 
 /* How many verified bytes casvfs_plan_commit_range may accumulate before writing them out.

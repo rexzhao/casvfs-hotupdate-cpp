@@ -10,11 +10,13 @@
 #include <mutex>
 
 struct casvfs_engine {
-    std::unique_ptr<casvfs::CasVfs> impl;
+    std::shared_ptr<casvfs::CasVfs> impl;
 };
 
 struct casvfs_file {
     std::shared_ptr<casvfs::VirtualFileHandle> handle;
+    // Identity of the originating engine (compared by pointer equality only, never dereferenced).
+    const casvfs_engine_t* owner = nullptr;
 };
 
 // A built download plan. Immutable after construction: get_range is pure reads, which is what
@@ -35,9 +37,10 @@ struct casvfs_target {
 
 struct casvfs_plan {
     std::vector<casvfs::MergedRangeRequest> ranges;
-    // The engine that built it. A plan's chunk ids were resolved against that engine's keyring and
-    // store; committing into a different one would write bytes it cannot describe.
-    casvfs_engine_t* engine = nullptr;
+    // The engine that built it (checked by pointer identity) plus a non-owning weak_ptr to its
+    // CasVfs impl so destroying the plan after casvfs_destroy(engine) cannot use-after-free.
+    casvfs_engine_t*                engine = nullptr;
+    std::weak_ptr<casvfs::CasVfs>   impl_weak;
 
     // Configuration, accumulated until build() freezes it. `built` is what makes the two phases
     // distinguishable: after it, every setter refuses and the range list is read-only.
@@ -142,7 +145,7 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
             ? lru_cache_bytes : (32u * 1024u * 1024u);
 
         auto engine = std::make_unique<casvfs_engine>();
-        engine->impl = std::make_unique<casvfs::CasVfs>(cfg);
+        engine->impl = std::make_shared<casvfs::CasVfs>(cfg);
         if (!engine->impl->init()) {
             return nullptr;
         }
@@ -166,7 +169,7 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
             ? lru_cache_bytes : (32u * 1024u * 1024u);
 
         auto engine = std::make_unique<casvfs_engine>();
-        engine->impl = std::make_unique<casvfs::CasVfs>(cfg);
+        engine->impl = std::make_shared<casvfs::CasVfs>(cfg);
         if (!engine->impl->init()) {
             return nullptr;
         }
@@ -304,7 +307,8 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
     try {
         std::unique_ptr<casvfs_plan_t> plan(new (std::nothrow) casvfs_plan());
         if (!plan) return nullptr;
-        plan->engine = engine;
+        plan->engine    = engine;
+        plan->impl_weak = engine->impl;
         // Shared via shared_ptr (copy-on-write in add_patch): destroying the target immediately
         // stays safe without copying 35 MB of parsed download_plan per small streaming plan.
         plan->target = target->value;
@@ -393,7 +397,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
                                                  size_t* out_range_count,
                                                  uint64_t* out_total_bytes) {
     if (plan == nullptr || plan->built) return CASVFS_ERR_INVALID_ARG;
-    if (plan->engine == nullptr || !plan->engine->impl) return CASVFS_ERR_INVALID_ARG;
+    auto impl = plan->impl_weak.lock();
+    if (!impl) return CASVFS_ERR_INVALID_ARG;
     try {
         // The merge happens here, once, against the whole chain, and this is where a chain that
         // cannot be planned is reported. Silently returning an empty range list for a target
@@ -401,8 +406,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         // it never downloaded anything for.
         if (!plan->target) return CASVFS_ERR_INVALID_ARG;
         std::string why;
-        auto ranges = plan->engine->impl->build_range_sync_plan(*plan->target, plan->filter,
-                                                                plan->opts, &why);
+        auto ranges = impl->build_range_sync_plan(*plan->target, plan->filter,
+                                                  plan->opts, &why);
         if (!why.empty()) {
             // A chain that does not join is the caller's mistake; an envelope that will not
             // authenticate is a damaged image. Hosts react differently, so the codes differ.
@@ -457,9 +462,9 @@ namespace {
 // A failure leaves the buffer intact rather than discarding it: the caller is told the commit
 // failed, and dropping the bytes would push the blame onto a later range that has nothing to do
 // with it. Retrying or destroying both keep the data accounted for.
-bool flush_pending(casvfs_engine_t* engine, casvfs_plan& plan) {
+bool flush_pending(casvfs::CasVfs& impl, casvfs_plan& plan) {
     if (plan.pending.empty()) return true;
-    if (!engine->impl->commit_downloaded_chunks(plan.pending, false)) return false;
+    if (!impl.commit_downloaded_chunks(plan.pending, false)) return false;
     plan.pending.clear();
     plan.pending_bytes = 0;
     return true;
@@ -475,7 +480,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
     if (!engine || !engine->impl || plan == nullptr) return CASVFS_ERR_INVALID_ARG;
     // A plan's chunk ids were resolved against the engine that built it. Writing them into another
     // store would land bytes that engine cannot describe, and the caller would never see an error.
-    if (plan->engine != engine) return CASVFS_ERR_INVALID_ARG;
+    auto impl = plan->impl_weak.lock();
+    if (plan->engine != engine || !impl || impl.get() != engine->impl.get()) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     if (!plan->built || range_index >= plan->ranges.size()) return CASVFS_ERR_INVALID_ARG;
     const auto& r = plan->ranges[range_index];
     if (!range_bytes && range_len > 0) return CASVFS_ERR_INVALID_ARG;
@@ -521,7 +529,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
             plan->pending.size() < CASVFS_PLAN_FLUSH_CHUNKS) {
             return CASVFS_OK;
         }
-        return flush_pending(engine, *plan) ? CASVFS_OK : CASVFS_ERR_IO;
+        return flush_pending(*impl, *plan) ? CASVFS_OK : CASVFS_ERR_IO;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
     }
@@ -529,12 +537,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan) {
     if (!engine || !engine->impl || plan == nullptr) return CASVFS_ERR_INVALID_ARG;
-    if (plan->engine != engine) return CASVFS_ERR_INVALID_ARG;
+    auto impl = plan->impl_weak.lock();
+    if (plan->engine != engine || !impl || impl.get() != engine->impl.get()) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
     try {
         std::lock_guard<std::mutex> guard(plan->commit_mu);
         // A failed write leaves the buffer intact, so the caller can retry or free the handle.
-        if (!flush_pending(engine, *plan)) return CASVFS_ERR_IO;
-        engine->impl->sync_runtime_bindings(false);
+        if (!flush_pending(*impl, *plan)) return CASVFS_ERR_IO;
+        impl->sync_runtime_bindings(false);
         return CASVFS_OK;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
@@ -544,18 +555,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     if (plan == nullptr) return;
     // Anything still buffered is written before the handle goes away, so a host that never called
-    // casvfs_plan_flush does not lose the tail. The result cannot be reported here - that is what
-    // the explicit flush is for - so this is a best-effort backstop, not the error path.
-    //
-    // Every step is wrapped: an exception reaching C would terminate the process, and a destructor
-    // is the last place it should be able to happen.
+    // casvfs_plan_flush does not lose the tail. If the owning engine was already destroyed, the
+    // weak_ptr has expired and we skip flushing rather than dereferencing freed memory.
     try {
-        if (plan->engine != nullptr && plan->engine->impl) {
+        if (auto impl = plan->impl_weak.lock()) {
             {
                 std::lock_guard<std::mutex> guard(plan->commit_mu);
-                flush_pending(plan->engine, *plan);
+                flush_pending(*impl, *plan);
             }
-            plan->engine->impl->end_update_session(true);
+            impl->end_update_session(true);
         }
     } catch (...) {
         // Deliberately swallowed: there is no way to report it and the handle is going away
@@ -573,6 +581,7 @@ CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
         if (!h) return nullptr;
         auto f = std::make_unique<casvfs_file>();
         f->handle = std::move(h);
+        f->owner  = engine;
         return f.release();
     } catch (...) {
         return nullptr;
@@ -607,7 +616,8 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
     size_t len) {
     // A null destination with a non-zero length is a caller bug, not a zero-byte read: the
     // copy inside read_at would fault the host process instead of returning an error code.
-    if (!engine || !engine->impl || !file || !file->handle || (!dst && len > 0)) {
+    if (!engine || !engine->impl || !file || !file->handle || file->owner != engine ||
+        (!dst && len > 0)) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {

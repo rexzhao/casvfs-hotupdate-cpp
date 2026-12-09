@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -186,6 +187,29 @@ void test_refuses_a_mismatched_abi() {
           ("the reason must name the version the plugin spoke: " + reason).c_str());
 }
 
+void test_loads_plugin_from_non_ascii_utf8_directory() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / fs::u8path("casvfs_plugin_\xE4\xB8\xAD\xE6\x96\x87_dir");
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    check(!ec, "non-ASCII temp dir creation must succeed");
+
+    const fs::path src = fs::u8path(g_fx.good);
+    const fs::path dst = tmp_dir / src.filename();
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    check(!ec, "copying plugin fixture into non-ASCII dir must succeed");
+
+    const std::string dst_utf8 = dst.u8string();
+    std::string reason;
+    auto p = casvfs_cli::TransformPlugin::load(dst_utf8, "", reason);
+    check(p != nullptr, ("plugin in non-ASCII UTF-8 directory must load: " + reason).c_str());
+    p.reset();
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -211,6 +235,7 @@ int main(int argc, char** argv) {
     test_refuses_a_plugin_without_the_entry_point();
     test_refuses_a_null_vtable_member();
     test_refuses_a_mismatched_abi();
+    test_loads_plugin_from_non_ascii_utf8_directory();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
