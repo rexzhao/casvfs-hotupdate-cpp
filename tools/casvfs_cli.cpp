@@ -72,76 +72,6 @@ bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
     return false;
 }
 
-// Parses one --tag value into the filter's two lists.
-//
-// Accepted shapes, all equivalent where they overlap:
-//
-//   --tag main,-starter     comma-separated, '-' prefixes an exclusion
-//   --tag main --tag -starter
-//   --tag -starter           exclusions only: everything else this install can read
-//
-// An empty token (",,", a trailing comma, an empty string) is an error rather than a skip. A
-// silently dropped token turns "main,starter" into "main", and the operator sees a download that
-// finished without the content they asked for.
-bool parse_tag_filter_spec(const std::string& spec, casvfs::SyncFilter& out, std::string& err) {
-    size_t begin = 0;
-    while (begin <= spec.size()) {
-        const size_t comma = spec.find(',', begin);
-        const size_t end   = comma == std::string::npos ? spec.size() : comma;
-
-        std::string token = spec.substr(begin, end - begin);
-        const size_t first = token.find_first_not_of(" \t");
-        const size_t last  = token.find_last_not_of(" \t");
-        token = first == std::string::npos ? std::string() : token.substr(first, last - first + 1);
-
-        if (token.empty()) {
-            err = "empty tag in --tag \"" + spec + "\"";
-            return false;
-        }
-
-        if (token.front() == '-') {
-            const std::string name = token.substr(1);
-            if (name.empty()) {
-                err = "a bare '-' is not a tag name (write -starter to exclude)";
-                return false;
-            }
-            out.exclude_tags.push_back(name);
-        } else {
-            out.tags.push_back(std::move(token));
-        }
-
-        if (comma == std::string::npos) break;
-        begin = comma + 1;
-    }
-    return true;
-}
-
-// "--tag=main,-starter" and "--tag main,-starter" are the same request. Only options whose value
-// is a list accept the inline form, which is why this is explicit rather than general.
-//
-// Four commands take --tag and two of them (activate, gc) have hand-written loops rather than
-// going through parse_target_option; those two only compared `a == "--tag"` and rejected the
-// inline spelling outright. These two helpers exist so all four go through one rule.
-bool is_inline(const char* name, const std::string& arg) {
-    const size_t n = std::strlen(name);
-    return arg.size() > n && arg.compare(0, n, name) == 0 && arg[n] == '=';
-}
-
-// The value for `name`, whether it was inline or the next argument. `ok` is false when it is
-// missing, in which case the message has already been printed.
-std::string take_tag_value(const char* name, int& i, int argc, char** argv, const std::string& a,
-                           bool& ok) {
-    ok = true;
-    if (is_inline(name, a)) return a.substr(std::strlen(name) + 1);
-    if (i + 1 >= argc) {
-        std::cerr << "Missing value for " << name << "\n";
-        ok = false;
-        return {};
-    }
-    return argv[++i];
-}
-
-
 bool parse_u32(const std::string& s, uint32_t& out) {
     if (s.empty() || s[0] == '-') return false;
     try {
@@ -935,22 +865,60 @@ enum class ArgOutcome {
     bad_value, // shared, but unusable - the reason has already been printed
 };
 
+// --tag and --exclude-tag, shared by every command that takes them (plan, sync, activate, gc).
+//
+// Two separate options rather than one with a '-' prefix: a tag name is data, and a scheme where
+// the first character changes the meaning of the option makes a tag that legitimately starts with
+// '-' unexpressible. One option per value also removes the comma-splitting, so a comma inside a
+// name stays possible.
+//
+// Both spellings are accepted - "--tag main" and "--tag=main" - because the shell leaves the two
+// forms equivalent in practice and rejecting one is a trap.
+ArgOutcome consume_tag_option(int argc, char** argv, int& i, casvfs::SyncFilter& filter) {
+    std::string name = argv[i];
+    std::string value;
+    bool inline_form = false;
+
+    const size_t eq = name.find('=');
+    if (eq != std::string::npos && name.compare(0, 2, "--") == 0) {
+        value.assign(name, eq + 1, std::string::npos);
+        name.resize(eq);
+        inline_form = true;
+    }
+
+    const bool include = name == "--tag";
+    const bool exclude = name == "--exclude-tag";
+    if (!include && !exclude) return ArgOutcome::not_mine;
+
+    if (!inline_form) {
+        if (i + 1 >= argc) {
+            std::cerr << "Missing value for " << name << "\n";
+            return ArgOutcome::bad_value;
+        }
+        value = argv[++i];
+    }
+    if (value.empty()) {
+        std::cerr << "Invalid " << name << ": an empty tag name is not a tag\n";
+        return ArgOutcome::bad_value;
+    }
+
+    if (include) filter.tags.push_back(std::move(value));
+    else         filter.exclude_tags.push_back(std::move(value));
+    return ArgOutcome::consumed;
+}
+
 // Consumes argv[i] when it is one of the shared options, advancing `i` past its value.
 ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
-    const std::string raw = argv[i];
-    // --tag accepts "--tag=main,-starter" as well as "--tag main,-starter"; only it does, since it
-    // is the one option whose value is a list.
-    const bool tag_inline = is_inline("--tag", raw);
-    const std::string a   = tag_inline ? std::string("--tag") : raw;
-    // The inline spelling's value lives in a local, so `value` hands back a pointer into `holder`
-    // which outlives every call site below.
-    std::string holder;
+    const std::string a = argv[i];
+
+    // --tag / --exclude-tag first: they have their own names and accept both spellings, so they
+    // do not fit the plain `a == "--x"` chain below.
+    {
+        const ArgOutcome tag = consume_tag_option(argc, argv, i, out.filter);
+        if (tag != ArgOutcome::not_mine) return tag;
+    }
+
     auto value = [&]() -> const char* {
-        if (tag_inline) {
-            bool ok = true;
-            holder = take_tag_value("--tag", i, argc, argv, raw, ok);
-            return ok ? holder.c_str() : nullptr;
-        }
         if (i + 1 >= argc) {
             std::cerr << "Missing value for " << a << "\n";
             return nullptr;
@@ -972,15 +940,6 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     } else if (a == "--patch") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.patch_paths.emplace_back(v);
-    } else if (a == "--tag") {
-        const char* v = value(); if (!v) return ArgOutcome::bad_value;
-        std::string err;
-        if (!parse_tag_filter_spec(v, out.filter, err)) {
-            // Printed here rather than left to the caller: the caller only knows the option was
-            // rejected, not which token was wrong.
-            std::cerr << "Invalid --tag: " << err << "\n";
-            return ArgOutcome::bad_value;
-        }
     } else if (a == "--locked-key-id") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.filter.locked_key_ids.push_back(
@@ -1047,7 +1006,7 @@ int cmd_plan(int argc, char** argv) {
     // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
     if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
         std::cerr << "Usage: casvfs_cli plan --store <dir> [--manifest <path>] [--patch <path>]... "
-                     "[--tag T...] [--file P...] [--locked-key-id N...] [--key id:64hex...]\n"
+                     "[--tag T...] [--exclude-tag T...] [--file P...] [--locked-key-id N...] [--key id:64hex...]\n"
                      "        [--key id:64hex...] [--max-gap N] [--max-range N] [--verbose] [--json]\n"
                      "  --tag/--file need --key (or a populated keyring): a locked envelope has no\n"
                      "  readable file table, so its files cannot be matched by tag or path.\n";
@@ -1336,7 +1295,7 @@ int cmd_sync(int argc, char** argv) {
 
     if (store_dir.empty() || cdn_dir.empty() || (manifest_path.empty() && !patch_only)) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
-                     "[--patch <path>...] [--tag T...] [--file P...] [--locked-key-id N...] "
+                     "[--patch <path>...] [--tag T...] [--exclude-tag T...] [--file P...] [--locked-key-id N...] "
                      "[--key id:64hex...] [--max-vol N] [--max-gap N] [--max-range N] "
                      "[--delay ms]\n";
         return 1;
@@ -1659,15 +1618,9 @@ int cmd_activate(int argc, char** argv) {
                 return 1;
             }
             keys.emplace_back(kid, k);
-        } else if (a == "--tag" || is_inline("--tag", a)) {
-            bool ok = true;
-            const std::string value = take_tag_value("--tag", i, argc, argv, a, ok);
-            if (!ok) return 1;
-            std::string tag_err;
-            if (!parse_tag_filter_spec(value, filter, tag_err)) {
-                std::cerr << "Invalid --tag: " << tag_err << "\n";
-                return 1;
-            }
+        } else if (const ArgOutcome tag = consume_tag_option(argc, argv, i, filter);
+                   tag != ArgOutcome::not_mine) {
+            if (tag == ArgOutcome::bad_value) return 1;
         } else if (a == "--file" && i + 1 < argc) {
             filter.virtual_paths.emplace_back(argv[++i]);
         } else {
@@ -1677,7 +1630,7 @@ int cmd_activate(int argc, char** argv) {
     }
     if (store_dir.empty() || manifest_path.empty()) {
         std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path> [--seed <dir>] "
-                     "[--tag T...] [--file P...] [--key id:64hex...]\n"
+                     "[--tag T...] [--exclude-tag T...] [--file P...] [--key id:64hex...]\n"
                      "  --tag/--file say which files must already be present; without them every\n"
                      "  visible file counts. --key supplies an envelope key for this run: keys\n"
                      "  are memory-only, so a locked envelope needs one every time.\n";
@@ -1750,15 +1703,9 @@ int cmd_gc(int argc, char** argv) {
             if (!parse_double(argv[++i], threshold)) { std::cerr << "Invalid --threshold\n"; return 1; }
         } else if (a == "--max-volumes" && i + 1 < argc) {
             if (!parse_u32(argv[++i], max_vols)) { std::cerr << "Invalid --max-volumes\n"; return 1; }
-        } else if (a == "--tag" || is_inline("--tag", a)) {
-            bool ok = true;
-            const std::string value = take_tag_value("--tag", i, argc, argv, a, ok);
-            if (!ok) return 1;
-            std::string tag_err;
-            if (!parse_tag_filter_spec(value, keep_filter, tag_err)) {
-                std::cerr << "Invalid --tag: " << tag_err << "\n";
-                return 1;
-            }
+        } else if (const ArgOutcome tag = consume_tag_option(argc, argv, i, keep_filter);
+                   tag != ArgOutcome::not_mine) {
+            if (tag == ArgOutcome::bad_value) return 1;
         } else if (a == "--file" && i + 1 < argc) {
             keep_filter.virtual_paths.emplace_back(argv[++i]);
         } else if (a == "--keep-manifest" && i + 1 < argc) {
@@ -1779,7 +1726,7 @@ int cmd_gc(int argc, char** argv) {
     if (store_dir.empty()) {
         std::cerr << "Usage: casvfs_cli gc --store <dir> [--seed <dir>] "
                      "[--threshold 0.35] [--max-volumes 3]\n"
-                     "                    [--tag T...] [--file P...] [--keep-manifest <path>...]\n"
+                     "                    [--tag T...] [--exclude-tag T...] [--file P...] [--keep-manifest <path>...]\n"
                      "                    [--key id:64hex...]\n"
                      "  --tag/--file say which of the mounted release's files to keep; without\n"
                      "  them every visible file is kept. Chunks of a locked envelope are always\n"

@@ -8770,57 +8770,57 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
             return run_cli(cli, a, &out);
         };
 
-        check(with_args({"--tag=main,-starter"}) == 0,
-              ("--tag=main,-starter failed: " + out).c_str());
-        const std::string both_form = out;
-        check(with_args({"--tag", "main", "--tag=-starter"}) == 0,
-              ("repeated --tag failed: " + out).c_str());
-        check(out == both_form,
-              "one comma-separated value and two flags must mean the same thing");
+        // --tag and --exclude-tag are separate options, each repeatable, neither splitting on
+        // commas: a tag name is data, and a scheme where a leading '-' changes the meaning leaves
+        // a name that starts with '-' unexpressible.
+        check(with_args({"--tag", "main", "--exclude-tag", "starter"}) == 0,
+              ("--tag/--exclude-tag failed: " + out).c_str());
+        const std::string separated = out;
 
-        // A bare "-" and an empty token are rejected rather than silently ignored: a dropped token
-        // turns a request into a different one without saying so.
-        check(with_args({"--tag=-"}) != 0, "a bare '-' must be refused");
-        check(with_args({"--tag=main,,x"}) != 0, "an empty token must be refused");
+        check(with_args({"--tag=main", "--exclude-tag=starter"}) == 0,
+              ("the inline spelling failed: " + out).c_str());
+        check(out == separated,
+              "--tag=... and --tag ... must mean the same thing");
 
-        // activate and gc have hand-written loops rather than going through parse_target_option,
-        // and both used to reject the inline spelling outright. All four commands take --tag, so
-        // all four have to spell it the same way.
-        auto activate_args = [&](const std::string& tag_arg) {
-            return run_cli(cli, {"activate", "--store", (dir / "store_cli").string().c_str(),
-                                 "--manifest", manifest_path.c_str(), tag_arg.c_str(),
-                                 "--key", ("0:" + key_hex).c_str()},
-                           &out);
+        // Repeating an option accumulates; a comma is part of the name now, not a separator.
+        check(with_args({"--tag", "main", "--tag", "pet"}) == 0, "repeated --tag failed");
+        const std::string two_tags = out;
+        check(with_args({"--tag", "main,pet"}) == 0, "a comma is just a character in a name");
+        check(out != two_tags,
+              "--tag main,pet must select differently from --tag main --tag pet: the comma "
+              "is not a separator any more");
+
+        // An empty value is refused rather than skipped.
+        check(with_args({"--tag="}) != 0, "an empty --tag must be refused");
+        check(with_args({"--exclude-tag="}) != 0, "an empty --exclude-tag must be refused");
+
+        // All four commands take both options; activate and gc have hand-written loops rather than
+        // going through parse_target_option, so each needs checking on its own.
+        auto activate_args = [&](std::vector<std::string> extra) {
+            std::vector<std::string> a = {"activate", "--store",
+                                          (dir / "store_cli").string(), "--manifest",
+                                          manifest_path, "--key", "0:" + key_hex};
+            for (auto& e : extra) a.push_back(std::move(e));
+            return run_cli(cli, a, &out);
         };
-        const int act_inline  = activate_args("--tag=main,-starter");
-        const std::string act_inline_out = out;
-        const int act_split   = activate_args("--tag");
-        (void)act_split;
-        // Neither form may be reported as an unknown option; both must reach the same decision.
-        check(act_inline_out.find("Unknown option") == std::string::npos,
-              ("activate must accept --tag=... : " + act_inline_out).c_str());
-        {
-            auto rc_split = run_cli(cli, {"activate", "--store",
-                                          (dir / "store_cli").string().c_str(), "--manifest",
-                                          manifest_path.c_str(), "--tag", "main,-starter",
-                                          "--key", ("0:" + key_hex).c_str()},
-                                    &out);
-            check(rc_split == act_inline,
-                  "activate must treat --tag=a,b and --tag a,b identically");
-            check(out.find("Unknown option") == std::string::npos,
-                  ("activate must accept the split form too: " + out).c_str());
-        }
+        const int act_sep =
+            activate_args({"--tag", "main", "--exclude-tag", "starter"});
+        const std::string act_sep_out = out;
+        check(act_sep_out.find("Unknown option") == std::string::npos,
+              ("activate must accept --exclude-tag: " + act_sep_out).c_str());
+        check(activate_args({"--tag=main", "--exclude-tag=starter"}) == act_sep,
+              "activate must treat both spellings identically");
 
-        // gc reads the mounted release, so an empty store is enough: the point is the argument.
-        auto gc_args = [&](const std::string& tag_arg) {
-            return run_cli(cli, {"gc", "--store", (dir / "store_cli").string().c_str(),
-                                 tag_arg.c_str(), "--key", ("0:" + key_hex).c_str()},
-                           &out);
+        auto gc_args = [&](std::vector<std::string> extra) {
+            std::vector<std::string> a = {"gc", "--store",
+                                          (dir / "store_cli").string(), "--key", "0:" + key_hex};
+            for (auto& e : extra) a.push_back(std::move(e));
+            return run_cli(cli, a, &out);
         };
-        check(gc_args("--tag=main,-starter") == 0,
-              ("gc must accept --tag=... : " + out).c_str());
+        check(gc_args({"--tag", "main", "--exclude-tag", "starter"}) == 0,
+              ("gc must accept --exclude-tag: " + out).c_str());
         check(out.find("Unknown option") == std::string::npos,
-              ("gc must not report --tag=... as unknown: " + out).c_str());
+              ("gc must not report --exclude-tag as unknown: " + out).c_str());
     } else {
         std::cout << "[SKIP] test_tag_exclude_filter_plan_gc_and_cli (CLI part)\n";
     }
@@ -9227,11 +9227,11 @@ void test_readonly_seed_overlay_lifecycle() {
         check(out.find("v200") != std::string::npos,
               ("ls --seed must report the seed's release: " + out).c_str());
 
-        // gc/activate keep rejecting typos in --tag even with --seed present.
+        // gc/activate keep rejecting an empty tag even with --seed present.
         check(run_cli(cli, {"gc", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
-                            "--tag=-", "--key", "0:" + key_hex}, &out) != 0,
-              "gc with --seed must still refuse a bare '-'");
-        check(out.find("bare '-'") != std::string::npos,
+                            "--exclude-tag=", "--key", "0:" + key_hex}, &out) != 0,
+              "gc with --seed must still refuse an empty tag");
+        check(out.find("empty tag name") != std::string::npos,
               ("gc must explain the refusal: " + out).c_str());
 
         // activate needs the chunks present; what is being checked is only that the arguments

@@ -225,21 +225,25 @@ casvfs_cli plan --store <dir> --manifest <path> [--cdn <dir>] [--verbose] [--jso
 
 只读。打印缺失的块数、字节数、以及合并后的 HTTP Range 情况。
 
-**`--tag` 的取值**：一个值里可以用逗号写多个 tag，前缀 `-` 表示排除。
+**`--tag` / `--exclude-tag`**：两条独立选项，各自可重复出现，**都不做逗号分割**。
 
 ```bash
---tag=main,-starter        # 要 main，不要 starter
---tag main --tag -starter  # 同上，重复传也可以
---tag=-starter             # 纯排除：除 starter 以外、这个客户端能读的全部
+--tag main --tag pet --exclude-tag starter
+--tag=main --tag=pet --exclude-tag=starter   # 等价写法
 ```
 
-排除优先于包含：同时带 `main` 和 `starter` 的文件**不会**被 `--tag=main,-starter` 选中。
-`--file` 指定的路径仍然会被选中——指名一个文件比 tag 列表更精确。
+不用「逗号分隔 + `-` 前缀」是因为 tag 名本身是数据：逗号可能是名字的一部分，而以 `-` 开头的
+tag 在那种方案下永远无法表达。一个选项一个值，就没有这两类歧义。
 
-空 token（`--tag=main,,x`、末尾逗号、裸 `-`）直接报错，不会静默跳过：被丢掉的 token 会让
-请求变成另一个请求，而操作者看到的是「下载完成了但内容不对」。
+排除优先于包含：同时带 `main` 和 `starter` 的文件**不会**被
+`--tag main --exclude-tag starter` 选中。`--file` 指定的路径仍会被选中——指名一个文件比 tag
+列表更精确。
 
-没有 tag 的文件归入 `core`，所以 `--tag=-core` 能排除未分类的文件。
+只有 `--exclude-tag` 没有 `--tag` 时表示「除这些以外、这个客户端能读的全部」。
+
+空值（`--tag=`、`--tag ""`）直接报错，不会静默跳过。
+
+没有 tag 的文件归入 `core`，所以 `--exclude-tag core` 能排除未分类的文件。
 
 **`--locked-key-id`**：预下载某个尚未解锁的活动。未解锁的信封没有可读的文件表，tag / 文件路径都够不着它，只能按 key_id 指名——指名后它自己的 `download_plan` 整份纳入。
 

@@ -87,22 +87,26 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "from", "to", "out", "patch", "max-files", "level", "key",
     };
     static const std::vector<std::string> plan = {
-        "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "file", "key",
-        "locked-key-id",
+        "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "exclude-tag",
+        "file", "key", "locked-key-id", "seed",
         // --cdn lets verify/plan read from the packs instead of only from what is installed.
         "cdn", "patch",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "manifest", "key",
-        "max-gap", "max-range", "max-vol", "delay", "tag", "file", "patch", "locked-key-id",
+        "max-gap", "max-range", "max-vol", "delay", "tag", "exclude-tag", "file", "patch",
+        "locked-key-id", "seed",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
-    static const std::vector<std::string> ls = {"store", "key", "tag", "status"};
+    static const std::vector<std::string> ls = {"store", "key", "tag", "exclude-tag", "status",
+                                                "seed"};
     // activate takes the manifest by path and the filter on the command line; there is no
     // --version any more, because the store keeps no pending list to resolve it against.
-    static const std::vector<std::string> activate = {"store", "manifest", "tag", "file", "key"};
+    static const std::vector<std::string> activate = {"store", "manifest", "tag", "exclude-tag",
+                                                      "file", "key", "seed"};
     static const std::vector<std::string> gc = {
-        "store", "threshold", "max-volumes", "tag", "file", "keep-manifest", "key",
+        "store", "threshold", "max-volumes", "tag", "exclude-tag", "file", "keep-manifest",
+        "key", "seed",
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
