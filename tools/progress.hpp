@@ -182,4 +182,103 @@ private:
     std::chrono::steady_clock::time_point last_draw_{};
 };
 
+// Progress for `sync`, which walks a fixed list of ranges instead of a file set.
+//
+// Same terminal policy as PackReporter - redraw one line on a TTY, one line per 10% when
+// redirected - but a first install is tens of gigabytes, so the rate is part of the line: "how
+// long is this going to take" is the question a progress display exists to answer.
+class SyncReporter {
+public:
+    SyncReporter(size_t total_ranges, uint64_t total_bytes)
+        : tty_(stderr_is_tty()), total_ranges_(total_ranges), total_bytes_(total_bytes) {}
+
+    void update(size_t done_ranges, uint64_t done_bytes) {
+        if (!should_draw(done_ranges, done_bytes)) return;
+
+        const int pct = total_bytes_ > 0
+                            ? static_cast<int>(done_bytes * 100 / total_bytes_)
+                            : (total_ranges_ > 0
+                                   ? static_cast<int>(done_ranges * 100 / total_ranges_)
+                                   : 100);
+
+        std::string line = "  Syncing ";
+        char head[192];
+        std::snprintf(head, sizeof(head), "%5d%%  %zu/%zu ranges  %s / %s", pct, done_ranges,
+                      total_ranges_, human_bytes(done_bytes).c_str(),
+                      human_bytes(total_bytes_).c_str());
+        line += head;
+
+        const auto now = std::chrono::steady_clock::now();
+        const double secs =
+            std::chrono::duration<double>(now - started_).count();
+        if (secs > 0.5 && done_bytes > 0) {
+            const double rate = static_cast<double>(done_bytes) / secs;
+            std::snprintf(head, sizeof(head), "  %s/s", human_bytes(
+                              static_cast<uint64_t>(rate)).c_str());
+            line += head;
+            if (done_bytes < total_bytes_) {
+                const uint64_t left = total_bytes_ - done_bytes;
+                const uint64_t eta = static_cast<uint64_t>(
+                    static_cast<double>(left) / (rate > 0 ? rate : 1.0));
+                std::snprintf(head, sizeof(head), "  eta %llus",
+                              static_cast<unsigned long long>(eta));
+                line += head;
+            }
+        }
+
+        draw(line);
+        last_percent_ = pct;
+    }
+
+    // Terminates the in-place line so the summary starts on a clean one.
+    void finish() {
+        if (drew_ && tty_) {
+            std::fputc('\n', stderr);
+            std::fflush(stderr);
+        }
+        drew_ = false;
+    }
+
+private:
+    bool should_draw(size_t done_ranges, uint64_t done_bytes) {
+        const bool final_snapshot =
+            done_ranges >= total_ranges_ || (total_bytes_ > 0 && done_bytes >= total_bytes_);
+        if (!drew_ || final_snapshot) return true;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_draw_ < std::chrono::milliseconds(100)) return false;
+        if (!tty_) {
+            const int pct = total_bytes_ > 0
+                                ? static_cast<int>(done_bytes * 100 / total_bytes_)
+                                : static_cast<int>(done_ranges * 100 / (total_ranges_ ? total_ranges_ : 1));
+            if (pct < last_percent_ + 10 && pct != 100) return false;
+        }
+        return true;
+    }
+
+    void draw(const std::string& line) {
+        if (tty_) {
+            std::fputs("\r", stderr);
+            std::fputs(line.c_str(), stderr);
+            for (size_t i = line.size(); i < last_len_; ++i) std::fputc(' ', stderr);
+            last_len_ = line.size();
+        } else {
+            std::fputs(line.c_str(), stderr);
+            std::fputc('\n', stderr);
+        }
+        std::fflush(stderr);
+        drew_ = true;
+        last_draw_ = std::chrono::steady_clock::now();
+    }
+
+    bool   tty_ = false;
+    bool   drew_ = false;
+    size_t total_ranges_ = 0;
+    uint64_t total_bytes_ = 0;
+    int    last_percent_ = -1;
+    size_t last_len_ = 0;
+    std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point last_draw_{};
+};
+
 } // namespace cli_progress

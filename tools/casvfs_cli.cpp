@@ -854,6 +854,9 @@ struct TargetArgs {
     // a decision - a client that downloads a tag at a time is not finished when the first one
     // lands, and switching then would serve a half-present release.
     bool activate_after = false;
+    // sync only: draw the download in progress. A first install is tens of gigabytes, which is a
+    // long time to spend looking at nothing.
+    bool show_progress = false;
     std::string                                     store_dir;
     std::string                                     cdn_dir;
     std::string                                     manifest_path;
@@ -940,6 +943,8 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
         out.seed_dir = v;
     } else if (a == "--activate") {
         out.activate_after = true;
+    } else if (a == "--progress") {
+        out.show_progress = true;
     } else if (a == "--manifest") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.manifest_path = v;
@@ -1303,9 +1308,10 @@ int cmd_sync(int argc, char** argv) {
         std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
                      "[--patch <path>...] [--tag T...] [--exclude-tag T...] [--file P...] [--locked-key-id N...] "
                      "[--key id:64hex...] [--max-vol N] [--max-gap N] [--max-range N] "
-                     "[--delay ms] [--seed <dir>] [--activate]\n"
+                     "[--delay ms] [--seed <dir>] [--activate] [--progress]\n"
                      "  --activate mounts the release when the download finishes. Without it sync\n"
-                     "  only writes bytes; the mounted version stays what it was.\n";
+                     "  only writes bytes; the mounted version stays what it was.\n"
+                     "  --progress draws bytes and ranges as they land.\n";
         return 1;
     }
 
@@ -1365,6 +1371,18 @@ int cmd_sync(int argc, char** argv) {
 
     // Simulate HTTP Range GET by reading exact [start_offset, end_offset] slices from local pack volumes
     const auto sync_started = std::chrono::steady_clock::now();
+
+    // The denominator is the sum of the planned spans, computed once: a range's cost is its whole
+    // span, not just the chunks inside it, so that is what the bar has to count.
+    std::unique_ptr<cli_progress::SyncReporter> progress;
+    if (targs.show_progress) {
+        uint64_t planned = 0;
+        for (const auto& r : ranges) planned += r.end_offset - r.start_offset + 1;
+        progress = std::make_unique<cli_progress::SyncReporter>(ranges.size(), planned);
+        progress->update(0, 0);
+    }
+    size_t ranges_done = 0;
+
     for (const auto& r : ranges) {
         // Artificial request latency: it widens the interrupt window for
         // crash/resume testing and makes per-Range cost visible.
@@ -1395,6 +1413,8 @@ int cmd_sync(int argc, char** argv) {
             return 1;
         }
         bytes_fetched_from_cdn += span_len;
+        ++ranges_done;
+        if (progress) progress->update(ranges_done, bytes_fetched_from_cdn);
 
         for (const auto& c : r.chunks) {
             // Subtraction, not addition: `rel_off + comp_len` wraps for a crafted pair and the
@@ -1419,7 +1439,11 @@ int cmd_sync(int argc, char** argv) {
     }
 
     // Step 1: land whatever is still buffered. Only a real commit failure is reported as such.
-    if (!batcher.flush()) return 1;
+    if (!batcher.flush()) {
+        if (progress) progress->finish();
+        return 1;
+    }
+    if (progress) progress->finish();
 
     // Step 2: mount, when asked. Before the patch step, because a patch chains onto whatever is
     // mounted - applying it to the previous version and then switching would leave the chain

@@ -3848,6 +3848,27 @@ void test_cli_filtered_sync_end_to_end() {
         check(out.find("active v12") != std::string::npos,
               ("sync --activate must leave the release mounted: " + out).c_str());
 
+        // --progress draws the transfer; without it the command stays quiet until the summary.
+        {
+            const std::string quiet_store = (root / "store_quiet").string();
+            check(run_cli(exe, {"sync", "--store", quiet_store, "--cdn", cdn, "--manifest",
+                                manifest, "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+                  ("quiet sync failed: " + out).c_str());
+            check(out.find("Syncing") == std::string::npos,
+                  "sync without --progress must not draw a progress line");
+
+            const std::string noisy_store = (root / "store_noisy").string();
+            check(run_cli(exe, {"sync", "--store", noisy_store, "--cdn", cdn, "--manifest",
+                                manifest, "--key", "0:" + key_hex, "--tag", "core",
+                                "--progress"}, &out) == 0,
+                  ("sync --progress failed: " + out).c_str());
+            check(out.find("Syncing") != std::string::npos,
+                  ("--progress must draw the transfer: " + out).c_str());
+            // The line reports ranges and bytes, not just a spinner.
+            check(out.find("ranges") != std::string::npos,
+                  ("the progress line must name what it is counting: " + out).c_str());
+        }
+
         // A file whose chunks were not fetched is still unreadable - mounting does not claim
         // otherwise, which is why the mode line says "activated" and not "complete".
         check(run_cli(exe, {"dump", "--store", auto_store, "--file", "ab/ch3.ab",
