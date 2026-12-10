@@ -193,6 +193,9 @@ void print_usage(const char* prog) {
         << "            --pack-mode base     # self-contained base release\n"
         << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 261204 --salt <64hex> --key 0:<64hex> \\\n"
         << "            --pack-mode delta --prev-manifest ./cdn   # incremental on top of history\n"
+        << "            --pack-mode delta --prev-manifest 261028 --prev-manifest 261114\n"
+        << "                                                  # a bare number means that version's manifest,\n"
+        << "                                                  # looked up in --out then --meta-dir\n"
         << "       (base and delta both write one manifest + one pack into --out;\n"
         << "        release_vNNNN.json describes that single pair, base.json records the baseline.)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
@@ -478,6 +481,58 @@ int cmd_pack(int argc, char** argv) {
 
     std::string err;
 
+    // A bare number is a version, not a path: `--prev-manifest 705` means the v705 manifest this
+    // run is about to write beside. Operators spell it that way because the version is the thing
+    // they know, and building "manifest_v" + zero padding + ".bin" by hand invites a 6-digit
+    // version padded to 4 and a file that does not exist.
+    //
+    // Resolution happens here rather than in the argument loop because --out may appear after
+    // --prev-manifest, and because an existing path always wins: a directory literally named
+    // "705" stays usable.
+    auto resolve_prev_manifest_arg = [&](const std::string& arg, std::string& out) -> bool {
+        out.clear();
+        std::error_code ec;
+        // An existing file or directory is what it looks like. This runs first so a directory
+        // literally named "705" keeps working.
+        if (fs::exists(casvfs::fsutf8::path_from_utf8(arg), ec)) {
+            out = arg;
+            return true;
+        }
+        uint32_t version = 0;
+        if (!parse_u32(arg, version)) {
+            // Not a number either. Hand it to the loader unchanged so its error names the path
+            // the caller actually typed.
+            out = arg;
+            return true;
+        }
+
+        std::ostringstream name;
+        name << "manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
+        std::vector<std::string> tried;
+        for (const std::string& dir : {opts.meta_dir, opts.output_dir}) {
+            if (dir.empty()) continue;
+            // Composed as a path, not by concatenating a '/': the directories arrive in the
+            // platform's own separator style and mixing the two produces a message that reads
+            // like corruption on Windows.
+            const std::string cand = casvfs::fsutf8::utf8_from_path(
+                casvfs::fsutf8::path_from_utf8(dir) / name.str());
+            if (std::find(tried.begin(), tried.end(), cand) != tried.end()) continue;
+            tried.push_back(cand);
+            if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec)) {
+                out = cand;
+                return true;
+            }
+        }
+        err = "No manifest for version " + std::to_string(version) + ": looked for " + name.str();
+        if (tried.empty()) {
+            err += " (neither --out nor --meta-dir is set)";
+        } else {
+            err += " in " + tried.front();
+            for (size_t i = 1; i < tried.size(); ++i) err += ", " + tried[i];
+        }
+        return false;
+    };
+
     // --file-list turns the run into a strict whitelist: --in becomes only the root
     // that resolves the listed paths, and everything else in the tree is ignored.
     if (!file_list_path.empty()) {
@@ -529,8 +584,8 @@ int cmd_pack(int argc, char** argv) {
     }
 
     // Resolve the version chain starting from the earliest base version: a
-    // manifest file or the pack output directory both work, and the chain is
-    // closed over each release index so the delta pack can reference history.
+    // manifest file, a bare version number, or the pack output directory all work, and the chain
+    // is closed over each release index so the delta pack can reference history.
     //
     // `seen` makes a manifest named twice (directly and through its directory) load once. It keys
     // on the path rather than the version, because two builds may legitimately announce the same
@@ -539,8 +594,13 @@ int cmd_pack(int argc, char** argv) {
     {
         std::set<std::string> seen;
         for (const auto& p : prev_manifest_paths) {
-            if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err, opts.meta_dir,
-                                                      &seen)) {
+            std::string resolved;
+            if (!resolve_prev_manifest_arg(p, resolved)) {
+                std::cerr << err << "\n";
+                return 1;
+            }
+            if (!casvfs::load_previous_manifest_chain(resolved, opts.previous_manifests, err,
+                                                      opts.meta_dir, &seen)) {
                 std::cerr << err << "\n";
                 return 1;
             }

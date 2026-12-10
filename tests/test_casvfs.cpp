@@ -7056,6 +7056,123 @@ void test_chain_stops_at_the_base() {
     std::cout << "[PASS] test_chain_stops_at_the_base\n";
 }
 
+// While a version is being developed it gets packed more than once. Reusing the previous attempt
+// is what keeps those rebuilds cheap, and what decides whether that is safe is not the version
+// number but whether this run overwrites the bytes the old manifest points at: same (kind, pack
+// id) means it does, anything else means it does not.
+void test_repacking_the_same_version_reuses_the_previous_attempt() {
+    const fs::path root = test_temp_root() / "casvfs_test_repack_same_version";
+    fs::remove_all(root);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("RepackSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("RepackKey0"), 10);
+    const fs::path src = root / "src";
+
+    std::vector<uint8_t> stable_a(48 * 1024), stable_b(40 * 1024), churn(32 * 1024);
+    for (size_t i = 0; i < stable_a.size(); ++i) stable_a[i] = static_cast<uint8_t>(i * 3 + 1);
+    for (size_t i = 0; i < stable_b.size(); ++i) stable_b[i] = static_cast<uint8_t>(i * 5 + 7);
+    for (size_t i = 0; i < churn.size(); ++i)    churn[i]    = static_cast<uint8_t>(i * 11 + 3);
+    write_file(src / "ab/a.bin", stable_a);
+    write_file(src / "ab/b.bin", stable_b);
+    write_file(src / "ab/c.bin", churn);
+
+    IngestOptions opts{};
+    opts.input_dir    = src.string();
+    opts.output_dir   = (root / "cdn").string();
+    opts.pack_mode    = PackMode::Base;
+    opts.global_salt  = salt;
+    opts.envelope_keys[0] = key0;
+    opts.version      = 300;
+    opts.pack_id      = 300;
+    opts.auto_patch   = false;
+
+    IngestReport first{};
+    std::string err;
+    check(run_ingest(opts, first, err), ("first pack failed: " + err).c_str());
+
+    // Keep the first attempt somewhere the second run does not write to, the way a developer
+    // copies yesterday's CDN aside before rebuilding.
+    const fs::path prev = root / "previous";
+    fs::create_directories(prev);
+    check(fs::copy_file(casvfs::fsutf8::path_from_utf8(first.manifest_path),
+                        prev / "manifest_v0300.bin"),
+          "copying the first manifest aside failed");
+
+    // Change one file, so two of the three chunks are still reusable.
+    for (size_t i = 0; i < churn.size(); ++i) churn[i] = static_cast<uint8_t>(i * 13 + 5);
+    write_file(src / "ab/c.bin", churn);
+
+    auto repack = [&](uint32_t pack_id, PackMode mode, IngestReport& out, std::string& why) {
+        IngestOptions re = opts;
+        re.output_dir = (root / ("out_" + std::to_string(pack_id) + "_" +
+                                (mode == PackMode::Base ? "base" : "delta"))).string();
+        re.pack_mode  = mode;
+        re.pack_id    = pack_id;
+        re.previous_manifests.clear();
+        check(load_previous_manifest_chain((prev / "manifest_v0300.bin").string(),
+                                           re.previous_manifests, why),
+              ("loading the previous attempt failed: " + why).c_str());
+        check(re.previous_manifests.size() == 1 && re.previous_manifests[0].version == 300u,
+              "the previous attempt must load as version 300");
+        return run_ingest(re, out, why);
+    };
+
+    // Same version, different pack id: the old bytes are not touched, so the two unchanged files
+    // must be carried over instead of re-chunked.
+    {
+        IngestReport r{};
+        std::string why;
+        check(repack(301, PackMode::Delta, r, why), ("re-pack with a new id failed: " + why).c_str());
+        check(r.reused_chunks == 2,
+              ("a re-pack with a different pack id must reuse the unchanged chunks, reused " +
+               std::to_string(r.reused_chunks)).c_str());
+        check(r.new_unique_chunks == 1,
+              ("only the edited file should be new, got " +
+               std::to_string(r.new_unique_chunks)).c_str());
+    }
+
+    // Same version, same (kind, pack id): this run overwrites the volumes the old manifest points
+    // at. Reusing then would publish references to bytes that are gone, and it must not be an
+    // error either - the caller asked for a rebuild.
+    {
+        IngestReport r{};
+        std::string why;
+        IngestOptions re = opts;
+        re.output_dir = (root / "out_same").string();
+        re.pack_id    = 300;
+        re.previous_manifests.clear();
+        check(load_previous_manifest_chain((prev / "manifest_v0300.bin").string(),
+                                           re.previous_manifests, why),
+              ("loading for the same-id re-pack failed: " + why).c_str());
+        check(run_ingest(re, r, why), ("same-id re-pack must succeed: " + why).c_str());
+        check(r.reused_chunks == 0,
+              ("a re-pack over the same pack id must reuse nothing, reused " +
+               std::to_string(r.reused_chunks)).c_str());
+    }
+
+    // A different version writing into the same (kind, pack id) would corrupt the older release,
+    // so that stays a hard error rather than a silent skip.
+    {
+        IngestOptions re = opts;
+        re.version    = 301;
+        re.output_dir = (root / "out_clash").string();
+        re.pack_id    = 300;
+        re.previous_manifests.clear();
+        std::string why;
+        check(load_previous_manifest_chain((prev / "manifest_v0300.bin").string(),
+                                           re.previous_manifests, why),
+              ("loading for the clash case failed: " + why).c_str());
+        IngestReport r{};
+        const bool ok = run_ingest(re, r, why);
+        check(!ok, "packing a new version over an existing pack id must be refused");
+        check(why.find("overwrites") != std::string::npos,
+              ("the refusal should explain the overwrite: " + why).c_str());
+    }
+
+    fs::remove_all(root);
+    std::cout << "[PASS] test_repacking_the_same_version_reuses_the_previous_attempt\n";
+}
+
 // retain and verify are the read-only half of the base model: one decides what may be
 // deleted, the other proves what is left is enough. Both drive the real binary, because
 // their whole job is to report on a directory the operator is about to act on.
@@ -11586,6 +11703,7 @@ int main() {
     test_plan_handle_rejects_bad_range_bytes();
     test_unchanged_files_are_carried_over();
     test_chain_stops_at_the_base();
+    test_repacking_the_same_version_reuses_the_previous_attempt();
     test_cli_retain_and_verify();
     test_tag_filtered_sync_and_readiness();
     test_commit_failure_reasons();

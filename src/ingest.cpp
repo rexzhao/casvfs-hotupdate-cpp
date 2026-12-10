@@ -759,10 +759,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
     for (const auto& pm : opts.previous_manifests) {
-        // Re-packing a version must not reuse from the artifact it is about to
-        // overwrite: those entries point into the pack file this run truncates,
-        // which would publish a manifest referencing bytes that no longer exist.
-        if (pm.version == opts.version) continue;
         // salt_id 0 means "unspecified" (manifests built by hand or by tooling).
         // A real mismatch means no chunk_id can ever match: the delta pack would
         // silently become a full baseline, so require an explicit opt-in.
@@ -773,9 +769,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         "; chunk reuse would be zero (pass allow_salt_change to override)";
             return false;
         }
-        // A previous manifest that locates chunks in the same (pack_kind, pack_id, *) namespace
-        // this run is about to write is not a reuse candidate, it is a collision: this run would
-        // overwrite those volume files and break the older release.
+        // What decides whether a previous manifest can be reused is not its version but whether
+        // this run is about to overwrite the bytes it points at. A version can be packed several
+        // times while it is being developed; reusing the previous attempt is the whole point,
+        // and it is safe exactly when the new pack lands somewhere else.
         const uint8_t target_pack_kind =
             opts.pack_mode == PackMode::Base ? kPackKindBase : kPackKindDelta;
         bool collides = false;
@@ -786,12 +783,23 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             known_chunks[dp.chunk_id] = dp;
         });
         if (collides) {
+            if (pm.version == opts.version) {
+                // Re-packing into the same (kind, pack_id) namespace: every entry points into the
+                // volume files this run truncates, so reusing them would publish a manifest
+                // referencing bytes that no longer exist. Silently ignoring is right here - the
+                // caller asked for a rebuild, not for reuse - but `known_chunks` above just
+                // registered them, so take those back out.
+                pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+                    known_chunks.erase(dp.chunk_id);
+                });
+                continue;
+            }
             out_error = "Previous manifest v" + std::to_string(pm.version) +
                         " locates chunks in " +
                         std::string(target_pack_kind == kPackKindBase ? "base" : "delta") +
                         " pack " + std::to_string(opts.pack_id) +
                         ", which this run overwrites; pick a different pack id for this "
-                        "version (or re-pack that version instead of a new one)";
+                        "version (or re-pack that version with a fresh pack id)";
             return false;
         }
     }
@@ -877,8 +885,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         uint32_t tip_version = 0;
         bool have_tip = false;
         for (const auto& pm : opts.previous_manifests) {
-            // Re-packing a version cannot use itself as its own predecessor.
-            if (pm.version == opts.version) continue;
+            // Include the same version: on a re-pack the previous attempt is exactly the release
+            // clients are upgrading from, so its chunks are the ones the tail should cluster.
             if (!have_tip || pm.version > tip_version) {
                 tip_version = pm.version;
                 have_tip    = true;
