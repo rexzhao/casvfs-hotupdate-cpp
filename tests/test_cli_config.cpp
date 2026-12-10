@@ -258,6 +258,7 @@ int main() {
                    "file-list = ../files.txt\n"
                    "prev-manifest = ./history\n"
                    "prev-manifest = /abs/history\n"
+                   "prev-manifest = 261119\n"
                    "\n"
                    "[sync]\n"
                    "store = ../client\n"
@@ -287,9 +288,14 @@ int main() {
         for (size_t i = 0; i + 1 < out.size(); ++i) {
             if (out[i] == "--prev-manifest") prevs.push_back(out[i + 1]);
         }
-        check(prevs.size() == 2, "both prev-manifest entries should expand");
+        check(prevs.size() == 3, "every prev-manifest entry should expand");
         check(prevs[0] == under(conf, "./history"), "a relative prev-manifest must be rebased");
         check(prevs[1] == "/abs/history", "an absolute prev-manifest must stay as written");
+        // A bare version is not a path. Rebasing it against the config file would turn it into
+        // "<conf dir>/261119", a file that does not exist, and the version lookup would fail
+        // with a message about a path nobody typed.
+        check(prevs[2] == "261119",
+              ("a bare prev-manifest version must not be rebased, got: " + prevs[2]).c_str());
 
         // A virtual asset path is not a filesystem path.
         std::vector<std::string> sync_out, dump_out, sync_trace, dump_trace;

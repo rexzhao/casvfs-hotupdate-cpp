@@ -459,8 +459,17 @@ inline bool tokens_for(const std::string& command, const Entry& entry,
             // thing wherever the tool is started. Command-line arguments keep the usual
             // cwd-relative meaning. --file-list is included here, and --file (a virtual
             // asset path) is not.
-            value = rebase_path(value, entry_base_dir);
-            rendered = "--" + entry.key + " " + value;
+            //
+            // --prev-manifest is the exception: it also accepts a bare version number, and
+            // rebasing "261119" against the config file would turn it into a file name that
+            // does not exist, silently defeating the lookup.
+            if (entry.key == "prev-manifest" && !value.empty() &&
+                value.find_first_not_of("0123456789") == std::string::npos) {
+                rendered = "--" + entry.key + " " + value;
+            } else {
+                value = rebase_path(value, entry_base_dir);
+                rendered = "--" + entry.key + " " + value;
+            }
         } else {
             rendered = "--" + entry.key + " " + value;
         }
