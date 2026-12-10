@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -276,11 +277,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 // historical manifests carry the same chunk the newest location wins and older packs become
 // retireable sooner). A directory that records a base starts after it: everything older lives
 // inside the base pack, so reusing it could resurrect a chunk the base dropped.
+//
+// More than one manifest may share a version. A version is what a build *announces*, not a unique
+// key: the same number can be packed twice against different content (a rebuilt CI job, two
+// branches cut from one release train), and each holds chunks the other does not. Two manifests
+// are therefore both kept when they come from different files, and only a re-load of the *same*
+// file is folded away - which is what happens when a caller names a manifest and also the
+// directory holding it. Deduplicating by version instead would silently drop one build's chunks,
+// make the result depend on argument order, and quietly turn a delta into a partial re-pack.
+//
+// `seen_paths`, when given, is carried across calls so a chain accumulated from several
+// --prev-manifest arguments does not load one file twice. It is keyed by resolved path, not by
+// version, for the reason above.
+//
 // When `meta_dir` is non-empty, base.json and release_vNNNN.json are looked up there first.
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error,
-                                  const std::string& meta_dir = {});
+                                  const std::string& meta_dir = {},
+                                  std::set<std::string>* seen_paths = nullptr);
 
 // Measured FastCDC chunk/byte reuse between two input trees, used to answer "would a delta
 // release be small" before packing anything.

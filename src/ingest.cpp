@@ -1828,29 +1828,34 @@ bool read_base_version(const std::string& dir, uint32_t& out_version, bool* out_
 
 
 namespace {
-// Ascending by version, deduplicated. Shared by both branches of load_previous_manifest_chain so
-// a caller that names the same release twice (its manifest and the directory holding it) ends up
-// with one entry, and the newest location still wins when the reuse lookup walks it backwards.
+// Ascending by version. Deliberately *not* deduplicated: two manifests can share a version and
+// still hold different chunks, so folding them away would drop one build's reuse source and make
+// a delta re-pack chunks the CDN already has. Duplicates from naming the same file twice are
+// prevented at the load site by `seen_paths`, which keys on the file rather than the version.
 void normalize_chain(std::vector<Manifest>& chain) {
     std::stable_sort(chain.begin(), chain.end(),
                      [](const Manifest& a, const Manifest& b) { return a.version < b.version; });
-    chain.erase(std::unique(chain.begin(), chain.end(),
-                            [](const Manifest& a, const Manifest& b) {
-                                return a.version == b.version;
-                            }),
-                chain.end());
 }
 } // namespace
 
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error,
-                                  const std::string& meta_dir) {
+                                  const std::string& meta_dir,
+                                  std::set<std::string>* seen_paths) {
     // Appended, not replaced: the caller passes one --prev-manifest per call, and a function that
     // cleared its output made every argument but the last disappear (while each call still spent
-    // the I/O to load it). Versions already in the chain are skipped so a directory and a file
-    // that names the same release do not produce it twice.
+    // the I/O to load it).
+    //
+    // A file that has already been loaded is skipped through `seen_paths`, keyed on the path. That
+    // is what makes "a manifest and the directory holding it" collapse to one entry without also
+    // collapsing two different builds that happen to announce the same version.
     std::error_code ec;
+
+    auto already_loaded = [&](const std::string& path) {
+        if (seen_paths == nullptr) return false;
+        return !seen_paths->insert(path).second;
+    };
 
     auto resolve_base_version = [&](const std::string& fallback_dir,
                                     uint32_t& out_ver,
@@ -1878,6 +1883,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     // base_versions, and a caller passing one file means "reuse everything this release can see",
     // not "reuse only this file".
     if (!fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
+        if (already_loaded(path_or_dir)) return true;
         Manifest self{};
         if (!load_manifest_file(path_or_dir, self)) {
             out_error = "Cannot read manifest " + path_or_dir;
@@ -1948,11 +1954,16 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             // was built on, and a directory that has since been pruned of an old pack is still
             // a usable reuse source for everything else. The pack lookup would catch a genuine
             // dangling reference later.
-            if (!load_manifest_file(manifest_of(version), ancestor)) continue;
+            const std::string ancestor_path = manifest_of(version);
+            if (!load_manifest_file(ancestor_path, ancestor)) continue;
             std::vector<uint32_t> ancestor_bases;
             if (read_bases_for(version, ancestor_bases)) {
                 for (uint32_t v : ancestor_bases) pending.push_back(v);
             }
+            // Marked after the successful load: an ancestor already in the chain from an earlier
+            // --prev-manifest argument must not be added twice, but `visited` above is per-call
+            // and cannot see across calls.
+            if (seen_paths != nullptr && !seen_paths->insert(ancestor_path).second) continue;
             out_chain.push_back(std::move(ancestor));
         }
 
@@ -2027,6 +2038,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     // Filtering by the release indexes' base_versions would drop the current tip (it is
     // nobody's base yet), which silently turns the next delta into a full re-pack.
     for (const auto& kv : manifests) {
+        if (seen_paths != nullptr && !seen_paths->insert(kv.second).second) continue;
         Manifest m{};
         if (!load_manifest_file(kv.second, m)) {
             out_error = "Cannot read " + kv.second;

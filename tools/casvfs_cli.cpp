@@ -531,10 +531,19 @@ int cmd_pack(int argc, char** argv) {
     // Resolve the version chain starting from the earliest base version: a
     // manifest file or the pack output directory both work, and the chain is
     // closed over each release index so the delta pack can reference history.
-    for (const auto& p : prev_manifest_paths) {
-        if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err, opts.meta_dir)) {
-            std::cerr << err << "\n";
-            return 1;
+    //
+    // `seen` makes a manifest named twice (directly and through its directory) load once. It keys
+    // on the path rather than the version, because two builds may legitimately announce the same
+    // version while holding different chunks; folding those together would make reuse depend on
+    // argument order and leave the second build's chunks to be re-packed.
+    {
+        std::set<std::string> seen;
+        for (const auto& p : prev_manifest_paths) {
+            if (!casvfs::load_previous_manifest_chain(p, opts.previous_manifests, err, opts.meta_dir,
+                                                      &seen)) {
+                std::cerr << err << "\n";
+                return 1;
+            }
         }
     }
 

@@ -7000,6 +7000,58 @@ void test_chain_stops_at_the_base() {
         check(chain.size() == 2, "an unbounded directory should keep both versions");
     }
 
+    // Two builds may announce the same version. A version is what a release announces, not a
+    // unique key, and the two manifests hold different chunks. Folding them together by version
+    // would make a delta's reuse depend on the order the directories were named and silently
+    // re-pack the chunks only the dropped build had.
+    {
+        const fs::path dir_a = root / "build_a";
+        const fs::path dir_b = root / "build_b";
+        fs::create_directories(dir_a);
+        fs::create_directories(dir_b);
+        check(fs::copy_file(root / "cdn" / "manifest_v0100.bin",
+                            dir_a / "manifest_v0100.bin"),
+              "copy of the v100 manifest into build_a failed");
+
+        // build_b packs the same version from a tree that has one more file, so the two manifests
+        // differ and neither is a superset of the other's chunk set in general.
+        IngestOptions b = opts;
+        b.version   = 100;
+        b.pack_id   = 100;
+        b.input_dir = (root / "src_b").string();
+        b.output_dir = dir_b.string();
+        write_file(root / "src_b" / "ab" / "extra.bin", block);
+        IngestReport rb{};
+        check(run_ingest(b, rb, err), ("second v100 build failed: " + err).c_str());
+
+        std::vector<Manifest> both;
+        std::set<std::string> seen;
+        check(load_previous_manifest_chain(dir_a.string(), both, err, {}, &seen),
+              ("build_a chain failed: " + err).c_str());
+        check(load_previous_manifest_chain(dir_b.string(), both, err, {}, &seen),
+              ("build_b chain failed: " + err).c_str());
+        size_t same_version = 0;
+        for (const auto& m : both) {
+            if (m.version == 100u) ++same_version;
+        }
+        check(same_version == 2,
+              ("both v100 builds must survive the chain, got " +
+               std::to_string(same_version)).c_str());
+
+        // Naming the same file twice must still collapse: the second load is the same manifest,
+        // and loading it again would only spend the I/O and register its chunks twice.
+        std::vector<Manifest> deduped;
+        std::set<std::string> seen2;
+        check(load_previous_manifest_chain(dir_a.string(), deduped, err, {}, &seen2),
+              ("dedup first pass failed: " + err).c_str());
+        check(load_previous_manifest_chain(
+                  (dir_a / "manifest_v0100.bin").string(), deduped, err, {}, &seen2),
+              ("dedup second pass failed: " + err).c_str());
+        check(deduped.size() == 1,
+              ("a manifest named twice must load once, got " +
+               std::to_string(deduped.size())).c_str());
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] test_chain_stops_at_the_base\n";
 }
