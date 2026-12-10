@@ -1425,47 +1425,46 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_report.manifest_hash  = blake3_hash(published.data(), published.size());
     }
 
-    // A base release records itself as the baseline in meta_dir so later "delta only" builds and
-    // retention tooling have one place to read it from without uploading metadata to the CDN.
-    if (base_mode) {
-        std::ostringstream bj;
-        bj << "{\n"
-           << "  \"base_version\": " << opts.version << ",\n"
-           << "  \"salt_id\": " << opts.salt_id << ",\n"
-           << "  \"chunking\": {\"min\": " << opts.cdc_config.min_size
-           << ", \"avg\": " << opts.cdc_config.avg_size
-           << ", \"max\": " << opts.cdc_config.max_size << "},\n"
-           << "  \"manifest\": \"" << detail::json_escape(detail::file_name_of(out_report.manifest_path)) << "\",\n"
-           << "  \"pack_kind\": \"base\",\n"
-           << "  \"pack\": \"" << detail::json_escape(detail::file_name_of(out_report.pack_path)) << "\",\n"
-           << "  \"packs\": [";
-        for (size_t i = 0; i < out_report.pack_paths.size(); ++i) {
-            if (i > 0) bj << ", ";
-            bj << "\"" << detail::json_escape(detail::file_name_of(out_report.pack_paths[i])) << "\"";
-        }
-        bj << "],\n"
-           << "  \"pack_bytes\": " << out_report.new_pack_bytes << ",\n"
-           << "  \"chunks\": " << out_report.new_unique_chunks << ",\n"
-           << "  \"content_hash\": \"" << to_hex(out_report.content_hash) << "\",\n"
-           << "  \"envelope_content_hashes\": {";
-        {
-            bool first_hash = true;
-            for (const auto& hk : out_report.envelope_content_hashes) {
-                if (!first_hash) bj << ", ";
-                first_hash = false;
-                bj << "\"" << hk.first << "\": \"" << to_hex(hk.second) << "\"";
+    // The settings this release was built with, side-loaded next to it.
+    //
+    // A release definition (build.conf) is an input to one pack run, and nothing guarantees it
+    // outlives the release - a build directory gets pruned, a branch gets deleted. Recording what
+    // actually took effect makes the CDN self-describing: which mode produced this version, which
+    // versions it was built on, and the FastCDC parameters its chunk boundaries came from. The
+    // last one matters because a changed parameter silently invalidates every chunk id, turning a
+    // delta into a full pack with nothing to show for it in the logs.
+    //
+    // Secrets are deliberately absent. The CDN is not a place for key material, and everything
+    // here is either public or derivable from the manifest.
+    {
+        std::ostringstream sc;
+        sc << "# Written by the packer for v" << opts.version
+           << ": the settings this release was built with.\n"
+           << "# Inputs live in a build tree that may not exist any more; this does.\n"
+           << "version   = " << opts.version << "\n"
+           << "pack-mode = " << (base_mode ? "base" : "delta") << "\n"
+           << "salt-id   = " << opts.salt_id << "\n"
+           << "min = " << opts.cdc_config.min_size << "\n"
+           << "avg = " << opts.cdc_config.avg_size << "\n"
+           << "max = " << opts.cdc_config.max_size << "\n";
+        if (!base_mode) {
+            for (const auto& pm : opts.previous_manifests) {
+                if (pm.version == opts.version) continue;
+                sc << "prev-manifest = " << pm.version << "\n";
             }
         }
-        bj << "}\n}\n";
-        const std::string base_path = meta_dir + "/base.json";
-        const std::string body = bj.str();
-        if (!VolumeStore::atomic_write_file(base_path,
+        std::ostringstream name;
+        name << meta_dir << "/build_v" << std::setw(4) << std::setfill('0') << opts.version
+             << ".conf";
+        const std::string snapshot_path = name.str();
+        const std::string body = sc.str();
+        if (!VolumeStore::atomic_write_file(snapshot_path,
                                             reinterpret_cast<const uint8_t*>(body.data()),
                                             body.size())) {
-            out_error = "Failed to write the base index: " + base_path;
+            out_error = "Failed to write the build record: " + snapshot_path;
             return false;
         }
-        out_report.base_index_path = base_path;
+        out_report.build_config_path = snapshot_path;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1541,18 +1540,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
 
     // Which version a client should be able to start from. A base *is* the baseline, so it names
-    // itself; a delta inherits whichever baseline is current.
+    // itself; a delta inherits the oldest release its own chain still reaches, which is the
+    // baseline by construction - a base references no history, so the walk stops there.
     {
         uint32_t base_version = base_mode ? opts.version : 0;
-        if (!base_mode && !detail::read_base_json_version(meta_dir + "/base.json", base_version)) {
-            base_version = 0;
-        }
-        if (!base_mode && base_version == opts.version) {
-            // A delta never starts from itself: a base.json naming this version is its own earlier
-            // attempt, which this run replaces.
-            base_version = 0;
-        }
-        if (base_version == 0 && !opts.previous_manifests.empty()) {
+        if (!base_mode) {
             for (const auto& pm : opts.previous_manifests) {
                 if (pm.version == opts.version) continue;
                 if (base_version == 0 || pm.version < base_version) base_version = pm.version;
@@ -1647,71 +1639,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
 namespace {
 
-// Extracts a numeric field from the small JSON object a Base release writes. The file is
-// produced by this library with a fixed shape, so a scanner is enough; there is no
-// general JSON parser in the codebase to reach for.
-bool json_number_field(const std::string& text, const char* key, uint32_t& out) {
-    const std::string quoted = std::string("\"") + key + "\"";
-    const auto key_pos = text.find(quoted);
-    if (key_pos == std::string::npos) return false;
-    const auto colon = text.find(':', key_pos + quoted.size());
-    if (colon == std::string::npos) return false;
-    size_t i = colon + 1;
-    while (i < text.size() && !std::isdigit(static_cast<unsigned char>(text[i]))) {
-        if (text[i] == ',' || text[i] == '}') return false;
-        ++i;
-    }
-    if (i >= text.size()) return false;
-    uint64_t parsed = 0;
-    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
-        parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
-        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
-        ++i;
-    }
-    out = static_cast<uint32_t>(parsed);
-    return true;
-}
-
-// Same, for a string field; the value is returned verbatim (no escape handling, because
-// the only strings written there are file names).
-bool json_string_field(const std::string& text, const char* key, std::string& out) {
-    const std::string quoted = std::string("\"") + key + "\"";
-    const auto key_pos = text.find(quoted);
-    if (key_pos == std::string::npos) return false;
-    const auto colon = text.find(':', key_pos + quoted.size());
-    if (colon == std::string::npos) return false;
-    const auto open_quote = text.find('"', colon + 1);
-    if (open_quote == std::string::npos) return false;
-    const auto close_quote = text.find('"', open_quote + 1);
-    if (close_quote == std::string::npos) return false;
-    out = text.substr(open_quote + 1, close_quote - open_quote - 1);
-    return true;
-}
-
-bool json_string_array_field(const std::string& text, const char* key,
-                             std::vector<std::string>& out) {
-    out.clear();
-    const std::string quoted = std::string("\"") + key + "\"";
-    const auto key_pos = text.find(quoted);
-    if (key_pos == std::string::npos) return false;
-    const auto colon = text.find(':', key_pos + quoted.size());
-    if (colon == std::string::npos) return false;
-    const auto open_br = text.find('[', colon + 1);
-    if (open_br == std::string::npos) return false;
-    const auto close_br = text.find(']', open_br + 1);
-    if (close_br == std::string::npos) return false;
-    size_t i = open_br + 1;
-    while (i < close_br) {
-        const auto q1 = text.find('"', i);
-        if (q1 == std::string::npos || q1 >= close_br) break;
-        const auto q2 = text.find('"', q1 + 1);
-        if (q2 == std::string::npos || q2 >= close_br) return false;
-        out.push_back(text.substr(q1 + 1, q2 - q1 - 1));
-        i = q2 + 1;
-    }
-    return true;
-}
-
 bool decompress_zstd_sidecar(const std::vector<uint8_t>& comp, std::string& out) {
     constexpr size_t kMaxSidecarBytes = 512ull << 20;
     const unsigned long long fsize = ZSTD_getFrameContentSize(comp.data(), comp.size());
@@ -1804,49 +1731,83 @@ long read_digest_sidecar(const std::string& path,
     return static_cast<long>(out.size());
 }
 
-bool read_base_record(const std::string& dir, BaseRecord& out) {
-    std::ifstream ifs(fsutf8::path_from_utf8(dir + "/base.json"), std::ios::binary);
-    if (!ifs) return false;
-    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    BaseRecord record{};
-    if (!json_number_field(text, "base_version", record.base_version)) return false;
-    // `manifest` names the only file that describes the baseline now, so a record without it
-    // cannot anchor retention.
-    if (!json_string_field(text, "manifest", record.manifest) || record.manifest.empty()) {
-        return false;
+namespace {
+
+// "build_vNNNN.conf" -> version. Only names this packer writes are recognised.
+bool parse_build_record_name(const std::string& name, uint32_t& out_version) {
+    static const std::string kPrefix = "build_v";
+    static const std::string kSuffix = ".conf";
+    if (name.rfind(kPrefix, 0) != 0) return false;
+    if (name.size() <= kPrefix.size() + kSuffix.size()) return false;
+    if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) return false;
+    const size_t digits_end = name.size() - kSuffix.size();
+    uint64_t parsed = 0;
+    for (size_t i = kPrefix.size(); i < digits_end; ++i) {
+        const char c = name[i];
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
     }
-    if (!json_string_field(text, "pack", record.pack)) return false;
-    if (!json_string_field(text, "pack_kind", record.pack_kind) || record.pack_kind.empty()) {
-        record.pack_kind = "base";
-    }
-    if (!json_string_array_field(text, "packs", record.packs) || record.packs.empty()) {
-        if (!record.pack.empty()) record.packs.push_back(record.pack);
-    }
-    out = std::move(record);
+    out_version = static_cast<uint32_t>(parsed);
     return true;
 }
 
-namespace {
-
-// The chain only needs the version; it shares the record reader so both stay in step.
-//
-// "no base.json" and "base.json is corrupt" must not look the same. The first means the
-// directory predates the base model and its whole history is a valid reuse source; the second
-// means the baseline is unknown, so reusing anything older than it would publish a manifest
-// pointing at a retired pack. `out_present` tells the caller which case it is.
-bool read_base_version(const std::string& dir, uint32_t& out_version, bool* out_present) {
-    std::error_code ec;
-    const bool exists = fs::exists(fsutf8::path_from_utf8(dir + "/base.json"), ec);
-    // A failed stat is not "there is no base.json": it means we cannot tell, which must be
-    // reported as present-but-unreadable so the caller refuses to guess a baseline.
-    if (out_present != nullptr) *out_present = exists || ec;
-    BaseRecord record{};
-    if (!read_base_record(dir, record)) return false;
-    out_version = record.base_version;
-    return true;
+// "key = value" out of a build record. Deliberately minimal: this file is written by the packer
+// above and only a handful of keys are ever asked for.
+bool build_conf_field(const std::string& text, const char* key, std::string& out) {
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string s) {
+            size_t b = 0, e = s.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+            while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+            return s.substr(b, e - b);
+        };
+        if (trim(line.substr(0, eq)) != key) continue;
+        out = trim(line.substr(eq + 1));
+        return true;
+    }
+    return false;
 }
 
 } // namespace
+
+bool read_base_record(const std::string& dir, BaseRecord& out) {
+    std::error_code ec;
+    fs::directory_iterator it(fsutf8::path_from_utf8(dir), ec), end;
+    if (ec) return false;
+    bool found = false;
+    BaseRecord best{};
+    for (; it != end; it.increment(ec)) {
+        if (ec) return false;
+        if (!it->is_regular_file(ec)) continue;
+        uint32_t version = 0;
+        if (!parse_build_record_name(fsutf8::utf8_from_path(it->path().filename()), version)) {
+            continue;
+        }
+        std::ifstream ifs(it->path(), std::ios::binary);
+        if (!ifs) continue;
+        const std::string text((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+        std::string mode;
+        if (!build_conf_field(text, "pack-mode", mode) || mode != "base") continue;
+        if (!found || version > best.base_version) {
+            found = true;
+            best.base_version = version;
+            std::ostringstream m;
+            m << "manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
+            best.manifest = m.str();
+            out = best;
+        }
+    }
+    return found;
+}
 
 
 namespace {
@@ -1880,31 +1841,10 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         return !seen_paths->insert(path).second;
     };
 
-    auto resolve_base_version = [&](const std::string& fallback_dir,
-                                    uint32_t& out_ver,
-                                    bool& out_present,
-                                    std::string& out_checked_dir) -> bool {
-        if (!meta_dir.empty()) {
-            bool meta_present = false;
-            if (read_base_version(meta_dir, out_ver, &meta_present)) {
-                out_present = true;
-                out_checked_dir = meta_dir;
-                return true;
-            }
-            if (meta_present) {
-                out_present = true;
-                out_checked_dir = meta_dir;
-                return false;
-            }
-        }
-        out_checked_dir = fallback_dir;
-        return read_base_version(fallback_dir, out_ver, &out_present);
-    };
-
-    // A single file is the common case (--prev-manifest manifest_v0100.bin). It still has to
-    // bring its ancestors: the release index next to it (or in meta_dir) names them through
-    // base_versions, and a caller passing one file means "reuse everything this release can see",
-    // not "reuse only this file".
+    // A single file is the common case (--prev-manifest 261128, or a path to one). It still has to
+    // bring its ancestors: the release index beside it (or in meta_dir) names them through
+    // retained_versions, and a caller passing one file means "reuse everything this release can
+    // see", not "reuse only this file".
     if (!fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
         if (already_loaded(path_or_dir)) return true;
         Manifest self{};
@@ -1912,37 +1852,12 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             out_error = "Cannot read manifest " + path_or_dir;
             return false;
         }
-        // A bare file name ("manifest_v0100.bin", no "./") has an empty parent, and every path
-        // below is built by concatenation: "" + "/base.json" would read the root directory.
         const std::string parent =
             fsutf8::utf8_from_path(fsutf8::path_from_utf8(path_or_dir).parent_path());
         const std::string dir = parent.empty() ? std::string(".") : parent;
 
         const uint32_t self_version = self.version;
         out_chain.push_back(std::move(self));
-
-        // An ancestor older than the base is already folded into the base pack, so it is not a
-        // valid reuse source. When base.json records `target_version` itself, that file is this
-        // build's own previous attempt and must not block re-packing with the same build.conf.
-        uint32_t base_version = 0;
-        bool base_present = false;
-        std::string base_dir;
-        bool base_bounded = resolve_base_version(dir, base_version, base_present, base_dir);
-        if (!base_bounded && base_present) {
-            out_error = "base.json in " + base_dir +
-                        " is unreadable; refusing to pick a reuse source without knowing the "
-                        "baseline (repair or remove it)";
-            return false;
-        }
-        if (base_bounded && target_version != 0 && base_version == target_version) {
-            base_bounded = false;
-        }
-        if (base_bounded && self_version < base_version) {
-            out_error = "Manifest v" + std::to_string(self_version) + " in " + path_or_dir +
-                        " is older than the base v" + std::to_string(base_version) +
-                        " recorded next to it; pass the base manifest or a descendant";
-            return false;
-        }
 
         auto read_bases_for = [&](uint32_t version, std::vector<uint32_t>& out_bases) -> bool {
             auto idx_path = [](const std::string& d, uint32_t v) {
@@ -1973,7 +1888,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             const uint32_t version = pending.back();
             pending.pop_back();
             if (std::find(visited.begin(), visited.end(), version) != visited.end()) continue;
-            if (base_bounded && version < base_version) continue;
             visited.push_back(version);
 
             Manifest ancestor{};
@@ -2034,52 +1948,15 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         return false;
     }
 
-    // A base release resets history: everything older than it lives inside the base pack, so
-    // reusing an older manifest would let a chunk the base dropped come back through a retired
-    // pack. When the directory records a base, nothing before it is a valid reuse source.
-    uint32_t base_version = 0;
-    bool base_present = false;
-    std::string base_dir;
-    bool base_bounded = resolve_base_version(path_or_dir, base_version, base_present, base_dir);
-    if (!base_bounded && base_present) {
-        // base.json exists but does not parse: the baseline is unknown, so any manifest older
-        // than it could be reused and would publish a reference to a released pack.
-        out_error = "base.json in " + base_dir +
-                    " is unreadable; refusing to pick a reuse source without knowing the "
-                    "baseline (repair or remove it)";
-        return false;
-    }
-    if (base_bounded && target_version != 0 && base_version == target_version) {
-        // Re-packing the base version itself: treat its previous base.json as absent so
-        // predecessors stay visible for tail clustering and manifest patch generation.
-        base_bounded = false;
-    }
-    if (base_bounded) {
-        for (auto it = manifests.begin(); it != manifests.end();) {
-            if (it->first < base_version) it = manifests.erase(it);
-            else ++it;
-        }
-        if (manifests.empty()) {
-            out_error = "No manifest at or after base v" + std::to_string(base_version) +
-                        " found in " + path_or_dir;
-            return false;
-        }
-    }
-
-    // Every manifest in the directory is a valid reuse base, including the newest one.
-    // Filtering by the release indexes' base_versions would drop the current tip (it is
-    // nobody's base yet), which silently turns the next delta into a full re-pack.
-    for (const auto& kv : manifests) {
-        if (seen_paths != nullptr && !seen_paths->insert(kv.second).second) continue;
-        Manifest m{};
-        if (!load_manifest_file(kv.second, m)) {
-            out_error = "Cannot read " + kv.second;
-            return false;
-        }
-        out_chain.push_back(std::move(m));
-    }
-    normalize_chain(out_chain);
-    return true;
+    // The newest manifest in the directory, handed to the single-file path so the chain comes from
+    // each release index's retained_versions rather than from whatever files happen to be lying
+    // around. Listing every manifest here would also drag in everything older than the baseline,
+    // which lives inside the base pack and whose packs retention may already have removed.
+    //
+    // The recursion registers the path in `seen_paths` itself; marking it here as well would make
+    // the check inside the recursive call see it as already loaded and skip it entirely.
+    return load_previous_manifest_chain(manifests.rbegin()->second, out_chain, out_error, meta_dir,
+                                        seen_paths, target_version);
 }
 
 bool compare_fastcdc_reuse(const std::string& old_path,

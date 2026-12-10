@@ -183,7 +183,7 @@ struct IngestReport {
     std::vector<std::string> pack_paths; // all pack volumes published, in ascending vol_id order
     std::vector<uint16_t>    pack_vols;  // corresponding volume ids (0..N-1)
     std::string release_index_path;
-    std::string base_index_path;     // base.json, written only by PackMode::Base
+    std::string build_config_path;   // build_vNNNN.conf: the settings this run used
 
     // Canonical content digests, computed from the same entry groups that get sealed. Written to
     // the release index so a client (or a build machine) can ask "is this what I already have?"
@@ -238,18 +238,19 @@ struct IngestReport {
     std::string pack_kind;  // "base" or "delta", matching the wire names
 };
 
-// The baseline record a Base release writes as <meta_dir>/base.json. Tooling that needs to
-// reason about retention or history reads it through this instead of re-parsing the file.
+// The baseline a CDN directory currently serves, derived from the build records beside it.
+//
+// A release definition is an input to one pack run and may not outlive it, so the packer records
+// the settings that took effect as <meta_dir>/build_vNNNN.conf. The baseline is the newest of
+// those whose pack-mode is base: no separate declaration file, because a declaration can disagree
+// with the releases it claims to describe, while a record of what each run actually used cannot.
 struct BaseRecord {
-    uint32_t                 base_version = 0;
-    std::string              pack_kind;  // "base" or "delta"
-    std::string              manifest;   // file name inside the CDN directory
-    std::string              pack;       // first volume file name
-    std::vector<std::string> packs;      // all volume file names
+    uint32_t    base_version = 0;
+    std::string manifest;   // file name inside the CDN directory
 };
 
-// Returns false when <dir>/base.json is absent (the base model is not in use) or cannot
-// be parsed, so a directory that predates it keeps its old behaviour.
+// Returns false when no build record marks a base release, so a directory that never had one
+// takes the unbounded path rather than inventing a baseline.
 bool read_base_record(const std::string& dir, BaseRecord& out);
 
 // Reads a digest sidecar ("<manifest>.md5.zst" zstd-compressed, or legacy plain "<manifest>.md5")

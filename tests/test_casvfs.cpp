@@ -4935,9 +4935,10 @@ void test_base_and_delta_modes() {
     check(fs::exists(out / "pack_v0081_base_000.bin"), "base must publish pack_vNNNN_<base|delta>_VVV.bin");
     check(!fs::exists(out / "manifest_v0081.full.bin"),
           "base must not use the legacy .full suffix");
-    check(fs::exists(out / "base.json"), "base must record itself as the baseline");
-    check(fs::equivalent(base_report.base_index_path, out / "base.json"),
-          "the report should locate base.json");
+    check(fs::exists(out / "build_v0081.conf"),
+          "a base must side-load the settings it was built with");
+    check(fs::equivalent(base_report.build_config_path, out / "build_v0081.conf"),
+          "the report should locate the build record");
     check(!base_report.manifest_path.empty() && !base_report.pack_path.empty(),
           "base should report the pair it published");
 
@@ -6900,7 +6901,8 @@ void test_chain_stops_at_the_base() {
     v200.version = 200;
     IngestReport r200{};
     check(run_ingest(v200, r200, err), ("base v200 failed: " + err).c_str());
-    check(fs::exists(root / "cdn" / "base.json"), "the second base should record itself");
+    check(fs::exists(root / "cdn" / "build_v0200.conf"),
+          "the second base should record itself");
 
     // Scanning the directory must now ignore everything before v200.
     IngestOptions v201 = opts;
@@ -6922,14 +6924,17 @@ void test_chain_stops_at_the_base() {
     check(index.find("\"retained_versions\": [200]") != std::string::npos,
           ("retained_versions must list only the surviving base: " + index).c_str());
 
-    // A single pre-base file argument is a mistake, not something to silently reuse.
+    // The chain stops at the base because a base references nothing older, not because anything
+    // declared a cut point. Loading the pre-base manifest directly still works: it just describes
+    // content that a base has since folded into its own pack, so a caller who asks for it gets it
+    // and a caller who walks from the newest release never reaches it.
     {
         std::vector<Manifest> chain;
-        check(!load_previous_manifest_chain((root / "cdn" / "manifest_v0100.bin").string(),
+        check(load_previous_manifest_chain((root / "cdn" / "manifest_v0100.bin").string(),
                                             chain, err),
-              "a manifest older than the base was accepted");
-        check(err.find("older than the base") != std::string::npos,
-              ("the refusal should name the base: " + err).c_str());
+              ("a pre-base manifest should still load: " + err).c_str());
+        check(chain.size() == 1 && chain[0].version == 100u,
+              "asking for v100 directly must yield just v100 (its index retains nothing)");
     }
 
     // Walking back from the newest delta must not cross the base either.
@@ -6943,7 +6948,10 @@ void test_chain_stops_at_the_base() {
         }
     }
 
-    // Without base.json nothing changes: an unbounded directory still yields every version.
+    // A directory is read as "its newest manifest, then that release's chain". Without release
+    // indexes beside the manifests the chain cannot be walked, so only the newest is visible -
+    // which is still the right answer for reuse: an older manifest with no index is a file whose
+    // ancestry nobody recorded.
     {
         fs::path plain = root / "plain";
         fs::create_directories(plain);
@@ -6953,8 +6961,9 @@ void test_chain_stops_at_the_base() {
               "copy of the v200 manifest failed");
         std::vector<Manifest> chain;
         check(load_previous_manifest_chain(plain.string(), chain, err),
-              ("an unbounded directory should still load: " + err).c_str());
-        check(chain.size() == 2, "an unbounded directory should keep both versions");
+              ("a directory without release indexes should still load: " + err).c_str());
+        check(chain.size() == 1 && chain[0].version == 200u,
+              "a directory is read as its newest manifest plus whatever its index retains");
     }
 
     // Two builds may announce the same version. A version is what a release announces, not a
@@ -7128,12 +7137,28 @@ void test_repacking_the_same_version_acts_as_fresh() {
         check(!r200b.patch_path.empty(), "v200 rebuild should still emit v101->v200 patch");
     }
     {
-        std::vector<Manifest> bad_chain;
-        std::string bad_err;
-        check(!load_previous_manifest_chain(v101_man, bad_chain, bad_err, {}, nullptr, 201),
-              "a different version (v201) must still reject a manifest older than base v200");
-        check(bad_err.find("older than the base") != std::string::npos,
-              ("refusal should name the base: " + bad_err).c_str());
+        // A newer release no longer refuses an older manifest: there is no declared cut point to
+        // compare against. What protects it is the chain itself - v201 walks back through v200,
+        // whose index retains nothing, so it can never reach v101 on its own.
+        std::vector<Manifest> older_chain;
+        std::string older_err;
+        check(load_previous_manifest_chain(v101_man, older_chain, older_err, {}, nullptr, 201),
+              ("asking for v101 explicitly should succeed: " + older_err).c_str());
+        check(!older_chain.empty() && older_chain.back().version == 101u,
+              "the requested manifest must be in the chain it returns");
+
+        IngestOptions newer = base_opts;
+        newer.version    = 201;
+        newer.pack_mode  = PackMode::Delta;
+        newer.output_dir = (root / "cdn").string();
+        check(load_previous_manifest_chain((root / "cdn" / "manifest_v0200.bin").string(),
+                                            newer.previous_manifests, older_err),
+              ("v201 chain failed: " + older_err).c_str());
+        for (const auto& m : newer.previous_manifests) {
+            check(m.version >= 200u,
+                  ("v201 must never walk past the base, but holds v" +
+                   std::to_string(m.version)).c_str());
+        }
     }
 
     // 3. Overwriting a version whose pack is still referenced by a *different* manifest in
@@ -7739,13 +7764,12 @@ void test_base_multi_volume_and_tail_clustering() {
     }
     check(saw_oversized_solo, "a single chunk > max_pack_size must occupy its own volume");
 
-    // Verify base.json and release_v0100.json record pack_kind and packs array.
+    // The side-loaded build record names the baseline and the mode that produced it.
     BaseRecord brec{};
     check(read_base_record(cdn.string(), brec), "read_base_record failed for multi-vol v100");
-    check(brec.base_version == 100 && brec.pack_kind == "base",
-          "base.json fields mismatch");
-    check(brec.packs.size() == r100.pack_paths.size(),
-          "base.json packs list must include every volume");
+    check(brec.base_version == 100, "the build record must name v100 as the baseline");
+    check(brec.manifest == "manifest_v0100.bin",
+          ("the build record must point at the baseline manifest, got: " + brec.manifest).c_str());
 
     Manifest m100{};
     check(load_manifest_file(r100.manifest_path, m100), "v100 manifest load failed");
@@ -7913,9 +7937,10 @@ void test_meta_dir_and_compressed_md5_sidecar() {
               ("CDN dir must not contain metadata files, found: " + name).c_str());
     }
 
-    // Meta dir must hold base.json, release_v0200.json, and manifest_v0200.bin.md5.zst.
+    // Meta dir must hold the build record, release_v0200.json, and manifest_v0200.bin.md5.zst.
     const fs::path sidecar_zst = meta / "manifest_v0200.bin.md5.zst";
-    check(fs::is_regular_file(meta / "base.json"), "meta_dir must hold base.json");
+    check(fs::is_regular_file(meta / "build_v0200.conf"),
+          "meta_dir must hold the build record for the release");
     check(fs::is_regular_file(meta / "release_v0200.json"), "meta_dir must hold release_v0200.json");
     check(fs::is_regular_file(sidecar_zst), "meta_dir must hold manifest_v0200.bin.md5.zst");
 

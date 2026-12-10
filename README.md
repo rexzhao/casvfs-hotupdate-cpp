@@ -85,7 +85,7 @@ PUB=$($CLI genkey "PublicEnvelopeKey_0")
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --pack-mode base --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest_v0100.bin + pack_v0100_base_000.bin（超阈值自动滚 _001.bin ...）
-# ./meta: base.json + release_v0100.json + manifest_v0100.bin.md5.zst
+# ./meta: build_v0100.conf + release_v0100.json + manifest_v0100.bin.md5.zst
 
 # 2b. 增量发布：只带新块，并自动为上一版生成 manifest patch
 $CLI pack --in ./assets_v101 --out ./cdn --version 101 --pack-mode delta \

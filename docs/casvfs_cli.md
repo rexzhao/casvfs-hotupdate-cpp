@@ -108,7 +108,7 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
   - 增量数据分卷：`pack_v0101_delta_000.bin`（超阈值自动滚 `_001.bin` ...）
 - CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`，无需上传 CDN）：
   - 发布入口：`release_v0100.json`（面向客户端，见下方说明）
-  - 基线锚点：`base.json`（仅 `base` 模式写入）
+  - 构建记录：`build_vNNNN.conf`（每个版本都写，脱敏后的生效配置）
   - 增量加速侧车：`manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
 
 `--max-pack-size <bytes>` 控制单卷切分上限，默认 `2 GiB`（`2147483648`），设为 `0` 关闭分卷（全量写入 `_000.bin`）。单个大于阈值的块允许独占一卷。
@@ -260,7 +260,7 @@ prev-manifest = 102
 
 - `--prev-manifest` 即使扫到同目录里上一次打出的同版本清单，也会自动忽略它，只复用更早的正式历史版本（`retained_versions` 也不会把自己写进去）。
 - 若本次产出的分卷数比上次少，提交新清单后会自动清理多余的旧分卷（例如旧的 `_001.bin`）。
-- `base` 模式的 `build.conf` 即使 `base.json` 已记录为本版本号，再次重打也会自动放行配置里的 `prev-manifest`（无需手动删 `base.json`），保持与首次构建完全一致的尾聚与 patch 生成行为。
+- 重打同一版本时，上一次的 `build_vNNNN.conf` 不会被当成基线切点，配置里的 `prev-manifest` 照常生效，保持与首次构建一致。
 
 **按 tag 分包进游戏**
 
@@ -440,7 +440,7 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version N] [--verbose]
 ```
 
-扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_v*_base_*.bin` / `pack_v*_delta_*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。若打包时使用了 `--meta-dir`，`retain` 同样传 `--meta-dir` 读取 `base.json`。
+扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_v*_base_*.bin` / `pack_v*_delta_*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。基线由 `build_vNNNN.conf` 里的 `pack-mode = base` 判定（取最新那个），删除了这些记录的目录会退化成“不设基线”。
 
 patch 的保留不是逐个判断，而是从目录里**最新的 manifest** 往前回溯：
 

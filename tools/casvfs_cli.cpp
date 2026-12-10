@@ -714,10 +714,8 @@ int cmd_pack(int argc, char** argv) {
 
     std::cout << "Pack succeeded (codec=" << casvfs::active_codec_name()
               << ", mode=" << pack_mode_name(opts.pack_mode) << ")\n"
-              << "  Release Index:   " << rep.release_index_path << "\n";
-    if (opts.pack_mode == casvfs::PackMode::Base) {
-        std::cout << "  Base Index:      " << rep.base_index_path << "\n";
-    }
+              << "  Release Index:   " << rep.release_index_path << "\n"
+              << "  Build Record:    " << rep.build_config_path << "\n";
     std::cout << "  Manifest:        " << rep.manifest_path << "\n"
               << "  Pack Volumes:    " << rep.pack_paths.size() << "\n";
     for (size_t vi = 0; vi < rep.pack_paths.size(); ++vi) {
@@ -2265,11 +2263,8 @@ int cmd_retain(int argc, char** argv) {
             keep.insert(name);
             keep_reason[name].push_back(base.base_version);
         }
-        for (const auto& bp : base.packs) {
-            if (bp.empty()) continue;
-            keep.insert(bp);
-            keep_reason[bp].push_back(base.base_version);
-        }
+        // The base's own volumes are already in refs.packs: a base manifest references nothing
+        // else. Listing them again here only invited the two lists to disagree.
         base_anchor_name = anchor_name;
     }
 
@@ -2545,14 +2540,10 @@ int cmd_retain(int argc, char** argv) {
     std::sort(droppable.begin(), droppable.end(), by_key);
 
     if (has_base) {
-        std::cout << "Base: v" << base.base_version << "  (" << base_anchor_name << " -> "
-                  << base.pack;
-        if (base.packs.size() > 1) {
-            std::cout << " .. " << base.packs.back() << ", " << base.packs.size() << " vols";
-        }
-        std::cout << ")\n";
+        std::cout << "Base: v" << base.base_version << "  (" << base_anchor_name << ")\n";
     } else {
-        std::cout << "Base: none (no base.json); using the oldest manifest, v" << oldest << "\n";
+        std::cout << "Base: none (no build record marks a base); using the oldest manifest, v"
+                  << oldest << "\n";
     }
     std::cout << "\n";
 
@@ -2570,10 +2561,6 @@ int cmd_retain(int argc, char** argv) {
     std::cout << "Must keep (" << kept.size() << ", " << cli_progress::human_bytes(keep_bytes) << "):\n";
     for (const auto& file : kept) {
         std::cout << "  " << file.name;
-        if (has_base &&
-            std::find(base.packs.begin(), base.packs.end(), file.name) != base.packs.end()) {
-            std::cout << "   (base pack)";
-        }
         if (verbose) {
             std::cout << "   used by";
             auto& users = keep_reason[file.name];
