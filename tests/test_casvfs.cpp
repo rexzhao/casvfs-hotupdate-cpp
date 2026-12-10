@@ -242,7 +242,6 @@ void test_end_to_end_lifecycle() {
     opt1.output_dir = (tmp_root / "cdn").string();
     opt1.version    = 100;
     opt1.salt_id    = 1;
-    opt1.pack_id    = 100;
     opt1.global_salt = global_salt;
     opt1.envelope_keys[0] = key_public;
 
@@ -264,7 +263,6 @@ void test_end_to_end_lifecycle() {
     IngestOptions opt2 = opt1;
     opt2.input_dir = (tmp_root / "src_v2").string();
     opt2.version   = 201;
-    opt2.pack_id   = 201;
     opt2.envelope_keys[20101] = key_event;
     opt2.rules.push_back(EnvelopeRule{"event/", 20101, false, {}});
     opt2.previous_manifests.push_back(m1);
@@ -563,7 +561,6 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     IngestOptions v1 = opts;
     v1.input_dir = (root / "v1").string();
     v1.version   = 10;
-    v1.pack_id   = 10;
     IngestReport r1{};
     const bool ct_v1_ok = run_ingest(v1, r1, err);
     check(ct_v1_ok, ("chain tip v1 failed: " + err).c_str());
@@ -572,7 +569,6 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     IngestOptions v2 = v1;
     v2.input_dir = (root / "v2").string();
     v2.version   = 20;
-    v2.pack_id   = 20;
     check(load_previous_manifest_chain(out, v2.previous_manifests, err),
           ("chain tip discovery failed: " + err).c_str());
     IngestReport r2{};
@@ -583,7 +579,6 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     IngestOptions v3 = v1;
     v3.input_dir = (root / "v2").string(); // identical content to v2
     v3.version   = 30;
-    v3.pack_id   = 30;
     check(load_previous_manifest_chain(out, v3.previous_manifests, err),
           ("chain tip discovery failed: " + err).c_str());
     check(v3.previous_manifests.size() == 2, "directory scan must load every version");
@@ -1741,7 +1736,6 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
         opt.input_dir  = src.string();
         opt.output_dir = (root / "cdn").string();
         opt.version    = 7;
-        opt.pack_id    = 7;
         opt.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("V3IngestSalt"), 12);
         opt.envelope_keys[0] = key0;
         IngestReport rep{};
@@ -1793,7 +1787,6 @@ void test_tag_whitelist_packing() {
     opt.input_dir  = src.string();
     opt.output_dir = (root / "cdn").string();
     opt.version    = 11;
-    opt.pack_id    = 11;
     opt.pack_mode  = PackMode::Delta;
     opt.global_salt = salt;
     opt.envelope_keys[0] = key0;
@@ -1858,7 +1851,6 @@ void test_tag_whitelist_packing() {
         w.input_dir   = wide.string();
         w.output_dir  = (root / "cdn_wide").string();
         w.version     = 14;
-        w.pack_id     = 14;
         w.pack_mode   = PackMode::Delta;
         w.global_salt = salt;
         w.salt_id     = 1;
@@ -1921,7 +1913,6 @@ void test_tag_filtered_sync_and_readiness() {
     opt.input_dir  = src.string();
     opt.output_dir = (root / "cdn").string();
     opt.version    = 21;
-    opt.pack_id    = 21;
     opt.pack_mode  = PackMode::Delta;
     opt.global_salt = salt;
     opt.envelope_keys[0] = key0;
@@ -2057,7 +2048,6 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     o.input_dir    = (dir / "in").string();
     o.output_dir   = (dir / "rel").string();
     o.version      = 100;
-    o.pack_id      = 100;
     o.pack_mode    = casvfs::PackMode::Base;
     o.global_salt  = salt;
     o.salt_id      = 1;
@@ -2373,7 +2363,6 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
         o.input_dir   = in.string();
         o.output_dir  = (dir / "cdn").string();
         o.version     = version;
-        o.pack_id     = version;
         o.pack_mode   = PackMode::Base;
         o.global_salt = Key32{};
         o.salt_id     = 1;
@@ -2524,7 +2513,6 @@ void test_patch_review_regressions() {
     base_opts.output_dir       = (dir / "cdn").string();
     base_opts.version          = version;
     base_opts.pack_mode        = PackMode::Base;
-    base_opts.pack_id          = version;
     base_opts.global_salt      = Key32{};
     base_opts.salt_id          = 1;
     base_opts.envelope_keys[0] = key0;
@@ -2559,7 +2547,6 @@ void test_patch_review_regressions() {
         next_opts.input_dir  = next_in.string();
         next_opts.output_dir = (dir / "cdn_next").string();
         next_opts.version    = version + 1;
-        next_opts.pack_id    = 201;
         IngestReport next_rep{};
         check(run_ingest(next_opts, next_rep, err), ("next pack failed: " + err).c_str());
 
@@ -2936,7 +2923,6 @@ void test_activation_replaces_the_file_table() {
     a.input_dir        = in_a.string();
     a.output_dir       = (dir / "cdn_a").string();
     a.version          = 400;
-    a.pack_id          = 400;
     a.pack_mode        = PackMode::Base;
     a.global_salt      = Key32{};
     a.salt_id          = 1;
@@ -2953,7 +2939,6 @@ void test_activation_replaces_the_file_table() {
     b.input_dir        = in_b.string();
     b.output_dir       = (dir / "cdn_b").string();
     b.version          = 401;
-    b.pack_id          = 401;
     b.pack_mode        = PackMode::Base;
     b.global_salt      = Key32{};
     b.salt_id          = 1;
@@ -3047,7 +3032,6 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     a.input_dir    = in_a.string();
     a.output_dir   = (dir / "cdn_a").string();
     a.version      = 300;
-    a.pack_id      = 300;
     a.pack_mode    = PackMode::Base;
     a.global_salt  = Key32{};
     a.salt_id      = 1;
@@ -3068,7 +3052,6 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     b.input_dir    = in_b.string();
     b.output_dir   = (dir / "cdn_b").string();
     b.version      = 301;
-    b.pack_id      = 301;
     b.pack_mode    = PackMode::Base;
     b.global_salt  = Key32{};
     b.salt_id      = 1;
@@ -3265,7 +3248,6 @@ void test_patch_equals_release() {
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
         o.pack_mode        = PackMode::Base;   // two self-contained releases: the diff must work
-        o.pack_id          = version;          // without leaning on delta reuse
         o.global_salt      = Key32{};
         o.salt_id          = 1;
         o.envelope_keys[0] = key0;
@@ -3427,13 +3409,12 @@ void test_patch_diff_edge_cases() {
         write_file(b_in / "one.txt", "one");
         write_file(b_in / "two.txt", "two");
 
-        auto pack = [&](const fs::path& in, uint32_t version, uint32_t pack_id) {
+        auto pack = [&](const fs::path& in, uint32_t version) {
             IngestOptions o{};
             o.input_dir        = in.string();
             o.output_dir       = (dir / "same_cdn").string();
             o.version          = version;
             o.pack_mode        = PackMode::Base;
-            o.pack_id          = pack_id;
             o.global_salt      = Key32{};
             o.salt_id          = 1;
             o.envelope_keys[0] = key0;
@@ -3447,8 +3428,8 @@ void test_patch_diff_edge_cases() {
         // Two releases that differ in file count, but the diff is asked for the same version on
         // both sides - the shapes a caller can produce by pointing --from and --to at the same
         // build.
-        const std::string from_path = pack(a_in, 500, 500);
-        pack(b_in, 501, 501);
+        const std::string from_path = pack(a_in, 500);
+        pack(b_in, 501);
 
         PatchBuildOptions po{};
         po.from_manifest = from_path;
@@ -3472,13 +3453,12 @@ void test_patch_diff_edge_cases() {
         write_file(in / "secret.bin", "");
         write_file(in / "plain.txt", "content");
 
-        auto pack_with_rule = [&](uint32_t version, uint32_t pack_id, uint32_t secret_key) {
+        auto pack_with_rule = [&](uint32_t version, uint32_t secret_key) {
             IngestOptions o{};
             o.input_dir        = in.string();
             o.output_dir       = (dir / "key_cdn").string();
             o.version          = version;
             o.pack_mode        = PackMode::Base;
-            o.pack_id          = pack_id;
             o.global_salt      = Key32{};
             o.salt_id          = 1;
             o.envelope_keys[0] = key0;
@@ -3494,7 +3474,7 @@ void test_patch_diff_edge_cases() {
             std::string err;
             check(run_ingest(o, rep, err), ("pack with rule failed: " + err).c_str());
         };
-        pack_with_rule(600, 600, 1);
+        pack_with_rule(600, 1);
 
         const std::string cdn = (dir / "key_cdn").string();
         ReleaseSnapshot snap{};
@@ -4498,7 +4478,6 @@ void test_parallel_reads_do_not_change_output() {
         opts.input_dir   = src.string();
         opts.output_dir  = out.string();
         opts.version     = 55;
-        opts.pack_id     = 55;
         opts.pack_mode   = casvfs::PackMode::Base;
         opts.global_salt = salt;
         opts.envelope_keys[0] = key0;
@@ -4540,7 +4519,6 @@ void test_ingest_progress_reporting() {
     base.input_dir  = src.string();
     base.output_dir = (root / "cdn").string();
     base.version    = 21;
-    base.pack_id    = 21;
     base.pack_mode  = PackMode::Delta;
     base.global_salt = salt;
     base.envelope_keys[0] = key0;
@@ -4637,7 +4615,6 @@ void test_input_scan_robustness() {
     IngestOptions opts{};
     opts.output_dir = (root / "cdn").string();
     opts.version    = 61;
-    opts.pack_id    = 61;
     opts.pack_mode  = PackMode::Delta;
     opts.envelope_keys[0] = key0;
 
@@ -4730,7 +4707,6 @@ void test_full_pack_tail_clustering() {
     v1.input_dir  = src.string();
     v1.output_dir = (root / "cdn").string();
     v1.version    = 71;
-    v1.pack_id    = 71;
     v1.pack_mode  = PackMode::Base;
     v1.global_salt = salt;
     v1.envelope_keys[0] = key0;
@@ -4760,7 +4736,6 @@ void test_full_pack_tail_clustering() {
 
     IngestOptions v2 = v1;
     v2.version = 72;
-    v2.pack_id = 72;
         v2.previous_manifests = {v1_manifest};
 
     IngestReport v2_report{};
@@ -4946,7 +4921,6 @@ void test_base_and_delta_modes() {
     base.input_dir  = src.string();
     base.output_dir = (root / "cdn").string();
     base.version    = 81;
-    base.pack_id    = 81;
     base.pack_mode  = PackMode::Base;
     base.global_salt = salt;
     base.envelope_keys[0] = key0;
@@ -5007,7 +4981,6 @@ void test_base_and_delta_modes() {
 
     IngestOptions delta = base;
     delta.version = 82;
-    delta.pack_id = 82;
     delta.pack_mode = PackMode::Delta;
     delta.previous_manifests = {base_manifest};
 
@@ -5151,7 +5124,6 @@ void test_planning_a_damaged_envelope_fails_loudly() {
     o.input_dir        = (dir / "src").string();
     o.output_dir       = (dir / "cdn").string();
     o.version          = 980;
-    o.pack_id          = 980;
     o.pack_mode        = PackMode::Base;
     o.global_salt      = salt;
     o.salt_id          = 1;
@@ -5240,14 +5212,13 @@ void test_reactivation_notices_a_repacked_same_version() {
         out.write(reinterpret_cast<const char*>(data.data()),
                   static_cast<std::streamsize>(data.size()));
     };
-    auto pack = [&](uint32_t version, uint32_t pack_id, const fs::path& out_dir,
+    auto pack = [&](uint32_t version, const fs::path& out_dir,
                     const std::vector<uint8_t>& bytes) {
         write_file(dir / "src" / "ab/a.bin", bytes);
         IngestOptions o{};
         o.input_dir        = (dir / "src").string();
         o.output_dir       = out_dir.string();
         o.version          = version;
-        o.pack_id          = pack_id;
         o.pack_mode        = PackMode::Base;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -5261,8 +5232,8 @@ void test_reactivation_notices_a_repacked_same_version() {
     const std::vector<uint8_t> first(32 * 1024, 0xA1);
     const std::vector<uint8_t> second(32 * 1024, 0xA2);
     // Both releases call themselves v100; only the content differs, which is what a re-pack is.
-    const IngestReport r1 = pack(100, 100, dir / "cdn1", first);
-    const IngestReport r2 = pack(100, 101, dir / "cdn2", second);
+    const IngestReport r1 = pack(100, dir / "cdn1", first);
+    const IngestReport r2 = pack(100, dir / "cdn2", second);
 
     Manifest m1{}, m2{};
     check(load_manifest_file(r1.manifest_path, m1), "first manifest unreadable");
@@ -5361,7 +5332,6 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         o.input_dir   = (dir / "src").string();
         o.output_dir  = (dir / "cdn").string();
         o.version     = version;
-        o.pack_id     = version;
         o.pack_mode   = PackMode::Base;
         o.global_salt = salt;
         o.salt_id     = 1;
@@ -5560,7 +5530,6 @@ void test_plan_two_phase_state_machine() {
     o.input_dir        = (dir / "src").string();
     o.output_dir       = (dir / "cdn").string();
     o.version          = 950;
-    o.pack_id          = 950;
     o.pack_mode        = PackMode::Base;
     o.global_salt      = salt;
     o.salt_id          = 1;
@@ -5775,7 +5744,6 @@ void test_chain_gc_collects_intermediate_versions() {
         o.input_dir        = (dir / "src").string();
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = PackMode::Base;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -5939,7 +5907,6 @@ void test_c_abi_target_chain_end_to_end() {
         o.input_dir        = (dir / "src").string();
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = PackMode::Base;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -6177,7 +6144,6 @@ void test_target_chain_plans_only_the_tip() {
         o.input_dir        = (dir / "src").string();
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = PackMode::Base;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -6480,14 +6446,13 @@ void test_carry_over_refuses_cross_envelope_reuse() {
     write_file(dir / "in" / "event/a.bin", payload);
     const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
 
-    auto pack = [&](uint32_t version, uint32_t pack_id, PackMode mode, uint32_t key_id,
+    auto pack = [&](uint32_t version, PackMode mode, uint32_t key_id,
                     const std::vector<Manifest>& prev,
                     const std::unordered_map<std::string, std::string>& previous) {
         IngestOptions o{};
         o.input_dir        = (dir / "in").string();
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
-        o.pack_id          = pack_id;
         o.pack_mode        = mode;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -6508,12 +6473,12 @@ void test_carry_over_refuses_cross_envelope_reuse() {
     };
 
     // v600 puts the file under key_id 2.
-    const IngestReport r1 = pack(600, 600, PackMode::Base, 2, {}, {});
+    const IngestReport r1 = pack(600, PackMode::Base, 2, {}, {});
     Manifest v600{};
     check(load_manifest_file(r1.manifest_path, v600), "v600 manifest unreadable");
 
     // v601 moves it to key_id 0 - the "event went public" case. Same bytes, same digest.
-    const IngestReport r2 = pack(601, 601, PackMode::Delta, 0, {v600},
+    const IngestReport r2 = pack(601, PackMode::Delta, 0, {v600},
                                  {{"event/a.bin", digest}});
     check(r2.files_skipped == 0,
           ("a file that moved to another envelope must be re-packed, skipped " +
@@ -6558,14 +6523,13 @@ void test_carry_over_never_runs_in_base_mode() {
     write_file(dir / "in" / "ab/x.bin", payload);
     const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
 
-    auto pack = [&](uint32_t version, uint32_t pack_id, PackMode mode,
+    auto pack = [&](uint32_t version, PackMode mode,
                     const std::vector<Manifest>& prev,
                     const std::unordered_map<std::string, std::string>& previous) {
         IngestOptions o{};
         o.input_dir          = (dir / "in").string();
         o.output_dir         = (dir / "cdn").string();
         o.version            = version;
-        o.pack_id            = pack_id;
         o.pack_mode          = mode;
         o.global_salt        = salt;
         o.salt_id            = 1;
@@ -6580,13 +6544,13 @@ void test_carry_over_never_runs_in_base_mode() {
         return rep;
     };
 
-    const IngestReport r1 = pack(700, 700, PackMode::Base, {}, {});
+    const IngestReport r1 = pack(700, PackMode::Base, {}, {});
     Manifest v700{};
     check(load_manifest_file(r1.manifest_path, v700), "v700 manifest unreadable");
 
     // A second Base: same bytes, same digest. It must re-pack, because a Base that pointed at
     // v700's pack would break the moment retain deletes it.
-    const IngestReport r2 = pack(701, 701, PackMode::Base, {v700}, {{"ab/x.bin", digest}});
+    const IngestReport r2 = pack(701, PackMode::Base, {v700}, {{"ab/x.bin", digest}});
     check(r2.files_skipped == 0,
           ("a Base pack must not carry entries over, skipped " +
            std::to_string(r2.files_skipped)).c_str());
@@ -6630,7 +6594,6 @@ void test_plan_handle_rejects_bad_range_bytes() {
     o.input_dir        = (dir / "in").string();
     o.output_dir       = (dir / "cdn").string();
     o.version          = 900;
-    o.pack_id          = 900;
     o.pack_mode        = PackMode::Base;
     o.global_salt      = salt;
     o.salt_id          = 1;
@@ -6771,7 +6734,7 @@ void test_unchanged_files_are_carried_over() {
         return to_hex(h);
     };
 
-    auto pack = [&](const fs::path& in, uint32_t version, uint32_t pack_id, PackMode mode,
+    auto pack = [&](const fs::path& in, uint32_t version, PackMode mode,
                     const std::vector<Manifest>& prev,
                     const std::unordered_map<std::string, std::string>& expected,
                     const std::unordered_map<std::string, std::string>& previous) {
@@ -6779,7 +6742,6 @@ void test_unchanged_files_are_carried_over() {
         o.input_dir          = in.string();
         o.output_dir         = (dir / "cdn").string();
         o.version            = version;
-        o.pack_id            = pack_id;
         o.pack_mode          = mode;
         o.global_salt        = salt;
         o.salt_id            = 1;
@@ -6799,7 +6761,7 @@ void test_unchanged_files_are_carried_over() {
         {"ab/shared.bin", md5_of(shared_bytes)},
         {"ab/edited.bin", md5_of(edited_v1)},
     };
-    const IngestReport r1 = pack(in_v1, 500, 500, PackMode::Base, {}, md5_v1, {});
+    const IngestReport r1 = pack(in_v1, 500, PackMode::Base, {}, md5_v1, {});
     check(r1.files_skipped == 0, "the first release has no previous digests to match");
 
     Manifest v1{};
@@ -6820,7 +6782,7 @@ void test_unchanged_files_are_carried_over() {
 
     // Two of three digests are unchanged: those two must be carried over without being read.
     const IngestReport r2 =
-        pack(in_v2, 501, 501, PackMode::Delta, {v1}, md5_v2, md5_v1);
+        pack(in_v2, 501, PackMode::Delta, {v1}, md5_v2, md5_v1);
     check(r2.files_skipped == 2,
           ("two unchanged files must be carried over, got " +
            std::to_string(r2.files_skipped)).c_str());
@@ -6865,7 +6827,7 @@ void test_unchanged_files_are_carried_over() {
         auto md5_changed = md5_v2;
         md5_changed["ab/stable.bin"] = md5_of(std::vector<uint8_t>(1, 0x01));
         md5_changed["ab/shared.bin"] = md5_of(std::vector<uint8_t>(1, 0x02));
-        const IngestReport r3 = pack(in_v2, 502, 502, PackMode::Delta, {v2}, md5_changed, md5_v2);
+        const IngestReport r3 = pack(in_v2, 502, PackMode::Delta, {v2}, md5_changed, md5_v2);
         check(r3.files_skipped == 1,
               ("only the unchanged file may be carried over, got " +
                std::to_string(r3.files_skipped)).c_str());
@@ -6877,7 +6839,6 @@ void test_unchanged_files_are_carried_over() {
         o.input_dir        = in_v2.string();
         o.output_dir       = (dir / "cdn").string();
         o.version          = 503;
-        o.pack_id          = 503;
         o.pack_mode        = PackMode::Delta;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -6921,14 +6882,12 @@ void test_chain_stops_at_the_base() {
     std::string err;
     IngestOptions v100 = opts;
     v100.version = 100;
-    v100.pack_id = 100;
     IngestReport r100{};
     check(run_ingest(v100, r100, err), ("base v100 failed: " + err).c_str());
 
     write_version(2);
     IngestOptions v101 = opts;
     v101.version = 101;
-    v101.pack_id = 101;
     v101.pack_mode = PackMode::Delta;
     check(load_previous_manifest_chain(opts.output_dir, v101.previous_manifests, err),
           ("chain before the second base failed: " + err).c_str());
@@ -6939,7 +6898,6 @@ void test_chain_stops_at_the_base() {
     write_version(3);
     IngestOptions v200 = opts;
     v200.version = 200;
-    v200.pack_id = 200;
     IngestReport r200{};
     check(run_ingest(v200, r200, err), ("base v200 failed: " + err).c_str());
     check(fs::exists(root / "cdn" / "base.json"), "the second base should record itself");
@@ -6947,7 +6905,6 @@ void test_chain_stops_at_the_base() {
     // Scanning the directory must now ignore everything before v200.
     IngestOptions v201 = opts;
     v201.version = 201;
-    v201.pack_id = 201;
     v201.pack_mode = PackMode::Delta;
     check(load_previous_manifest_chain(opts.output_dir, v201.previous_manifests, err),
           ("chain after the second base failed: " + err).c_str());
@@ -7017,7 +6974,6 @@ void test_chain_stops_at_the_base() {
         // differ and neither is a superset of the other's chunk set in general.
         IngestOptions b = opts;
         b.version   = 100;
-        b.pack_id   = 100;
         b.input_dir = (root / "src_b").string();
         b.output_dir = dir_b.string();
         write_file(root / "src_b" / "ab" / "extra.bin", block);
@@ -7056,121 +7012,159 @@ void test_chain_stops_at_the_base() {
     std::cout << "[PASS] test_chain_stops_at_the_base\n";
 }
 
-// While a version is being developed it gets packed more than once. Reusing the previous attempt
-// is what keeps those rebuilds cheap, and what decides whether that is safe is not the version
-// number but whether this run overwrites the bytes the old manifest points at: same (kind, pack
-// id) means it does, anything else means it does not.
-void test_repacking_the_same_version_reuses_the_previous_attempt() {
+// During development a single build.conf is re-run repeatedly for the same version before it is
+// uploaded to CDN. Every re-pack must behave as if that build's previous attempt did not exist:
+// same-version manifests/packs are ignored, stale extra volumes are pruned, and a Base build.conf
+// can re-run without deleting base.json first. Meanwhile, overwriting a pack still referenced by
+// a *different* version stays a hard error.
+void test_repacking_the_same_version_acts_as_fresh() {
     const fs::path root = test_temp_root() / "casvfs_test_repack_same_version";
     fs::remove_all(root);
 
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("RepackSalt"), 10);
     const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("RepackKey0"), 10);
     const fs::path src = root / "src";
+    const std::string cdn = (root / "cdn").string();
 
-    std::vector<uint8_t> stable_a(48 * 1024), stable_b(40 * 1024), churn(32 * 1024);
-    for (size_t i = 0; i < stable_a.size(); ++i) stable_a[i] = static_cast<uint8_t>(i * 3 + 1);
-    for (size_t i = 0; i < stable_b.size(); ++i) stable_b[i] = static_cast<uint8_t>(i * 5 + 7);
-    for (size_t i = 0; i < churn.size(); ++i)    churn[i]    = static_cast<uint8_t>(i * 11 + 3);
-    write_file(src / "ab/a.bin", stable_a);
-    write_file(src / "ab/b.bin", stable_b);
-    write_file(src / "ab/c.bin", churn);
-
-    IngestOptions opts{};
-    opts.input_dir    = src.string();
-    opts.output_dir   = (root / "cdn").string();
-    opts.pack_mode    = PackMode::Base;
-    opts.global_salt  = salt;
-    opts.envelope_keys[0] = key0;
-    opts.version      = 300;
-    opts.pack_id      = 300;
-    opts.auto_patch   = false;
-
-    IngestReport first{};
-    std::string err;
-    check(run_ingest(opts, first, err), ("first pack failed: " + err).c_str());
-
-    // Keep the first attempt somewhere the second run does not write to, the way a developer
-    // copies yesterday's CDN aside before rebuilding.
-    const fs::path prev = root / "previous";
-    fs::create_directories(prev);
-    check(fs::copy_file(casvfs::fsutf8::path_from_utf8(first.manifest_path),
-                        prev / "manifest_v0300.bin"),
-          "copying the first manifest aside failed");
-
-    // Change one file, so two of the three chunks are still reusable.
-    for (size_t i = 0; i < churn.size(); ++i) churn[i] = static_cast<uint8_t>(i * 13 + 5);
-    write_file(src / "ab/c.bin", churn);
-
-    auto repack = [&](uint32_t pack_id, PackMode mode, IngestReport& out, std::string& why) {
-        IngestOptions re = opts;
-        re.output_dir = (root / ("out_" + std::to_string(pack_id) + "_" +
-                                (mode == PackMode::Base ? "base" : "delta"))).string();
-        re.pack_mode  = mode;
-        re.pack_id    = pack_id;
-        re.previous_manifests.clear();
-        check(load_previous_manifest_chain((prev / "manifest_v0300.bin").string(),
-                                           re.previous_manifests, why),
-              ("loading the previous attempt failed: " + why).c_str());
-        check(re.previous_manifests.size() == 1 && re.previous_manifests[0].version == 300u,
-              "the previous attempt must load as version 300");
-        return run_ingest(re, out, why);
+    auto fill_bytes = [](size_t n, uint8_t seed) {
+        std::vector<uint8_t> out(n);
+        uint64_t x = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            out[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return out;
     };
 
-    // Same version, different pack id: the old bytes are not touched, so the two unchanged files
-    // must be carried over instead of re-chunked.
+    write_file(src / "ab/a.bin", fill_bytes(48 * 1024, 1));
+    write_file(src / "ab/b.bin", fill_bytes(40 * 1024, 2));
+
+    IngestOptions base_opts{};
+    base_opts.input_dir        = src.string();
+    base_opts.output_dir       = cdn;
+    base_opts.pack_mode        = PackMode::Base;
+    base_opts.global_salt      = salt;
+    base_opts.envelope_keys[0] = key0;
+    base_opts.version          = 100;
+
+    IngestReport r100{};
+    std::string err;
+    check(run_ingest(base_opts, r100, err), ("base v100 failed: " + err).c_str());
+
+    // 1. Delta v101 with small max_pack_size writes multiple volumes; re-packing v101 with the
+    //    same config (scanning the whole cdn dir, which now holds manifest_v0101.bin) must act
+    //    as if v101's first attempt never happened: reuse v100, ignore v101, and prune the stale
+    //    second volume once the smaller rebuild fits in one.
+    write_file(src / "ab/c.bin", fill_bytes(48 * 1024, 3));
+    write_file(src / "ab/d.bin", fill_bytes(48 * 1024, 4));
     {
-        IngestReport r{};
-        std::string why;
-        check(repack(301, PackMode::Delta, r, why), ("re-pack with a new id failed: " + why).c_str());
-        check(r.reused_chunks == 2,
-              ("a re-pack with a different pack id must reuse the unchanged chunks, reused " +
-               std::to_string(r.reused_chunks)).c_str());
-        check(r.new_unique_chunks == 1,
-              ("only the edited file should be new, got " +
-               std::to_string(r.new_unique_chunks)).c_str());
+        IngestOptions d = base_opts;
+        d.version       = 101;
+        d.pack_mode     = PackMode::Delta;
+        d.max_pack_size = 50 * 1024;
+        check(load_previous_manifest_chain(cdn, d.previous_manifests, err, {}, nullptr, d.version),
+              ("v101 first chain failed: " + err).c_str());
+        IngestReport r101a{};
+        check(run_ingest(d, r101a, err), ("v101 first pack failed: " + err).c_str());
+        check(r101a.pack_paths.size() >= 2,
+              ("v101 first pack should span >= 2 volumes, got " +
+               std::to_string(r101a.pack_paths.size())).c_str());
+        check(fs::exists(root / "cdn" / "pack_v0101_delta_001.bin"),
+              "v101 first pack should produce volume 001");
     }
 
-    // Same version, same (kind, pack id): this run overwrites the volumes the old manifest points
-    // at. Reusing then would publish references to bytes that are gone, and it must not be an
-    // error either - the caller asked for a rebuild.
+    // Shrink v101 so the rebuild fits in a single volume and re-run with the exact same directory.
+    fs::remove(src / "ab/d.bin");
+    write_file(src / "ab/c.bin", fill_bytes(20 * 1024, 5));
     {
-        IngestReport r{};
-        std::string why;
-        IngestOptions re = opts;
-        re.output_dir = (root / "out_same").string();
-        re.pack_id    = 300;
-        re.previous_manifests.clear();
-        check(load_previous_manifest_chain((prev / "manifest_v0300.bin").string(),
-                                           re.previous_manifests, why),
-              ("loading for the same-id re-pack failed: " + why).c_str());
-        check(run_ingest(re, r, why), ("same-id re-pack must succeed: " + why).c_str());
-        check(r.reused_chunks == 0,
-              ("a re-pack over the same pack id must reuse nothing, reused " +
-               std::to_string(r.reused_chunks)).c_str());
+        IngestOptions d = base_opts;
+        d.version       = 101;
+        d.pack_mode     = PackMode::Delta;
+        d.max_pack_size = 50 * 1024;
+        check(load_previous_manifest_chain(cdn, d.previous_manifests, err, {}, nullptr, d.version),
+              ("v101 rebuild chain failed: " + err).c_str());
+        IngestReport r101b{};
+        check(run_ingest(d, r101b, err), ("v101 rebuild failed: " + err).c_str());
+        check(r101b.reused_chunks >= 2,
+              ("v101 rebuild must still reuse v100's chunks, reused " +
+               std::to_string(r101b.reused_chunks)).c_str());
+        check(r101b.pack_paths.size() == 1,
+              ("v101 rebuild should fit in 1 volume, got " +
+               std::to_string(r101b.pack_paths.size())).c_str());
+        check(!fs::exists(root / "cdn" / "pack_v0101_delta_001.bin"),
+              "stale volume 001 from v101's earlier attempt must be removed");
+        const auto idx_bytes = read_file(r101b.release_index_path);
+        const std::string idx(reinterpret_cast<const char*>(idx_bytes.data()), idx_bytes.size());
+        check(idx.find("\"retained_versions\": [100]") != std::string::npos,
+              ("v101 rebuild must not list itself in retained_versions: " + idx).c_str());
     }
 
-    // A different version writing into the same (kind, pack id) would corrupt the older release,
-    // so that stays a hard error rather than a silent skip.
+    // 2. Base v200 references v101 for tail clustering + patch. Run 1 advances base.json to 200;
+    //    Run 2 with the exact same config (target_version = 200) must still accept v101 without
+    //    manually deleting base.json, while a newer version (v201) must still refuse v101.
+    write_file(src / "ab/e.bin", fill_bytes(32 * 1024, 6));
+    const std::string v101_man = (root / "cdn" / "manifest_v0101.bin").string();
     {
-        IngestOptions re = opts;
-        re.version    = 301;
-        re.output_dir = (root / "out_clash").string();
-        re.pack_id    = 300;
-        re.previous_manifests.clear();
-        std::string why;
-        check(load_previous_manifest_chain((prev / "manifest_v0300.bin").string(),
-                                           re.previous_manifests, why),
-              ("loading for the clash case failed: " + why).c_str());
-        IngestReport r{};
-        const bool ok = run_ingest(re, r, why);
-        check(!ok, "packing a new version over an existing pack id must be refused");
-        check(why.find("overwrites") != std::string::npos,
-              ("the refusal should explain the overwrite: " + why).c_str());
+        IngestOptions b = base_opts;
+        b.version       = 200;
+        b.pack_mode     = PackMode::Base;
+        check(load_previous_manifest_chain(v101_man, b.previous_manifests, err, {}, nullptr, b.version),
+              ("v200 first chain failed: " + err).c_str());
+        IngestReport r200a{};
+        check(run_ingest(b, r200a, err), ("v200 first pack failed: " + err).c_str());
+        check(!r200a.patch_path.empty(), "v200 first pack should emit v101->v200 patch");
+    }
+    write_file(src / "ab/e.bin", fill_bytes(32 * 1024, 7));
+    {
+        IngestOptions b = base_opts;
+        b.version       = 200;
+        b.pack_mode     = PackMode::Base;
+        check(load_previous_manifest_chain(v101_man, b.previous_manifests, err, {}, nullptr, b.version),
+              ("v200 rebuild must ignore its own base.json: " + err).c_str());
+        IngestReport r200b{};
+        check(run_ingest(b, r200b, err), ("v200 rebuild failed: " + err).c_str());
+        check(!r200b.patch_path.empty(), "v200 rebuild should still emit v101->v200 patch");
+    }
+    {
+        std::vector<Manifest> bad_chain;
+        std::string bad_err;
+        check(!load_previous_manifest_chain(v101_man, bad_chain, bad_err, {}, nullptr, 201),
+              "a different version (v201) must still reject a manifest older than base v200");
+        check(bad_err.find("older than the base") != std::string::npos,
+              ("refusal should name the base: " + bad_err).c_str());
+    }
+
+    // 3. Overwriting a version whose pack is still referenced by a *different* manifest in
+    //    previous_manifests remains a hard error so an existing release cannot be corrupted.
+    {
+        IngestOptions d201 = base_opts;
+        d201.version       = 201;
+        d201.pack_mode     = PackMode::Delta;
+        check(load_previous_manifest_chain((root / "cdn" / "manifest_v0200.bin").string(),
+                                           d201.previous_manifests, err, {}, nullptr, d201.version),
+              ("v201 chain failed: " + err).c_str());
+        IngestReport r201{};
+        check(run_ingest(d201, r201, err), ("v201 pack failed: " + err).c_str());
+
+        Manifest m201{};
+        check(load_manifest_file(r201.manifest_path, m201), "v201 manifest unreadable");
+
+        IngestOptions clash = base_opts;
+        clash.version       = 200;
+        clash.pack_mode     = PackMode::Base;
+        clash.previous_manifests = {m201};
+        IngestReport r_clash{};
+        std::string clash_err;
+        check(!run_ingest(clash, r_clash, clash_err),
+              "re-packing v200 when v201 references its pack must be refused");
+        check(clash_err.find("overwrites") != std::string::npos,
+              ("the refusal should explain the overwrite: " + clash_err).c_str());
     }
 
     fs::remove_all(root);
-    std::cout << "[PASS] test_repacking_the_same_version_reuses_the_previous_attempt\n";
+    std::cout << "[PASS] test_repacking_the_same_version_acts_as_fresh\n";
 }
 
 // retain and verify are the read-only half of the base model: one decides what may be
@@ -7193,7 +7187,6 @@ void test_failed_ingest_keeps_previous_artifacts() {
     opts.input_dir = (root / "src").string();
     opts.output_dir = out;
     opts.version    = 71;
-    opts.pack_id    = 71;
     opts.pack_mode  = PackMode::Base;
     opts.envelope_keys[0] = key0;
 
@@ -7245,7 +7238,6 @@ void test_whitelist_rejects_rooted_entries() {
     opts.input_dir = (root / "src").string();
     opts.output_dir = (root / "cdn").string();
     opts.version    = 72;
-    opts.pack_id    = 72;
     opts.pack_mode  = PackMode::Base;
     opts.envelope_keys[0] = key0;
 
@@ -7720,7 +7712,6 @@ void test_base_multi_volume_and_tail_clustering() {
     o100.input_dir          = src.string();
     o100.output_dir         = cdn.string();
     o100.version            = 100;
-    o100.pack_id            = 100;
     o100.pack_mode          = PackMode::Base;
     o100.max_pack_size      = 64ULL * 1024ULL;
     o100.cdc_config.min_size = 96 * 1024;
@@ -7751,7 +7742,7 @@ void test_base_multi_volume_and_tail_clustering() {
     // Verify base.json and release_v0100.json record pack_kind and packs array.
     BaseRecord brec{};
     check(read_base_record(cdn.string(), brec), "read_base_record failed for multi-vol v100");
-    check(brec.base_version == 100 && brec.pack_id == 100 && brec.pack_kind == "base",
+    check(brec.base_version == 100 && brec.pack_kind == "base",
           "base.json fields mismatch");
     check(brec.packs.size() == r100.pack_paths.size(),
           "base.json packs list must include every volume");
@@ -7766,7 +7757,6 @@ void test_base_multi_volume_and_tail_clustering() {
 
     IngestOptions o101 = o100;
     o101.version            = 101;
-    o101.pack_id            = 101;
     o101.previous_manifests = {m100};
 
     IngestReport r101{};
@@ -7899,7 +7889,6 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     o200.output_dir       = cdn.string();
     o200.meta_dir         = meta.string();
     o200.version          = 200;
-    o200.pack_id          = 200;
     o200.pack_mode        = PackMode::Base;
     o200.global_salt      = salt;
     o200.salt_id          = 1;
@@ -7957,7 +7946,6 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     IngestOptions o201 = o200;
     o201.input_dir   = src_v2.string();
     o201.version     = 201;
-    o201.pack_id     = 201;
     o201.pack_mode   = PackMode::Delta;
     o201.expected_md5["ab/edit.bin"] = d_edit_2;
     o201.previous_md5 = loaded_zst;
@@ -8119,7 +8107,6 @@ void test_pack_auto_patch_and_client_release_index() {
         o.input_dir        = src;
         o.output_dir       = cdn;
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = mode;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -8177,6 +8164,8 @@ void test_pack_auto_patch_and_client_release_index() {
         // so it carries names and sizes but no directory and no chunking configuration.
         check(idx.find("\"packs\"") != std::string::npos,
               "the index must name this release's volumes so a mirror can be checked");
+        check(idx.find("\"pack_id\"") == std::string::npos,
+              "packs must not repeat version as a separate pack_id");
         check(idx.find("pack_v0100_base_000.bin") != std::string::npos,
               ("packs must name the volume file: " + idx).c_str());
         check(idx.find("\"dir\"") == std::string::npos, "the index must not carry a directory");
@@ -8631,7 +8620,6 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
         o.input_dir        = src;
         o.output_dir       = cdn;
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = mode;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -8781,7 +8769,6 @@ void test_base_release_still_patches_from_its_predecessor() {
         o.input_dir        = src;
         o.output_dir       = cdn;
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = mode;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -8944,7 +8931,6 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
     o.input_dir        = (dir / "src").string();
     o.output_dir       = (dir / "cdn").string();
     o.version          = 500;
-    o.pack_id          = 500;
     o.pack_mode        = PackMode::Base;
     o.global_salt      = salt;
     o.salt_id          = 1;
@@ -9252,7 +9238,6 @@ void test_readonly_seed_overlay_lifecycle() {
         o.input_dir        = src;
         o.output_dir       = out;
         o.version          = version;
-        o.pack_id          = version;
         o.pack_mode        = mode;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -9685,7 +9670,6 @@ void test_seed_rebinding_across_cover_installs() {
         o.input_dir        = src;
         o.output_dir       = cdn;
         o.version          = r.version;
-        o.pack_id          = r.version;
         o.pack_mode        = PackMode::Base;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -10209,7 +10193,6 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
         o.input_dir        = (dir / "src").string();
         o.output_dir       = (dir / "cdn").string();
         o.version          = v.version;
-        o.pack_id          = v.version;
         o.pack_mode        = mode;
         o.global_salt      = salt;
         o.salt_id          = 1;
@@ -10504,7 +10487,6 @@ void test_mode_a_runtime_download_and_gc() {
     opts.input_dir = (root / "in").string();
     opts.output_dir = (root / "cdn").string();
     opts.version = 100;
-    opts.pack_id = 100;
     opts.pack_mode = PackMode::Delta;
     opts.envelope_keys[0] = key0;
     std::unordered_map<std::string, std::vector<std::string>> tag_map;
@@ -10687,7 +10669,6 @@ void test_multi_tag_interning_and_filtering() {
     opts.input_dir = (root / "in").string();
     opts.output_dir = (root / "cdn").string();
     opts.version = 200;
-    opts.pack_id = 200;
     opts.pack_mode = PackMode::Delta;
     opts.envelope_keys[0] = key0;
 
@@ -10899,7 +10880,6 @@ void test_incremental_rebind_and_offlock_fallback() {
     opts.input_dir = (root / "in").string();
     opts.output_dir = (root / "cdn").string();
     opts.version = 500;
-    opts.pack_id = 500;
     opts.pack_mode = PackMode::Delta;
     opts.envelope_keys[0] = key0;
     opts.tag_resolver = [&](const std::string& vp, std::vector<std::string>& out_tags) {
@@ -11361,7 +11341,6 @@ void test_blake3_abi_matches_the_published_digests() {
     opts.output_dir = (root / "cdn").string();
     opts.version    = 800;
     opts.salt_id    = 1;
-    opts.pack_id    = 800;
     opts.pack_mode  = PackMode::Base;
     opts.envelope_keys[0] = key0;
     opts.published_at = "2026-12-04T09:15:30Z";
@@ -11437,7 +11416,6 @@ void test_strict_update_session_and_target_cache() {
     opts.input_dir = (root / "in").string();
     opts.output_dir = (root / "cdn").string();
     opts.version = 600;
-    opts.pack_id = 600;
     opts.pack_mode = PackMode::Delta;
     opts.envelope_keys[0] = key0;
     opts.envelope_keys[1] = key1;
@@ -11703,7 +11681,7 @@ int main() {
     test_plan_handle_rejects_bad_range_bytes();
     test_unchanged_files_are_carried_over();
     test_chain_stops_at_the_base();
-    test_repacking_the_same_version_reuses_the_previous_attempt();
+    test_repacking_the_same_version_acts_as_fresh();
     test_cli_retain_and_verify();
     test_tag_filtered_sync_and_readiness();
     test_commit_failure_reasons();

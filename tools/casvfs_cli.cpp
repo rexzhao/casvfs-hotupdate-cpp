@@ -326,7 +326,6 @@ int cmd_pack(int argc, char** argv) {
     bool no_transform = false;
     casvfs::IngestOptions opts{};
     bool has_salt = false;
-    bool has_pack_id = false;
     std::string file_list_path;
     // Tag selection applied to the file list: only the entries whose tags match are packed.
     file_list::TagFilter tag_filter{};
@@ -364,10 +363,6 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--salt-id") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.salt_id)) { std::cerr << "Invalid --salt-id: " << v << "\n"; return 1; }
-        } else if (a == "--pack-id") {
-            const char* v = need_val(); if (!v) return 1;
-            if (!parse_u32(v, opts.pack_id)) { std::cerr << "Invalid --pack-id: " << v << "\n"; return 1; }
-            has_pack_id = true;
         } else if (a == "--salt") {
             const char* v = need_val(); if (!v) return 1;
             if (!casvfs::from_hex(v, opts.global_salt)) { std::cerr << "Invalid --salt (expected 64 hex)\n"; return 1; }
@@ -477,7 +472,6 @@ int cmd_pack(int argc, char** argv) {
         std::cerr << "Missing required arguments (--in, --out, --salt, --key)\n";
         return 1;
     }
-    if (!has_pack_id) opts.pack_id = opts.version;
 
     std::string err;
 
@@ -591,6 +585,7 @@ int cmd_pack(int argc, char** argv) {
     // on the path rather than the version, because two builds may legitimately announce the same
     // version while holding different chunks; folding those together would make reuse depend on
     // argument order and leave the second build's chunks to be re-packed.
+    std::vector<std::string> resolved_prev_paths;
     {
         std::set<std::string> seen;
         for (const auto& p : prev_manifest_paths) {
@@ -600,10 +595,11 @@ int cmd_pack(int argc, char** argv) {
                 return 1;
             }
             if (!casvfs::load_previous_manifest_chain(resolved, opts.previous_manifests, err,
-                                                      opts.meta_dir, &seen)) {
+                                                      opts.meta_dir, &seen, opts.version)) {
                 std::cerr << err << "\n";
                 return 1;
             }
+            resolved_prev_paths.push_back(std::move(resolved));
         }
     }
 
@@ -613,46 +609,51 @@ int cmd_pack(int argc, char** argv) {
     if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
         uint32_t newest_version = 0;
         for (const auto& pm : opts.previous_manifests) {
+            // Skip this version itself: re-packing treats its previous attempt as absent, so
+            // digests come from the real predecessor instead of the overwritten build.
+            if (pm.version == opts.version) continue;
             newest_version = std::max(newest_version, pm.version);
         }
-        // Look for manifest_vNNNN.bin.md5.zst (preferred) or legacy .md5 in --meta-dir first,
-        // then in every directory the caller named via --prev-manifest.
-        std::vector<fs::path> search_dirs;
-        if (!opts.meta_dir.empty()) {
-            search_dirs.push_back(casvfs::fsutf8::path_from_utf8(opts.meta_dir));
-        }
-        for (const auto& p : prev_manifest_paths) {
-            std::error_code sec;
-            const fs::path given = casvfs::fsutf8::path_from_utf8(p);
-            const bool is_dir = fs::is_directory(given, sec);
-            search_dirs.push_back(is_dir ? given : given.parent_path());
-        }
-        std::ostringstream base_name;
-        base_name << "manifest_v" << std::setw(4) << std::setfill('0') << newest_version << ".bin";
-        const std::string zst_name = base_name.str() + ".md5.zst";
-        const std::string raw_name = base_name.str() + ".md5";
-        std::string side;
-        for (const auto& dir : search_dirs) {
-            std::error_code sec;
-            const fs::path zst_cand = dir / zst_name;
-            if (fs::is_regular_file(zst_cand, sec)) {
-                side = casvfs::fsutf8::utf8_from_path(zst_cand);
-                break;
+        if (newest_version != 0) {
+            // Look for manifest_vNNNN.bin.md5.zst (preferred) or legacy .md5 in --meta-dir first,
+            // then in every resolved directory the caller named via --prev-manifest.
+            std::vector<fs::path> search_dirs;
+            if (!opts.meta_dir.empty()) {
+                search_dirs.push_back(casvfs::fsutf8::path_from_utf8(opts.meta_dir));
             }
-            const fs::path raw_cand = dir / raw_name;
-            if (fs::is_regular_file(raw_cand, sec)) {
-                side = casvfs::fsutf8::utf8_from_path(raw_cand);
-                break;
+            for (const auto& p : resolved_prev_paths) {
+                std::error_code sec;
+                const fs::path given = casvfs::fsutf8::path_from_utf8(p);
+                const bool is_dir = fs::is_directory(given, sec);
+                search_dirs.push_back(is_dir ? given : given.parent_path());
             }
-        }
-        if (!side.empty()) {
-            const long loaded = casvfs::read_digest_sidecar(side, opts.previous_md5);
-            if (loaded < 0) {
-                std::cerr << "warning: digest sidecar is unreadable: " << side
-                          << " (packing every file in full)\n";
-                opts.previous_md5.clear();
-            } else if (loaded > 0) {
-                std::cout << "Previous digests: " << loaded << " from " << side << "\n";
+            std::ostringstream base_name;
+            base_name << "manifest_v" << std::setw(4) << std::setfill('0') << newest_version << ".bin";
+            const std::string zst_name = base_name.str() + ".md5.zst";
+            const std::string raw_name = base_name.str() + ".md5";
+            std::string side;
+            for (const auto& dir : search_dirs) {
+                std::error_code sec;
+                const fs::path zst_cand = dir / zst_name;
+                if (fs::is_regular_file(zst_cand, sec)) {
+                    side = casvfs::fsutf8::utf8_from_path(zst_cand);
+                    break;
+                }
+                const fs::path raw_cand = dir / raw_name;
+                if (fs::is_regular_file(raw_cand, sec)) {
+                    side = casvfs::fsutf8::utf8_from_path(raw_cand);
+                    break;
+                }
+            }
+            if (!side.empty()) {
+                const long loaded = casvfs::read_digest_sidecar(side, opts.previous_md5);
+                if (loaded < 0) {
+                    std::cerr << "warning: digest sidecar is unreadable: " << side
+                              << " (packing every file in full)\n";
+                    opts.previous_md5.clear();
+                } else if (loaded > 0) {
+                    std::cout << "Previous digests: " << loaded << " from " << side << "\n";
+                }
             }
         }
     }

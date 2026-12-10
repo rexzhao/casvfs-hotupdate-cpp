@@ -42,7 +42,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"store", true},
         {"cdn", true},             {"manifest", true},        {"file", true},
         {"old", true},             {"new", true},             {"version", true},
-        {"salt", true},            {"salt-id", true},         {"pack-id", true},
+        {"salt", true},            {"salt-id", true},
         {"pack-mode", true},       {"max-pack-size", true},   {"meta-dir", true},
         {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
@@ -73,7 +73,7 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "delta-out", "meta-dir", "version", "salt", "salt-id", "pack-id",
+        "in", "out", "delta-out", "meta-dir", "version", "salt", "salt-id",
         "pack-mode", "max-pack-size", "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads",

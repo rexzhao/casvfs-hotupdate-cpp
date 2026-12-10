@@ -60,7 +60,6 @@ include  = common.conf
 in       = D:/assets/v0201
 out      = D:/cdn
 version  = 261204
-pack-id  = 261204
 pack-mode = base
 key      = 0:env:CASVFS_KEY0
 ```
@@ -95,7 +94,7 @@ casvfs_cli pack --config deploy/casvfs/v0201.conf --version 261205   # 临时覆
 
 ```bash
 casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex> \
-                [--meta-dir <dir>] [--pack-id N] [--pack-mode base|delta] \
+                [--meta-dir <dir>] [--pack-mode base|delta] \
                 [--max-pack-size <bytes>] [--prev-manifest <path>...] \
                 [--file-list F] [--tags T...] [--tag-prefix P...] [--exclude-tags T...] \
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
@@ -134,7 +133,6 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
   "content_hash": "d4e5...",
   "packs": {
     "kind": "delta",
-    "pack_id": 103,
     "bytes": 8123456,
     "chunks": 1289,
     "volumes": [
@@ -256,21 +254,13 @@ prev-manifest = 102
 
 实测同一份源：只写自己分支的 head 复用 3 块，两个都写上复用 4 块。
 
-**同一版本开发期重打**
+**同一版本开发期反复重打**
 
-可以指定多个版本号，也可以显式引用自己：
+`version` 同时就是构建号与包编号（`manifest_v<version>.bin`、`pack_v<version>_<base|delta>_<vol>.bin`）。一旦上传 CDN，再发布必须递增版本号；而在开发期上传前，打包机可以直接用同一份 `build.conf` 反复执行 `pack`，每次重打都等价于**这次构建的上次产出不存在**：
 
-```bash
-casvfs_cli pack ... --version 261204 --prev-manifest 261204
-```
-
-决定能不能复用的是 `(pack kind, pack id)`，不是版本号。本次写入与旧清单指向**同一对**时，包文件会被截断，旧引用必须作废（复用 0，不报错）；只要 `pack-id` 不同，旧包不动，没改过的文件就能整块搬过来。注意 `pack-id` 默认等于 `version`，所以重打要真复用需要显式给一个新 id：
-
-```bash
---version 261204 --prev-manifest 261204 --pack-id 261205
-```
-
-代价是 CDN 上多一个与版本号不一致的包名，且旧包必须保留（新清单同时引用新旧两个包）。
+- `--prev-manifest` 即使扫到同目录里上一次打出的同版本清单，也会自动忽略它，只复用更早的正式历史版本（`retained_versions` 也不会把自己写进去）。
+- 若本次产出的分卷数比上次少，提交新清单后会自动清理多余的旧分卷（例如旧的 `_001.bin`）。
+- `base` 模式的 `build.conf` 即使 `base.json` 已记录为本版本号，再次重打也会自动放行配置里的 `prev-manifest`（无需手动删 `base.json`），保持与首次构建完全一致的尾聚与 patch 生成行为。
 
 **按 tag 分包进游戏**
 
@@ -508,8 +498,7 @@ casvfs_cli genkey <label>
 
 ```bash
 casvfs_cli genkey prod-main            # 得到 salt 与 key0
-casvfs_cli pack --in ./assets_v1 --out ./cdn --version 261204 \
-                --pack-id 261204 --pack-mode base \
+casvfs_cli pack --in ./assets_v1 --out ./cdn --version 261204 --pack-mode base \
                 --salt <64hex> --key 0:<64hex>
 casvfs_cli verify --manifest ./cdn/manifest_v261204.bin --cdn ./cdn
 ```

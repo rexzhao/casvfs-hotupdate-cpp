@@ -83,7 +83,7 @@ PUB=$($CLI genkey "PublicEnvelopeKey_0")
 
 # 2. 打一个自包含的基线发布（可选 --max-pack-size 分卷阈值、--meta-dir 隔离 CI 元数据）
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
-          --pack-id 100 --pack-mode base --salt "$SALT" --key "0:$PUB"
+          --pack-mode base --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest_v0100.bin + pack_v0100_base_000.bin（超阈值自动滚 _001.bin ...）
 # ./meta: base.json + release_v0100.json + manifest_v0100.bin.md5.zst
 

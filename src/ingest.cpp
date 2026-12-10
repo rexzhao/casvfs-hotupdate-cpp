@@ -86,8 +86,8 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
 }
 
 std::string pack_file_path(const std::string& output_dir, uint8_t pack_kind,
-                           uint32_t pack_id, uint16_t vol_id) {
-    return output_dir + "/" + pack_name_for(pack_kind, pack_id, vol_id);
+                           uint32_t version, uint16_t vol_id) {
+    return output_dir + "/" + pack_name_for(pack_kind, version, vol_id);
 }
 
 // Multi-volume staged CDN pack writer.
@@ -104,10 +104,10 @@ public:
         uint64_t                        size   = 0;
     };
 
-    PackWriter(std::string output_dir, uint8_t pack_kind, uint32_t pack_id, uint64_t max_pack_size)
+    PackWriter(std::string output_dir, uint8_t pack_kind, uint32_t version, uint64_t max_pack_size)
         : output_dir_(std::move(output_dir)),
           pack_kind_(pack_kind),
-          pack_id_(pack_id),
+          version_(version),
           max_pack_size_(max_pack_size) {}
 
     ~PackWriter() {
@@ -225,7 +225,7 @@ public:
             // commit_all() performs the renumbering in one atomic_replace_file(stage_path,
             // final_path), and ~StagedArtifact() always cleans up via stage_path directly — never
             // infer stage_path from final_path.
-            v.staged->final_path = pack_file_path(output_dir_, pack_kind_, pack_id_, new_vid);
+            v.staged->final_path = pack_file_path(output_dir_, pack_kind_, version_, new_vid);
             volumes_.push_back(std::move(v));
         }
         tail.volumes_.clear();
@@ -267,7 +267,7 @@ public:
         for (const auto& kv : plan) {
             for (const auto& dp : kv.second) {
                 const bool is_ours = (dp.remote_pack_kind == pack_kind_ &&
-                                      dp.remote_pack_id == pack_id_);
+                                      dp.remote_pack_id == version_);
                 if (!is_ours) {
                     if (must_be_self_contained) {
                         out_error = "Base manifest references a foreign pack";
@@ -303,13 +303,33 @@ public:
         return true;
     }
 
+    // Removes leftover volumes from a larger previous attempt of the same version so re-packing
+    // leaves the output directory as if the earlier attempt had never existed. Call only after
+    // the new manifest is committed so a failure mid-run still leaves the previous release intact.
+    void prune_stale_volumes() const {
+        std::error_code ec;
+        fs::directory_iterator it(fsutf8::path_from_utf8(output_dir_), ec), end;
+        if (ec) return;
+        for (; it != end; it.increment(ec)) {
+            if (ec) break;
+            if (!it->is_regular_file(ec)) continue;
+            uint8_t kind = 0;
+            uint32_t ver = 0;
+            uint16_t vid = 0;
+            const std::string name = fsutf8::utf8_from_path(it->path().filename());
+            if (!parse_pack_name(name, kind, ver, vid)) continue;
+            if (kind == pack_kind_ && ver == version_ && vid >= volumes_.size()) {
+                fs::remove(it->path(), ec);
+            }
+        }
+    }
+
     size_t volume_count() const { return volumes_.size(); }
     uint64_t last_volume_size() const { return volumes_.empty() ? 0 : volumes_.back().size; }
     uint64_t volume_size(size_t idx) const { return volumes_[idx].size; }
     const std::string& stage_path(size_t idx) const { return volumes_[idx].staged->stage_path; }
 
     void populate_report(IngestReport& report) const {
-        report.pack_id = pack_id_;
         report.pack_paths.clear();
         report.pack_vols.clear();
         report.pack_paths.reserve(volumes_.size());
@@ -340,7 +360,7 @@ private:
         }
         const uint16_t vid = static_cast<uint16_t>(next_idx);
         auto staged = std::make_unique<StagedArtifact>();
-        staged->final_path = pack_file_path(output_dir_, pack_kind_, pack_id_, vid);
+        staged->final_path = pack_file_path(output_dir_, pack_kind_, version_, vid);
         staged->stage_path = VolumeStore::staging_path_for(staged->final_path);
 
         cur_ofs_.open(fsutf8::path_from_utf8(staged->stage_path),
@@ -361,7 +381,7 @@ private:
 
     std::string         output_dir_;
     uint8_t             pack_kind_ = kPackKindDelta;
-    uint32_t            pack_id_   = 0;
+    uint32_t            version_   = 0;
     uint64_t            max_pack_size_ = 0;
     std::vector<Volume> volumes_;
     // Declared after volumes_ so cur_ofs_ is destroyed first, releasing Windows file locks before
@@ -758,7 +778,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::map<std::string, std::string> publish_md5;
     // Build historical chunk lookup from previous manifests
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
+    const uint8_t target_pack_kind =
+        opts.pack_mode == PackMode::Base ? kPackKindBase : kPackKindDelta;
     for (const auto& pm : opts.previous_manifests) {
+        // Re-packing the same version acts as if its previous attempt did not exist: this run
+        // overwrites pack_v<version> and manifest_v<version>, so nothing from that earlier build
+        // may be reused or treated as a predecessor.
+        if (pm.version == opts.version) continue;
         // salt_id 0 means "unspecified" (manifests built by hand or by tooling).
         // A real mismatch means no chunk_id can ever match: the delta pack would
         // silently become a full baseline, so require an explicit opt-in.
@@ -769,37 +795,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         "; chunk reuse would be zero (pass allow_salt_change to override)";
             return false;
         }
-        // What decides whether a previous manifest can be reused is not its version but whether
-        // this run is about to overwrite the bytes it points at. A version can be packed several
-        // times while it is being developed; reusing the previous attempt is the whole point,
-        // and it is safe exactly when the new pack lands somewhere else.
-        const uint8_t target_pack_kind =
-            opts.pack_mode == PackMode::Base ? kPackKindBase : kPackKindDelta;
         bool collides = false;
         pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (dp.remote_pack_kind == target_pack_kind && dp.remote_pack_id == opts.pack_id) {
+            if (dp.remote_pack_kind == target_pack_kind && dp.remote_pack_id == opts.version) {
                 collides = true;
             }
             known_chunks[dp.chunk_id] = dp;
         });
         if (collides) {
-            if (pm.version == opts.version) {
-                // Re-packing into the same (kind, pack_id) namespace: every entry points into the
-                // volume files this run truncates, so reusing them would publish a manifest
-                // referencing bytes that no longer exist. Silently ignoring is right here - the
-                // caller asked for a rebuild, not for reuse - but `known_chunks` above just
-                // registered them, so take those back out.
-                pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-                    known_chunks.erase(dp.chunk_id);
-                });
-                continue;
-            }
             out_error = "Previous manifest v" + std::to_string(pm.version) +
                         " locates chunks in " +
                         std::string(target_pack_kind == kPackKindBase ? "base" : "delta") +
-                        " pack " + std::to_string(opts.pack_id) +
-                        ", which this run overwrites; pick a different pack id for this "
-                        "version (or re-pack that version with a fresh pack id)";
+                        " pack for version " + std::to_string(opts.version) +
+                        ", which this run overwrites; use a new version instead";
             return false;
         }
     }
@@ -811,10 +819,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // are reused come from a release that was already published and are copied verbatim,
     // chunk ids included.
     if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
-        // Newest version wins: a path present in several manifests resolves to the most
-        // recent, which is the one its digest was recorded against.
+        // Newest predecessor wins (never this version itself, whose previous attempt is being
+        // replaced): a path present in several manifests resolves to the most recent, which is
+        // the one its digest was recorded against.
         const Manifest* newest = nullptr;
         for (const auto& pm : opts.previous_manifests) {
+            if (pm.version == opts.version) continue;
             if (newest == nullptr || pm.version > newest->version) newest = &pm;
         }
         if (newest != nullptr) {
@@ -885,8 +895,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         uint32_t tip_version = 0;
         bool have_tip = false;
         for (const auto& pm : opts.previous_manifests) {
-            // Include the same version: on a re-pack the previous attempt is exactly the release
-            // clients are upgrading from, so its chunks are the ones the tail should cluster.
+            // Skip this version itself: re-packing treats the previous attempt as absent, so
+            // tail clustering stays aligned with the real predecessor clients upgrade from.
+            if (pm.version == opts.version) continue;
             if (!have_tip || pm.version > tip_version) {
                 tip_version = pm.version;
                 have_tip    = true;
@@ -903,9 +914,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
     const bool tail_clustering = want_base && !prev_tip_chunks.empty();
 
-    PackWriter delta_writer(opts.output_dir, kPackKindDelta, opts.pack_id, opts.max_pack_size);
-    PackWriter full_writer(opts.output_dir, kPackKindBase, opts.pack_id, opts.max_pack_size);
-    PackWriter full_tail_writer(opts.output_dir, kPackKindBase, opts.pack_id, opts.max_pack_size);
+    PackWriter delta_writer(opts.output_dir, kPackKindDelta, opts.version, opts.max_pack_size);
+    PackWriter full_writer(opts.output_dir, kPackKindBase, opts.version, opts.max_pack_size);
+    PackWriter full_tail_writer(opts.output_dir, kPackKindBase, opts.version, opts.max_pack_size);
 
     FastCdcChunker chunker(opts.cdc_config);
     Manifest delta_manifest{};
@@ -1147,7 +1158,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     const bool in_prev_tip = prev_tip_chunks.find(mle.chunk_id) !=
                                              prev_tip_chunks.end();
                     full_dp.chunk_id         = mle.chunk_id;
-                    full_dp.remote_pack_id   = opts.pack_id;
+                    full_dp.remote_pack_id   = opts.version;
                     full_dp.remote_pack_kind = kPackKindBase;
                     full_dp.comp_len         = comp_len;
 
@@ -1177,7 +1188,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     } else {
                         DownloadPlanEntry dp{};
                         dp.chunk_id         = mle.chunk_id;
-                        dp.remote_pack_id   = opts.pack_id;
+                        dp.remote_pack_id   = opts.version;
                         dp.remote_pack_kind = kPackKindDelta;
                         dp.comp_len         = comp_len;
 
@@ -1398,6 +1409,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (want_delta && !delta_writer.commit_all(out_error)) return false;
     if (want_base && !full_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
+    if (want_delta) delta_writer.prune_stale_volumes();
+    if (want_base)  full_writer.prune_stale_volumes();
 
     // Size and digest of what was just published, read back from disk. Both are published in the
     // release index so a client can decide whether the manifest is worth its bytes before asking
@@ -1423,7 +1436,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
            << ", \"avg\": " << opts.cdc_config.avg_size
            << ", \"max\": " << opts.cdc_config.max_size << "},\n"
            << "  \"manifest\": \"" << detail::json_escape(detail::file_name_of(out_report.manifest_path)) << "\",\n"
-           << "  \"pack_id\": " << opts.pack_id << ",\n"
            << "  \"pack_kind\": \"base\",\n"
            << "  \"pack\": \"" << detail::json_escape(detail::file_name_of(out_report.pack_path)) << "\",\n"
            << "  \"packs\": [";
@@ -1536,12 +1548,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (!detail::read_base_json_version(meta_dir + "/base.json", base_version)) {
             base_version = 0;
         }
+        if (!base_mode && base_version == opts.version) {
+            base_version = 0;
+        }
         if (base_version == 0 && !opts.previous_manifests.empty()) {
-            base_version = opts.previous_manifests.front().version;
             for (const auto& pm : opts.previous_manifests) {
-                if (pm.version < base_version) base_version = pm.version;
+                if (pm.version == opts.version) continue;
+                if (base_version == 0 || pm.version < base_version) base_version = pm.version;
             }
-        } else if (base_version == 0) {
+        }
+        if (base_version == 0) {
             base_version = opts.version;
         }
         if (base_version > opts.version) base_version = opts.version;
@@ -1793,9 +1809,6 @@ bool read_base_record(const std::string& dir, BaseRecord& out) {
     const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     BaseRecord record{};
     if (!json_number_field(text, "base_version", record.base_version)) return false;
-    // pack_id and the file names are what retention needs; a record without them is
-    // unusable, so treat the whole file as unreadable rather than guessing.
-    if (!json_number_field(text, "pack_id", record.pack_id)) return false;
     // `manifest` names the only file that describes the baseline now, so a record without it
     // cannot anchor retention.
     if (!json_string_field(text, "manifest", record.manifest) || record.manifest.empty()) {
@@ -1850,7 +1863,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error,
                                   const std::string& meta_dir,
-                                  std::set<std::string>* seen_paths) {
+                                  std::set<std::string>* seen_paths,
+                                  uint32_t target_version) {
     // Appended, not replaced: the caller passes one --prev-manifest per call, and a function that
     // cleared its output made every argument but the last disappear (while each call still spent
     // the I/O to load it).
@@ -1907,16 +1921,20 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         out_chain.push_back(std::move(self));
 
         // An ancestor older than the base is already folded into the base pack, so it is not a
-        // valid reuse source.
+        // valid reuse source. When base.json records `target_version` itself, that file is this
+        // build's own previous attempt and must not block re-packing with the same build.conf.
         uint32_t base_version = 0;
         bool base_present = false;
         std::string base_dir;
-        const bool base_bounded = resolve_base_version(dir, base_version, base_present, base_dir);
+        bool base_bounded = resolve_base_version(dir, base_version, base_present, base_dir);
         if (!base_bounded && base_present) {
             out_error = "base.json in " + base_dir +
                         " is unreadable; refusing to pick a reuse source without knowing the "
                         "baseline (repair or remove it)";
             return false;
+        }
+        if (base_bounded && target_version != 0 && base_version == target_version) {
+            base_bounded = false;
         }
         if (base_bounded && self_version < base_version) {
             out_error = "Manifest v" + std::to_string(self_version) + " in " + path_or_dir +
@@ -1977,8 +1995,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
 
         // Ascending order: the reuse lookup walks it backwards so the newest location wins.
         normalize_chain(out_chain);
-        std::sort(out_chain.begin(), out_chain.end(),
-                  [](const Manifest& a, const Manifest& b) { return a.version < b.version; });
         return true;
     }
     if (ec) {
@@ -2023,7 +2039,21 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     uint32_t base_version = 0;
     bool base_present = false;
     std::string base_dir;
-    if (resolve_base_version(path_or_dir, base_version, base_present, base_dir)) {
+    bool base_bounded = resolve_base_version(path_or_dir, base_version, base_present, base_dir);
+    if (!base_bounded && base_present) {
+        // base.json exists but does not parse: the baseline is unknown, so any manifest older
+        // than it could be reused and would publish a reference to a released pack.
+        out_error = "base.json in " + base_dir +
+                    " is unreadable; refusing to pick a reuse source without knowing the "
+                    "baseline (repair or remove it)";
+        return false;
+    }
+    if (base_bounded && target_version != 0 && base_version == target_version) {
+        // Re-packing the base version itself: treat its previous base.json as absent so
+        // predecessors stay visible for tail clustering and manifest patch generation.
+        base_bounded = false;
+    }
+    if (base_bounded) {
         for (auto it = manifests.begin(); it != manifests.end();) {
             if (it->first < base_version) it = manifests.erase(it);
             else ++it;
@@ -2033,13 +2063,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                         " found in " + path_or_dir;
             return false;
         }
-    } else if (base_present) {
-        // base.json exists but does not parse: the baseline is unknown, so any manifest older
-        // than it could be reused and would publish a reference to a released pack.
-        out_error = "base.json in " + base_dir +
-                    " is unreadable; refusing to pick a reuse source without knowing the "
-                    "baseline (repair or remove it)";
-        return false;
     }
 
     // Every manifest in the directory is a valid reuse base, including the newest one.

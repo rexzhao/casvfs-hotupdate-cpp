@@ -118,7 +118,6 @@ inline std::string build_release_index(const IngestOptions& opts,
        // `chunks` counts only the chunks physically in these volumes, matching `bytes`.
        << "  \"packs\": {\n"
        << "    \"kind\": \"" << (base ? "base" : "delta") << "\",\n"
-       << "    \"pack_id\": " << report.pack_id << ",\n"
        << "    \"bytes\": " << report.published_pack_bytes << ",\n"
        << "    \"chunks\": " << report.new_unique_chunks << ",\n"
        << "    \"volumes\": [";

@@ -55,7 +55,6 @@ struct IngestOptions {
     std::string meta_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
-    uint32_t    pack_id    = 1;
     PackMode    pack_mode  = PackMode::Delta;
     // Maximum bytes per CDN pack volume (default 2 GiB). 0 disables splitting (all chunks in _000.bin).
     uint64_t    max_pack_size = 2ULL << 30;
@@ -179,7 +178,6 @@ struct IngestReport {
     // total_raw_bytes/total_chunks - the numbers describe the work this run actually did.
     uint64_t files_skipped      = 0;
     uint64_t bytes_skipped      = 0;
-    uint32_t    pack_id = 0;        // pack_id this run published
     std::string manifest_path;      // the manifest this run published
     std::string pack_path;          // first volume this run published
     std::vector<std::string> pack_paths; // all pack volumes published, in ascending vol_id order
@@ -244,7 +242,6 @@ struct IngestReport {
 // reason about retention or history reads it through this instead of re-parsing the file.
 struct BaseRecord {
     uint32_t                 base_version = 0;
-    uint32_t                 pack_id      = 0;
     std::string              pack_kind;  // "base" or "delta"
     std::string              manifest;   // file name inside the CDN directory
     std::string              pack;       // first volume file name
@@ -291,11 +288,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 // version, for the reason above.
 //
 // When `meta_dir` is non-empty, base.json and release_vNNNN.json are looked up there first.
+//
+// When `target_version` is non-zero (the version about to be packed), a base.json recording
+// `base_version == target_version` is treated as this build's own previous attempt rather than a
+// baseline cut, so re-running the same Base build.conf during development behaves as if its
+// previous output did not exist.
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error,
                                   const std::string& meta_dir = {},
-                                  std::set<std::string>* seen_paths = nullptr);
+                                  std::set<std::string>* seen_paths = nullptr,
+                                  uint32_t target_version = 0);
 
 // Measured FastCDC chunk/byte reuse between two input trees, used to answer "would a delta
 // release be small" before packing anything.
