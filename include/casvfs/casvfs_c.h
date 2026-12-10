@@ -429,6 +429,23 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
 /* Index recovery from vol_XXXX.dat 44B frame headers */
 CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine);
 
+/* BLAKE3 over arbitrary bytes, for verifying a downloaded artifact before trusting it.
+ *
+ * A release index names the manifest and every patch by its BLAKE3 digest and byte size. A client
+ * that has fetched one of those can check it here before handing the bytes to the engine, which
+ * turns "the file arrived" into "the file arrived intact". Size alone does not: a truncated or
+ * rewritten file of the right length passes that test.
+ *
+ * Same algorithm and same lowercase-hex representation as `manifest.blake3` and `patches[].blake3`
+ * in release_vNNNN.json, so the two compare directly with no re-encoding step.
+ *
+ * Writes 32 bytes to out_hash32. `len` may be 0, which hashes the empty input.
+ *   CASVFS_OK              - hash written
+ *   CASVFS_ERR_INVALID_ARG - out_hash32 is NULL, or data is NULL with len > 0
+ */
+CASVFS_API int32_t CASVFS_CALL casvfs_blake3(const uint8_t* data, size_t len,
+                                            uint8_t out_hash32[32]);
+
 /* Canonical content digest of the currently mounted view.
  *
  * The same final file set hashes identically whether it arrived as a fresh base pack, a complete

@@ -314,9 +314,18 @@ public:
         report.pack_vols.clear();
         report.pack_paths.reserve(volumes_.size());
         report.pack_vols.reserve(volumes_.size());
+        report.published_volumes.clear();
+        report.published_volumes.reserve(volumes_.size());
+        report.published_pack_bytes = 0;
         for (const auto& v : volumes_) {
             report.pack_paths.push_back(v.staged->final_path);
             report.pack_vols.push_back(v.vol_id);
+            std::string name = v.staged->final_path;
+            const size_t sep = name.find_last_of("/\\");
+            if (sep != std::string::npos) name.erase(0, sep + 1u);
+            report.published_volumes.push_back(
+                IngestReport::PublishedVolume{v.vol_id, std::move(name), v.size});
+            report.published_pack_bytes += v.size;
         }
         report.pack_path = report.pack_paths.empty() ? std::string{} : report.pack_paths.front();
     }
@@ -1372,6 +1381,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_report.manifest_path = man_path;
         if (want_base) full_writer.populate_report(out_report);
         else           delta_writer.populate_report(out_report);
+        out_report.pack_kind = want_base ? "base" : "delta";
     }
 
     // Publish in dependency order: all pack volumes first, then the manifest that points into them.

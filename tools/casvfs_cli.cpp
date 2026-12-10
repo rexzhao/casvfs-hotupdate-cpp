@@ -424,6 +424,11 @@ int cmd_pack(int argc, char** argv) {
                 std::cerr << "Invalid --patch-id (expected a number)\n";
                 return 1;
             }
+        } else if (a == "--published-at") {
+            // Recorded verbatim in release_vNNNN.json. A reproducible build passes the same value
+            // every run; without it the field is the wall clock and no two runs agree.
+            const char* v = need_val(); if (!v) return 1;
+            opts.published_at = v;
         } else if (a == "--read-threads") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.read_threads)) {

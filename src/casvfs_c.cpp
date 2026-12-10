@@ -827,6 +827,19 @@ CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine) {
     }
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_blake3(const uint8_t* data, size_t len,
+                                            uint8_t out_hash32[32]) {
+    if (!out_hash32) return CASVFS_ERR_INVALID_ARG;
+    if (!data && len > 0) return CASVFS_ERR_INVALID_ARG;
+    try {
+        const casvfs::Hash32 h = casvfs::blake3_hash(data, len);
+        std::memcpy(out_hash32, h.data(), h.size());
+        return CASVFS_OK;
+    } catch (...) {
+        return CASVFS_ERR_INTERNAL;
+    }
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(casvfs_engine_t* engine,
                                                           uint8_t out_hash32[32]) {
     if (!engine || !engine->impl || !out_hash32) return CASVFS_ERR_INVALID_ARG;

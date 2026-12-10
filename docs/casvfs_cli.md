@@ -116,8 +116,12 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
 
 **`release_vNNNN.json` —— 客户端版本入口**
 
-只回答三个问题：拉哪份清单、怎么补到当前版本、补完应该是什么内容。**不含任何文件名**——
-客户端从不直接寻址 pack，它向引擎要 Range，所以分卷列表和 `dir` 在这里没有意义。
+面向两类读者，它们想要的东西不同：
+
+- **客户端**要回答三个问题：拉哪份清单、怎么补到当前版本、补完应该是什么内容。它从不直接
+  寻址 pack，而是向引擎要 Range。
+- **运维/CDN** 要在把客户端指过来之前确认镜像完整：哪些文件、各自多大。`packs` 就是为这个
+  存在的，不参与下载逻辑。
 
 ```json
 {
@@ -125,23 +129,66 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
   "base_version": 100,
   "mode": "delta",
   "salt_id": 1,
+  "published_at": "2026-12-04T09:15:30Z",
   "manifest": { "bytes": 28412900, "blake3": "a1b2..." },
   "content_hash": "d4e5...",
+  "packs": {
+    "kind": "delta",
+    "pack_id": 103,
+    "bytes": 8123456,
+    "chunks": 1289,
+    "volumes": [
+      { "vol": 0, "file": "pack_v0103_delta_000.bin", "bytes": 8123456 }
+    ]
+  },
   "envelope_content_hashes": { "0": "112233...", "9": "445566..." },
   "patches": [
     { "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
     { "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
     { "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
   ],
-  "base_versions": [100, 101, 102]
+  "retained_versions": [100, 101, 102]
 }
 ```
 
 `patches` 是**保证连续**的尾链：每一项的 `to` 等于下一项的 `from`，最后一项的 `to` 等于
 `version`。中间某版用了 `--no-patch` 时，链会**截短**而不是留下空洞——客户端可以无脑顺序应用。
 
-`base_versions` 仍保留：`read_index_base_versions()` 与 `load_previous_manifest_chain()` 靠它决定
-后续 delta 可以引用哪些历史清单。
+**`base_version` 与 `retained_versions` 是两个不同的问题**，名字刻意分开：
+
+| 字段 | 含义 | 读者 |
+|---|---|---|
+| `base_version` | 这一版是**针对哪个版本打的 delta** | 打包侧 |
+| `retained_versions` | 本版清单**仍引用**哪些历史清单（后续 delta 可复用其块） | 打包侧 / 保留策略 |
+
+两者**都不是客户端契约**：客户端拿自己的版本去 `patches[].from` 里找起点，找不到就下整份清单。
+
+`retained_versions` **每个 release 都输出**，base 模式为空数组——这样读取方永远不需要判断键是否存在。
+早期的 `base_versions` 因此改名：它和 `base_version` 只差一个字母却回答不同问题，是歧义来源。
+读取端两者都认，所以用旧版本打过包的目录仍然可用。
+
+**`published_at`**
+
+ISO 8601 UTC（`YYYY-MM-DDTHH:MM:SSZ`）。灰度、回滚判断、缓存过期都用它。
+默认取打包时的墙上时间；需要可重现构建（同样的输入产出同样的 JSON）时用 `--published-at` 固定：
+
+```bash
+casvfs_cli pack ... --published-at 2026-12-04T09:15:30Z
+```
+
+**校验下载到的清单与 patch**
+
+`manifest.blake3` 与 `patches[].blake3` 可以直接用 `casvfs_blake3()` 复算，不必自己实现 BLAKE3：
+
+```c
+uint8_t want[32] = { /* 从 release JSON 解出的 manifest.blake3 */ };
+uint8_t got[32];
+if (casvfs_blake3(bytes, len, got) != CASVFS_OK || memcmp(want, got, 32) != 0) {
+    /* 传输损坏或被替换 */
+}
+```
+
+同算法、同小写十六进制表示。只比长度是不够的：长度正确但内容被改写的文件能通过长度检查。
 
 **`--no-patch` 与 `--patch-id`**
 

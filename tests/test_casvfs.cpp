@@ -4989,8 +4989,13 @@ void test_base_and_delta_modes() {
     check(index.find("\"blake3\"") != std::string::npos, "the manifest must publish its digest");
     check(index.find("\"patches\": []") != std::string::npos,
           "a base release has no patch chain to announce");
-    check(index.find("\"packs\"") == std::string::npos,
-          "the index must not list pack file names");
+    // The volume list is for a mirror operator, not for download logic: it names what must be
+    // present and how big it is, so a half-synced CDN can be detected before clients are pointed
+    // at it. A client still reaches the bytes through the engine's ranges.
+    check(index.find("\"packs\"") != std::string::npos,
+          "a base index must list this release's volumes for mirror verification");
+    check(index.find("pack_v0081_base_000.bin") != std::string::npos,
+          ("the volume list must name the pack file: " + index).c_str());
     check(index.find("\"delta\"") == std::string::npos,
           "a base index must not advertise a delta side");
 
@@ -5031,8 +5036,8 @@ void test_base_and_delta_modes() {
                                  delta_index_text.size());
     check(delta_index.find("\"mode\": \"delta\"") != std::string::npos,
           "delta index should name the mode");
-    check(delta_index.find("\"base_versions\": [81]") != std::string::npos,
-          "delta index should list the base version");
+    check(delta_index.find("\"retained_versions\": [81]") != std::string::npos,
+          "delta index should list the retained base version");
 
     // A client that installed the base can move to the delta using only those two packs.
     const std::string store = (root / "client").string();
@@ -6957,8 +6962,8 @@ void test_chain_stops_at_the_base() {
     check(run_ingest(v201, r201, err), ("delta v201 failed: " + err).c_str());
     const auto index_text = read_file(r201.release_index_path);
     const std::string index(reinterpret_cast<const char*>(index_text.data()), index_text.size());
-    check(index.find("\"base_versions\": [200]") != std::string::npos,
-          ("base_versions must list only the surviving base: " + index).c_str());
+    check(index.find("\"retained_versions\": [200]") != std::string::npos,
+          ("retained_versions must list only the surviving base: " + index).c_str());
 
     // A single pre-base file argument is a mistake, not something to silently reuse.
     {
@@ -7992,13 +7997,33 @@ void test_pack_auto_patch_and_client_release_index() {
         const std::string idx = read_text(dir / "cdn" / "release_v0100.json");
         check(idx.find("\"patches\": []") != std::string::npos,
               "a base index must publish an empty patches array");
-        // The index is a client entry point, not a packing manifest: no file names, no volumes.
-        check(idx.find("\"packs\"") == std::string::npos, "the index must not list pack volumes");
-        check(idx.find("\"pack\"") == std::string::npos, "the index must not name a pack file");
+        // A base has no predecessor to retain, but the key is still present and empty: a reader
+        // must not have to test for its absence on exactly the release that omits it.
+        check(idx.find("\"retained_versions\": []") != std::string::npos,
+              ("a base index must publish an empty retained_versions: " + idx).c_str());
+        check(idx.find("\"base_versions\"") == std::string::npos,
+              "the old ambiguous base_versions key must be gone");
+
+        // The volume list is for a mirror operator checking completeness, not for download logic,
+        // so it carries names and sizes but no directory and no chunking configuration.
+        check(idx.find("\"packs\"") != std::string::npos,
+              "the index must name this release's volumes so a mirror can be checked");
+        check(idx.find("pack_v0100_base_000.bin") != std::string::npos,
+              ("packs must name the volume file: " + idx).c_str());
         check(idx.find("\"dir\"") == std::string::npos, "the index must not carry a directory");
-        check(idx.find("\"pack_bytes\"") == std::string::npos, "the index must not carry pack bytes");
         check(idx.find("\"chunking\"") == std::string::npos,
               "the index must not republish the chunking config");
+        // published_at must be a UTC ISO 8601 stamp, which is what every consumer parses without
+        // guessing a locale.
+        const size_t at = idx.find("\"published_at\": \"");
+        check(at != std::string::npos, "the index must carry published_at");
+        if (at != std::string::npos) {
+            const size_t begin = at + std::string("\"published_at\": \"").size();
+            const std::string stamp = idx.substr(begin, 20);
+            check(stamp.size() == 20 && stamp[4] == '-' && stamp[7] == '-' &&
+                      stamp[10] == 'T' && stamp[19] == 'Z',
+                  ("published_at must look like 2026-12-04T09:15:30Z, got: " + stamp).c_str());
+        }
     }
 
     // ---- each delta writes the patch for its predecessor ----
@@ -11139,6 +11164,89 @@ void test_review_hardening_fixes() {
     std::cout << "[PASS] test_review_hardening_fixes\n";
 }
 
+// casvfs_blake3() exists so a client can verify a downloaded manifest or patch against the digest
+// the release index published. That only works if the ABI recomputes exactly what the packer
+// wrote, so this checks the published value rather than a hard-coded constant: a test pinned to a
+// literal would keep passing if both sides changed together.
+void test_blake3_abi_matches_the_published_digests() {
+    const fs::path root = test_temp_root() / "casvfs_test_blake3_abi";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    auto shaped_local = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 31 + i * 7);
+        return v;
+    };
+    auto read_text_local = [](const fs::path& p) {
+        std::ifstream ifs(casvfs::fsutf8::path_from_utf8(p.string()), std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    const Key32 key0 = {0x21, 0x22, 0x23, 0x24};
+    write_file(root / "in/ab/alpha.bin", shaped_local(11, 40 * 1024));
+    write_file(root / "in/ab/beta.bin",  shaped_local(12, 24 * 1024));
+
+    IngestOptions opts{};
+    opts.input_dir  = (root / "in").string();
+    opts.output_dir = (root / "cdn").string();
+    opts.version    = 800;
+    opts.salt_id    = 1;
+    opts.pack_id    = 800;
+    opts.pack_mode  = PackMode::Base;
+    opts.envelope_keys[0] = key0;
+    opts.published_at = "2026-12-04T09:15:30Z";
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opts, rep, err), ("blake3_abi ingest failed: " + err).c_str());
+
+    // published_at must be echoed verbatim, which is what makes a reproducible build possible.
+    {
+        const std::string idx = read_text_local(root / "cdn/release_v0800.json");
+        check(idx.find("\"published_at\": \"2026-12-04T09:15:30Z\"") != std::string::npos,
+              ("published_at must round-trip exactly: " + idx).c_str());
+    }
+
+    // The digest of the manifest on disk must equal both the report and the ABI's own answer.
+    const auto manifest_bytes = read_file(root / "cdn/manifest_v0800.bin");
+    check(!manifest_bytes.empty(), "manifest must exist");
+    check(rep.manifest_bytes == manifest_bytes.size(), "manifest_bytes must describe the file");
+
+    uint8_t via_abi[32] = {};
+    check(casvfs_blake3(manifest_bytes.data(), manifest_bytes.size(), via_abi) == CASVFS_OK,
+          "casvfs_blake3 must hash a manifest");
+    check(std::memcmp(via_abi, rep.manifest_hash.data(), 32) == 0,
+          "casvfs_blake3 must reproduce the digest the packer published");
+
+    // And it must match the hex written into the release index, so a client comparing strings
+    // does not need its own hex converter on both sides of the comparison.
+    {
+        const std::string idx = read_text_local(root / "cdn/release_v0800.json");
+        const std::string want = to_hex(rep.manifest_hash);
+        check(idx.find("\"blake3\": \"" + want + "\"") != std::string::npos,
+              ("release index must carry the same manifest digest: " + idx).c_str());
+    }
+
+    // Empty input is a legal hash, not an error: a zero-length file has a digest too.
+    {
+        uint8_t empty_hash[32] = {};
+        check(casvfs_blake3(nullptr, 0, empty_hash) == CASVFS_OK, "empty input must hash");
+        const Hash32 expected = blake3_hash(nullptr, 0);
+        check(std::memcmp(empty_hash, expected.data(), 32) == 0, "empty-input digest must be stable");
+    }
+
+    // Argument validation: a null out pointer and a null data with a nonzero length are both
+    // rejected instead of dereferenced.
+    check(casvfs_blake3(manifest_bytes.data(), manifest_bytes.size(), nullptr) ==
+              CASVFS_ERR_INVALID_ARG,
+          "a null out pointer must be rejected");
+    check(casvfs_blake3(nullptr, 16, via_abi) == CASVFS_ERR_INVALID_ARG,
+          "null data with len > 0 must be rejected");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_blake3_abi_matches_the_published_digests\n";
+}
+
 void test_strict_update_session_and_target_cache() {
     const fs::path root = test_temp_root() / "casvfs_test_strict_session_cache";
     std::error_code ec;
@@ -11466,6 +11574,7 @@ int main() {
     test_incremental_rebind_and_offlock_fallback();
     test_review_hardening_fixes();
     test_strict_update_session_and_target_cache();
+    test_blake3_abi_matches_the_published_digests();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

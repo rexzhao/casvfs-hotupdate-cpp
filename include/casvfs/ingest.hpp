@@ -157,6 +157,10 @@ struct IngestOptions {
     // needs a specific number (an external scheduling system, say) sets it and the packer does
     // not look.
     uint32_t patch_id = 0;
+    // ISO 8601 UTC timestamp recorded as `published_at` in release_vNNNN.json. Empty means "use
+    // the wall clock at publish time". A build system that needs byte-identical output from the
+    // same inputs sets it explicitly, because a wall clock makes every re-run differ.
+    std::string published_at;
 };
 
 struct IngestReport {
@@ -219,6 +223,20 @@ struct IngestReport {
     // client can walk it blindly.
     std::vector<ReleasePatchEntry> release_patches;
     uint32_t                       base_version = 0;
+
+    // One volume this run published, with the file name and byte size a CDN operator needs to
+    // check that a mirror is complete before pointing clients at it. A client never addresses
+    // these directly - it asks the engine for ranges - so this exists for verification, not for
+    // download logic.
+    struct PublishedVolume {
+        uint16_t    vol_id = 0;
+        std::string name;   // file name inside the CDN directory, no directory component
+        uint64_t    bytes  = 0;
+    };
+    std::vector<PublishedVolume> published_volumes;
+    // Sum of published_volumes[].bytes; the size of this release's own pack.
+    uint64_t published_pack_bytes = 0;
+    std::string pack_kind;  // "base" or "delta", matching the wire names
 };
 
 // The baseline record a Base release writes as <meta_dir>/base.json. Tooling that needs to

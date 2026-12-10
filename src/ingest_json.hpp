@@ -19,6 +19,7 @@
 #include "fs_utf8.hpp"
 
 #include <cctype>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -57,18 +58,44 @@ inline std::string json_escape(const std::string& in) {
 // The authoritative "go live" switch that tells a host which manifest and pack to consume. A
 // release publishes exactly one pair, so the index describes it directly instead of a full/delta
 // split.
+// Wall-clock UTC in the ISO 8601 shape a build system and a CDN both parse without guessing a
+// locale: "2026-12-04T09:15:30Z". Empty options means "now", which is what an interactive pack
+// run wants; a reproducible build passes an explicit value, because a clock reading makes the
+// same inputs produce a different document every time.
+inline std::string published_at_or_now(const IngestOptions& opts) {
+    if (!opts.published_at.empty()) return opts.published_at;
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_utc{};
+#if defined(_WIN32)
+    gmtime_s(&tm_utc, &now);
+#else
+    gmtime_r(&now, &tm_utc);
+#endif
+    char buf[32];
+    const size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    return std::string(buf, n);
+}
+
 // The client-facing release entry point.
 //
-// Deliberately small. A client deciding how to get from the version it has to the one being
-// announced needs three things: which manifest to fetch and how big it is, which patches bridge the
-// gap, and what the result should look like. File names and volume lists are the *packer's*
-// business - a client never addresses a pack directly, it asks the engine for ranges - so they are
-// not here. Neither is the chunking configuration, which describes a decision already baked into
-// the manifest.
+// Two audiences read this file, and they want different things.
 //
-// "base_versions" is a *packing* input, not a client contract: load_previous_manifest_chain()
-// follows it to find the ancestors a later delta may reuse chunks from. A client never reads it -
-// it finds its own version among `patches[].from` and fetches the manifest when it is not there.
+// A *client* deciding how to get from the version it has to the one being announced needs three
+// things: which manifest to fetch and how big it is, which patches bridge the gap, and what the
+// result should look like. File names and volume lists are the packer's business - a client never
+// addresses a pack directly, it asks the engine for ranges.
+//
+// An *operator* checking a mirror before pointing clients at it needs the opposite: the exact set
+// of files and byte sizes that must be present. `packs` exists for that, not for download logic.
+//
+// "base_version" and "retained_versions" answer different questions and are deliberately named
+// apart:
+//   base_version      - the release this one was packed as a delta against. A packing fact.
+//   retained_versions - the historical manifests this release's own manifest still references, so
+//                       a future delta can reuse their chunks. A retention fact.
+// Neither is a client contract. A client finds its own version among `patches[].from` and fetches
+// the manifest when it is not there. `retained_versions` is emitted for every release, empty
+// included, so a reader never has to test for the key's presence.
 inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report) {
     const bool base = opts.pack_mode == PackMode::Base;
@@ -78,6 +105,8 @@ inline std::string build_release_index(const IngestOptions& opts,
        << "  \"base_version\": " << report.base_version << ",\n"
        << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
        << "  \"salt_id\": " << opts.salt_id << ",\n"
+       << "  \"published_at\": \""
+       << json_escape(published_at_or_now(opts)) << "\",\n"
        // Size and digest travel together: a client that only has bytes has to decide whether to
        // spend them, and a digest without a size (or the reverse) does not answer that.
        << "  \"manifest\": {\n"
@@ -85,6 +114,22 @@ inline std::string build_release_index(const IngestOptions& opts,
        << "    \"blake3\": \"" << to_hex(report.manifest_hash) << "\"\n"
        << "  },\n"
        << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
+       // What this release wrote, so a mirror can be checked without scanning the CDN directory.
+       // `chunks` counts only the chunks physically in these volumes, matching `bytes`.
+       << "  \"packs\": {\n"
+       << "    \"kind\": \"" << (base ? "base" : "delta") << "\",\n"
+       << "    \"pack_id\": " << report.pack_id << ",\n"
+       << "    \"bytes\": " << report.published_pack_bytes << ",\n"
+       << "    \"chunks\": " << report.new_unique_chunks << ",\n"
+       << "    \"volumes\": [";
+    for (size_t i = 0; i < report.published_volumes.size(); ++i) {
+        const auto& v = report.published_volumes[i];
+        js << (i == 0 ? "\n" : ",\n")
+           << "      { \"vol\": " << v.vol_id
+           << ", \"file\": \"" << json_escape(v.name) << "\""
+           << ", \"bytes\": " << v.bytes << " }";
+    }
+    js << (report.published_volumes.empty() ? "]" : "\n    ]") << "\n  },\n"
        << "  \"envelope_content_hashes\": {";
     // Keyed by key_id as a string: JSON object keys are strings anyway, and a numeric key here
     // would only invite a reader to parse it back into a number to compare.
@@ -107,11 +152,12 @@ inline std::string build_release_index(const IngestOptions& opts,
            << ", \"patch_id\": " << p.patch_id << ", \"bytes\": " << p.bytes
            << ", \"blake3\": \"" << to_hex(p.blake3) << "\" }";
     }
-    js << (report.release_patches.empty() ? "]" : "\n  ]");
-    if (!base) {
-        // Which historical manifests this one still references: the retention contract, and the
-        // answer to "can a client that skipped these versions still update".
-        js << ",\n  \"base_versions\": [";
+    js << (report.release_patches.empty() ? "]" : "\n  ]") << ",\n"
+       // Emitted for every release, including base ones where it is empty: a reader that has to
+       // test for the key's presence is a reader that will get it wrong on the one release that
+       // omits it.
+       << "  \"retained_versions\": [";
+    {
         bool first_base = true;
         // De-duplicated: a caller that passed the same manifest twice would otherwise publish a
         // version twice, which tells a reader nothing.
@@ -124,9 +170,8 @@ inline std::string build_release_index(const IngestOptions& opts,
             first_base = false;
             js << pm.version;
         }
-        js << "]";
     }
-    js << "\n}\n";
+    js << "]\n}\n";
     return js.str();
 }
 
@@ -177,7 +222,11 @@ inline bool read_index_base_versions(const std::string& index_path, std::vector<
     std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
     if (!ifs) return false;
     const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    const auto key_pos = text.find("\"base_versions\"");
+    // "retained_versions" is what this writer emits now; "base_versions" is the name it used
+    // before it was renamed away from base_version. Both are read so a build directory packed by
+    // either version keeps working - this reader only feeds load_previous_manifest_chain().
+    auto key_pos = text.find("\"retained_versions\"");
+    if (key_pos == std::string::npos) key_pos = text.find("\"base_versions\"");
     if (key_pos == std::string::npos) return true; // no delta section
     const auto open_pos = text.find('[', key_pos);
     const auto close_pos =
