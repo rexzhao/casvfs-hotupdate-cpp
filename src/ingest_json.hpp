@@ -161,7 +161,12 @@ inline std::string build_release_index(const IngestOptions& opts,
         // De-duplicated: a caller that passed the same manifest twice would otherwise publish a
         // version twice, which tells a reader nothing.
         std::set<uint32_t> emitted_versions;
-        for (const auto& pm : opts.previous_manifests) {
+        // A base is self-contained: every chunk it serves is in its own pack, so it references no
+        // historical manifest at all. Listing the manifests it was *built with* would claim a
+        // dependency that does not exist, and a reader following that claim walks back past the
+        // baseline - into packs retention is free to delete.
+        const auto previous = base ? std::vector<Manifest>{} : opts.previous_manifests;
+        for (const auto& pm : previous) {
             // Re-packing a version must not list itself as its own base.
             if (pm.version == opts.version) continue;
             if (!emitted_versions.insert(pm.version).second) continue;

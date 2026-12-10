@@ -1540,15 +1540,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Which version a client should be able to start from. base.json is authoritative when it is
-    // there; the oldest manifest this run was given is the next best answer, and this release
-    // itself is the last resort (a delta built with no history is effectively its own base).
+    // Which version a client should be able to start from. A base *is* the baseline, so it names
+    // itself; a delta inherits whichever baseline is current.
     {
-        uint32_t base_version = 0;
-        if (!detail::read_base_json_version(meta_dir + "/base.json", base_version)) {
+        uint32_t base_version = base_mode ? opts.version : 0;
+        if (!base_mode && !detail::read_base_json_version(meta_dir + "/base.json", base_version)) {
             base_version = 0;
         }
         if (!base_mode && base_version == opts.version) {
+            // A delta never starts from itself: a base.json naming this version is its own earlier
+            // attempt, which this run replaces.
             base_version = 0;
         }
         if (base_version == 0 && !opts.previous_manifests.empty()) {
