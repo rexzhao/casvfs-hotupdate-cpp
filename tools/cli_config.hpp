@@ -156,13 +156,24 @@ inline std::string trim(const std::string& s) {
     return s.substr(begin, end - begin);
 }
 
+constexpr size_t kMaxConfigFileBytes = 16u * 1024u * 1024u;
+
 inline std::string read_whole_file(const std::string& path, bool& ok) {
-    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) { ok = false; return {}; }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 0 || static_cast<uint64_t>(sz) > kMaxConfigFileBytes) {
+        ok = false;
+        return {};
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::string out(static_cast<size_t>(sz), '\0');
+    if (sz > 0 && !ifs.read(&out[0], static_cast<std::streamsize>(sz))) {
+        ok = false;
+        return {};
+    }
     ok = true;
-    return oss.str();
+    return out;
 }
 
 inline bool parse_lines(const std::string& text, const std::string& source,
@@ -305,9 +316,8 @@ inline bool resolve_secret(const std::string& raw, const std::string& base_dir,
     return true;
 }
 
-inline std::string redact(const std::string& value) {
-    if (value.size() <= 8) return "****";
-    return value.substr(0, 8) + "..." + value.substr(value.size() - 4);
+inline std::string redact(const std::string&) {
+    return "****";
 }
 
 // Options whose value names a filesystem path. Everything else (tag names, virtual asset

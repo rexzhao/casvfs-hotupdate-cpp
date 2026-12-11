@@ -185,10 +185,12 @@ static bool read_whole_file(const std::string& path, std::vector<uint8_t>& out) 
     std::ifstream in(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!in) return false;
     const std::streamoff end = in.tellg();
-    if (end < 0) return false;
+    if (end < 0 || static_cast<uint64_t>(end) > kMaxPatchFileBytes) return false;
     in.seekg(0, std::ios::beg);
     out.resize(static_cast<size_t>(end));
-    if (end > 0 && !in.read(reinterpret_cast<char*>(out.data()), end)) return false;
+    if (end > 0 && !in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(end))) {
+        return false;
+    }
     return true;
 }
 

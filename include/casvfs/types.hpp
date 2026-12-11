@@ -83,6 +83,13 @@ constexpr size_t kChunkRefWireBytes = 4 + 4 + 1;
 // anyone who can serve a manifest, corrupt one on disk, or hold a mirror.
 constexpr uint32_t kMaxChunkRawBytes = 64u * 1024u * 1024u;
 
+// Upper bounds for whole-file reads of serialized metadata (manifests, patches, local volume
+// index). Generous for multi-hundred-thousand-file releases while preventing unbounded allocation
+// on corrupt or hostile inputs before deserialization even begins.
+constexpr uint64_t kMaxManifestFileBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxPatchFileBytes    = 512ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxIndexFileBytes    = 512ULL * 1024ULL * 1024ULL;
+
 // Encrypted envelope holding a group of FileEntries, and the location table for exactly their
 // chunks.
 //

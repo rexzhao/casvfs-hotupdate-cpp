@@ -347,7 +347,10 @@ int main() {
             check(line.find(hex64('a')) == std::string::npos &&
                   line.find(hex64('b')) == std::string::npos,
                   ("trace leaked key material: " + line).c_str());
-            check(line.find("...") != std::string::npos,
+            check(line.find("aaaa") == std::string::npos &&
+                  line.find("bbbb") == std::string::npos,
+                  ("trace leaked partial key material: " + line).c_str());
+            check(line.find("****") != std::string::npos,
                   ("trace should show a redacted value: " + line).c_str());
             check(line.find("trace.conf:2") != std::string::npos ||
                   line.find("trace.conf:3") != std::string::npos,

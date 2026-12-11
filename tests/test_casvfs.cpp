@@ -11664,6 +11664,308 @@ void test_strict_update_session_and_target_cache() {
     std::cout << "[PASS] test_strict_update_session_and_target_cache\n";
 }
 
+void test_security_review_fixes() {
+    const fs::path root = test_temp_root() / "casvfs_test_security_review_fixes";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    auto key_from_label = [](const char* label) -> Key32 {
+        return blake3_hash(reinterpret_cast<const uint8_t*>(label), std::strlen(label));
+    };
+    const Key32 key0 = key_from_label("review-fix-key0");
+    const Key32 key9 = key_from_label("review-fix-key9");
+    const Key32 key9_alt = key_from_label("review-fix-key9-alt");
+
+    // 1. remove_key clears the plaintext LRU cache and revokes open handles for that key_id
+    //    without breaking open handles for unaffected key_ids (or across version switches).
+    {
+        const fs::path store_dir = root / "revoke";
+        CasVfs vfs({store_dir.string(), 64 * 1024, 4 * 1024 * 1024, {}});
+        check(vfs.init(), "revoke test init failed");
+        vfs.add_key(0, key0);
+        vfs.add_key(9, key9);
+
+        const std::vector<uint8_t> pub_data(256, 0x31);
+        const std::vector<uint8_t> evt_data(256, 0x92);
+        const Hash32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("s"), 1);
+
+        auto seal_chunk = [&](const Key32& env_key, const std::vector<uint8_t>& raw,
+                              VolumeStore::PendingChunk& out_pc, ChunkRef& out_ref) {
+            const Key32 ck = derive_content_key(env_key);
+            const auto enc = mle_encrypt_chunk(ck, salt, raw.data(), raw.size());
+            out_pc.ciphertext  = enc.ciphertext;
+            out_pc.chunk_id    = enc.chunk_id;
+            out_ref.chunk_id   = enc.chunk_id;
+            out_ref.raw_offset = 0;
+            out_ref.raw_len    = static_cast<uint32_t>(raw.size());
+            out_ref.comp_len   = static_cast<uint32_t>(enc.ciphertext.size());
+            out_ref.flags      = 0;
+        };
+
+        VolumeStore::PendingChunk pc_pub{}, pc_evt{};
+        ChunkRef ref_pub{}, ref_evt{};
+        seal_chunk(key0, pub_data, pc_pub, ref_pub);
+        seal_chunk(key9, evt_data, pc_evt, ref_evt);
+
+        FileEntry fe_pub{};
+        fe_pub.virtual_path = "pub.bin";
+        fe_pub.raw_size     = pub_data.size();
+        fe_pub.chunks       = {ref_pub};
+        FileEntry fe_evt{};
+        fe_evt.virtual_path = "evt.bin";
+        fe_evt.raw_size     = evt_data.size();
+        fe_evt.chunks       = {ref_evt};
+
+        Manifest m{};
+        m.version = 10;
+        append_sealed_file(m, 0, "v10:key0", key0, {fe_pub});
+        append_sealed_file(m, 9, "v10:key9", key9, {fe_evt});
+
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            check(vfs.commit_downloaded_chunks({pc_pub, pc_evt}), "revoke commit failed");
+        }
+        check(vfs.activate_manifest(m), "revoke activate failed");
+
+        auto h_pub = vfs.open("pub.bin");
+        auto h_evt = vfs.open("evt.bin");
+        check(h_pub != nullptr && h_evt != nullptr, "both handles must open");
+
+        std::vector<uint8_t> buf(256);
+        check(vfs.read_at(*h_pub, 0, buf.data(), buf.size()) == 256 && buf == pub_data,
+              "pub handle initial read failed");
+        check(vfs.read_at(*h_evt, 0, buf.data(), buf.size()) == 256 && buf == evt_data,
+              "evt handle initial read failed");
+        check(vfs.cache().current_bytes() >= 512, "both plaintext chunks must be cached");
+
+        vfs.remove_key(9);
+        check(vfs.cache().current_bytes() == 0, "remove_key must clear plaintext LRU cache");
+        check(vfs.read_at(*h_evt, 0, buf.data(), buf.size()) < 0,
+              "open handle for removed key_id must fail reads immediately");
+        check(vfs.read_at(*h_evt, 0, buf.data(), 0) < 0,
+              "zero-length read on revoked handle must also fail");
+        check(vfs.read_at(*h_pub, 0, buf.data(), buf.size()) == 256 && buf == pub_data,
+              "unaffected key_id handle must remain readable after remove_key(9)");
+
+        // Re-adding the same key_id must not resurrect an already-revoked handle.
+        vfs.add_key(9, key9);
+        check(vfs.read_at(*h_evt, 0, buf.data(), buf.size()) < 0,
+              "revoked handle must stay invalid even if key_id is re-added");
+        auto h_evt2 = vfs.open("evt.bin");
+        check(h_evt2 != nullptr, "fresh handle after re-adding key must open");
+        check(vfs.read_at(*h_evt2, 0, buf.data(), buf.size()) == 256 && buf == evt_data,
+              "fresh handle after re-adding key must read");
+
+        // Replacing a key with different bytes also clears cache and revokes old handles.
+        vfs.add_key(9, key9_alt);
+        check(vfs.cache().current_bytes() == 0, "replacing a key with different bytes must clear cache");
+        check(vfs.read_at(*h_evt2, 0, buf.data(), buf.size()) < 0,
+              "replacing a key with different bytes must revoke old handle");
+    }
+
+    // 2. GC refuses to run during an active update session (C++ and C ABI), protecting
+    //    unactivated chunks downloaded inside the session.
+    {
+        const fs::path store_dir = root / "gc_session";
+        casvfs_engine_t* eng = casvfs_create(store_dir.string().c_str(), 64 * 1024, 1024 * 1024);
+        check(eng != nullptr, "gc_session engine create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add_key failed");
+
+        const auto v1 = make_test_version(1, 0x11);
+        const auto m1_bytes = serialize_manifest(v1.manifest);
+        casvfs_target_t* t1 = casvfs_target_create(m1_bytes.data(), m1_bytes.size());
+        check(t1 != nullptr, "t1 create failed");
+
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session failed");
+        casvfs_gc_stats_t stats{};
+        stats.volumes_scanned = 99;
+        check(casvfs_run_gc(eng, 0.0, 4, nullptr, nullptr, nullptr, nullptr, 0, &stats) ==
+                  CASVFS_ERR_BUSY,
+              "casvfs_run_gc must return CASVFS_ERR_BUSY during an active update session");
+        check(stats.volumes_scanned == 0, "busy GC must zero out_stats");
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end session failed");
+        check(casvfs_run_gc(eng, 0.0, 4, nullptr, nullptr, nullptr, nullptr, 0, &stats) ==
+                  CASVFS_OK,
+              "casvfs_run_gc must succeed once the update session ends");
+
+        casvfs_target_destroy(t1);
+        casvfs_destroy(eng);
+
+        // C++ API: commit inside session, attempt GC before activation -> chunk survives.
+        const fs::path cpp_dir = root / "gc_session_cpp";
+        CasVfs vfs({cpp_dir.string(), 64 * 1024, 1024 * 1024, {}});
+        check(vfs.init(), "gc_session_cpp init failed");
+        vfs.add_key(0, Key32{});
+        const auto v2 = make_test_version(2, 0x22);
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            check(vfs.commit_downloaded_chunks({v2.chunk}), "session commit failed");
+            bool busy = false;
+            const GcStats gs = vfs.run_gc(0.0, 4, SyncFilter{}, {}, &busy);
+            check(busy && gs.volumes_scanned == 0 && gs.volumes_deleted == 0,
+                  "C++ run_gc must refuse during active update session");
+            check(vfs.store().has_chunk(v2.chunk.chunk_id),
+                  "unactivated chunk committed in session must survive blocked GC");
+        }
+        check(vfs.activate_manifest(v2.manifest), "activate v2 failed");
+        bool busy_after = true;
+        (void)vfs.run_gc(0.0, 4, SyncFilter{}, {}, &busy_after);
+        check(!busy_after, "run_gc must run normally after session ends");
+    }
+
+    // 3. casvfs_file owner validation rejects stale handles even after the originating engine is
+    //    destroyed and new engines are created (defense against pointer address reuse).
+    {
+        const fs::path store_dir = root / "owner_reuse";
+        const auto v1 = make_test_version(1, 0x44);
+        {
+            CasVfs setup({store_dir.string(), 64 * 1024, 1024 * 1024, {}});
+            check(setup.init(), "owner_reuse setup init failed");
+            setup.add_key(0, Key32{});
+            {
+                CasVfs::UpdateSessionGuard guard(setup);
+                check(setup.commit_downloaded_chunks({v1.chunk}), "owner_reuse commit failed");
+            }
+            check(setup.activate_manifest(v1.manifest), "owner_reuse activate failed");
+        }
+        const Key32 zero_key{};
+        casvfs_engine_t* e1 = casvfs_create(store_dir.string().c_str(), 64 * 1024, 1024 * 1024);
+        check(e1 != nullptr, "e1 create failed");
+        check(casvfs_add_key(e1, 0, zero_key.data()) == CASVFS_OK, "e1 add_key failed");
+        casvfs_file_t* stale = casvfs_open(e1, "asset.bin");
+        check(stale != nullptr, "stale open failed");
+        casvfs_destroy(e1);
+
+        // Allocate several replacement engines (allocator frequently reuses e1's exact address).
+        std::vector<uint8_t> buf(16);
+        for (int i = 0; i < 16; ++i) {
+            casvfs_engine_t* e2 = casvfs_create(store_dir.string().c_str(), 64 * 1024, 1024 * 1024);
+            check(e2 != nullptr, "e2 create failed");
+            check(casvfs_add_key(e2, 0, zero_key.data()) == CASVFS_OK, "e2 add_key failed");
+            check(casvfs_read_at(e2, stale, 0, buf.data(), buf.size()) == CASVFS_ERR_INVALID_ARG,
+                  "stale file handle from destroyed engine must be rejected by new engine");
+            casvfs_destroy(e2);
+        }
+        casvfs_close(stale);
+    }
+
+    // 4. GC compaction verifies BLAKE3(ciphertext) == chunk_id before relocating, so a bit-rotted
+    //    chunk is never laundered into a fresh frame with a recomputed CRC32, while other healthy
+    //    fragmented volumes still compact normally.
+    {
+        const fs::path store_dir = root / "gc_corrupt_reloc";
+        VolumeStore store({store_dir.string(), 4096, {}});
+        check(store.init(), "gc_corrupt_reloc init failed");
+
+        const auto live_bad_vol  = make_test_chunk(1200, 0x51);
+        const auto dead_bad_vol  = make_test_chunk(2000, 0x52);
+        const auto live_good_vol = make_test_chunk(1200, 0x53);
+        const auto dead_good_vol = make_test_chunk(2000, 0x54);
+        check(store.append_and_commit_chunks({live_bad_vol, dead_bad_vol}), "commit vol1 failed");
+        check(store.append_and_commit_chunks({live_good_vol, dead_good_vol}), "commit vol2 failed");
+
+        IndexRecord bad_rec{};
+        IndexRecord good_rec{};
+        check(store.lookup(live_bad_vol.chunk_id, bad_rec), "lookup live_bad_vol failed");
+        check(store.lookup(live_good_vol.chunk_id, good_rec), "lookup live_good_vol failed");
+        check(bad_rec.vol_id != good_rec.vol_id, "test chunks must land in distinct volumes");
+
+        // Flip 1 bit inside the payload of live_bad_vol on disk.
+        {
+            const std::string vpath = store.volume_path(bad_rec.vol_id);
+            std::fstream fs_vol(vpath, std::ios::binary | std::ios::in | std::ios::out);
+            check(static_cast<bool>(fs_vol), "open vol for bit-flip failed");
+            const uint64_t flip_pos = bad_rec.offset + kVolumeFrameHeaderSize + 10;
+            fs_vol.seekg(static_cast<std::streamoff>(flip_pos));
+            char b = 0;
+            fs_vol.read(&b, 1);
+            b ^= 0x01;
+            fs_vol.seekp(static_cast<std::streamoff>(flip_pos));
+            fs_vol.write(&b, 1);
+            fs_vol.flush();
+            check(static_cast<bool>(fs_vol), "bit-flip write failed");
+        }
+
+        const GcStats gs = store.run_gc({live_bad_vol.chunk_id, live_good_vol.chunk_id}, 0.1, 4);
+        check(gs.volumes_compacted == 1,
+              "only the healthy volume must compact; the corrupted volume must abort compaction");
+
+        // Corrupted chunk stayed in its original volume rather than being laundered into a new one.
+        IndexRecord bad_after{};
+        check(store.lookup(live_bad_vol.chunk_id, bad_after), "bad_after lookup failed");
+        check(bad_after.vol_id == bad_rec.vol_id && bad_after.offset == bad_rec.offset,
+              "corrupted chunk must not be relocated into a fresh volume");
+
+        // Healthy chunk compacted into a new volume and reads back intact.
+        IndexRecord good_after{};
+        check(store.lookup(live_good_vol.chunk_id, good_after), "good_after lookup failed");
+        check(good_after.vol_id != good_rec.vol_id, "healthy volume must have been compacted");
+        std::vector<uint8_t> got;
+        check(store.read_chunk_ciphertext(live_good_vol.chunk_id, got) &&
+                  got == live_good_vol.ciphertext,
+              "relocated healthy chunk must match original ciphertext");
+    }
+
+    // 5. Concurrent GC vs. begin_update_session() + compute_missing_chunks() + commit + activate:
+    //    holding session_mu_ across the entire GC sweep prevents a planning session from reading
+    //    pre-sweep index entries for chunks that GC is about to reclaim, without deadlocking.
+    {
+        const fs::path store_dir = root / "gc_plan_race";
+        CasVfs vfs({store_dir.string(), 4096, 1024 * 1024, {}});
+        check(vfs.init(), "gc_plan_race init failed");
+        vfs.add_key(0, Key32{});
+
+        std::vector<TestVersion> versions;
+        versions.reserve(24);
+        for (uint32_t v = 1; v <= 24; ++v) {
+            versions.push_back(make_test_version(v, static_cast<uint8_t>(v + 0x20)));
+        }
+        // Pre-seed all chunks so alternating activations make previously unmounted chunks
+        // immediate GC targets unless re-planned after GC completes.
+        {
+            CasVfs::UpdateSessionGuard init_guard(vfs);
+            std::vector<VolumeStore::PendingChunk> all;
+            for (const auto& tv : versions) all.push_back(tv.chunk);
+            check(vfs.commit_downloaded_chunks(all), "gc_plan_race initial commit failed");
+        }
+        check(vfs.activate_manifest(versions[0].manifest), "gc_plan_race initial activate failed");
+
+        std::atomic<bool> stop{false};
+        std::thread gc_thread([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                (void)vfs.run_gc(0.0, 4);
+                std::this_thread::yield();
+            }
+        });
+
+        for (uint32_t round = 0; round < 48; ++round) {
+            const auto& tv = versions[round % versions.size()];
+            {
+                CasVfs::UpdateSessionGuard guard(vfs);
+                check(static_cast<bool>(guard), "gc_plan_race begin_update_session failed");
+                const auto missing = vfs.compute_missing_chunks(tv.manifest);
+                if (!missing.empty()) {
+                    check(vfs.commit_downloaded_chunks({tv.chunk}),
+                          "gc_plan_race recommit failed");
+                }
+                check(vfs.activate_manifest(tv.manifest), "gc_plan_race activate failed");
+            }
+            auto h = vfs.open("asset.bin");
+            check(h != nullptr, "gc_plan_race open after activate failed");
+            std::vector<uint8_t> got(100);
+            const int64_t n = vfs.read_at(*h, 0, got.data(), got.size());
+            check(n == 100 && got == std::vector<uint8_t>(100, static_cast<uint8_t>((round % versions.size()) + 1 + 0x20)),
+                  "gc_plan_race activated file missing or corrupted due to GC/plan race");
+        }
+
+        stop.store(true, std::memory_order_relaxed);
+        gc_thread.join();
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_security_review_fixes\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -11747,6 +12049,7 @@ int main() {
     test_incremental_rebind_and_offlock_fallback();
     test_review_hardening_fixes();
     test_strict_update_session_and_target_cache();
+    test_security_review_fixes();
     test_blake3_abi_matches_the_published_digests();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;

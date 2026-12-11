@@ -72,9 +72,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     uint32_t key_id,
     const uint8_t key32[32]);
 
-/* Drops a key from memory. Files that were only reachable through that envelope become invisible
- * again (their chunks are untouched). Removing an unknown key returns CASVFS_OK, so cleanup paths
- * are idempotent. */
+/* Drops a key from memory, clears the plaintext chunk cache, and invalidates any open file
+ * handles that were opened under that key_id. Files that were only reachable through that
+ * envelope become invisible again (their chunks are untouched). Removing an unknown key returns
+ * CASVFS_OK, so cleanup paths are idempotent. */
 CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     casvfs_engine_t* engine,
     uint32_t key_id);
@@ -142,13 +143,18 @@ CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target);
  * Entering a session loads the local chunk hash index needed for planning and committing
  * downloads. Outside an active update session, casvfs_plan_create(), casvfs_plan_build(),
  * casvfs_plan_commit_range() and casvfs_plan_flush() fail (NULL / CASVFS_ERR_INVALID_ARG).
- * Runtime reads, casvfs_activate_target() and casvfs_run_gc() work both inside and outside a
- * session.
+ * Runtime reads and casvfs_activate_target() work both inside and outside a session;
+ * casvfs_run_gc() returns CASVFS_ERR_BUSY while a session is active so uncommitted/unactivated
+ * downloads cannot be reclaimed out from under the updater.
  *
  * For high-frequency streaming downloads, keep one session open and reuse one casvfs_target_t
  * across a burst of small plans so both the local chunk index and the target's decrypted file
  * table stay warm, then call casvfs_end_update_session() and casvfs_target_destroy() when idle
- * to return to minimal runtime memory. */
+ * to return to minimal runtime memory.
+ *
+ * Every successful casvfs_begin_update_session() MUST be paired with a matching
+ * casvfs_end_update_session() (e.g., in a finally / RAII block): a leaked session keeps the local
+ * chunk index pinned in RAM and causes casvfs_run_gc() to keep returning CASVFS_ERR_BUSY. */
 CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engine);
 
 /* Leaves an update session. When the outermost session ends, pending runtime bindings are
@@ -319,6 +325,7 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 #define CASVFS_ERR_CRYPTO      -4
 #define CASVFS_ERR_CORRUPT     -5
 #define CASVFS_ERR_INTERNAL    -6
+#define CASVFS_ERR_BUSY        -7
 // These values are part of the ABI: a host switches on them. -6 was internal and stays internal;
 // nothing may be inserted above without a documented version bump on the binding side.
 
@@ -414,7 +421,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
  *
  * extra_manifests are marked wholesale. That is how a host protects something the VFS cannot see:
  * a release it pre-downloaded but has not mounted, or a version it keeps for rollback. Pass 0 for
- * none. The VFS stores no such list, so what survives is exactly what the host says survives. */
+ * none. The VFS stores no such list, so what survives is exactly what the host says survives.
+ *
+ * Refuses with CASVFS_ERR_BUSY while an update session is active (between
+ * casvfs_begin_update_session and casvfs_end_update_session). */
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     casvfs_engine_t* engine,
     double compaction_threshold,

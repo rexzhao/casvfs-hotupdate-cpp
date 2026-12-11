@@ -118,6 +118,9 @@ struct TargetPlanCache;
 
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
 // Handles may be destroyed after the VFS, but reads require a live originating VFS.
+// Handles created by CasVfs::open() carry an internal OpenEntryBox pin that enforces both GC
+// pinning and remove_key() revocation; externally fabricated handles without a pin bypass
+// key revocation checks.
 struct VirtualFileHandle {
     std::shared_ptr<const FileEntry> entry;
     // Non-owning handle to internal OpenEntryBox (same control block as `entry` via aliasing),
@@ -144,8 +147,9 @@ public:
     // keeps the engine alive.
     // key_id 0 is the public base key; others are pre-release/event keys.
     void add_key(uint32_t key_id, const Key32& key);
-    // Drops a key. Files locked by that envelope disappear from the file table immediately, as if
-    // the key had never been added.
+    // Drops a key, clears the plaintext chunk cache, and invalidates any open handles belonging
+    // to that key_id. Files locked by that envelope disappear from the file table immediately, as
+    // if the key had never been added.
     void remove_key(uint32_t key_id);
     // Diagnostics: key ids currently held (ascending).
     std::vector<uint32_t> key_ids() const;
@@ -328,10 +332,14 @@ public:
     // cannot see: a manifest it pre-downloaded but has not mounted, or a version it keeps for
     // rollback. The VFS stores no such list, so what survives a GC is exactly what the caller says
     // survives - which is the point of moving that state out of the store.
+    // Refuses to sweep while an update session is active (returning empty stats and setting
+    // *out_rejected_busy = true when provided) so chunks downloaded inside a session before
+    // activation cannot be reclaimed.
     GcStats run_gc(double compaction_threshold = 0.35,
                    uint32_t max_volumes = 3,
                    const SyncFilter& keep_filter = SyncFilter{},
-                   const std::vector<Manifest>& extra_live_manifests = {});
+                   const std::vector<Manifest>& extra_live_manifests = {},
+                   bool* out_rejected_busy = nullptr);
 
     // Maintenance & diagnostics
     bool rebuild_index();
@@ -341,8 +349,8 @@ public:
     uint32_t current_version() const;
     // Explicit update session lifecycle. Calls may be nested (reference-counted).
     // Outside an active session, compute_missing_chunks(), build_range_sync_plan() and
-    // commit_downloaded_chunks() fail; runtime reads, activate_target() and run_gc() remain
-    // available both inside and outside a session.
+    // commit_downloaded_chunks() fail; runtime reads and activate_target() remain available both
+    // inside and outside a session. run_gc() refuses to sweep while a session is active.
     bool begin_update_session() const;
     bool end_update_session(bool rebind_if_stale = true) const;
     bool in_update_session() const noexcept {
@@ -454,13 +462,17 @@ private:
     mutable VolumeStore store_;
     mutable ChunkLruCache cache_;
 
-    // Lock order: update_mu_ -> state_mu_ -> VolumeStore's mutex. update_mu_ spans all commit
-    // phases and the complete GC mark/sweep transaction.
+    // Lock order: update_mu_ -> session_mu_ -> state_mu_ -> VolumeStore's mutex.
+    // update_mu_ spans all commit phases and the complete GC mark/sweep transaction.
     mutable std::mutex update_mu_;
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
     bool init_failed_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
     Keyring keyring_;
+    // Per-key_id revocation/replacement counter, guarded by state_mu_. Bumped on remove_key() and
+    // when add_key() replaces an existing key with different bytes so open handles from a revoked
+    // key stay invalid even if the same key_id is added again later.
+    std::unordered_map<uint32_t, uint64_t> key_epochs_;
     // Lightweight metadata for the mounted base release (current_manifest.bin is NOT kept in RAM;
     // reloaded transiently from current_manifest_source_path_ only on key change, patch, or GC
     // with locked/unreadable envelopes or applied patches).
@@ -477,8 +489,9 @@ private:
     // Only currently open VirtualFileHandles are pinned here (0 bytes for unopened files).
     mutable std::mutex open_pins_mu_;
     mutable std::vector<std::weak_ptr<OpenEntryBox>> open_pins_;
-    // Serializes begin_update_session() / end_update_session() transitions (lock order:
-    // session_mu_ -> state_mu_ -> VolumeStore::mu_).
+    // Serializes begin_update_session() / end_update_session() transitions and holds off new
+    // sessions during run_gc() (lock order: update_mu_ -> session_mu_ -> state_mu_ ->
+    // VolumeStore::mu_).
     mutable std::mutex session_mu_;
     mutable std::atomic<uint32_t> active_update_sessions_{0};
     mutable std::atomic<uint64_t> table_generation_{0};

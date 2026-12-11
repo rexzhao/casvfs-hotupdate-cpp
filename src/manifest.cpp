@@ -853,11 +853,11 @@ bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ve
 bool load_manifest_file(const std::string& path, Manifest& out) {
     std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
-    const std::streamsize sz = ifs.tellg();
-    if (sz <= 0) return false;
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxManifestFileBytes) return false;
     ifs.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) return false;
     return deserialize_manifest(buf.data(), buf.size(), out);
 }
 

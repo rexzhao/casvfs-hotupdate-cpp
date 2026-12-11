@@ -159,6 +159,31 @@ void test_open_failure_is_a_load_failure() {
     check(!reason.empty(), "a plugin that fails without a message must still produce a reason");
 }
 
+void test_unterminated_error_buffers_are_safely_terminated() {
+    {
+        std::string reason;
+        auto p = casvfs_cli::TransformPlugin::load(g_fx.good, "fail-open-nonul", reason);
+        check(p == nullptr, "fail-open-nonul must fail to load");
+        const std::string expected_tail(511, 'E');
+        check(reason.find(expected_tail) != std::string::npos,
+              "open() non-NUL error buffer must be NUL-terminated at capacity-1");
+        check(reason.size() == g_fx.good.size() + 2 + 511,
+              "open() non-NUL error buffer must not over-read past the buffer");
+    }
+    {
+        std::string reason;
+        auto p = casvfs_cli::TransformPlugin::load(g_fx.good, "reject-nonul", reason);
+        check(p != nullptr, ("reject-nonul must open: " + reason).c_str());
+        if (!p) return;
+        std::vector<uint8_t> data{'a'};
+        std::string err;
+        check(!p->apply("f.bin", data, err), "reject-nonul must fail");
+        const std::string expected_tail(511, 'R');
+        check(err == std::string("f.bin: ") + expected_tail,
+              "apply() non-NUL error buffer must be NUL-terminated at capacity-1");
+    }
+}
+
 void test_refuses_a_plugin_without_the_entry_point() {
     std::string reason;
     auto p = casvfs_cli::TransformPlugin::load(g_fx.missing, "", reason);
@@ -232,6 +257,7 @@ int main(int argc, char** argv) {
     test_leak_then_unchanged_is_freed();
     test_open_failure_without_options_still_has_an_error_buffer();
     test_open_failure_is_a_load_failure();
+    test_unterminated_error_buffers_are_safely_terminated();
     test_refuses_a_plugin_without_the_entry_point();
     test_refuses_a_null_vtable_member();
     test_refuses_a_mismatched_abi();

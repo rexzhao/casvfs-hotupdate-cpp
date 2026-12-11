@@ -44,7 +44,9 @@ cmake --build build\msvc-zstd --config Release
 --dump-config      打印合并后的最终配置，不执行命令
 ```
 
-行格式 `key = value`，`#` 注释，`[pack]` `[sync]` 等分段。`salt` / `key` 支持 `file:<path>` 和 `env:<NAME>`——盐和密钥不该出现在命令行历史里。命令行覆盖配置文件。
+行格式 `key = value`，`#` 注释，`[pack]` `[sync]` 等分段。`salt` / `key` 支持 `file:<path>` 和 `env:<NAME>`——生产环境应优先通过 `--config` 搭配这两种间接引用，避免明文密钥出现在命令行历史或进程列表中。命令行覆盖配置文件。
+
+`pack` 遍历 `--in` 目录及处理 `--file-list` 时会跟随符号链接（便于构建流水线拼装资源树），因此打包输入目录应为受控可信目录。
 
 ```
 # deploy/casvfs/common.conf —— 一条内容线共用

@@ -177,6 +177,9 @@ std::unique_ptr<TransformPlugin> TransformPlugin::load(const std::string& path,
     std::vector<char> err(512, '\0');
     casvfs_transform_ctx* ctx = nullptr;
     if (table.open(options.empty() ? nullptr : options.c_str(), &ctx, err.data(), err.size()) != 0) {
+        // The ABI promises `err` is NUL-terminated by the host on return; enforce it here so a
+        // plugin that fills all errlen bytes cannot trigger an out-of-bounds read.
+        err.back() = '\0';
         // A failed open may still have allocated; close() has to tolerate that, and the ABI says
         // so. Storing it on `p` is what lets the destructor release it.
         p->ctx_ = ctx;
@@ -202,6 +205,7 @@ bool TransformPlugin::apply(const std::string& vpath, std::vector<uint8_t>& data
 
     const int32_t rc = table_.apply(ctx_, vpath.c_str(), data.empty() ? nullptr : data.data(),
                                     data.size(), &out, &outlen, buf, sizeof(buf));
+    buf[sizeof(buf) - 1] = '\0';
     switch (rc) {
         case CASVFS_TRANSFORM_CHANGED: {
             if (out == nullptr && outlen != 0) {

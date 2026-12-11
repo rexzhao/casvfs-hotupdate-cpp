@@ -64,6 +64,11 @@ void PutErr(char* err, size_t errlen, const char* msg) {
         // No message: the loader has to supply a fallback rather than show an empty reason.
         return 1;
     }
+    if (std::strcmp(opt, "fail-open-nonul") == 0) {
+        // Deliberately fill the entire error buffer with non-NUL bytes to test host termination.
+        std::memset(err, 'E', errlen);
+        return 1;
+    }
 
     Ctx* ctx = new (std::nothrow) Ctx();
     if (ctx == nullptr) {
@@ -103,6 +108,10 @@ void PutErr(char* err, size_t errlen, const char* msg) {
     }
     if (mode == "reject") {
         PutErr(err, errlen, "refused on purpose");
+        return CASVFS_TRANSFORM_REJECT;
+    }
+    if (mode == "reject-nonul") {
+        std::memset(err, 'R', errlen);
         return CASVFS_TRANSFORM_REJECT;
     }
     if (mode == "error") {

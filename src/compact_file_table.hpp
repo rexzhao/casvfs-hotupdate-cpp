@@ -1,5 +1,6 @@
 #pragma once
 
+#include "casvfs/crypto.hpp"
 #include "casvfs/types.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -556,7 +557,14 @@ struct FileTableSnapshot {
     std::vector<CompactChunkLoc>       chunk_locs;
     std::vector<uint32_t>              missing_comp_lens;
     std::vector<Key32>                 envelope_content_keys;
+    std::vector<uint32_t>              envelope_key_ids;
     CompactTagStore                    tags;
+
+    ~FileTableSnapshot() {
+        for (auto& k : envelope_content_keys) {
+            secure_zero(k.data(), k.size());
+        }
+    }
 
     // Empty for all normal datasets; used only for extreme edge cases (>1 TiB file, >15 keys, etc.).
     std::unordered_map<uint32_t, uint64_t>         raw_size_overflow;
@@ -604,14 +612,22 @@ struct FileTableSnapshot {
         return it == raw_size_overflow.end() ? 0ull : it->second;
     }
 
-    const Key32& file_content_key(uint32_t file_idx) const noexcept {
+    uint32_t file_key_slot(uint32_t file_idx) const noexcept {
         const auto& rec = files[file_idx];
         uint32_t slot = rec.key_slot_inline();
         if (slot == CompactFileRecord::kKeySlotMask) {
             const auto it = key_slot_overflow.find(file_idx);
             slot = it == key_slot_overflow.end() ? 0u : it->second;
         }
-        return envelope_content_keys[slot];
+        return slot;
+    }
+
+    const Key32& file_content_key(uint32_t file_idx) const noexcept {
+        return envelope_content_keys[file_key_slot(file_idx)];
+    }
+
+    uint32_t file_key_id(uint32_t file_idx) const noexcept {
+        return envelope_key_ids[file_key_slot(file_idx)];
     }
 
     void resolve_loc(uint32_t loc_idx, bool& present, bool& is_seed,
@@ -674,6 +690,13 @@ struct OpenEntryBox {
     std::vector<ChunkState> chunks;
     uint64_t                bound_commit_epoch = 0;
     uint64_t                view_epoch         = 0;
+    uint32_t                key_id             = 0;
+    uint64_t                key_epoch          = 0;
+    bool                    has_key_id         = false;
+
+    ~OpenEntryBox() {
+        secure_zero(entry.content_key.data(), entry.content_key.size());
+    }
 };
 
 // Reusable decoded file table cached on casvfs_target_t during an active update/streaming window.

@@ -162,11 +162,11 @@ bool parse_index_file_raw(const std::string& path,
                           Hash32* out_image_hash = nullptr) {
     std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
-    const std::streamsize sz = ifs.tellg();
-    if (sz < 16) return false;
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 16 || static_cast<uint64_t>(sz) > kMaxIndexFileBytes) return false;
     ifs.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return false;
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) return false;
 
     const uint32_t magic = get_le32(buf.data());
     const uint32_t ver   = get_le32(buf.data() + 4);
@@ -1471,6 +1471,12 @@ GcStats VolumeStore::run_gc_with_locs(
             if (!e.alive) continue;
             std::vector<uint8_t> cipher;
             if (!read_chunk_by_record_locked(e.rec, cipher)) {
+                ok = false;
+                break;
+            }
+            // Verify ciphertext integrity before relocating: recomputing a fresh CRC32 on
+            // bit-rotted bytes would launder silent disk corruption into an apparently valid frame.
+            if (blake3_hash(cipher.data(), cipher.size()) != e.chunk_id) {
                 ok = false;
                 break;
             }

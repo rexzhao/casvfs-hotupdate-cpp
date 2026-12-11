@@ -117,6 +117,10 @@ $CLI dump --store ./store --file ab/scene_01.ab --out ./scene_01.ab --key "0:$PU
 
 **密钥不落盘**，所以每个需要读文件内容的命令都要重新传 `--key`。挂载记录的是「这个版本被选定了」，不是「这个进程以后都能读到明文」。宿主在自己的生命周期里持有密钥并每次下发——这也是为什么库不提供 `add-key` 命令：没有持久化，命令本身就没有意义。
 
+> **安全边界（威胁模型）**：本库仅使用对称密钥（ChaCha20-Poly1305）与 BLAKE3，**不包含非对称发布者签名**。`key_id = 0` 是公开基线密钥，任何持有它的镜像/中间人都能构造 AEAD 与 `chunk_id` 校验均通过的伪造清单与块。生产环境必须由宿主通过可信通道（如受 TLS / 服务端签名保护的接口）获取 `release_vNNNN.json`，在将 manifest / patch 交给引擎前用 `casvfs_blake3()` 校验 `manifest.blake3` 与 `patches[].blake3`（或对文件做外层非对称验签）。另外，`activate_target` 刻意不强制版本号单调递增以支持线上紧急回滚，防降级（anti-rollback）由宿主自行判断。
+>
+> **运维提醒**：生产打包时请通过 `--config` 搭配 `env:` / `file:` 传递 `--key` 与 `--salt`，避免明文密钥出现在命令行历史或进程列表中；打包器会跟随输入目录中的符号链接（方便构建流水线拼装资源树），因此 `--in` 目录应为受控输入。
+
 ### 只装核心资源，其余边玩边下
 
 ```bash
@@ -199,6 +203,8 @@ casvfs_target_destroy(t);                           /* 销毁 target 同时释�
 `commit_range` 要求缓冲区**正好**是 `end - start + 1` 字节（截断的响应会被拒绝，而不是切出错位的块），校验失败返回 `CASVFS_ERR_CRYPTO`，重下该 Range 即可。
 
 下载按 32 MiB 攒批落盘（`CASVFS_PLAN_FLUSH_BYTES`，可用 `-D` 覆盖）——实测比每 Range 提交省 11%，代价是崩溃时最多重下这么多。
+
+`casvfs_begin_update_session` 与 `casvfs_end_update_session` **必须严格配对**（建议放在 `finally` 或 RAII 封装中；C++ 请使用 `CasVfs::UpdateSessionGuard`）。若漏调一次 `end`，本地索引会常驻内存，且后续 `casvfs_run_gc` 会持续返回 `CASVFS_ERR_BUSY`。
 
 完整入口见 [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h)。字符串参数是 UTF-8 `char*`；`.NET Standard 2.0` 没有 `UnmanagedType.LPUTF8Str`，绑定时按 `byte[]` 传。
 

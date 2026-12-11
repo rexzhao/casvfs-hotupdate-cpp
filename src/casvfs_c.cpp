@@ -16,8 +16,11 @@ struct casvfs_engine {
 
 struct casvfs_file {
     std::shared_ptr<casvfs::VirtualFileHandle> handle;
-    // Identity of the originating engine (compared by pointer equality only, never dereferenced).
-    const casvfs_engine_t* owner = nullptr;
+    // Identity of the originating engine: both pointer identity and a non-owning weak_ptr to its
+    // CasVfs impl so a newly created engine allocated at the same address cannot adopt a stale
+    // handle from a destroyed engine.
+    const casvfs_engine_t*          owner = nullptr;
+    std::weak_ptr<casvfs::CasVfs>   impl_weak;
 };
 
 // A built download plan. Immutable after construction: get_range is pure reads, which is what
@@ -640,8 +643,9 @@ CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
         auto h = engine->impl->open(virtual_path);
         if (!h) return nullptr;
         auto f = std::make_unique<casvfs_file>();
-        f->handle = std::move(h);
-        f->owner  = engine;
+        f->handle    = std::move(h);
+        f->owner     = engine;
+        f->impl_weak = engine->impl;
         return f.release();
     } catch (...) {
         return nullptr;
@@ -678,6 +682,10 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
     // copy inside read_at would fault the host process instead of returning an error code.
     if (!engine || !engine->impl || !file || !file->handle || file->owner != engine ||
         (!dst && len > 0)) {
+        return CASVFS_ERR_INVALID_ARG;
+    }
+    auto owner_impl = file->impl_weak.lock();
+    if (!owner_impl || owner_impl.get() != engine->impl.get()) {
         return CASVFS_ERR_INVALID_ARG;
     }
     try {
@@ -755,7 +763,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
         }
         // max_volumes is taken literally: 0 means "delete dead volumes, compact nothing", the
         // cheapest pass a host can ask for. Substituting a default here would remove that.
-        auto s = engine->impl->run_gc(thr, max_volumes, filter, extra);
+        bool rejected_busy = false;
+        auto s = engine->impl->run_gc(thr, max_volumes, filter, extra, &rejected_busy);
+        if (rejected_busy) {
+            if (out_stats) {
+                *out_stats = casvfs_gc_stats_t{};
+            }
+            return CASVFS_ERR_BUSY;
+        }
         if (out_stats) {
             out_stats->volumes_scanned   = s.volumes_scanned;
             out_stats->volumes_deleted   = s.volumes_deleted;

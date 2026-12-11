@@ -36,11 +36,13 @@ ManifestLoad read_manifest_file_with_hash(const std::string& path, Manifest& out
         if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return ManifestLoad::Missing;
         return ManifestLoad::Unreadable;
     }
-    const std::streamsize sz = ifs.tellg();
-    if (sz <= 0) return ManifestLoad::Unreadable;
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxManifestFileBytes) return ManifestLoad::Unreadable;
     ifs.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return ManifestLoad::Unreadable;
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) {
+        return ManifestLoad::Unreadable;
+    }
     if (!deserialize_manifest(buf.data(), buf.size(), out)) return ManifestLoad::Unreadable;
     out_hash = blake3_hash(buf.data(), buf.size());
     return ManifestLoad::Loaded;
@@ -232,6 +234,12 @@ bool CasVfs::init() {
 void CasVfs::add_key(uint32_t key_id, const Key32& key) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     ++view_epoch_;
+    Key32 prev{};
+    if (keyring_.get_key(key_id, prev) && prev != key) {
+        ++key_epochs_[key_id];
+        cache_.clear();
+    }
+    secure_zero(prev.data(), prev.size());
     keyring_.set_key(key_id, key);
     if (has_current_release_) {
         rebuild_file_table_locked();
@@ -241,7 +249,9 @@ void CasVfs::add_key(uint32_t key_id, const Key32& key) {
 void CasVfs::remove_key(uint32_t key_id) {
     std::unique_lock<std::shared_mutex> lock(state_mu_);
     ++view_epoch_;
+    ++key_epochs_[key_id];
     keyring_.remove_key(key_id);
+    cache_.clear();
     if (has_current_release_) {
         rebuild_file_table_locked();
     }
@@ -423,6 +433,7 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
             if (kit == key_id_to_slot.end()) {
                 slot = static_cast<uint32_t>(snap->envelope_content_keys.size());
                 snap->envelope_content_keys.push_back(env.content_key);
+                snap->envelope_key_ids.push_back(env.key_id);
                 key_id_to_slot.emplace(env.key_id, slot);
             } else {
                 slot = kit->second;
@@ -556,6 +567,7 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
     snap->chunk_locs.shrink_to_fit();
     snap->missing_comp_lens.shrink_to_fit();
     snap->envelope_content_keys.shrink_to_fit();
+    snap->envelope_key_ids.shrink_to_fit();
     snap->tags.shrink_to_fit();
 
     snap->bound_commit_epoch = store_.commit_epoch();
@@ -1827,6 +1839,10 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
                 box->entry.content_key  = table_->file_content_key(fi);
                 box->bound_commit_epoch = table_->bound_commit_epoch;
                 box->view_epoch         = view_epoch_;
+                box->key_id             = table_->file_key_id(fi);
+                box->has_key_id         = true;
+                const auto ke_it        = key_epochs_.find(box->key_id);
+                box->key_epoch          = (ke_it != key_epochs_.end()) ? ke_it->second : 0u;
 
                 uint64_t raw_offset = 0;
                 for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t rlen, uint8_t flags) {
@@ -2040,15 +2056,25 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
     if (!handle.entry || (!dst && len > 0)) return -1;
     const FileEntry& fe = *handle.entry;
 
-    if (pos >= fe.raw_size || len == 0) {
+    auto box = std::static_pointer_cast<const OpenEntryBox>(handle.pin.lock());
+    auto key_still_valid_locked = [&](const OpenEntryBox& b) -> bool {
+        if (!b.has_key_id) return true;
+        if (!keyring_.has_key(b.key_id)) return false;
+        const auto ke_it = key_epochs_.find(b.key_id);
+        const uint64_t cur_epoch = (ke_it != key_epochs_.end()) ? ke_it->second : 0u;
+        return cur_epoch == b.key_epoch;
+    };
+
+    if (pos >= fe.raw_size || len == 0 || fe.chunks.empty()) {
+        if (box != nullptr && box->has_key_id) {
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (!key_still_valid_locked(*box)) return -1;
+        }
         return 0;
     }
     const size_t to_read = static_cast<size_t>(std::min<uint64_t>(
         std::min<uint64_t>(len, fe.raw_size - pos),
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
-    if (fe.chunks.empty()) return 0;
-
-    auto box = std::static_pointer_cast<const OpenEntryBox>(handle.pin.lock());
     uint8_t* out_ptr = static_cast<uint8_t*>(dst);
     size_t remaining = to_read;
     uint64_t cur_pos = pos;
@@ -2067,8 +2093,10 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
 
             bool need_rebind = false;
             {
-                // Shared lock against GC relocating box->chunks or deleting volumes mid-read.
+                // Shared lock against GC relocating box->chunks or deleting volumes mid-read,
+                // and against remove_key() revoking this handle's key mid-read.
                 std::shared_lock<std::shared_mutex> lock(state_mu_);
+                if (!key_still_valid_locked(*box)) return -1;
                 const auto& c = box->chunks[chunk_idx];
                 c_raw_offset = c.raw_offset;
                 c_raw_len    = c.raw_len;
@@ -2089,6 +2117,7 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
             if (need_rebind) {
                 ensure_fresh_binding_for_missing();
                 std::shared_lock<std::shared_mutex> lock(state_mu_);
+                if (!key_still_valid_locked(*box)) return -1;
                 // Refuse cross-version rebind: if another release/patch/key view was published
                 // since this handle was opened, the path in `table_` may point to different bytes.
                 if (!table_ || view_epoch_ != box->view_epoch) return -1;
@@ -2131,6 +2160,8 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
     }
 
     // Fallback for externally constructed VirtualFileHandles without an OpenEntryBox pin.
+    // Note: handles constructed outside open() carry no key_id/key_epoch pin, so they are not
+    // subject to remove_key() handle revocation; always prefer handles returned by open().
     auto it = std::upper_bound(
         fe.chunks.begin(), fe.chunks.end(), pos,
         [](uint64_t target, const ChunkRef& c) { return target < c.raw_offset; });
@@ -2218,10 +2249,21 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
 
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                        const SyncFilter& keep_filter,
-                       const std::vector<Manifest>& extra_live_manifests) {
+                       const std::vector<Manifest>& extra_live_manifests,
+                       bool* out_rejected_busy) {
+    if (out_rejected_busy != nullptr) *out_rejected_busy = false;
     std::lock_guard<std::mutex> update_lock(update_mu_);
     if (init_failed_) return {};
     if (manifest_persistence_uncertain_) return {};
+    // Hold session_mu_ across the entire GC sweep (lock order: update_mu_ -> session_mu_ ->
+    // state_mu_ -> VolumeStore::mu_). Releasing it after the check would let another thread call
+    // begin_update_session() + compute_missing_chunks() against the pre-sweep index and plan
+    // against chunks this pass is about to reclaim.
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    if (active_update_sessions_.load(std::memory_order_acquire) > 0) {
+        if (out_rejected_busy != nullptr) *out_rejected_busy = true;
+        return {};
+    }
 
     const CompiledFilter compiled(keep_filter);
     std::unordered_set<Hash32, Hash32Hash> live_hashes;

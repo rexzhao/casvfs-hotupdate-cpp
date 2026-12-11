@@ -52,10 +52,11 @@ bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
         std::cerr << "Failed to load manifest: " << path << " (cannot open)\n";
         return false;
     }
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(ifs)),
-                             std::istreambuf_iterator<char>());
+    uint8_t hdr[8]{};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const size_t got = static_cast<size_t>(ifs.gcount());
     uint32_t fmt = 0;
-    if (!casvfs::peek_manifest_fmt_ver(buf.data(), buf.size(), fmt)) {
+    if (!casvfs::peek_manifest_fmt_ver(hdr, got, fmt)) {
         std::cerr << "Failed to load manifest: " << path
                   << " (not a CMNF manifest, or truncated)\n";
         return false;
@@ -187,7 +188,9 @@ void print_usage(const char* prog) {
         << "  --config <file>  Load options from a config file (repeatable; 'include = x' nests)\n"
         << "                   Line format: 'key = value', sections '[pack]' '[sync]' ...,\n"
         << "                   '#' comments. 'salt'/'key' accept file:<path> or env:<NAME>.\n"
-        << "                   Command line overrides the file. --dump-config shows the result.\n\n"
+        << "                   Command line overrides the file. --dump-config shows the result.\n"
+        << "                   Prefer --config with env:/file: in production so secrets do not appear\n"
+        << "                   in shell history or the process list.\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex> \\\n"
         << "            --pack-mode base     # self-contained base release\n"
