@@ -4964,13 +4964,16 @@ void test_base_and_delta_modes() {
     check(index.find("\"blake3\"") != std::string::npos, "the manifest must publish its digest");
     check(index.find("\"patches\": []") != std::string::npos,
           "a base release has no patch chain to announce");
-    // The volume list is for a mirror operator, not for download logic: it names what must be
-    // present and how big it is, so a half-synced CDN can be detected before clients are pointed
-    // at it. A client still reaches the bytes through the engine's ranges.
+    // The pack block is for a mirror operator, not for download logic: it says how big this
+    // release's pack is and how many volumes it spans, so a half-synced CDN can be detected before
+    // clients are pointed at it. A client reaches the bytes through the engine's ranges and builds
+    // each URL from the layout template it holds, so no file names belong here.
     check(index.find("\"packs\"") != std::string::npos,
-          "a base index must list this release's volumes for mirror verification");
-    check(index.find("pack_v0081_base_000.bin") != std::string::npos,
-          ("the volume list must name the pack file: " + index).c_str());
+          "a base index must describe this release's pack for mirror verification");
+    check(index.find("\"volume_count\"") != std::string::npos,
+          ("the pack block must publish a volume count: " + index).c_str());
+    check(index.find("pack_v0081_base_000.bin") == std::string::npos,
+          ("the pack block must not name volume files: " + index).c_str());
     check(index.find("\"delta\"") == std::string::npos,
           "a base index must not advertise a delta side");
 
@@ -8185,14 +8188,20 @@ void test_pack_auto_patch_and_client_release_index() {
         check(idx.find("\"base_versions\"") == std::string::npos,
               "the old ambiguous base_versions key must be gone");
 
-        // The volume list is for a mirror operator checking completeness, not for download logic,
-        // so it carries names and sizes but no directory and no chunking configuration.
+        // The index tells a mirror operator how big this release's pack is and how many volumes it
+        // spans. It deliberately does not list the volume files: a client derives those from the
+        // layout template it holds, so repeating them here would be a second copy of a
+        // project-wide convention that can only drift from the first.
         check(idx.find("\"packs\"") != std::string::npos,
-              "the index must name this release's volumes so a mirror can be checked");
+              "the index must describe this release's pack so a mirror can be checked");
+        check(idx.find("\"volume_count\"") != std::string::npos,
+              ("packs must publish how many volumes to expect: " + idx).c_str());
+        check(idx.find("\"volumes\"") == std::string::npos,
+              "packs must not repeat per-volume file names");
         check(idx.find("\"pack_id\"") == std::string::npos,
               "packs must not repeat version as a separate pack_id");
-        check(idx.find("pack_v0100_base_000.bin") != std::string::npos,
-              ("packs must name the volume file: " + idx).c_str());
+        check(idx.find("pack_v0100_base_000.bin") == std::string::npos,
+              ("packs must not name volume files: " + idx).c_str());
         check(idx.find("\"dir\"") == std::string::npos, "the index must not carry a directory");
         check(idx.find("\"chunking\"") == std::string::npos,
               "the index must not republish the chunking config");
@@ -12168,8 +12177,32 @@ void test_cli_custom_path_layout_end_to_end() {
     {
         std::ifstream ifs(meta_dir / "v100" / "release.json", std::ios::binary);
         const std::string json((std::istreambuf_iterator<char>(ifs)), {});
-        check(json.find("\"file\": \"v100/packs/p_000.bin\"") != std::string::npos,
-              ("release.json must record relative pack path: " + json).c_str());
+        check(json.find("\"volumes\"") == std::string::npos,
+              ("release.json must not list volume files: " + json).c_str());
+
+        // The count has to agree with what actually landed on disk - that is the whole point of
+        // publishing it: a mirror can tell a short copy from a complete one. Compared rather than
+        // pinned to a number, because how many volumes a given input spans depends on the CDC
+        // parameters and would make this test a change detector rather than a contract.
+        const std::string key = "\"volume_count\": ";
+        const auto pos = json.find(key);
+        check(pos != std::string::npos, ("release.json must publish a volume count: " + json).c_str());
+        if (pos != std::string::npos) {
+            const size_t begin = pos + key.size();
+            const size_t end = json.find_first_not_of("0123456789", begin);
+            const uint32_t declared = static_cast<uint32_t>(
+                std::stoul(json.substr(begin, end - begin)));
+            uint32_t on_disk = 0;
+            std::error_code dir_ec;
+            for (fs::directory_iterator it(cdn_dir / "v100" / "packs", dir_ec), end_it;
+                 !dir_ec && it != end_it; it.increment(dir_ec)) {
+                if (it->path().extension() == ".bin") ++on_disk;
+            }
+            check(declared == on_disk,
+                  ("published volume_count " + std::to_string(declared) +
+                   " must match the " + std::to_string(on_disk) + " volumes on disk").c_str());
+            check(declared > 1, "this fixture must span several volumes for the check to mean anything");
+        }
     }
 
     // v101 (delta, bare --prev-manifest 100, a.bin unchanged so MD5 sidecar carries it over,

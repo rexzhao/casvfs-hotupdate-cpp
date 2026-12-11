@@ -116,19 +116,18 @@ inline std::string build_release_index(const IngestOptions& opts,
        << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
        // What this release wrote, so a mirror can be checked without scanning the CDN directory.
        // `chunks` counts only the chunks physically in these volumes, matching `bytes`.
+       //
+       // Deliberately no per-volume file list. A client derives each pack's path from the layout
+       // template it already holds - it never reads a file name from here - and a mirror only needs
+       // to know how many volumes to expect and how big they should be in total. Listing the names
+       // would duplicate a project-wide convention onto the wire, where the two copies can only
+       // drift apart.
        << "  \"packs\": {\n"
        << "    \"kind\": \"" << (base ? "base" : "delta") << "\",\n"
        << "    \"bytes\": " << report.published_pack_bytes << ",\n"
        << "    \"chunks\": " << report.new_unique_chunks << ",\n"
-       << "    \"volumes\": [";
-    for (size_t i = 0; i < report.published_volumes.size(); ++i) {
-        const auto& v = report.published_volumes[i];
-        js << (i == 0 ? "\n" : ",\n")
-           << "      { \"vol\": " << v.vol_id
-           << ", \"file\": \"" << json_escape(v.name) << "\""
-           << ", \"bytes\": " << v.bytes << " }";
-    }
-    js << (report.published_volumes.empty() ? "]" : "\n    ]") << "\n  },\n"
+       << "    \"volume_count\": " << report.pack_paths.size() << "\n"
+       << "  },\n"
        << "  \"envelope_content_hashes\": {";
     // Keyed by key_id as a string: JSON object keys are strings anyway, and a numeric key here
     // would only invite a reader to parse it back into a number to compare.

@@ -363,14 +363,10 @@ public:
         report.pack_vols.clear();
         report.pack_paths.reserve(volumes_.size());
         report.pack_vols.reserve(volumes_.size());
-        report.published_volumes.clear();
-        report.published_volumes.reserve(volumes_.size());
         report.published_pack_bytes = 0;
         for (const auto& v : volumes_) {
             report.pack_paths.push_back(v.staged->final_path);
             report.pack_vols.push_back(v.vol_id);
-            report.published_volumes.push_back(
-                IngestReport::PublishedVolume{v.vol_id, v.rel_path, v.size});
             report.published_pack_bytes += v.size;
         }
         report.pack_path = report.pack_paths.empty() ? std::string{} : report.pack_paths.front();

@@ -227,17 +227,10 @@ struct IngestReport {
     std::vector<ReleasePatchEntry> release_patches;
     uint32_t                       base_version = 0;
 
-    // One volume this run published, with the file name and byte size a CDN operator needs to
-    // check that a mirror is complete before pointing clients at it. A client never addresses
-    // these directly - it asks the engine for ranges - so this exists for verification, not for
-    // download logic.
-    struct PublishedVolume {
-        uint16_t    vol_id = 0;
-        std::string name;   // relative path inside the CDN directory (e.g. pack_v0100_base_000.bin or v0100/pack_000.bin)
-        uint64_t    bytes  = 0;
-    };
-    std::vector<PublishedVolume> published_volumes;
-    // Sum of published_volumes[].bytes; the size of this release's own pack.
+    // What this run wrote, in aggregate. A client derives each pack's path from the layout
+    // template it holds and never reads a file name from the release index, so the index carries
+    // only what a mirror operator needs to spot a short copy: how big the pack is and how many
+    // volumes it spans. `pack_paths` still holds the individual paths for callers that print them.
     uint64_t published_pack_bytes = 0;
     std::string pack_kind;  // "base" or "delta", matching the wire names
 };

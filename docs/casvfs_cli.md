@@ -141,9 +141,13 @@ patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin
 面向两类读者，它们想要的东西不同：
 
 - **客户端**要回答三个问题：拉哪份清单、怎么补到当前版本、补完应该是什么内容。它从不直接
-  寻址 pack，而是向引擎要 Range。
-- **运维/CDN** 要在把客户端指过来之前确认镜像完整：哪些文件、各自多大。`packs` 就是为这个
-  存在的，不参与下载逻辑。
+  寻址 pack，而是向引擎要 Range；每个分卷的 URL 由客户端自己持有的路径模板渲染（与打包侧
+  `path-layout` 同一套语义），不从这份 JSON 读。
+- **运维/CDN** 要在把客户端指过来之前确认镜像完整：这一版一共几个分卷、总共多大。
+  `packs` 就是为这个存在的。
+
+所以 `packs` 只公布**汇总**，不列举文件名——列出来就是把项目级的命名约定复制到线上，
+两份副本只会越差越远。
 
 ```json
 {
@@ -158,9 +162,7 @@ patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin
     "kind": "delta",
     "bytes": 8123456,
     "chunks": 1289,
-    "volumes": [
-      { "vol": 0, "file": "pack_v0103_delta_000.bin", "bytes": 8123456 }
-    ]
+    "volume_count": 1
   },
   "envelope_content_hashes": { "0": "112233...", "9": "445566..." },
   "patches": [
