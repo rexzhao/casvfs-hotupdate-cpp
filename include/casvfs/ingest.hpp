@@ -2,6 +2,7 @@
 
 #include "casvfs/fastcdc.hpp"
 #include "casvfs/patch.hpp"
+#include "casvfs/path_layout.hpp"
 #include "casvfs/types.hpp"
 #include <functional>
 #include <map>
@@ -161,6 +162,9 @@ struct IngestOptions {
     // the wall clock at publish time". A build system that needs byte-identical output from the
     // same inputs sets it explicitly, because a wall clock makes every re-run differ.
     std::string published_at;
+    // Output path templates under output_dir (pack/manifest/patch) and meta_dir (release/build/md5).
+    // Defaults to the historical flat layout.
+    PathLayout  path_layout{};
 };
 
 struct IngestReport {
@@ -229,7 +233,7 @@ struct IngestReport {
     // download logic.
     struct PublishedVolume {
         uint16_t    vol_id = 0;
-        std::string name;   // file name inside the CDN directory, no directory component
+        std::string name;   // relative path inside the CDN directory (e.g. pack_v0100_base_000.bin or v0100/pack_000.bin)
         uint64_t    bytes  = 0;
     };
     std::vector<PublishedVolume> published_volumes;
@@ -251,7 +255,8 @@ struct BaseRecord {
 
 // Returns false when no build record marks a base release, so a directory that never had one
 // takes the unbounded path rather than inventing a baseline.
-bool read_base_record(const std::string& dir, BaseRecord& out);
+bool read_base_record(const std::string& dir, BaseRecord& out,
+                      const PathLayout& layout = PathLayout{});
 
 // Reads a digest sidecar ("<manifest>.md5.zst" zstd-compressed, or legacy plain "<manifest>.md5")
 // into path -> lowercase hex md5. Returns the number of valid entries loaded, or -1 if the file
@@ -299,7 +304,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::string& out_error,
                                   const std::string& meta_dir = {},
                                   std::set<std::string>* seen_paths = nullptr,
-                                  uint32_t target_version = 0);
+                                  uint32_t target_version = 0,
+                                  const PathLayout& layout = PathLayout{});
 
 // Measured FastCDC chunk/byte reuse between two input trees, used to answer "would a delta
 // release be small" before packing anything.

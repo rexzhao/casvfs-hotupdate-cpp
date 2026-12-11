@@ -44,6 +44,8 @@ inline const std::vector<OptionSpec>& all_options() {
         {"old", true},             {"new", true},             {"version", true},
         {"salt", true},            {"salt-id", true},
         {"pack-mode", true},       {"max-pack-size", true},   {"meta-dir", true},
+        {"pack-path", true},       {"manifest-path", true},   {"release-path", true},
+        {"build-path", true},      {"patch-path", true},
         {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
@@ -79,6 +81,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "min", "avg", "max", "level", "read-threads",
         "assume-transform-unchanged", "no-patch", "patch-id",
         "transform-options", "transform-dll", "no-transform",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.
@@ -86,17 +89,20 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     // lives in the packs those manifests describe.
     static const std::vector<std::string> make_patch = {
         "from", "to", "out", "patch", "max-files", "level", "key",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "exclude-tag",
         "file", "key", "locked-key-id", "seed",
         // --cdn lets verify/plan read from the packs instead of only from what is installed.
         "cdn", "patch",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "manifest", "key",
         "max-gap", "max-range", "max-vol", "delay", "tag", "exclude-tag", "file", "patch",
         "locked-key-id", "seed", "activate", "progress",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "exclude-tag", "status",
@@ -111,8 +117,14 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     };
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
-    static const std::vector<std::string> retain = {"cdn", "out", "meta-dir", "base-version", "verbose"};
-    static const std::vector<std::string> verify = {"manifest", "cdn", "out"};
+    static const std::vector<std::string> retain = {
+        "cdn", "out", "meta-dir", "base-version", "verbose",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+    };
+    static const std::vector<std::string> verify = {
+        "manifest", "cdn", "out",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+    };
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
 
     if (command == "pack")          return &pack;
@@ -321,8 +333,10 @@ inline std::string redact(const std::string&) {
 }
 
 // Options whose value names a filesystem path. Everything else (tag names, virtual asset
-// paths, ids, numbers) must be left alone. Keyed by command because `file` is a virtual
-// path for sync/dump but a path to a file list is spelled `file-list` for pack.
+// paths, ids, numbers, and output layout templates like pack-path / manifest-path / release-path /
+// build-path / patch-path which are relative to --out / --meta-dir / --cdn rather than to the
+// .conf file) must be left alone. Keyed by command because `file` is a virtual path for
+// sync/dump but a path to a file list is spelled `file-list` for pack.
 inline bool is_path_option(const std::string& command, const std::string& key) {
     if (key == "pack") return false; // never reached; kept for readability
     if (command == "pack") {

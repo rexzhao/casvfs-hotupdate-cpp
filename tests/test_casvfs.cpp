@@ -11966,6 +11966,324 @@ void test_security_review_fixes() {
     std::cout << "[PASS] test_security_review_fixes\n";
 }
 
+void test_path_layout_templates_and_validation() {
+    // 1. Default layout matches the historical flat convention.
+    {
+        PathLayout def{};
+        std::string err;
+        check(validate_layout(def, err), ("default layout must be valid: " + err).c_str());
+        check(pack_layout_has_kind(def), "default pack layout includes <kind>");
+        check(pack_rel_path(def, kPackKindBase, 100, 0) == "pack_v0100_base_000.bin",
+              "default pack path mismatch");
+        check(manifest_rel_path(def, 100) == "manifest_v0100.bin", "default manifest path mismatch");
+        check(release_rel_path(def, 100) == "release_v0100.json", "default release path mismatch");
+        check(build_record_rel_path(def, 100) == "build_v0100.conf", "default build path mismatch");
+        check(patch_rel_path(def, 100, 101, 1) == "manifest_patch_v0100_to_v0101_p0001.bin",
+              "default patch path mismatch");
+        check(md5_sidecar_rel_path(def, 100) == "manifest_v0100.bin.md5.zst",
+              "default md5 sidecar path mismatch");
+    }
+
+    // 2. Custom widths (<version:0>, <vol:4>, <patch:2>), optional <kind>, subdirectories,
+    //    repeated placeholders, and Windows backslash normalization.
+    {
+        PathLayout lay{};
+        lay.pack     = "v<version:0>\\packs\\p_v<version:0>_<vol:4>.pak";
+        lay.manifest = "v<version:0>/manifest_v<version:6>.bin";
+        lay.release  = "meta/v<version:0>/release.json";
+        lay.build    = "meta/v<version:0>/build.conf";
+        lay.patch    = "patches/v<from:0>_to_v<to:0>_p<patch:2>.bin";
+
+        std::string err;
+        check(validate_layout(lay, err), ("custom layout must be valid: " + err).c_str());
+        check(!pack_layout_has_kind(lay), "custom pack layout omits <kind>");
+
+        check(pack_rel_path(lay, kPackKindBase, 100, 7) == "v100/packs/p_v100_0007.pak",
+              "custom base pack path mismatch");
+        check(pack_rel_path(lay, kPackKindDelta, 100, 7) == "v100/packs/p_v100_0007.pak",
+              "custom delta pack path must match when <kind> is omitted");
+        check(manifest_rel_path(lay, 100) == "v100/manifest_v000100.bin",
+              "repeated placeholder with mixed widths failed");
+        check(md5_sidecar_rel_path(lay, 100) == "v100/manifest_v000100.bin.md5.zst",
+              "md5 sidecar must follow manifest_rel_path");
+        check(patch_rel_path(lay, 100, 101, 3) == "patches/v100_to_v101_p03.bin",
+              "custom patch path mismatch");
+
+        // Strict round-trip parsing.
+        uint8_t kind = 0;
+        uint32_t ver = 0;
+        uint16_t vol = 0;
+        bool has_kind = true;
+        check(parse_pack_rel_path(lay, "v100/packs/p_v100_0007.pak", kind, ver, vol, &has_kind),
+              "custom pack path must parse back");
+        check(!has_kind && ver == 100 && vol == 7, "parsed pack fields mismatch");
+        // Mismatched repeated placeholder must fail.
+        check(!parse_pack_rel_path(lay, "v100/packs/p_v101_0007.pak", kind, ver, vol, &has_kind),
+              "mismatched repeated <version> must be rejected");
+        // Non-canonical width must fail.
+        check(!parse_pack_rel_path(lay, "v0100/packs/p_v0100_0007.pak", kind, ver, vol, &has_kind),
+              "leading zero on <version:0> must be rejected");
+        check(!parse_pack_rel_path(lay, "v100/packs/p_v100_007.pak", kind, ver, vol, &has_kind),
+              "narrower vol than <vol:4> must be rejected");
+
+        uint32_t mver = 0;
+        check(parse_manifest_rel_path(lay, "v100/manifest_v000100.bin", mver) && mver == 100,
+              "custom manifest path must parse");
+        check(!parse_manifest_rel_path(lay, "v100/manifest_v000101.bin", mver),
+              "mismatched manifest versions must fail");
+
+        uint32_t pf = 0, pt = 0, pp = 0;
+        check(parse_patch_rel_path(lay, "patches/v100_to_v101_p03.bin", pf, pt, pp) &&
+                  pf == 100 && pt == 101 && pp == 3,
+              "custom patch path must parse");
+        check(!parse_patch_rel_path(lay, "patches/v100_to_v101_p003.bin", pf, pt, pp),
+              "over-padded <patch:2> must fail");
+
+        // Root inference from nested manifest path.
+        check(fs::path(infer_root_from_manifest_path(lay, "/srv/cdn/v100/manifest_v000100.bin"))
+                      .generic_string() == "/srv/cdn",
+              "infer_root_from_manifest_path failed for absolute nested path");
+        check(infer_root_from_manifest_path(lay, "v100/manifest_v000100.bin") == ".",
+              "infer_root_from_manifest_path failed for relative nested path");
+        check(fs::path(infer_root_from_manifest_path(lay, "/tmp/stray.bin")).generic_string() ==
+                  "/tmp",
+              "infer_root_from_manifest_path must fall back to parent_path for non-matching path");
+    }
+
+    // 3. Invalid templates are rejected with clear errors.
+    {
+        auto bad_pack = [](const std::string& p) {
+            PathLayout l{};
+            l.pack = p;
+            std::string err;
+            return !validate_layout(l, err);
+        };
+        check(bad_pack(""), "empty pack template must fail");
+        check(bad_pack("/abs/v<version>_<vol>.bin"), "leading slash must fail");
+        check(bad_pack("C:/win/v<version>_<vol>.bin"), "drive prefix must fail");
+        check(bad_pack("v<version>/../p_<vol>.bin"), ".. traversal must fail");
+        check(bad_pack("v<version>/./p_<vol>.bin"), ". segment must fail");
+        check(bad_pack("v<version>//p_<vol>.bin"), "empty segment must fail");
+        check(bad_pack("v<version>/p_<vol>/"), "trailing slash must fail");
+        check(bad_pack("v<version>/pack.bin"), "missing <vol> must fail");
+        check(bad_pack("packs/p_<vol>.bin"), "missing <version> must fail");
+        check(bad_pack("v<version>/p_<vol>_<unknown>.bin"), "unknown placeholder must fail");
+        check(bad_pack("v<version>/p_<kind:4>_<vol>.bin"), "width on <kind> must fail");
+        check(bad_pack("v<version>/p_<vol:abc>.bin"), "non-numeric width must fail");
+        check(bad_pack("v<version>/p_<vol:99>.bin"), "excessive width must fail");
+        check(bad_pack("v<version><vol>.bin"), "adjacent placeholders must fail");
+        check(bad_pack("v<version/p_<vol>.bin"), "unterminated placeholder must fail");
+        check(bad_pack("v<version>/p_<>.bin"), "empty placeholder must fail");
+        check(bad_pack("v<version>/p>_<vol>.bin"), "stray '>' must fail");
+
+        PathLayout collide{};
+        collide.manifest = "v<version>/same.bin";
+        collide.release  = "v<version>/same.bin";
+        std::string err;
+        check(!validate_layout(collide, err), "manifest/release collision must fail");
+    }
+
+    std::cout << "[PASS] test_path_layout_templates_and_validation\n";
+}
+
+void test_cli_custom_path_layout_end_to_end() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_custom_path_layout_end_to_end (CASVFS_CLI_BIN not set)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_cli_custom_layout";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "src" / "ab", ec);
+    fs::create_directories(root / "conf", ec);
+
+    const std::string salt_hex =
+        to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("LaySalt"), 7));
+    const std::string key_hex =
+        to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("LayKey0"), 7));
+
+    // Project common.conf: nested per-version directories, no zero-padding on version,
+    // 2-digit patch id, and <kind> omitted from pack-path.
+    const fs::path common_conf = root / "conf" / "common.conf";
+    {
+        std::ofstream ofs(common_conf, std::ios::binary | std::ios::trunc);
+        ofs << "salt    = " << salt_hex << "\n"
+            << "salt-id = 1\n"
+            << "key     = 0:" << key_hex << "\n"
+            << "min = 4096\n"
+            << "avg = 16384\n"
+            << "max = 65536\n"
+            << "pack-path     = v<version:0>/packs/p_<vol:3>.bin\n"
+            << "manifest-path = v<version:0>/manifest.bin\n"
+            << "release-path  = v<version:0>/release.json\n"
+            << "build-path    = v<version:0>/build.conf\n"
+            << "patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin\n";
+    }
+
+    auto make_bytes = [](size_t n, uint8_t seed) {
+        std::vector<uint8_t> b(n);
+        uint32_t x = 0x9E3779B9u ^ seed;
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            b[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        return b;
+    };
+
+    const fs::path cdn_dir   = root / "cdn";
+    const fs::path meta_dir  = root / "meta";
+    const fs::path store_dir = root / "store";
+    const std::string src_str  = (root / "src").string();
+    const std::string cdn_str  = cdn_dir.string();
+    const std::string meta_str = meta_dir.string();
+    const std::string cfg_str  = common_conf.string();
+
+    // v100 (base, split across >=2 volumes via small --max-pack-size, with file-list + MD5).
+    const std::vector<uint8_t> a_v100 = make_bytes(48 * 1024, 1);
+    const std::vector<uint8_t> b_v100 = make_bytes(48 * 1024, 2);
+    write_file(root / "src" / "ab" / "a.bin", a_v100);
+    write_file(root / "src" / "ab" / "b.bin", b_v100);
+    const fs::path fl100 = root / "fl100.txt";
+    {
+        std::ofstream ofs(fl100, std::ios::binary | std::ios::trunc);
+        ofs << "ab/a.bin = core @11111111111111111111111111111111\n"
+            << "ab/b.bin = core @22222222222222222222222222222222\n";
+    }
+    std::string out;
+    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                        "--meta-dir", meta_str, "--version", "100", "--pack-mode", "base",
+                        "--max-pack-size", "32768", "--file-list", fl100.string()}, &out) == 0,
+          ("custom layout pack v100 failed: " + out).c_str());
+
+    check(fs::exists(cdn_dir / "v100" / "manifest.bin"), "v100 manifest missing at custom path");
+    check(fs::exists(cdn_dir / "v100" / "packs" / "p_000.bin"), "v100 pack vol 0 missing");
+    check(fs::exists(cdn_dir / "v100" / "packs" / "p_001.bin"), "v100 pack vol 1 missing");
+    check(fs::exists(meta_dir / "v100" / "release.json"), "v100 release.json missing");
+    check(fs::exists(meta_dir / "v100" / "build.conf"), "v100 build.conf missing");
+    check(fs::exists(meta_dir / "v100" / "manifest.bin.md5.zst"), "v100 md5 sidecar missing");
+    {
+        std::ifstream ifs(meta_dir / "v100" / "release.json", std::ios::binary);
+        const std::string json((std::istreambuf_iterator<char>(ifs)), {});
+        check(json.find("\"file\": \"v100/packs/p_000.bin\"") != std::string::npos,
+              ("release.json must record relative pack path: " + json).c_str());
+    }
+
+    // v101 (delta, bare --prev-manifest 100, a.bin unchanged so MD5 sidecar carries it over,
+    // b.bin updated with large payload to produce multiple volumes).
+    const std::vector<uint8_t> b_v101 = make_bytes(64 * 1024, 3);
+    write_file(root / "src" / "ab" / "b.bin", b_v101);
+    const fs::path fl101 = root / "fl101.txt";
+    {
+        std::ofstream ofs(fl101, std::ios::binary | std::ios::trunc);
+        ofs << "ab/a.bin = core @11111111111111111111111111111111\n"
+            << "ab/b.bin = core @33333333333333333333333333333333\n";
+    }
+    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                        "--meta-dir", meta_str, "--version", "101", "--pack-mode", "delta",
+                        "--prev-manifest", "100", "--max-pack-size", "32768",
+                        "--file-list", fl101.string()}, &out) == 0,
+          ("custom layout pack v101 failed: " + out).c_str());
+    check(out.find("Previous digests: 2") != std::string::npos,
+          ("v101 should load v100's custom-path md5 sidecar: " + out).c_str());
+    check(fs::exists(cdn_dir / "v101" / "manifest.bin"), "v101 manifest missing");
+    check(fs::exists(cdn_dir / "v101" / "packs" / "p_000.bin"), "v101 pack vol 0 missing");
+    check(fs::exists(cdn_dir / "v101" / "packs" / "p_001.bin"), "v101 pack vol 1 missing");
+    check(fs::exists(cdn_dir / "patches" / "v100_to_v101_p01.bin"), "v100->v101 patch missing");
+    check(fs::exists(meta_dir / "v100" / "manifest.bin.md5.zst") &&
+              fs::exists(meta_dir / "v101" / "manifest.bin.md5.zst"),
+          "v100 and v101 md5 sidecars must coexist without overwriting");
+
+    // Re-pack v101 with smaller b.bin so vol 1 becomes stale; prune_stale_volumes must delete
+    // p_001.bin even though <kind> is omitted from pack-path.
+    const std::vector<uint8_t> b_v101_small = make_bytes(8 * 1024, 4);
+    write_file(root / "src" / "ab" / "b.bin", b_v101_small);
+    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                        "--meta-dir", meta_str, "--version", "101", "--pack-mode", "delta",
+                        "--prev-manifest", "100", "--max-pack-size", "32768",
+                        "--file-list", fl101.string()}, &out) == 0,
+          ("repack v101 failed: " + out).c_str());
+    check(fs::exists(cdn_dir / "v101" / "packs" / "p_000.bin"), "repacked v101 vol 0 missing");
+    check(!fs::exists(cdn_dir / "v101" / "packs" / "p_001.bin"),
+          "stale v101 vol 1 should be pruned when repacking with fewer volumes");
+
+    // v102 (delta, passing explicit nested manifest path to --prev-manifest to test root
+    // inference and ancestor chain loading).
+    const std::vector<uint8_t> c_v102 = make_bytes(16 * 1024, 5);
+    write_file(root / "src" / "ab" / "c.bin", c_v102);
+    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                        "--meta-dir", meta_str, "--version", "102", "--pack-mode", "delta",
+                        "--prev-manifest", (cdn_dir / "v101" / "manifest.bin").string()}, &out) == 0,
+          ("custom layout pack v102 failed: " + out).c_str());
+    check(fs::exists(cdn_dir / "v102" / "manifest.bin"), "v102 manifest missing");
+    check(fs::exists(cdn_dir / "patches" / "v101_to_v102_p01.bin"), "v101->v102 patch missing");
+    {
+        std::ifstream ifs(meta_dir / "v102" / "release.json", std::ios::binary);
+        const std::string json((std::istreambuf_iterator<char>(ifs)), {});
+        check(json.find("\"retained_versions\": [100, 101]") != std::string::npos,
+              ("v102 must inherit ancestor chain via inferred root: " + json).c_str());
+        check(json.find("\"from\": 100, \"to\": 101") != std::string::npos &&
+                  json.find("\"from\": 101, \"to\": 102") != std::string::npos,
+              ("v102 release.json must include contiguous patch chain: " + json).c_str());
+    }
+
+    // make-patch without --out must infer CDN root from nested --to manifest path.
+    check(run_cli(exe, {"make-patch", "--config", cfg_str,
+                        "--from", (cdn_dir / "v100" / "manifest.bin").string(),
+                        "--to", (cdn_dir / "v102" / "manifest.bin").string(),
+                        "--patch", "7"}, &out) == 0,
+          ("make-patch without --out failed: " + out).c_str());
+    check(fs::exists(cdn_dir / "patches" / "v100_to_v102_p07.bin"),
+          "make-patch did not infer CDN root for nested layout");
+
+    // verify without --cdn must infer CDN root from nested --manifest path.
+    check(run_cli(exe, {"verify", "--config", cfg_str,
+                        "--manifest", (cdn_dir / "v102" / "manifest.bin").string()}, &out) == 0,
+          ("verify without --cdn failed: " + out).c_str());
+    check(out.find("verify OK") != std::string::npos, ("verify output unexpected: " + out).c_str());
+
+    // Plant an unreferenced pack matching pack-path and confirm retain classifies it as deletable
+    // while keeping live packs.
+    write_file(cdn_dir / "v100" / "packs" / "p_999.bin", std::vector<uint8_t>(64, 0xAA));
+    check(run_cli(exe, {"retain", "--config", cfg_str, "--cdn", cdn_str, "--meta-dir", meta_str,
+                        "--verbose"}, &out) == 0,
+          ("retain with custom layout failed: " + out).c_str());
+    const auto keep_pos = out.find("Must keep");
+    const auto drop_pos = out.find("Deletable");
+    check(keep_pos != std::string::npos && drop_pos != std::string::npos && keep_pos < drop_pos,
+          ("retain output malformed: " + out).c_str());
+    const std::string keep_sec = out.substr(keep_pos, drop_pos - keep_pos);
+    const std::string drop_sec = out.substr(drop_pos);
+    check(keep_sec.find("v100/packs/p_000.bin") != std::string::npos &&
+              keep_sec.find("v102/packs/p_000.bin") != std::string::npos,
+          ("retain must keep live custom-layout packs: " + out).c_str());
+    check(drop_sec.find("v100/packs/p_999.bin") != std::string::npos,
+          ("retain must mark unreferenced pack as deletable: " + out).c_str());
+
+    // sync + dump end-to-end against custom layout CDN.
+    check(run_cli(exe, {"sync", "--config", cfg_str, "--store", store_dir.string(),
+                        "--cdn", cdn_str,
+                        "--manifest", (cdn_dir / "v102" / "manifest.bin").string(),
+                        "--activate"}, &out) == 0,
+          ("sync with custom layout failed: " + out).c_str());
+    const fs::path dumped = root / "dumped_c.bin";
+    check(run_cli(exe, {"dump", "--config", cfg_str, "--store", store_dir.string(),
+                        "--file", "ab/c.bin", "--out", dumped.string()}, &out) == 0,
+          ("dump after custom-layout sync failed: " + out).c_str());
+    check(read_file(dumped) == c_v102, "dumped file bytes mismatch");
+
+    // CLI override: invalid --pack-path must fail cleanly.
+    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                        "--version", "103", "--pack-path", "../escape/<version>_<vol>.bin"}, &out) != 0,
+          "invalid --pack-path override must be rejected");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_cli_custom_path_layout_end_to_end\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -12051,6 +12369,8 @@ int main() {
     test_strict_update_session_and_target_cache();
     test_security_review_fixes();
     test_blake3_abi_matches_the_published_digests();
+    test_path_layout_templates_and_validation();
+    test_cli_custom_path_layout_end_to_end();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

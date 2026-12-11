@@ -8,6 +8,7 @@
 // (their embedded manifest is parsed by the same reader), so a fmt bump applies to both.
 #pragma once
 
+#include "casvfs/path_layout.hpp"
 #include "casvfs/types.hpp"
 #include <map>
 #include <unordered_map>
@@ -125,6 +126,9 @@ struct PatchBuildOptions {
     // Safety valve: a "patch" touching more files than this is really a release, and shipping it
     // as a hotfix would hide that. 0 disables the check.
     size_t      max_files = 0;
+    // Output path templates (uses patch for destination path, manifest to infer root when output_dir
+    // is omitted). Defaults to the historical flat layout.
+    PathLayout  path_layout{};
 };
 
 struct PatchBuildReport {

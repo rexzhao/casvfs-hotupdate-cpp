@@ -113,6 +113,27 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
   - 构建记录：`build_vNNNN.conf`（每个版本都写，脱敏后的生效配置）
   - 增量加速侧车：`manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
 
+**自定义输出路径布局（`common.conf`）**
+
+以上是未配置时的默认扁平布局。若项目希望按版本分目录或自定义文件名，可在 `common.conf` 顶层（全局段）配置以下 5 个相对路径模板（同时支持同名 CLI 参数 `--pack-path` 等临时覆盖）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` 共享同一套配置：
+
+```ini
+# common.conf（顶层全局段，模板相对于 --out / --meta-dir / --cdn，不会按 .conf 目录重定位）
+pack-path     = v<version:0>/packs/p_<vol:3>.bin
+manifest-path = v<version:0>/manifest.bin
+release-path  = v<version:0>/release.json
+build-path    = v<version:0>/build.conf
+patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin
+```
+
+- **可用占位符与默认最小补零宽度**：
+  - `<version>`、`<from>`、`<to>`、`<patch>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出）
+  - `<vol>`：默认最小 3 位补零（如 `000`）
+  - `<kind>`：`base` 或 `delta`（仅用于 `pack-path`，**可省略**；不可带宽度说明）
+- **自定义补零宽度**：支持 `<name:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零，`<vol:4>` 表示至少 4 位补零。
+- **MD5 加速侧车**：自动跟随 `manifest-path`，落在 `--meta-dir` 下的 `<manifest-path>.md5.zst`（如 `meta/v100/manifest.bin.md5.zst`），无需单独配置。
+- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），相邻占位符之间需有字面量分隔符，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
+
 `--max-pack-size <bytes>` 控制单卷切分上限，默认 `2 GiB`（`2147483648`），设为 `0` 关闭分卷（全量写入 `_000.bin`）。单个大于阈值的块允许独占一卷。
 
 **`release_vNNNN.json` —— 客户端版本入口**

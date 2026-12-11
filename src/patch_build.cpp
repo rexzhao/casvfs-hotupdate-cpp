@@ -43,17 +43,18 @@ bool same_file(const FileEntry& a, const FileEntry& b) {
     return true;
 }
 
-// Naming lives in pack_name.hpp so the packer, the retention pass and the CLI's directory scan all
-// agree; this wrapper only joins it onto the output directory.
-std::string patch_file_path_for(const std::string& out_dir, uint32_t base, uint32_t target,
-                                uint32_t id) {
-    return out_dir + "/" + patch_name_for(base, target, id);
+// Naming lives in path_layout.hpp so the packer, the retention pass and the CLI's directory scan
+// all agree; this wrapper only joins it onto the output directory.
+std::string patch_file_path_for(const std::string& out_dir, const PathLayout& layout,
+                                uint32_t base, uint32_t target, uint32_t id) {
+    return join_layout_path(out_dir, patch_rel_path(layout, base, target, id));
 }
 
 } // namespace
 
 bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, std::string& err) {
     out = PatchBuildReport{};
+    if (!validate_layout(opts.path_layout, err)) return false;
 
     ReleaseSnapshot from{};
     ReleaseSnapshot to{};
@@ -202,21 +203,16 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         patch.manifest.envelopes.push_back(std::move(env));
     }
 
-    // Default to the directory the target manifest lives in: a release script that names
-    // --to but not --out means "put the patch next to it", not "write to the current
+    // Default to the CDN root the target manifest lives under: a release script that names
+    // --to but not --out means "put the patch under the same root", not "write to the current
     // directory" (and definitely not to an empty path).
     std::string out_dir = opts.output_dir;
     if (out_dir.empty()) {
-        out_dir = fsutf8::utf8_from_path(fsutf8::path_from_utf8(opts.to_manifest).parent_path());
-        if (out_dir.empty()) out_dir = ".";
+        out_dir = infer_root_from_manifest_path(opts.path_layout, opts.to_manifest);
     }
-    std::error_code dir_ec;
-    fs::create_directories(fsutf8::path_from_utf8(out_dir), dir_ec);
-    if (dir_ec) {
-        err = "cannot create " + out_dir + ": " + dir_ec.message();
-        return false;
-    }
-    const std::string path = patch_file_path_for(out_dir, from.version, to.version, patch_id);
+    const std::string path =
+        patch_file_path_for(out_dir, opts.path_layout, from.version, to.version, patch_id);
+    if (!ensure_parent_dir(path, err)) return false;
     if (!save_patch_manifest_file(path, patch)) {
         err = "cannot write " + path;
         return false;

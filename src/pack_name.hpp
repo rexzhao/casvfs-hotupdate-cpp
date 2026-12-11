@@ -1,212 +1,197 @@
 #pragma once
-// Single source of truth for CDN pack volume file names.
+// Offline artifact path templates plus filesystem helpers (scanning, parent creation, root
+// inference). Shared by src/ingest.cpp, src/patch_build.cpp, tools/casvfs_cli.cpp and tests.
 //
-// Shared by the offline packer (src/ingest.cpp), the CLI (tools/casvfs_cli.cpp), and tests so
-// naming and retention parsing can never drift apart: if the packer and `retain` ever disagreed on
-// a filename format, retention could classify live volumes as deletable.
-//
-// Format:  pack_v<version>_<base|delta>_<vol>.bin
-//
-//   pack_v0100_base_000.bin      baseline for v100, first volume
-//   pack_v0101_delta_003.bin     delta for v101, fourth volume
-//
-// The version comes first so a plain `ls` groups a release's volumes together and orders them
-// chronologically: a directory holding several versions reads top to bottom in the order they were
-// published. Both fields are zero-padded to a *minimum* width for the same reason - without that,
-// v999 would sort after v1000 and volume 10 before volume 9. setw pads but never truncates, so a
-// run past the minimum simply gets a wider field (v261110, volume 1000) and still sorts correctly
-// because the digits before the field are all fixed.
+// Pure template definitions live in include/casvfs/path_layout.hpp so public headers stay free of
+// internal src/fs_utf8.hpp.
 
-#include "casvfs/types.hpp"
+#include "casvfs/path_layout.hpp"
+#include "fs_utf8.hpp"
 
-#include <cctype>
-#include <cstdint>
-#include <cstring>
-#include <iomanip>
-#include <limits>
-#include <sstream>
+#include <filesystem>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace casvfs {
 
-// Minimum widths. Padding to these is what makes lexical order match numeric order; a value wider
-// than its field keeps sorting correctly because everything to its left is fixed width.
-constexpr int kPackVersionDigits = 4;
-constexpr int kPackVolumeDigits  = 3;
-
-inline const char* pack_kind_tag(uint8_t pack_kind) {
-    return pack_kind == kPackKindBase ? "base" : "delta";
+inline std::string join_layout_path(const std::string& root_dir, const std::string& rel_path) {
+    if (root_dir.empty()) return rel_path;
+    return fsutf8::utf8_from_path(
+        fsutf8::path_from_utf8(root_dir) / fsutf8::path_from_utf8(rel_path));
 }
 
-inline std::string pack_name_for(uint8_t pack_kind, uint32_t pack_id, uint16_t vol_id) {
-    std::ostringstream oss;
-    oss << "pack_v" << std::setw(kPackVersionDigits) << std::setfill('0') << pack_id << "_"
-        << pack_kind_tag(pack_kind) << "_" << std::setw(kPackVolumeDigits) << std::setfill('0')
-        << vol_id << ".bin";
-    return oss.str();
-}
-
-// Strict bidirectional parser: accepts only canonical strings that round-trip through
-// pack_name_for(out_kind, out_pack_id, out_vol_id).
-//
-// Both numeric fields are *at least* their minimum width, not exactly: a real release number is six
-// (261110) and a large pack can reach volume 1000, and setw() pads but never truncates. Accepting a
-// wider field costs nothing here because the regeneration check below rejects any spelling that
-// the writer would not have produced - so "001" and "0001" cannot both pass for the same id.
-inline bool parse_pack_name(const std::string& name, uint8_t& out_kind,
-                            uint32_t& out_pack_id, uint16_t& out_vol_id) {
-    constexpr const char kPrefix[] = "pack_v";
-    constexpr const char kExt[]    = ".bin";
-    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
-    constexpr size_t kExtLen    = sizeof(kExt) - 1;
-
-    if (name.size() <= kPrefixLen + kExtLen) return false;
-    if (name.compare(0, kPrefixLen, kPrefix) != 0) return false;
-    if (name.compare(name.size() - kExtLen, kExtLen, kExt) != 0) return false;
-    const size_t body_end = name.size() - kExtLen;
-
-    // Digits of the version, at least kPackVersionDigits of them, then '_'.
-    size_t pos = kPrefixLen;
-    const size_t ver_begin = pos;
-    while (pos < body_end && name[pos] >= '0' && name[pos] <= '9') ++pos;
-    const size_t ver_len = pos - ver_begin;
-    if (ver_len < static_cast<size_t>(kPackVersionDigits)) return false;
-    if (pos >= body_end || name[pos] != '_') return false;
-    ++pos;
-
-    uint8_t kind = kPackKindDelta;
-    size_t  kind_len = 0;
-    if (name.compare(pos, 4, "base") == 0) {
-        kind     = kPackKindBase;
-        kind_len = 4;
-    } else if (name.compare(pos, 5, "delta") == 0) {
-        kind     = kPackKindDelta;
-        kind_len = 5;
-    } else {
+inline bool ensure_parent_dir(const std::string& file_path, std::string& out_error) {
+    const auto parent = fsutf8::path_from_utf8(file_path).parent_path();
+    if (parent.empty()) return true;
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+        out_error = "Failed to create directory " + fsutf8::utf8_from_path(parent) + ": " +
+                    ec.message();
         return false;
     }
-    pos += kind_len;
-    if (pos >= body_end || name[pos] != '_') return false;
-    ++pos;
-
-    // At least kPackVolumeDigits digits, like the version. setw() pads but never truncates, so a
-    // run that needs its 1000th volume writes four digits - and a parser that insisted on exactly
-    // three would reject a name the writer itself produced. The canonical-form check below is what
-    // keeps the "at least" honest: "0001" and "001" both parse, but only the one pack_name_for
-    // regenerates is accepted, so wide and narrow spellings of the same id cannot both pass.
-    if (body_end - pos < static_cast<size_t>(kPackVolumeDigits)) return false;
-
-    auto digits = [&](size_t at, size_t count, uint64_t& out) -> bool {
-        uint64_t v = 0;
-        for (size_t i = 0; i < count; ++i) {
-            const char c = name[at + i];
-            if (c < '0' || c > '9') return false;
-            v = v * 10 + static_cast<uint64_t>(c - '0');
-        }
-        out = v;
-        return true;
-    };
-
-    uint64_t version = 0;
-    if (!digits(ver_begin, ver_len, version)) return false;
-    if (version > 0xFFFFFFFFull) return false;
-    const size_t vol_len = body_end - pos;
-    uint64_t vol = 0;
-    if (!digits(pos, vol_len, vol)) return false;
-    if (vol > std::numeric_limits<uint16_t>::max()) return false;
-
-    const uint32_t pid = static_cast<uint32_t>(version);
-    const uint16_t vid = static_cast<uint16_t>(vol);
-    // The one check that makes the rest safe: a name that does not regenerate to itself is not a
-    // name this writer produces, whatever it parsed into.
-    if (pack_name_for(kind, pid, vid) != name) return false;
-
-    out_kind    = kind;
-    out_pack_id = pid;
-    out_vol_id  = vid;
     return true;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Patch manifest names: manifest_patch_v<from>_to_v<to>_p<id>.bin
-//
-// Same contract as the pack volumes above - one generator, one strict parser, and the parser
-// refuses anything the generator would not have produced. Kept beside the volume names because
-// they share the padding rule, and a caller that lists a CDN directory sees both kinds at once.
-//
-// The widths are minimums for the same reason: a release number of six digits (261110) and a patch
-// counter past 9999 both have to keep sorting correctly, which is what the padding is for.
+namespace detail {
 
-inline std::string patch_name_for(uint32_t from_version, uint32_t to_version, uint32_t patch_id) {
-    std::ostringstream oss;
-    oss << "manifest_patch_v" << std::setw(kPackVersionDigits) << std::setfill('0') << from_version
-        << "_to_v" << std::setw(kPackVersionDigits) << std::setfill('0') << to_version << "_p"
-        << std::setw(kPackVersionDigits) << std::setfill('0') << patch_id << ".bin";
-    return oss.str();
+inline std::vector<std::string> split_template_segments(const std::string& raw_tmpl) {
+    const std::string norm = normalize_template_slashes(raw_tmpl);
+    std::vector<std::string> segs;
+    size_t start = 0;
+    while (start <= norm.size()) {
+        const size_t slash = norm.find('/', start);
+        if (slash == std::string::npos) {
+            segs.push_back(norm.substr(start));
+            break;
+        }
+        segs.push_back(norm.substr(start, slash - start));
+        start = slash + 1;
+    }
+    return segs;
 }
 
-// Accepts only names patch_name_for regenerates.
-inline bool parse_patch_name(const std::string& name, uint32_t& out_from, uint32_t& out_to,
-                             uint32_t& out_patch_id) {
-    constexpr const char kPrefix[] = "manifest_patch_v";
-    constexpr const char kExt[]    = ".bin";
-    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
-    constexpr size_t kExtLen    = sizeof(kExt) - 1;
-
-    if (name.size() <= kPrefixLen + kExtLen) return false;
-    if (name.compare(0, kPrefixLen, kPrefix) != 0) return false;
-    if (name.compare(name.size() - kExtLen, kExtLen, kExt) != 0) return false;
-    const size_t body_end = name.size() - kExtLen;
-
-    auto digits = [&](size_t at, size_t count, uint64_t& out) -> bool {
-        uint64_t v = 0;
-        for (size_t i = 0; i < count; ++i) {
-            const char c = name[at + i];
-            if (c < '0' || c > '9') return false;
-            v = v * 10 + static_cast<uint64_t>(c - '0');
+inline bool scan_layout_dir_rec(const std::filesystem::path& cur_dir,
+                                const std::string& rel_prefix,
+                                const std::vector<std::string>& dir_segs,
+                                size_t depth,
+                                std::vector<std::pair<std::string, std::string>>& out,
+                                std::string& out_error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (depth == dir_segs.size()) {
+        fs::directory_iterator it(cur_dir, ec), end;
+        if (ec) {
+            out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+            return false;
         }
-        out = v;
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+                return false;
+            }
+            std::error_code stat_ec;
+            if (!it->is_regular_file(stat_ec) || stat_ec) continue;
+            const std::string fname = fsutf8::utf8_from_path(it->path().filename());
+            const std::string rel = rel_prefix.empty() ? fname : (rel_prefix + "/" + fname);
+            out.emplace_back(rel, fsutf8::utf8_from_path(it->path()));
+        }
         return true;
+    }
+
+    const std::string& seg = dir_segs[depth];
+    if (seg.find('<') == std::string::npos) {
+        // Static directory segment: jump straight to it without listing siblings.
+        const fs::path next_dir = cur_dir / fsutf8::path_from_utf8(seg);
+        if (!fs::is_directory(next_dir, ec) || ec) return true;
+        const std::string next_prefix = rel_prefix.empty() ? seg : (rel_prefix + "/" + seg);
+        return scan_layout_dir_rec(next_dir, next_prefix, dir_segs, depth + 1, out, out_error);
+    }
+
+    fs::directory_iterator it(cur_dir, ec), end;
+    if (ec) {
+        out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+        return false;
+    }
+    std::vector<std::pair<std::string, std::string>> scratch_fields;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+            return false;
+        }
+        std::error_code stat_ec;
+        if (!it->is_directory(stat_ec) || stat_ec) continue;
+        const std::string dname = fsutf8::utf8_from_path(it->path().filename());
+        if (!match_path_template(seg, dname, scratch_fields)) continue;
+        const std::string next_prefix = rel_prefix.empty() ? dname : (rel_prefix + "/" + dname);
+        if (!scan_layout_dir_rec(it->path(), next_prefix, dir_segs, depth + 1, out, out_error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Scans `root_dir` at the exact directory depth implied by `tmpl`, filtering static and
+// placeholder directory segments along the way so unrelated subtrees are never walked.
+// Each output entry is {normalized_rel_path, native_full_path}.
+inline bool scan_layout_files(const std::string& root_dir, const std::string& tmpl,
+                              std::vector<std::pair<std::string, std::string>>& out,
+                              std::string& out_error) {
+    namespace fs = std::filesystem;
+    out.clear();
+    if (root_dir.empty()) return true;
+    const fs::path root = fsutf8::path_from_utf8(root_dir);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec) return true;
+
+    std::vector<std::string> segs = detail::split_template_segments(tmpl);
+    if (segs.empty()) return true;
+    segs.pop_back(); // filename segment; remaining entries are directory segments
+    return detail::scan_layout_dir_rec(root, {}, segs, 0, out, out_error);
+}
+
+inline bool pack_template_vol_in_dir(const PathLayout& layout) {
+    std::vector<std::string> segs = detail::split_template_segments(layout.pack);
+    if (segs.size() <= 1) return false;
+    segs.pop_back();
+    for (const auto& s : segs) {
+        std::vector<detail::PathToken> tokens;
+        std::string ignored;
+        if (!detail::tokenize_path_template(s, tokens, ignored)) continue;
+        for (const auto& t : tokens) {
+            if (t.is_placeholder && t.text == "vol") return true;
+        }
+    }
+    return false;
+}
+
+// Infers the CDN root directory from a manifest file path according to `layout.manifest`.
+// For example, with layout.manifest = "v<version>/manifest.bin", "/cdn/v0100/manifest.bin"
+// yields "/cdn". Falls back to manifest_path's parent directory if the path does not match the
+// template (e.g. an ad-hoc manifest copied to /tmp).
+inline std::string infer_root_from_manifest_path(const PathLayout& layout,
+                                                 const std::string& manifest_path) {
+    namespace fs = std::filesystem;
+    const fs::path p = fsutf8::path_from_utf8(manifest_path).lexically_normal();
+    const auto fallback = [&]() -> std::string {
+        const std::string parent = fsutf8::utf8_from_path(p.parent_path());
+        return parent.empty() ? std::string(".") : parent;
     };
 
-    // from: digits, then "_to_v".
-    size_t pos = kPrefixLen;
-    const size_t from_begin = pos;
-    while (pos < body_end && name[pos] >= '0' && name[pos] <= '9') ++pos;
-    const size_t from_len = pos - from_begin;
-    if (from_len < static_cast<size_t>(kPackVersionDigits)) return false;
-    if (name.compare(pos, 5, "_to_v") != 0) return false;
-    pos += 5;
+    const std::vector<std::string> segs = detail::split_template_segments(layout.manifest);
+    if (segs.size() <= 1) return fallback();
 
-    // to: digits, then "_p".
-    const size_t to_begin = pos;
-    while (pos < body_end && name[pos] >= '0' && name[pos] <= '9') ++pos;
-    const size_t to_len = pos - to_begin;
-    if (to_len < static_cast<size_t>(kPackVersionDigits)) return false;
-    if (pos >= body_end || name.compare(pos, 2, "_p") != 0) return false;
-    pos += 2;
+    const size_t need = segs.size();
+    std::vector<std::string> tail;
+    tail.reserve(need);
+    fs::path cur = p;
+    for (size_t i = 0; i < need; ++i) {
+        const std::string fn = fsutf8::utf8_from_path(cur.filename());
+        if (fn.empty() || fn == "." || fn == "..") return fallback();
+        tail.push_back(fn);
+        const fs::path next = cur.parent_path();
+        if (next == cur) {
+            // Reached filesystem root before consuming all template segments.
+            if (i + 1 < need) return fallback();
+            cur.clear();
+            break;
+        }
+        cur = next;
+    }
 
-    // id: the rest, at least the padding width.
-    const size_t id_len = body_end - pos;
-    if (id_len < static_cast<size_t>(kPackVersionDigits)) return false;
+    std::string rel;
+    for (size_t i = tail.size(); i > 0; --i) {
+        if (!rel.empty()) rel += '/';
+        rel += tail[i - 1];
+    }
+    uint32_t ver = 0;
+    if (!parse_manifest_rel_path(layout, rel, ver)) return fallback();
 
-    uint64_t from_v = 0, to_v = 0, id = 0;
-    if (!digits(from_begin, from_len, from_v)) return false;
-    if (!digits(to_begin, to_len, to_v)) return false;
-    if (!digits(pos, id_len, id)) return false;
-    if (from_v > 0xFFFFFFFFull || to_v > 0xFFFFFFFFull || id > 0xFFFFFFFFull) return false;
-
-    const uint32_t f = static_cast<uint32_t>(from_v);
-    const uint32_t t = static_cast<uint32_t>(to_v);
-    const uint32_t p = static_cast<uint32_t>(id);
-    // Same safety net as the volume parser: only a spelling the generator reproduces is valid, so
-    // a wider or narrower rendering of the same number cannot slip through.
-    if (patch_name_for(f, t, p) != name) return false;
-
-    out_from     = f;
-    out_to       = t;
-    out_patch_id = p;
-    return true;
+    const std::string root = fsutf8::utf8_from_path(cur);
+    return root.empty() ? std::string(".") : root;
 }
 
 } // namespace casvfs

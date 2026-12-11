@@ -73,6 +73,7 @@ struct StagedArtifact {
 
 bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     if (artifact.stage_path.empty()) return true;
+    if (!ensure_parent_dir(artifact.final_path, out_error)) return false;
     // Publish through the store's own durable-replace helper: it fsyncs the staging file,
     // then renames (POSIX) or uses MOVEFILE_REPLACE_EXISTING (Windows), so the target is
     // never missing in between - a "remove, then rename" pair leaves a window where the
@@ -85,11 +86,6 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     return true;
 }
 
-std::string pack_file_path(const std::string& output_dir, uint8_t pack_kind,
-                           uint32_t version, uint16_t vol_id) {
-    return output_dir + "/" + pack_name_for(pack_kind, version, vol_id);
-}
-
 // Multi-volume staged CDN pack writer.
 //
 // Each volume is written to its own per-writer staging file and atomically renamed into place
@@ -100,12 +96,15 @@ class PackWriter {
 public:
     struct Volume {
         std::unique_ptr<StagedArtifact> staged;
+        std::string                     rel_path;
         uint16_t                        vol_id = 0;
         uint64_t                        size   = 0;
     };
 
-    PackWriter(std::string output_dir, uint8_t pack_kind, uint32_t version, uint64_t max_pack_size)
+    PackWriter(std::string output_dir, PathLayout layout, uint8_t pack_kind, uint32_t version,
+               uint64_t max_pack_size)
         : output_dir_(std::move(output_dir)),
+          layout_(std::move(layout)),
           pack_kind_(pack_kind),
           version_(version),
           max_pack_size_(max_pack_size) {}
@@ -225,7 +224,8 @@ public:
             // commit_all() performs the renumbering in one atomic_replace_file(stage_path,
             // final_path), and ~StagedArtifact() always cleans up via stage_path directly — never
             // infer stage_path from final_path.
-            v.staged->final_path = pack_file_path(output_dir_, pack_kind_, version_, new_vid);
+            v.rel_path = pack_rel_path(layout_, pack_kind_, version_, new_vid);
+            v.staged->final_path = join_layout_path(output_dir_, v.rel_path);
             volumes_.push_back(std::move(v));
         }
         tail.volumes_.clear();
@@ -307,20 +307,49 @@ public:
     // leaves the output directory as if the earlier attempt had never existed. Call only after
     // the new manifest is committed so a failure mid-run still leaves the previous release intact.
     void prune_stale_volumes() const {
-        std::error_code ec;
-        fs::directory_iterator it(fsutf8::path_from_utf8(output_dir_), ec), end;
-        if (ec) return;
-        for (; it != end; it.increment(ec)) {
-            if (ec) break;
-            if (!it->is_regular_file(ec)) continue;
+        auto maybe_remove = [&](const std::string& rel, const fs::path& full) {
             uint8_t kind = 0;
             uint32_t ver = 0;
             uint16_t vid = 0;
-            const std::string name = fsutf8::utf8_from_path(it->path().filename());
-            if (!parse_pack_name(name, kind, ver, vid)) continue;
-            if (kind == pack_kind_ && ver == version_ && vid >= volumes_.size()) {
-                fs::remove(it->path(), ec);
+            bool has_kind = false;
+            if (!parse_pack_rel_path(layout_, rel, kind, ver, vid, &has_kind)) return;
+            if (ver == version_ && (!has_kind || kind == pack_kind_) && vid >= volumes_.size()) {
+                std::error_code rm_ec;
+                fs::remove(full, rm_ec);
             }
+        };
+
+        if (!pack_template_vol_in_dir(layout_)) {
+            // Fast path: <vol> is only in the filename, so every volume of this version lives in
+            // one directory.
+            const std::string vol0_rel = pack_rel_path(layout_, pack_kind_, version_, 0);
+            const size_t slash = vol0_rel.rfind('/');
+            const std::string rel_dir =
+                (slash == std::string::npos) ? std::string{} : vol0_rel.substr(0, slash);
+            const fs::path scan_dir =
+                rel_dir.empty()
+                    ? fsutf8::path_from_utf8(output_dir_)
+                    : (fsutf8::path_from_utf8(output_dir_) / fsutf8::path_from_utf8(rel_dir));
+            std::error_code ec;
+            fs::directory_iterator it(scan_dir, ec), end;
+            if (ec) return;
+            for (; it != end; it.increment(ec)) {
+                if (ec) break;
+                std::error_code stat_ec;
+                if (!it->is_regular_file(stat_ec) || stat_ec) continue;
+                const std::string fname = fsutf8::utf8_from_path(it->path().filename());
+                const std::string rel = rel_dir.empty() ? fname : (rel_dir + "/" + fname);
+                maybe_remove(rel, it->path());
+            }
+            return;
+        }
+
+        // <vol> appears in a directory segment, so scan at the template's exact depth.
+        std::vector<std::pair<std::string, std::string>> files;
+        std::string ignored_err;
+        if (!scan_layout_files(output_dir_, layout_.pack, files, ignored_err)) return;
+        for (const auto& kv : files) {
+            maybe_remove(kv.first, fsutf8::path_from_utf8(kv.second));
         }
     }
 
@@ -340,11 +369,8 @@ public:
         for (const auto& v : volumes_) {
             report.pack_paths.push_back(v.staged->final_path);
             report.pack_vols.push_back(v.vol_id);
-            std::string name = v.staged->final_path;
-            const size_t sep = name.find_last_of("/\\");
-            if (sep != std::string::npos) name.erase(0, sep + 1u);
             report.published_volumes.push_back(
-                IngestReport::PublishedVolume{v.vol_id, std::move(name), v.size});
+                IngestReport::PublishedVolume{v.vol_id, v.rel_path, v.size});
             report.published_pack_bytes += v.size;
         }
         report.pack_path = report.pack_paths.empty() ? std::string{} : report.pack_paths.front();
@@ -360,7 +386,9 @@ private:
         }
         const uint16_t vid = static_cast<uint16_t>(next_idx);
         auto staged = std::make_unique<StagedArtifact>();
-        staged->final_path = pack_file_path(output_dir_, pack_kind_, version_, vid);
+        const std::string rel = pack_rel_path(layout_, pack_kind_, version_, vid);
+        staged->final_path = join_layout_path(output_dir_, rel);
+        if (!ensure_parent_dir(staged->final_path, out_error)) return false;
         staged->stage_path = VolumeStore::staging_path_for(staged->final_path);
 
         cur_ofs_.open(fsutf8::path_from_utf8(staged->stage_path),
@@ -370,9 +398,10 @@ private:
             return false;
         }
         Volume v{};
-        v.staged = std::move(staged);
-        v.vol_id = vid;
-        v.size   = 0;
+        v.staged   = std::move(staged);
+        v.rel_path = rel;
+        v.vol_id   = vid;
+        v.size     = 0;
         volumes_.push_back(std::move(v));
         cur_offset_ = 0;
         open_       = true;
@@ -380,6 +409,7 @@ private:
     }
 
     std::string         output_dir_;
+    PathLayout          layout_;
     uint8_t             pack_kind_ = kPackKindDelta;
     uint32_t            version_   = 0;
     uint64_t            max_pack_size_ = 0;
@@ -391,16 +421,14 @@ private:
     bool                open_       = false;
 };
 
-std::string manifest_file_path(const std::string& output_dir, uint32_t version) {
-    std::ostringstream oss;
-    oss << output_dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
-    return oss.str();
+std::string manifest_file_path(const std::string& output_dir, const PathLayout& layout,
+                               uint32_t version) {
+    return join_layout_path(output_dir, manifest_rel_path(layout, version));
 }
 
-std::string release_index_path(const std::string& output_dir, uint32_t version) {
-    std::ostringstream oss;
-    oss << output_dir << "/release_v" << std::setw(4) << std::setfill('0') << version << ".json";
-    return oss.str();
+std::string release_index_path(const std::string& output_dir, const PathLayout& layout,
+                               uint32_t version) {
+    return join_layout_path(output_dir, release_rel_path(layout, version));
 }
 
 // Reads the next inputs on a few threads while the main thread chunks, hashes and writes
@@ -668,20 +696,19 @@ struct PatchOnDisk {
 
 // Every parseable patch in `dir`, keeping only the highest patch_id per (from, to). A re-pack that
 // reused an id leaves several files behind; the newest id is the one the release should name.
-std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> scan_patches(const std::string& dir) {
+std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> scan_patches(const std::string& dir,
+                                                                  const PathLayout& layout) {
     std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> out;
-    std::error_code ec;
-    const auto root = fsutf8::path_from_utf8(dir);
-    if (!fs::is_directory(root, ec)) return out;
-    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
-        const std::string name = fsutf8::utf8_from_path(it->path().filename());
+    std::vector<std::pair<std::string, std::string>> files;
+    std::string ignored_err;
+    if (!scan_layout_files(dir, layout.patch, files, ignored_err)) return out;
+    for (const auto& kv : files) {
         uint32_t f = 0, t = 0, pid = 0;
-        if (!parse_patch_name(name, f, t, pid)) continue;
+        if (!parse_patch_rel_path(layout, kv.first, f, t, pid)) continue;
         auto key = std::make_pair(f, t);
         auto existing = out.find(key);
         if (existing == out.end() || pid > existing->second.patch_id) {
-            out[key] = PatchOnDisk{f, t, pid, fsutf8::utf8_from_path(it->path())};
+            out[key] = PatchOnDisk{f, t, pid, kv.second};
         }
     }
     return out;
@@ -723,6 +750,7 @@ std::vector<PatchOnDisk> collect_chain(const std::map<std::pair<uint32_t, uint32
 
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
     out_report = IngestReport{};
+    if (!validate_layout(opts.path_layout, out_error)) return false;
     std::error_code ec;
     // A file without a tag belongs to no subscription, so it could be collected while a
     // client still lists it. An empty default would make that happen silently.
@@ -780,6 +808,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
     const uint8_t target_pack_kind =
         opts.pack_mode == PackMode::Base ? kPackKindBase : kPackKindDelta;
+    const bool pack_has_kind = pack_layout_has_kind(opts.path_layout);
     for (const auto& pm : opts.previous_manifests) {
         // Re-packing the same version acts as if its previous attempt did not exist: this run
         // overwrites pack_v<version> and manifest_v<version>, so nothing from that earlier build
@@ -797,7 +826,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         bool collides = false;
         pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (dp.remote_pack_kind == target_pack_kind && dp.remote_pack_id == opts.version) {
+            if (dp.remote_pack_id == opts.version &&
+                (!pack_has_kind || dp.remote_pack_kind == target_pack_kind)) {
                 collides = true;
             }
             known_chunks[dp.chunk_id] = dp;
@@ -914,9 +944,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
     const bool tail_clustering = want_base && !prev_tip_chunks.empty();
 
-    PackWriter delta_writer(opts.output_dir, kPackKindDelta, opts.version, opts.max_pack_size);
-    PackWriter full_writer(opts.output_dir, kPackKindBase, opts.version, opts.max_pack_size);
-    PackWriter full_tail_writer(opts.output_dir, kPackKindBase, opts.version, opts.max_pack_size);
+    PackWriter delta_writer(opts.output_dir, opts.path_layout, kPackKindDelta, opts.version,
+                            opts.max_pack_size);
+    PackWriter full_writer(opts.output_dir, opts.path_layout, kPackKindBase, opts.version,
+                           opts.max_pack_size);
+    PackWriter full_tail_writer(opts.output_dir, opts.path_layout, kPackKindBase, opts.version,
+                                opts.max_pack_size);
 
     FastCdcChunker chunker(opts.cdc_config);
     Manifest delta_manifest{};
@@ -1386,7 +1419,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // Exactly one manifest is published per run, under the same plain name in both modes:
         // Base describes the whole version, Delta describes the new chunks plus the historical
         // packs it still references.
-        const std::string man_path = manifest_file_path(opts.output_dir, opts.version);
+        const std::string man_path = manifest_file_path(opts.output_dir, opts.path_layout, opts.version);
+        if (!ensure_parent_dir(man_path, out_error)) return false;
         entry_artifact.final_path = man_path;
         // The store's own staging-name helper, not "<final>.tmp": that fixed name collides when two
         // packers run against one output directory, and on Windows a leftover ".tmp" from a crash
@@ -1453,10 +1487,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 sc << "prev-manifest = " << pm.version << "\n";
             }
         }
-        std::ostringstream name;
-        name << meta_dir << "/build_v" << std::setw(4) << std::setfill('0') << opts.version
-             << ".conf";
-        const std::string snapshot_path = name.str();
+        const std::string snapshot_path =
+            join_layout_path(meta_dir, build_record_rel_path(opts.path_layout, opts.version));
+        if (!ensure_parent_dir(snapshot_path, out_error)) return false;
         const std::string body = sc.str();
         if (!VolumeStore::atomic_write_file(snapshot_path,
                                             reinterpret_cast<const uint8_t*>(body.data()),
@@ -1489,7 +1522,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
         if (prev_tip != nullptr) {
             const std::string prev_path =
-                manifest_file_path(opts.output_dir, prev_tip->version);
+                manifest_file_path(opts.output_dir, opts.path_layout, prev_tip->version);
             const std::string cur_path = out_report.manifest_path;
 
             // An unchanged file table needs no patch: build_patch_between would happily emit one
@@ -1503,18 +1536,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (!identical) {
                 uint32_t pid = opts.patch_id;
                 if (pid == 0) {
-                    const auto existing = scan_patches(opts.output_dir);
+                    const auto existing = scan_patches(opts.output_dir, opts.path_layout);
                     const auto it = existing.find({prev_tip->version, opts.version});
                     pid = it == existing.end() ? 1u : it->second.patch_id + 1;
                 }
 
                 PatchBuildOptions po{};
-                po.from_manifest  = prev_path;
-                po.to_manifest    = cur_path;
-                po.output_dir     = opts.output_dir;
-                po.patch_id       = pid;
-                po.keys           = opts.envelope_keys;
+                po.from_manifest     = prev_path;
+                po.to_manifest       = cur_path;
+                po.output_dir        = opts.output_dir;
+                po.patch_id          = pid;
+                po.keys              = opts.envelope_keys;
                 po.compression_level = opts.compression_level;
+                po.path_layout       = opts.path_layout;
                 PatchBuildReport prep{};
                 std::string patch_err;
                 const bool built = build_patch_between(po, prep, patch_err);
@@ -1564,7 +1598,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         // allow costs nothing here (the steps are already published) and lets a client start
         // anywhere its own version appears as a `from`.
         {
-            const auto available = scan_patches(opts.output_dir);
+            const auto available = scan_patches(opts.output_dir, opts.path_layout);
             const auto chain = collect_chain(available, 0, opts.version);
             // The chain arrives oldest-first. An unreadable step therefore invalidates everything
             // collected so far, not just itself: those earlier steps no longer connect to this
@@ -1594,7 +1628,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
 
     // The release index stays in meta_dir and records the relative directory of the CDN artifacts.
-    const std::string idx_path = release_index_path(meta_dir, opts.version);
+    const std::string idx_path = release_index_path(meta_dir, opts.path_layout, opts.version);
+    if (!ensure_parent_dir(idx_path, out_error)) return false;
     const std::string idx_body = detail::build_release_index(opts, out_report);
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
@@ -1604,14 +1639,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     }
     out_report.release_index_path = idx_path;
 
-    // Zstd-compressed digest sidecar in meta_dir ("manifest_vNNNN.bin.md5.zst"). Written after
+    // Zstd-compressed digest sidecar in meta_dir ("<manifest_rel_path>.md5.zst"). Written after
     // the manifest so a reader that finds it can always find the manifest it describes.
     //
     // Plaintext format is one "md5<TAB>path" per line, compressed with zstd so large 200k-file
     // release tables shrink dramatically while remaining readable by standard zstd tools.
     {
         const std::string md5_path =
-            meta_dir + "/" + detail::file_name_of(out_report.manifest_path) + ".md5.zst";
+            join_layout_path(meta_dir, md5_sidecar_rel_path(opts.path_layout, opts.version));
+        if (!ensure_parent_dir(md5_path, out_error)) return false;
         std::string body;
         body.reserve(publish_md5.size() * 72);
         for (const auto& kv : publish_md5) {
@@ -1733,25 +1769,6 @@ long read_digest_sidecar(const std::string& path,
 
 namespace {
 
-// "build_vNNNN.conf" -> version. Only names this packer writes are recognised.
-bool parse_build_record_name(const std::string& name, uint32_t& out_version) {
-    static const std::string kPrefix = "build_v";
-    static const std::string kSuffix = ".conf";
-    if (name.rfind(kPrefix, 0) != 0) return false;
-    if (name.size() <= kPrefix.size() + kSuffix.size()) return false;
-    if (name.compare(name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) return false;
-    const size_t digits_end = name.size() - kSuffix.size();
-    uint64_t parsed = 0;
-    for (size_t i = kPrefix.size(); i < digits_end; ++i) {
-        const char c = name[i];
-        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
-        parsed = parsed * 10 + static_cast<uint64_t>(c - '0');
-        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
-    }
-    out_version = static_cast<uint32_t>(parsed);
-    return true;
-}
-
 // "key = value" out of a build record. Deliberately minimal: this file is written by the packer
 // above and only a handful of keys are ever asked for.
 bool build_conf_field(const std::string& text, const char* key, std::string& out) {
@@ -1778,20 +1795,18 @@ bool build_conf_field(const std::string& text, const char* key, std::string& out
 
 } // namespace
 
-bool read_base_record(const std::string& dir, BaseRecord& out) {
-    std::error_code ec;
-    fs::directory_iterator it(fsutf8::path_from_utf8(dir), ec), end;
-    if (ec) return false;
+bool read_base_record(const std::string& dir, BaseRecord& out, const PathLayout& layout) {
+    std::vector<std::pair<std::string, std::string>> files;
+    std::string ignored_err;
+    if (!scan_layout_files(dir, layout.build, files, ignored_err)) return false;
     bool found = false;
     BaseRecord best{};
-    for (; it != end; it.increment(ec)) {
-        if (ec) return false;
-        if (!it->is_regular_file(ec)) continue;
+    for (const auto& kv : files) {
         uint32_t version = 0;
-        if (!parse_build_record_name(fsutf8::utf8_from_path(it->path().filename()), version)) {
+        if (!parse_build_record_rel_path(layout, kv.first, version)) {
             continue;
         }
-        std::ifstream ifs(it->path(), std::ios::binary);
+        std::ifstream ifs(fsutf8::path_from_utf8(kv.second), std::ios::binary);
         if (!ifs) continue;
         const std::string text((std::istreambuf_iterator<char>(ifs)),
                                std::istreambuf_iterator<char>());
@@ -1800,9 +1815,7 @@ bool read_base_record(const std::string& dir, BaseRecord& out) {
         if (!found || version > best.base_version) {
             found = true;
             best.base_version = version;
-            std::ostringstream m;
-            m << "manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
-            best.manifest = m.str();
+            best.manifest = manifest_rel_path(layout, version);
             out = best;
         }
     }
@@ -1826,7 +1839,8 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::string& out_error,
                                   const std::string& meta_dir,
                                   std::set<std::string>* seen_paths,
-                                  uint32_t target_version) {
+                                  uint32_t target_version,
+                                  const PathLayout& layout) {
     // Appended, not replaced: the caller passes one --prev-manifest per call, and a function that
     // cleared its output made every argument but the last disappear (while each call still spent
     // the I/O to load it).
@@ -1852,28 +1866,21 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             out_error = "Cannot read manifest " + path_or_dir;
             return false;
         }
-        const std::string parent =
-            fsutf8::utf8_from_path(fsutf8::path_from_utf8(path_or_dir).parent_path());
-        const std::string dir = parent.empty() ? std::string(".") : parent;
+        const std::string dir = infer_root_from_manifest_path(layout, path_or_dir);
 
         const uint32_t self_version = self.version;
         out_chain.push_back(std::move(self));
 
         auto read_bases_for = [&](uint32_t version, std::vector<uint32_t>& out_bases) -> bool {
-            auto idx_path = [](const std::string& d, uint32_t v) {
-                std::ostringstream oss;
-                oss << d << "/release_v" << std::setw(4) << std::setfill('0') << v << ".json";
-                return oss.str();
-            };
-            if (!meta_dir.empty() && detail::read_index_base_versions(idx_path(meta_dir, version), out_bases)) {
+            const std::string rel = release_rel_path(layout, version);
+            if (!meta_dir.empty() &&
+                detail::read_index_base_versions(join_layout_path(meta_dir, rel), out_bases)) {
                 return true;
             }
-            return detail::read_index_base_versions(idx_path(dir, version), out_bases);
+            return detail::read_index_base_versions(join_layout_path(dir, rel), out_bases);
         };
         auto manifest_of = [&](uint32_t version) {
-            std::ostringstream oss;
-            oss << dir << "/manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
-            return oss.str();
+            return join_layout_path(dir, manifest_rel_path(layout, version));
         };
 
         std::vector<uint32_t> pending;
@@ -1921,30 +1928,21 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     // resolved by preferring the delta one: its chunk locations are the newest, and a reuse
     // decision made from an older full manifest would miss where a chunk actually lives.
     std::map<uint32_t, std::string> manifests;
-    // Stepped by hand: the range-for form hides the error state, so a directory that failed to
-    // open would look like an empty one, and a failure mid-enumeration would throw out of a
-    // function that reports errors by return value.
-    fs::directory_iterator dir_it(fsutf8::path_from_utf8(path_or_dir), ec), dir_end;
-    if (ec) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    std::string scan_err;
+    if (!scan_layout_files(path_or_dir, layout.manifest, entries, scan_err)) {
         out_error = "Cannot scan manifest directory: " + path_or_dir;
         return false;
     }
-    for (; dir_it != dir_end; dir_it.increment(ec)) {
-        if (ec) {
-            out_error = "Cannot scan manifest directory: " + path_or_dir;
-            return false;
-        }
-        const auto& entry = *dir_it;
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string name = fsutf8::utf8_from_path(entry.path().filename());
+    for (const auto& kv : entries) {
         uint32_t version = 0;
-        if (!detail::parse_manifest_filename(name, version)) continue;
+        if (!parse_manifest_rel_path(layout, kv.first, version)) continue;
         // A directory should hold one manifest per version; if it holds more, the first wins and
         // a re-pack is expected to have replaced it rather than added to it.
-        manifests.emplace(version, fsutf8::utf8_from_path(entry.path()));
+        manifests.emplace(version, kv.second);
     }
     if (manifests.empty()) {
-        out_error = "No manifest_v*.bin found in " + path_or_dir;
+        out_error = "No manifest matching '" + layout.manifest + "' found in " + path_or_dir;
         return false;
     }
 
@@ -1956,7 +1954,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     // The recursion registers the path in `seen_paths` itself; marking it here as well would make
     // the check inside the recursive call see it as already loaded and skip it entirely.
     return load_previous_manifest_chain(manifests.rbegin()->second, out_chain, out_error, meta_dir,
-                                        seen_paths, target_version);
+                                        seen_paths, target_version, layout);
 }
 
 bool compare_fastcdc_reuse(const std::string& old_path,

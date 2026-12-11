@@ -576,6 +576,60 @@ int main() {
               "meta-dir must rebase against the conf directory for retain");
     }
 
+    // 9. Path layout templates live in common.conf (global section), are never rebased against
+    //    the config file's directory, reach every layout-aware command, and can be overridden on
+    //    the command line.
+    {
+        const fs::path dir = root / "deploy_layout";
+        write_file(dir / "common.conf",
+                   "pack-path     = v<version:0>/packs/p_<vol:3>.bin\n"
+                   "manifest-path = v<version:0>/manifest.bin\n"
+                   "release-path  = v<version:0>/release.json\n"
+                   "build-path    = v<version:0>/build.conf\n"
+                   "patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin\n");
+        const fs::path conf = dir / "v100.conf";
+        write_file(conf, "include = common.conf\n[pack]\nout = ../cdn\nversion = 100\n");
+
+        for (const char* cmd : {"pack", "make-patch", "retain", "verify", "sync", "plan"}) {
+            std::vector<std::string> out, trace;
+            std::string err;
+            check(expand_args({"casvfs_cli", cmd, "--config", conf.string()}, out, trace, err),
+                  (std::string("layout expansion failed for ") + cmd + ": " + err).c_str());
+            check(last_token_value(out, "--pack-path") == "v<version:0>/packs/p_<vol:3>.bin",
+                  "pack-path must not be rebased against the config file");
+            check(last_token_value(out, "--manifest-path") == "v<version:0>/manifest.bin",
+                  "manifest-path must not be rebased against the config file");
+            check(last_token_value(out, "--release-path") == "v<version:0>/release.json",
+                  "release-path must not be rebased against the config file");
+            check(last_token_value(out, "--build-path") == "v<version:0>/build.conf",
+                  "build-path must not be rebased against the config file");
+            check(last_token_value(out, "--patch-path") ==
+                      "patches/v<from:0>_to_v<to:0>_p<patch:2>.bin",
+                  "patch-path must not be rebased against the config file");
+        }
+
+        // Unrelated commands (ls, gc) skip the layout entries cleanly.
+        {
+            std::vector<std::string> out, trace;
+            std::string err;
+            check(expand_args({"casvfs_cli", "ls", "--config", conf.string()}, out, trace, err),
+                  "ls should skip layout options");
+            check(!has_token(out, "--pack-path") && !has_token(out, "--manifest-path"),
+                  "layout options must not leak into ls");
+        }
+
+        // Command-line override wins over common.conf.
+        {
+            std::vector<std::string> out, trace;
+            std::string err;
+            check(expand_args({"casvfs_cli", "pack", "--config", conf.string(),
+                               "--pack-path", "alt/<version>_<vol>.pak"}, out, trace, err),
+                  "CLI layout override expansion failed");
+            check(last_token_value(out, "--pack-path") == "alt/<version>_<vol>.pak",
+                  "command-line --pack-path must override common.conf");
+        }
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] cli config expansion (env:/file:, include, sections, precedence, errors)\n";
     return 0;
