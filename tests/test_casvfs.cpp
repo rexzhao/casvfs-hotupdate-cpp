@@ -285,17 +285,6 @@ void test_end_to_end_lifecycle() {
     Manifest m1{};
     check(load_manifest_file(rep1.manifest_path, m1), "Load m1 failed");
 
-    IngestOptions opt2 = opt1;
-    opt2.input_dir = (tmp_root / "src_v2").string();
-    opt2.version   = 201;
-    opt2.envelope_keys[20101] = key_event;
-    opt2.rules.push_back(EnvelopeRule{"event/", 20101, false, {}});
-    opt2.previous_manifests.push_back(m1);
-
-    IngestReport rep2{};
-    check(run_ingest(opt2, rep2, err), "Ingest v2 failed");
-    check(rep2.reused_chunks > 0, "v2 should reuse chunks from v1");
-
     // Helper: simulate a host's HTTP-Range download loop over the C ABI. This is the whole
     // integration: ask for ranges, fetch each one, hand it back. No chunk arithmetic, no
     // per-chunk marshal, and the manifest is parsed once for the entire sync.
@@ -354,8 +343,23 @@ void test_end_to_end_lifecycle() {
     check(eng != nullptr, "casvfs_create failed");
     check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "add public key failed");
 
-    // Sync & activate v1
+    // Sync & activate v1 while v1 is still what the CDN serves. Publishing v2 replaces v1's
+    // unsealed tail - the contents move into v2's tail - so a client that has not upgraded yet
+    // is served by the v1 -> v2 patch, not by fetching v1's manifest again. A test that syncs
+    // from v1 after v2 exists would be exercising something the CDN no longer offers.
     sync_manifest_to_vfs(eng, rep1.manifest_path, true);
+
+    // Now publish v2. From here on v1's tail volume is gone.
+    IngestOptions opt2 = opt1;
+    opt2.input_dir = (tmp_root / "src_v2").string();
+    opt2.version   = 201;
+    opt2.envelope_keys[20101] = key_event;
+    opt2.rules.push_back(EnvelopeRule{"event/", 20101, false, {}});
+    opt2.previous_manifests.push_back(m1);
+
+    IngestReport rep2{};
+    check(run_ingest(opt2, rep2, err), "Ingest v2 failed");
+    check(rep2.reused_chunks > 0, "v2 should reuse chunks from v1");
 
     // Multi-threaded C ABI reads + EOF truncation check
     {
@@ -12381,6 +12385,10 @@ void test_patch_rollup_epochs_and_retain() {
               "v4 rollup_patches must hold sealed v1->v4 and drop superseded unsealed v1->v3");
         const std::string v1_to_v4_rel =
             patch_rel_path(PathLayout{}, 1, 4, r4.rollup_patches[0].patch_id);
+        // The tail it superseded is deleted by the pack that replaced it: one unsealed roll-up is
+        // live at a time, so nothing will ever name v1->v3 again.
+        check(!fs::exists(casvfs::fsutf8::path_from_utf8(cdn.string() + "/" + v1_to_v3_rel)),
+              ("the superseded unsealed tail must be deleted: " + v1_to_v3_rel).c_str());
 
         // v5: step 1 from new anchor v4 -> single-step v4->v5 only, inherits sealed v1->v4.
         const auto v5_edit = make_bytes(512, 2005);
@@ -12475,17 +12483,18 @@ void test_patch_rollup_epochs_and_retain() {
             std::string rout;
             check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--verbose"}, &rout) == 0,
                   ("retain on rollup fixture failed: " + rout).c_str());
+            // v1->v3 is already gone - the pack that wrote v1->v4 removed it - so retention may
+            // have no deletable patch left at all and simply omits the section. What must never
+            // happen is the sealed v1->v4 being listed as deletable.
             const auto dp_pos = rout.find("Deletable patches");
-            check(dp_pos != std::string::npos,
-                  ("retain must report Deletable patches section: " + rout).c_str());
-            const std::string before_dp = rout.substr(0, dp_pos);
-            const std::string after_dp  = rout.substr(dp_pos);
+            const std::string before_dp = dp_pos == std::string::npos ? rout : rout.substr(0, dp_pos);
+            const std::string after_dp  = dp_pos == std::string::npos ? std::string{} : rout.substr(dp_pos);
             check(before_dp.find("patch " + v1_to_v4_rel) != std::string::npos,
                   ("retain must keep sealed rollup v1->v4: " + rout).c_str());
             check(after_dp.find(v1_to_v4_rel) == std::string::npos,
                   ("retain must NOT mark sealed rollup v1->v4 deletable: " + rout).c_str());
-            check(after_dp.find(v1_to_v3_rel) != std::string::npos,
-                  ("retain must mark superseded unsealed v1->v3 deletable: " + rout).c_str());
+            check(after_dp.find(v1_to_v3_rel) == std::string::npos,
+                  ("retain must not report the already-deleted v1->v3: " + rout).c_str());
         }
     }
 

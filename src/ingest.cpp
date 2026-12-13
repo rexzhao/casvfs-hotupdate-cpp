@@ -1786,6 +1786,28 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                           return a.to < b.to;
                       });
             out_report.rollup_patches = std::move(kept_rollups);
+
+            // The tail roll-up this release just wrote replaces the one before it: only a single
+            // unsealed roll-up is ever live, and the moment this pack succeeds nothing will name
+            // the previous one again - release_v<this>.json lists the new tail only. Delete it
+            // here instead of leaving it for an operator, or the patch directory grows by one dead
+            // cumulative patch per release.
+            //
+            // Only same-anchor tails are removed. After a seal the anchor has moved, and a tail
+            // hanging off the old anchor is still the only path for a client sitting there; that
+            // one is retention's call, not this pack's.
+            if (has_new_rollup) {
+                for (const auto& r : prev_rollups) {
+                    if (r.sealed) continue;
+                    if (r.from != new_rollup.from) continue;
+                    if (r.to == new_rollup.to) continue;  // the file just rewritten, not a dead one
+                    const std::string stale = join_layout_path(
+                        opts.output_dir,
+                        patch_rel_path(opts.path_layout, r.from, r.to, r.patch_id));
+                    std::error_code rm_ec;
+                    fs::remove(fsutf8::path_from_utf8(stale), rm_ec);
+                }
+            }
         }
     }
 
