@@ -11937,6 +11937,90 @@ void test_cdn_volume_lifecycle_and_compact() {
         }
     }
 
+    // Two edges that only show up across three or more releases.
+    {
+        const fs::path dir = root / "edges";
+        const fs::path src2 = dir / "src";
+        const fs::path cdn2 = dir / "cdn";
+        fs::create_directories(src2);
+
+        auto shaped2 = [](uint8_t seed, size_t n) {
+            std::vector<uint8_t> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(seed * 37 + i * 11);
+            return v;
+        };
+        auto pack2 = [&](uint32_t ver, std::vector<Manifest> prev, IngestReport& rep) {
+            IngestOptions o{};
+            o.input_dir          = src2.string();
+            o.output_dir         = cdn2.string();
+            o.version            = ver;
+            o.salt_id            = 1;
+            o.global_salt        = salt;
+            o.envelope_keys[0]   = key0;
+            o.max_pack_size      = 1ull << 30;  // everything is one unsealed tail
+            o.previous_manifests = std::move(prev);
+            o.cdc_config         = FastCdcConfig{4096, 8192, 16384};
+            o.auto_patch         = false;
+            std::string err;
+            check(run_ingest(o, rep, err), ("edge pack v" + std::to_string(ver) + ": " + err).c_str());
+        };
+
+        const auto keep = shaped2(1, 30000);
+        const auto once = shaped2(2, 20000);
+        write_file(src2 / "ab/keep.bin", keep);
+        write_file(src2 / "ab/once.bin", once);
+
+        IngestReport r1{};
+        pack2(1, {}, r1);
+
+        // v2 drops the file, so its own tail no longer holds that chunk.
+        fs::remove(src2 / "ab/once.bin");
+        Manifest m1{};
+        check(load_manifest_file((cdn2 / manifest_rel_path(1)).string(), m1), "v1 manifest unreadable");
+        IngestReport r2{};
+        pack2(2, {m1}, r2);
+
+        // v3 brings the bytes back and is handed BOTH predecessors, which is what
+        // load_previous_manifest_chain produces. Reusing the chunk from v1's *retired* tail would
+        // pull that tail back into the manifest and leave two unsealed volumes behind.
+        write_file(src2 / "ab/once.bin", once);
+        Manifest m2{};
+        check(load_manifest_file((cdn2 / manifest_rel_path(2)).string(), m2), "v2 manifest unreadable");
+        IngestReport r3{};
+        pack2(3, {m1, m2}, r3);
+
+        Manifest m3{};
+        check(load_manifest_file((cdn2 / manifest_rel_path(3)).string(), m3), "v3 manifest unreadable");
+        size_t unsealed = 0;
+        for (const auto& pv : m3.pack_table) {
+            if ((pv.flags & kPackFlagSealed) == 0) ++unsealed;
+        }
+        check(unsealed == 1,
+              ("a manifest may reference at most one unsealed tail, got " +
+               std::to_string(unsealed)).c_str());
+        // The chunk that only an old tail ever held has to be written again rather than located
+        // through that retired volume. Its pack may well end up with the same hash - the content
+        // is identical - so counting new chunks is what distinguishes "re-emitted" from
+        // "resurrected", not comparing hashes.
+        check(r3.new_unique_chunks >= 1,
+              "the chunk that only an old tail held must be written again");
+
+        // A release that changes nothing must not rewrite its tail:
+        // no new pack, and nothing reported as produced.
+        Manifest m3b{};
+        check(load_manifest_file((cdn2 / manifest_rel_path(3)).string(), m3b), "v3 manifest unreadable");
+        IngestReport r4{};
+        pack2(4, {m3b}, r4);
+        check(r4.pack_paths.empty(),
+              ("a zero-change release must emit no pack, got " +
+               std::to_string(r4.pack_paths.size())).c_str());
+        check(r4.published_pack_bytes == 0, "a zero-change release must publish no pack bytes");
+        Manifest m4{};
+        check(load_manifest_file((cdn2 / manifest_rel_path(4)).string(), m4), "v4 manifest unreadable");
+        check(m4.pack_table.size() == m3.pack_table.size(),
+              "a zero-change release must reference exactly the same packs");
+    }
+
     fs::remove_all(root, ec);
     std::cout << "[PASS] test_cdn_volume_lifecycle_and_compact\n";
 }

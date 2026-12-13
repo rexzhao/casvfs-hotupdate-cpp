@@ -184,18 +184,12 @@ public:
             if (!finish(out_error)) return false;
         }
         for (auto& v : volumes_) {
-            std::error_code ec;
-            const fs::path dst = fsutf8::path_from_utf8(v.staged->final_path);
-            if (fs::exists(dst, ec) && !ec) {
-                const uint64_t existing_sz = static_cast<uint64_t>(fs::file_size(dst, ec));
-                if (!ec && existing_sz == v.byte_size) {
-                    // Content-addressed idempotent reuse: target already exists with exact size.
-                    std::error_code rm_ec;
-                    fs::remove(fsutf8::path_from_utf8(v.staged->stage_path), rm_ec);
-                    v.staged->committed = true;
-                    continue;
-                }
-            }
+            // Always replace rather than skipping when a same-sized file is already there. The
+            // name is a hash, so an existing file *should* hold identical bytes - but "should" is
+            // not a check, and a file that rotted in place keeps its size. Replacing costs one
+            // write of a volume that was just produced anyway, and turns that case into a repair
+            // instead of a silent survival of the damaged copy. The zero-change release path
+            // never gets here (its tail is not re-emitted), so this is not a hot path.
             if (!commit_artifact(*v.staged, out_error)) return false;
         }
         return true;
@@ -685,12 +679,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     const Manifest* newest_prev = prev_ordered.empty() ? nullptr : prev_ordered.back();
 
     for (const Manifest* pm : prev_ordered) {
+        const bool is_newest = (pm == newest_prev);
         for (const auto& pv : pm->pack_table) {
             hist_pack_info[pv.pack_hash] = pv;
         }
         pm->for_each_plan_entry([&](const DownloadPlanEntry& dp) {
             if (dp.remote_pack_idx >= pm->pack_table.size()) return;
             const auto& pv = pm->pack_table[dp.remote_pack_idx];
+            // An unsealed tail belonging to an *older* release is not a reuse source. Its bytes are
+            // rewritten by whichever release followed it, so pointing a new manifest at it would
+            // resurrect a retired tail - and, because only the newest tail is re-emitted, leave the
+            // manifest holding two unsealed volumes. A chunk that only an old tail ever published
+            // is genuinely new content again and has to be written fresh.
+            if (!is_newest && (pv.flags & kPackFlagSealed) == 0) return;
             known_chunks[dp.chunk_id] = KnownChunkLoc{pv.pack_hash, dp.remote_offset, dp.comp_len};
         });
     }
@@ -1025,21 +1026,22 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
         }
 
+        // Live bytes per pack, over the live set gathered in stage 1. Computed unconditionally
+        // because both the compaction choice and the "nothing changed, do not rewrite the tail"
+        // shortcut need it.
+        std::unordered_map<PackHash16, uint64_t, PackHash16Hash> live_bytes_by_pack;
+        for (const Hash32& cid : live_chunks) {
+            const auto kit = known_chunks.find(cid);
+            if (kit == known_chunks.end()) continue;
+            live_bytes_by_pack[kit->second.pack_hash] += kit->second.comp_len;
+        }
+
         // 2. Old sealed volumes eligible for local compact.
         if (opts.compact_dead_ratio > 0.0 || opts.force_compact_all) {
             std::unordered_set<PackHash16, PackHash16Hash> newest_sealed;
             for (const auto& pv : newest_prev->pack_table) {
                 if ((pv.flags & kPackFlagSealed) != 0) {
                     newest_sealed.insert(pv.pack_hash);
-                }
-            }
-
-            std::unordered_map<PackHash16, uint64_t, PackHash16Hash> live_bytes_by_pack;
-            for (const Hash32& cid : live_chunks) {
-                const auto kit = known_chunks.find(cid);
-                if (kit == known_chunks.end()) continue;
-                if (newest_sealed.find(kit->second.pack_hash) != newest_sealed.end()) {
-                    live_bytes_by_pack[kit->second.pack_hash] += kit->second.comp_len;
                 }
             }
 
@@ -1053,8 +1055,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 const auto lit = live_bytes_by_pack.find(pv.pack_hash);
                 const uint64_t live_b = (lit == live_bytes_by_pack.end())
                                             ? 0ull
-                                            : std::min(lit->second, pv.byte_size);
-                // 0 live bytes means nothing references this volume anymore; retain will reclaim it
+                                            : std::min(lit->second, pv.byte_size);                // 0 live bytes means nothing references this volume anymore; retain will reclaim it
                 // without copying anything or consuming a max_compact_volumes slot.
                 if (live_b == 0) continue;
                 const double dead_ratio =
@@ -1080,6 +1081,24 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 if (rewrite_set.insert(candidates[i].pv.pack_hash).second) {
                     rewrite_vols.push_back(candidates[i].pv);
                 }
+            }
+        }
+
+        // A release that changes nothing must not rewrite its tail. The tail is re-emitted so its
+        // bytes can shrink when chunks die and grow when new ones appear; when neither happened
+        // and it is still under the threshold, the existing volume is exactly what the new
+        // manifest needs - same hash, same name, byte-identical. Re-emitting it would read and
+        // write the whole pack to arrive back at the same file, and would report it in pack_paths
+        // as if this run had produced it, which is how a CI upload step ends up re-uploading a
+        // release nobody changed.
+        if (new_chunks.empty() && rewrite_vols.size() == 1 &&
+            (rewrite_vols[0].flags & kPackFlagSealed) == 0 &&
+            (opts.max_pack_size == 0 || rewrite_vols[0].byte_size < opts.max_pack_size)) {
+            const auto lit = live_bytes_by_pack.find(rewrite_vols[0].pack_hash);
+            const uint64_t live_b = (lit == live_bytes_by_pack.end()) ? 0ull : lit->second;
+            if (live_b == rewrite_vols[0].byte_size) {
+                rewrite_set.erase(rewrite_vols[0].pack_hash);
+                rewrite_vols.clear();
             }
         }
     }
