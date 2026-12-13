@@ -606,8 +606,7 @@ int cmd_pack(int argc, char** argv) {
                 return 1;
             }
             if (!casvfs::load_previous_manifest_chain(resolved, opts.previous_manifests, err,
-                                                      opts.meta_dir, &seen, opts.version,
-                                                      opts.path_layout)) {
+                                                      opts.meta_dir, &seen, opts.path_layout)) {
                 std::cerr << err << "\n";
                 return 1;
             }

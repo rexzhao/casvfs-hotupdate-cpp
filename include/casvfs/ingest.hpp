@@ -255,10 +255,9 @@ long read_digest_sidecar(const std::string& path,
 // metadata into opts.meta_dir (defaulting to opts.output_dir).
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error);
 
-// Loads one manifest file, or every manifest in a directory (ascending by version, so when two
-// historical manifests carry the same chunk the newest location wins and older packs become
-// retireable sooner). A directory that records a base starts after it: everything older lives
-// inside the base pack, so reusing it could resurrect a chunk the base dropped.
+// Loads one manifest file (plus the ancestors named in its release_vNNNN.json `retained_versions`),
+// or starts from the newest manifest in a directory (ascending by version, so when two historical
+// manifests carry the same chunk the newest location wins and older packs become retireable sooner).
 //
 // More than one manifest may share a version. A version is what a build *announces*, not a unique
 // key: the same number can be packed twice against different content (a rebuilt CI job, two
@@ -272,18 +271,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 // --prev-manifest arguments does not load one file twice. It is keyed by resolved path, not by
 // version, for the reason above.
 //
-// When `meta_dir` is non-empty, base.json and release_vNNNN.json are looked up there first.
-//
-// When `target_version` is non-zero (the version about to be packed), a base.json recording
-// `base_version == target_version` is treated as this build's own previous attempt rather than a
-// baseline cut, so re-running the same Base build.conf during development behaves as if its
-// previous output did not exist.
+// When `meta_dir` is non-empty, release_vNNNN.json is looked up there first before falling back to
+// the manifest directory.
 bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::vector<Manifest>& out_chain,
                                   std::string& out_error,
                                   const std::string& meta_dir = {},
                                   std::set<std::string>* seen_paths = nullptr,
-                                  uint32_t target_version = 0,
                                   const PathLayout& layout = PathLayout{});
 
 // Measured FastCDC chunk/byte reuse between two input trees, used to answer "would a delta

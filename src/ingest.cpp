@@ -1013,13 +1013,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_set<PackHash16, PackHash16Hash> rewrite_set;
 
     if (newest_prev != nullptr) {
-        // 1. Unsealed tail volumes from newest previous manifest (when splitting is enabled).
-        if (opts.max_pack_size > 0) {
-            for (const auto& pv : newest_prev->pack_table) {
-                if ((pv.flags & kPackFlagSealed) == 0) {
-                    if (rewrite_set.insert(pv.pack_hash).second) {
-                        rewrite_vols.push_back(pv);
-                    }
+        // 1. Unsealed tail volumes from newest previous manifest.
+        // When max_pack_size == 0 (splitting disabled), all chunks live in a single unsealed
+        // volume; rewriting it on every release keeps everything in one pack instead of
+        // accumulating a new pack per version.
+        for (const auto& pv : newest_prev->pack_table) {
+            if ((pv.flags & kPackFlagSealed) == 0) {
+                if (rewrite_set.insert(pv.pack_hash).second) {
+                    rewrite_vols.push_back(pv);
                 }
             }
         }
@@ -1696,7 +1697,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                                   std::string& out_error,
                                   const std::string& meta_dir,
                                   std::set<std::string>* seen_paths,
-                                  uint32_t target_version,
                                   const PathLayout& layout) {
     // Appended, not replaced: the caller passes one --prev-manifest per call, and a function that
     // cleared its output made every argument but the last disappear (while each call still spent
@@ -1805,13 +1805,12 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
 
     // The newest manifest in the directory, handed to the single-file path so the chain comes from
     // each release index's retained_versions rather than from whatever files happen to be lying
-    // around. Listing every manifest here would also drag in everything older than the baseline,
-    // which lives inside the base pack and whose packs retention may already have removed.
+    // around.
     //
     // The recursion registers the path in `seen_paths` itself; marking it here as well would make
     // the check inside the recursive call see it as already loaded and skip it entirely.
     return load_previous_manifest_chain(manifests.rbegin()->second, out_chain, out_error, meta_dir,
-                                        seen_paths, target_version, layout);
+                                        seen_paths, layout);
 }
 
 bool compare_fastcdc_reuse(const std::string& old_path,

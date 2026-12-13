@@ -6421,7 +6421,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
         IngestOptions d = base_opts;
         d.version       = 101;
         d.max_pack_size = 50 * 1024;
-        check(load_previous_manifest_chain(cdn, d.previous_manifests, err, {}, nullptr, d.version),
+        check(load_previous_manifest_chain(cdn, d.previous_manifests, err),
               ("v101 first chain failed: " + err).c_str());
         IngestReport r101a{};
         check(run_ingest(d, r101a, err), ("v101 first pack failed: " + err).c_str());
@@ -6440,7 +6440,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
         IngestOptions d = base_opts;
         d.version       = 101;
         d.max_pack_size = 50 * 1024;
-        check(load_previous_manifest_chain(cdn, d.previous_manifests, err, {}, nullptr, d.version),
+        check(load_previous_manifest_chain(cdn, d.previous_manifests, err),
               ("v101 rebuild chain failed: " + err).c_str());
         IngestReport r101b{};
         check(run_ingest(d, r101b, err), ("v101 rebuild failed: " + err).c_str());
@@ -6461,7 +6461,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
     {
         IngestOptions b = base_opts;
         b.version       = 200;
-        check(load_previous_manifest_chain(v101_man, b.previous_manifests, err, {}, nullptr, b.version),
+        check(load_previous_manifest_chain(v101_man, b.previous_manifests, err),
               ("v200 first chain failed: " + err).c_str());
         IngestReport r200a{};
         check(run_ingest(b, r200a, err), ("v200 first pack failed: " + err).c_str());
@@ -6471,7 +6471,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
     {
         IngestOptions b = base_opts;
         b.version       = 200;
-        check(load_previous_manifest_chain(v101_man, b.previous_manifests, err, {}, nullptr, b.version),
+        check(load_previous_manifest_chain(v101_man, b.previous_manifests, err),
               ("v200 rebuild chain failed: " + err).c_str());
         IngestReport r200b{};
         check(run_ingest(b, r200b, err), ("v200 rebuild failed: " + err).c_str());
@@ -11420,6 +11420,50 @@ void test_cdn_volume_lifecycle_and_compact() {
         std::memcpy(h.data(), full.data(), 16);
         return h;
     };
+
+    // ---- 1b. max_pack_size == 0 (splitting disabled): single unsealed pack rewritten each release ----
+    {
+        const fs::path dir = root / "no_split";
+        const fs::path src = dir / "src";
+        const fs::path cdn = dir / "cdn";
+        write_file(src / "a/f1.bin", make_incompressible(24 * 1024, 51));
+
+        IngestOptions o1{};
+        o1.input_dir        = src.string();
+        o1.output_dir       = cdn.string();
+        o1.version          = 1;
+        o1.salt_id          = 1;
+        o1.global_salt      = salt;
+        o1.envelope_keys[0] = key0;
+        o1.max_pack_size    = 0;
+        o1.cdc_config       = FastCdcConfig{4096, 8192, 16384};
+        IngestReport r1{};
+        std::string err;
+        check(run_ingest(o1, r1, err), ("no_split v1 failed: " + err).c_str());
+        Manifest m1{};
+        check(load_manifest_file(r1.manifest_path, m1), "load no_split m1");
+        check(m1.pack_table.size() == 1 && m1.pack_table[0].flags == 0,
+              "max_pack_size=0 v1 must produce 1 unsealed pack");
+        check(r1.sealed_pack_count == 0 && r1.has_unsealed_tail,
+              "max_pack_size=0 v1 report must show 0 sealed and 1 unsealed tail");
+
+        write_file(src / "a/f2.bin", make_incompressible(24 * 1024, 52));
+        IngestOptions o2 = o1;
+        o2.version            = 2;
+        o2.previous_manifests = {m1};
+        IngestReport r2{};
+        check(run_ingest(o2, r2, err), ("no_split v2 failed: " + err).c_str());
+        Manifest m2{};
+        check(load_manifest_file(r2.manifest_path, m2), "load no_split m2");
+        check(m2.pack_table.size() == 1 && m2.pack_table[0].flags == 0,
+              "max_pack_size=0 v2 must rewrite the single unsealed pack instead of accumulating");
+        check(m2.pack_table[0].pack_hash != m1.pack_table[0].pack_hash,
+              "max_pack_size=0 v2 must produce a new content-addressed pack");
+        check(r2.tail_carried_chunks > 0 && r2.tail_carried_bytes > 0,
+              "max_pack_size=0 v2 must carry over v1's live chunks");
+        check(r2.sealed_pack_count == 0 && r2.has_unsealed_tail,
+              "max_pack_size=0 v2 report must show 0 sealed and 1 unsealed tail");
+    }
 
     // ---- 2 & 3. Continuous small releases tail carry-over, immutability, idempotency,
     //             and crossing threshold auto-sealing ----
