@@ -75,12 +75,17 @@ inline bool parse_pack_hash_hex(const std::string& hex, PackHash16& out_hash) {
 }
 
 // Relative path templates under --out (pack/manifest/patch) and --meta-dir (release/build/md5).
+//
+// Each kind lands in its own directory because they are cleaned up and published on different
+// schedules: packs are content-addressed and accumulate, manifests are one per version, patches
+// are one per version pair and expire first. Keeping them apart means a retention sweep or an
+// upload can name a directory instead of a pattern.
 struct PathLayout {
     std::string pack     = "pack/<hash>.bin";
-    std::string manifest = "manifest_v<version>.bin";
-    std::string release  = "release_v<version>.json";
-    std::string build    = "build_v<version>.conf";
-    std::string patch    = "manifest_patch_v<from>_to_v<to>_p<patch>.bin";
+    std::string manifest = "manifest/manifest_v<version>.bin";
+    std::string release  = "release/release_v<version>.json";
+    std::string build    = "build/build_v<version>.conf";
+    std::string patch    = "patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin";
 };
 
 namespace detail {

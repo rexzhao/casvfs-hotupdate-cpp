@@ -84,29 +84,30 @@ PUB=$($CLI genkey "PublicEnvelopeKey_0")
 # 2. 打包首个版本（默认 256 MiB 整卷冻结，可选 --max-pack-size、--meta-dir 隔离 CI 元数据）
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest_v0100.bin + pack/<32位小写hex>.bin（达阈值即冻结，未满作为尾卷）
-# ./meta: build_v0100.conf + release_v0100.json + manifest_v0100.bin.md5.zst
+# ./cdn:  manifest/manifest_v0100.bin + pack/<32位小写hex>.bin（达阈值即冻结，未满作为尾卷）
+# ./meta: build/build_v0100.conf + release/release_v0100.json
+#         + manifest/manifest_v0100.bin.md5.zst
 
 # 2b. 增量发布：自动复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
 $CLI pack --in ./assets_v101 --out ./cdn --version 101 \
           --prev-manifest ./cdn --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest_v0101.bin + 新内容哈希 pack/<32位小写hex>.bin
-#         + manifest_patch_v0100_to_v0101_p0001.bin（客户端只下这份小补丁）
+# ./cdn:  manifest/manifest_v0101.bin + 新内容哈希 pack/<32位小写hex>.bin
+#         + patch/manifest_patch_v0100_to_v0101_p0001.bin（客户端只下这份小补丁）
 # 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
 
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载
-$CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin --cdn ./cdn
-$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
+$CLI plan     --store ./store --manifest ./cdn/manifest/manifest_v0100.bin --cdn ./cdn
+$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest/manifest_v0100.bin --key "0:$PUB"
 # 只取部分内容：--tag 要什么，--exclude-tag 不要什么（各自可重复）
-$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin \
+$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest/manifest_v0100.bin \
               --tag main --exclude-tag starter --key "0:$PUB"
-$CLI plan     --store ./store --manifest ./cdn/manifest_v0100.bin      # missing_chunks == 0
-$CLI activate --store ./store --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
+$CLI plan     --store ./store --manifest ./cdn/manifest/manifest_v0100.bin      # missing_chunks == 0
+$CLI activate --store ./store --manifest ./cdn/manifest/manifest_v0100.bin --key "0:$PUB"
 
 # 3b. 商店包内置只读底包：从 --seed 目录直接读，不复制、不重下
-$CLI plan     --store ./storage --seed ./seed_store --manifest ./cdn/manifest_v0100.bin
+$CLI plan     --store ./storage --seed ./seed_store --manifest ./cdn/manifest/manifest_v0100.bin
 $CLI sync     --store ./storage --seed ./seed_store --cdn ./cdn \
-              --manifest ./cdn/manifest_v0100.bin --key "0:$PUB"
+              --manifest ./cdn/manifest/manifest_v0100.bin --key "0:$PUB"
 
 # 4. 读取。密钥每次都要给：它只在内存里，进程退出即消失
 $CLI ls   --store ./store --key "0:$PUB"
@@ -145,7 +146,7 @@ $CLI sync --store ./store --cdn ./cdn --manifest ./cdn/m.bin --locked-key-id 201
 ### 热修
 
 ```bash
-$CLI make-patch --from ./cdn/manifest_v0100.bin --to ./cdn/manifest_v0101.bin \
+$CLI make-patch --from ./cdn/manifest/manifest_v0100.bin --to ./cdn/manifest/manifest_v0101.bin \
                 --out ./cdn --patch 1 --key "0:$PUB"
 $CLI sync --store ./store --cdn ./cdn \
           --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin --key "0:$PUB"

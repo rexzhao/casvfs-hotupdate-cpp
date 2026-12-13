@@ -615,7 +615,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
 
     // A single manifest file argument must follow its release index backwards.
     std::vector<Manifest> chain;
-    check(load_previous_manifest_chain((root / "cdn/manifest_v0020.bin").string(), chain, err),
+    check(load_previous_manifest_chain((root / "cdn/manifest/manifest_v0020.bin").string(), chain, err),
           ("file chain discovery failed: " + err).c_str());
     check(chain.size() == 2 && chain.front().version == 10 && chain.back().version == 20,
           "single-file discovery must include the base version from the release index");
@@ -810,7 +810,7 @@ void test_non_ascii_storage_path() {
         casvfs::Manifest m{};
         m.version = 7;
         m.salt_id = 1;
-        const std::string manifest_path = store_u8 + "/manifest_v0007.bin";
+        const std::string manifest_path = store_u8 + "/manifest_v0007.bin";  // layout-free: this only exercises the UTF-8 path
         check(casvfs::save_manifest_file(manifest_path, m), "manifest write under UTF-8 failed");
         casvfs::Manifest back{};
         check(casvfs::load_manifest_file(manifest_path, back) && back.version == 7,
@@ -2092,7 +2092,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     check(casvfs::run_ingest(o, rep, err), (std::string("pack failed: ") + err).c_str());
 
     casvfs::Manifest m{};
-    check(casvfs::load_manifest_file((dir / "rel" / "manifest_v0100.bin").string(), m),
+    check(casvfs::load_manifest_file((dir / "rel" / "manifest/manifest_v0100.bin").string(), m),
           "manifest cannot be read");
 
     // Collect the chunk ids per file, using whichever key that file was sealed under.
@@ -2401,7 +2401,7 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
     pack(in_a, 400);
 
     Manifest base{};
-    check(load_manifest_file((dir / "cdn" / "manifest_v0400.bin").string(), base),
+    check(load_manifest_file((dir / "cdn" / "manifest/manifest_v0400.bin").string(), base),
           "base manifest cannot be read");
     check(base.envelopes.size() == 2, "the fixture must produce two envelopes");
 
@@ -2572,8 +2572,8 @@ void test_patch_review_regressions() {
         check(run_ingest(next_opts, next_rep, err), ("next pack failed: " + err).c_str());
 
         PatchBuildOptions po{};
-        po.from_manifest = (dir / "cdn" / "manifest_v0100.bin").string();
-        po.to_manifest   = (dir / "cdn_next" / "manifest_v0101.bin").string();
+        po.from_manifest = (dir / "cdn" / "manifest/manifest_v0100.bin").string();
+        po.to_manifest   = (dir / "cdn_next" / "manifest/manifest_v0101.bin").string();
         po.output_dir    = (dir / "patches").string();
         po.patch_id      = 1;
         po.keys[0]       = key0;
@@ -2611,7 +2611,7 @@ void test_patch_review_regressions() {
         vfs.add_key(0, key0);
 
         Manifest m{};
-        check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m),
+        check(load_manifest_file((dir / "cdn" / "manifest/manifest_v0100.bin").string(), m),
               "manifest load failed");
         std::vector<VolumeStore::PendingChunk> staged;
         m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
@@ -2983,8 +2983,8 @@ void test_activation_replaces_the_file_table() {
 
     Manifest m1{};
     Manifest m2{};
-    check(load_manifest_file((dir / "cdn_a" / "manifest_v0400.bin").string(), m1), "v1 manifest");
-    check(load_manifest_file((dir / "cdn_b" / "manifest_v0401.bin").string(), m2), "v2 manifest");
+    check(load_manifest_file((dir / "cdn_a" / "manifest/manifest_v0400.bin").string(), m1), "v1 manifest");
+    check(load_manifest_file((dir / "cdn_b" / "manifest/manifest_v0401.bin").string(), m2), "v2 manifest");
 
     CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "store init failed");
@@ -3081,8 +3081,8 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     check(run_ingest(b, brep, err), ("next pack failed: " + err).c_str());
 
     PatchBuildOptions po{};
-    po.from_manifest = (dir / "cdn_a" / "manifest_v0300.bin").string();
-    po.to_manifest   = (dir / "cdn_b" / "manifest_v0301.bin").string();
+    po.from_manifest = (dir / "cdn_a" / "manifest/manifest_v0300.bin").string();
+    po.to_manifest   = (dir / "cdn_b" / "manifest/manifest_v0301.bin").string();
     po.output_dir    = (dir / "cdn_b").string();
     po.patch_id      = 1;
     po.keys[0]       = key0;
@@ -3093,7 +3093,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     check(load_patch_manifest_file(prep.patch_path, patch), "the patch must load back");
 
     Manifest base{};
-    check(load_manifest_file((dir / "cdn_a" / "manifest_v0300.bin").string(), base),
+    check(load_manifest_file((dir / "cdn_a" / "manifest/manifest_v0300.bin").string(), base),
           "base manifest cannot be read");
 
     // The chunk both release files share.
@@ -3279,8 +3279,8 @@ void test_patch_equals_release() {
 
     // Build the patch from the two manifests - the operation a release script runs.
     PatchBuildOptions po{};
-    po.from_manifest = (dir / "cdn" / "manifest_v0100.bin").string();
-    po.to_manifest   = (dir / "cdn" / "manifest_v0101.bin").string();
+    po.from_manifest = (dir / "cdn" / "manifest/manifest_v0100.bin").string();
+    po.to_manifest   = (dir / "cdn" / "manifest/manifest_v0101.bin").string();
     po.output_dir    = (dir / "cdn").string();
     po.patch_id      = 1;
     po.keys[0]       = key0;
@@ -3324,7 +3324,7 @@ void test_patch_equals_release() {
     a.add_key(0, key0);
     {
         Manifest m{};
-        check(load_manifest_file((dir / "cdn" / "manifest_v0100.bin").string(), m), "A manifest");
+        check(load_manifest_file((dir / "cdn" / "manifest/manifest_v0100.bin").string(), m), "A manifest");
         check(stage(a, m), "A staging failed");
         check(a.activate_manifest(m), "A activate failed");
     }
@@ -3341,7 +3341,7 @@ void test_patch_equals_release() {
     b.add_key(0, key0);
     {
         Manifest m{};
-        check(load_manifest_file((dir / "cdn" / "manifest_v0101.bin").string(), m), "B manifest");
+        check(load_manifest_file((dir / "cdn" / "manifest/manifest_v0101.bin").string(), m), "B manifest");
         check(stage(b, m), "B staging failed");
         check(b.activate_manifest(m), "B activate failed");
     }
@@ -3437,7 +3437,7 @@ void test_patch_diff_edge_cases() {
             std::string err;
             check(run_ingest(o, rep, err), ("pack failed: " + err).c_str());
             std::ostringstream name;
-            name << "manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
+            name << "manifest/manifest_v" << std::setw(4) << std::setfill('0') << version << ".bin";
             return (dir / "same_cdn" / name.str()).string();
         };
         // Two releases that differ in file count, but the diff is asked for the same version on
@@ -3494,7 +3494,7 @@ void test_patch_diff_edge_cases() {
         ReleaseSnapshot snap{};
         std::string err;
         std::unordered_map<uint32_t, Key32> keys{{0, key0}, {1, key1}};
-        check(casvfs::load_release_snapshot((dir / "key_cdn" / "manifest_v0600.bin").string(),
+        check(casvfs::load_release_snapshot((dir / "key_cdn" / "manifest/manifest_v0600.bin").string(),
                                             keys, snap, err),
               ("snapshot load failed: " + err).c_str());
         // The fixture's premise: an empty file carries no chunks, so only key_id can distinguish
@@ -3692,7 +3692,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
     // activate_manifest() takes a monolithic Manifest, which is not what run_ingest writes.
     // No shard config in this fixture, so run_ingest writes a monolithic manifest.
     casvfs::Manifest manifest{};
-    check(casvfs::load_manifest_file((dir / "cdn" / "manifest_v0001.bin").string(), manifest),
+    check(casvfs::load_manifest_file((dir / "cdn" / "manifest/manifest_v0001.bin").string(), manifest),
           "manifest load failed");
 
     // Activation refuses a release whose wanted chunks are absent (that state reads back as
@@ -3875,7 +3875,7 @@ void test_cli_filtered_sync_end_to_end() {
     const std::string src = (root / "src").string();
     const std::string cdn = (root / "cdn").string();
     const std::string store = (root / "store").string();
-    const std::string manifest = cdn + "/manifest_v0012.bin";
+    const std::string manifest = cdn + "/manifest/manifest_v0012.bin";
 
     std::string out;
     check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "12",
@@ -4326,7 +4326,7 @@ void test_cli_plan_follows_the_filter() {
     const std::string src = (root / "src").string();
     const std::string cdn = (root / "cdn").string();
     const std::string store = (root / "store").string();
-    const std::string manifest = cdn + "/manifest_v0030.bin";
+    const std::string manifest = cdn + "/manifest/manifest_v0030.bin";
 
     std::string out;
     check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "30",
@@ -4508,7 +4508,7 @@ void test_parallel_reads_do_not_change_output() {
     check(one.total_files == many.total_files, "reader count changed the file total");
     check(read_file(one.pack_path) == read_file(many.pack_path),
           "reader count changed the pack bytes");
-    check(read_file(root / "cdn1/manifest_v0055.bin") == read_file(root / "cdn8/manifest_v0055.bin"),
+    check(read_file(root / "cdn1/manifest/manifest_v0055.bin") == read_file(root / "cdn8/manifest/manifest_v0055.bin"),
           "reader count changed the manifest bytes");
 
     fs::remove_all(root, ec);
@@ -4643,12 +4643,12 @@ void test_input_scan_robustness() {
         std::string err;
         check(run_ingest(opts, rep, err), ("scan with a trailing separator failed: " + err).c_str());
         check(rep.total_files == 2, "the scan should find both files");
-        check(fs::exists(root / "cdn/manifest_v0061.bin"), "manifest missing after the scan");
+        check(fs::exists(root / "cdn/manifest/manifest_v0061.bin"), "manifest missing after the scan");
 
         // The manifest records the virtual paths; a path that escaped the input root or
         // lost its directories would show up here.
         Manifest m{};
-        check(load_manifest_file((root / "cdn/manifest_v0061.bin").string(), m),
+        check(load_manifest_file((root / "cdn/manifest/manifest_v0061.bin").string(), m),
               "scan manifest did not load");
         std::vector<FileEntry> entries;
         check(open_envelope(m.envelopes[0], key0, "v61:key0", entries),
@@ -4970,7 +4970,7 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     pack(971, {{"ab/pub.bin", public_v2}, {"event/e.bin", event_v2}});
 
     auto man = [&](uint32_t v) {
-        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+        return (dir / "cdn" / ("manifest/manifest_v0" + std::to_string(v) + ".bin")).string();
     };
     PatchBuildOptions po{};
     po.from_manifest = man(970);
@@ -5369,7 +5369,7 @@ void test_chain_gc_collects_intermediate_versions() {
     pack(302, {{"ab/a.bin", a3}, {"ab/k.bin", keep}});
 
     auto man = [&](uint32_t v) {
-        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+        return (dir / "cdn" / ("manifest/manifest_v0" + std::to_string(v) + ".bin")).string();
     };
     auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
         PatchBuildOptions po{};
@@ -5531,7 +5531,7 @@ void test_c_abi_target_chain_end_to_end() {
     pack(202, {{"ab/a.bin", a1}, {"ab/k.bin", keep}});
 
     auto man = [&](uint32_t v) {
-        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+        return (dir / "cdn" / ("manifest/manifest_v0" + std::to_string(v) + ".bin")).string();
     };
     auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
         PatchBuildOptions po{};
@@ -5765,7 +5765,7 @@ void test_target_chain_plans_only_the_tip() {
     pack(102, {{"ab/a.bin", a3}, {"ab/k.bin", keep}});
 
     auto man = [&](uint32_t v) {
-        return (dir / "cdn" / ("manifest_v0" + std::to_string(v) + ".bin")).string();
+        return (dir / "cdn" / ("manifest/manifest_v0" + std::to_string(v) + ".bin")).string();
     };
     auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
         PatchBuildOptions po{};
@@ -6476,7 +6476,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
 
     // 2. Re-packing v200 with the exact same config must still emit v101->v200 patch cleanly.
     write_file(src / "ab/e.bin", fill_bytes(32 * 1024, 6));
-    const std::string v101_man = (root / "cdn" / "manifest_v0101.bin").string();
+    const std::string v101_man = (root / "cdn" / "manifest/manifest_v0101.bin").string();
     {
         IngestOptions b = base_opts;
         b.version       = 200;
@@ -6527,7 +6527,7 @@ void test_failed_ingest_keeps_previous_artifacts() {
     std::string err;
     check(run_ingest(opts, rep, err), ("atomic test: the first pack failed: " + err).c_str());
     const fs::path pack     = rep.pack_path;
-    const fs::path manifest = root / "cdn/manifest_v0071.bin";
+    const fs::path manifest = root / "cdn/manifest/manifest_v0071.bin";
     const auto pack_bytes     = read_file(pack);
     const auto manifest_bytes = read_file(manifest);
 
@@ -6697,7 +6697,7 @@ void test_cli_retain_and_verify() {
         std::error_code ec;
         check(fs::remove(fs::path(cdn) / name, ec) && !ec, "deleting a retired pack failed");
     }
-    check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest_v0201.bin"}, &out) == 0,
+    check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest/manifest_v0201.bin"}, &out) == 0,
           ("verify failed after applying retain: " + out).c_str());
     check(out.find("verify OK") != std::string::npos, ("verify should pass: " + out).c_str());
 
@@ -6712,7 +6712,7 @@ void test_cli_retain_and_verify() {
         fs::rename(base_pack, parked, ec);
         check(!ec, "parking the v201 pack failed");
     }
-    check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest_v0201.bin"}, &out) != 0,
+    check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest/manifest_v0201.bin"}, &out) != 0,
           "verify accepted a manifest whose pack is missing");
     check(out.find("MISSING") != std::string::npos,
           ("verify should report the missing pack: " + out).c_str());
@@ -6730,7 +6730,7 @@ void test_cli_retain_and_verify() {
 
     // A corrupt manifest in the retention window must fail loudly without listing deletables.
     {
-        const fs::path m200_path = fs::path(cdn) / "manifest_v0200.bin";
+        const fs::path m200_path = fs::path(cdn) / "manifest/manifest_v0200.bin";
         const auto m200_orig = read_file(m200_path);
         write_file(m200_path, {'b', 'a', 'd'});
         check(run_cli(exe, {"retain", "--cdn", cdn, "--base-version", "200"}, &out) != 0,
@@ -6775,7 +6775,7 @@ void test_cli_retain_and_verify() {
         check(!ec && full_size > 16, "fixture pack is unexpectedly small");
         fs::resize_file(base_pack, full_size - 16, ec);
         check(!ec, "truncating the pack failed");
-        check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest_v0201.bin"}, &out) != 0,
+        check(run_cli(exe, {"verify", "--manifest", cdn + "/manifest/manifest_v0201.bin"}, &out) != 0,
               "verify accepted a truncated pack");
         check(out.find("TRUNCATED") != std::string::npos,
               ("verify should report the truncation: " + out).c_str());
@@ -7093,7 +7093,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     check(run_ingest(o200, r200, err), ("meta_dir base v200 failed: " + err).c_str());
 
     // CDN dir must hold ONLY manifest_v0200.bin and its pack_<hash>.bin (no json or md5!).
-    check(fs::is_regular_file(cdn / "manifest_v0200.bin"), "cdn must hold manifest");
+    check(fs::is_regular_file(cdn / "manifest/manifest_v0200.bin"), "cdn must hold manifest");
     check(!r200.pack_path.empty() && fs::is_regular_file(r200.pack_path), "cdn must hold pack");
     for (const auto& entry : fs::directory_iterator(cdn)) {
         const std::string name = entry.path().filename().string();
@@ -7102,10 +7102,10 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     }
 
     // Meta dir must hold the build record, release_v0200.json, and manifest_v0200.bin.md5.zst.
-    const fs::path sidecar_zst = meta / "manifest_v0200.bin.md5.zst";
-    check(fs::is_regular_file(meta / "build_v0200.conf"),
+    const fs::path sidecar_zst = meta / "manifest/manifest_v0200.bin.md5.zst";
+    check(fs::is_regular_file(meta / "build/build_v0200.conf"),
           "meta_dir must hold the build record for the release");
-    check(fs::is_regular_file(meta / "release_v0200.json"), "meta_dir must hold release_v0200.json");
+    check(fs::is_regular_file(meta / "release/release_v0200.json"), "meta_dir must hold release_v0200.json");
     check(fs::is_regular_file(sidecar_zst), "meta_dir must hold manifest_v0200.bin.md5.zst");
 
     // Verify zstd magic header (0xFD2FB528 little-endian: 28 B5 2F FD).
@@ -7145,8 +7145,8 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     check(r201.files_skipped == 2,
           ("delta v201 must carry over 2 unchanged files from .md5.zst, got " +
            std::to_string(r201.files_skipped)).c_str());
-    check(fs::is_regular_file(meta / "release_v0201.json"), "meta_dir must hold release_v0201.json");
-    check(fs::is_regular_file(meta / "manifest_v0201.bin.md5.zst"),
+    check(fs::is_regular_file(meta / "release/release_v0201.json"), "meta_dir must hold release_v0201.json");
+    check(fs::is_regular_file(meta / "manifest/manifest_v0201.bin.md5.zst"),
           "meta_dir must hold v201 .md5.zst");
 
     // CDN dir is STILL completely free of metadata files!
@@ -7173,18 +7173,18 @@ void test_meta_dir_and_compressed_md5_sidecar() {
                             "--file-list", flist2.string(),
                             "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
               ("CLI delta v202 with --meta-dir failed: " + out).c_str());
-        check(out.find("manifest_v0201.bin.md5.zst") != std::string::npos,
+        check(out.find("manifest/manifest_v0201.bin.md5.zst") != std::string::npos,
               ("CLI pack must load .md5.zst from --meta-dir: " + out).c_str());
         check(out.find("Pack Chunks:     0") != std::string::npos,
               ("CLI delta v202 with all unchanged digests must emit 0 new chunks: " + out).c_str());
 
         // make-patch outputs manifest_patch_v0200_to_v0201_p0001.bin.
-        check(run_cli(exe, {"make-patch", "--from", (cdn / "manifest_v0200.bin").string(),
-                            "--to", (cdn / "manifest_v0201.bin").string(),
+        check(run_cli(exe, {"make-patch", "--from", (cdn / "manifest/manifest_v0200.bin").string(),
+                            "--to", (cdn / "manifest/manifest_v0201.bin").string(),
                             "--out", cdn.string(), "--patch", "1",
                             "--key", "0:" + key_hex}, &out) == 0,
               ("CLI make-patch failed: " + out).c_str());
-        check(fs::is_regular_file(cdn / "manifest_patch_v0200_to_v0201_p0001.bin"),
+        check(fs::is_regular_file(cdn / "patch/manifest_patch_v0200_to_v0201_p0001.bin"),
               "make-patch must write manifest_patch_v<from>_to_v<to>_p<id>.bin");
 
         // retain --cdn --meta-dir reads base.json from meta/ and scans manifest_patch_v*.bin.
@@ -7193,7 +7193,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
               ("CLI retain --meta-dir failed: " + out).c_str());
         check(out.find("Retention floor: v200") != std::string::npos,
               ("retain --meta-dir must report floor v200: " + out).c_str());
-        check(out.find("manifest_patch_v0200_to_v0201_p0001.bin") != std::string::npos,
+        check(out.find("patch/manifest_patch_v0200_to_v0201_p0001.bin") != std::string::npos,
               ("retain must scan manifest_patch_v*.bin patches: " + out).c_str());
     }
 
@@ -7290,8 +7290,8 @@ void test_pack_auto_patch_and_client_release_index() {
         if (with_history) {
             // Mirrors `--prev-manifest <cdn>`: every manifest in the directory.
             std::error_code sec;
-            for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn), sec), end;
-                 !sec && it != end; it.increment(sec)) {
+            for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn + "/manifest"), sec),
+                 end; !sec && it != end; it.increment(sec)) {
                 if (!it->is_regular_file(sec)) continue;
                 const std::string name = casvfs::fsutf8::utf8_from_path(it->path().filename());
                 if (name.rfind("manifest_v", 0) != 0) continue;
@@ -7325,7 +7325,7 @@ void test_pack_auto_patch_and_client_release_index() {
     check(r100.patch_path.empty(), "the first release has nothing to patch from");
     check(r100.release_patches.empty(), "the first release has an empty patch chain");
     {
-        const std::string idx = read_text(dir / "cdn" / "release_v0100.json");
+        const std::string idx = read_text(dir / "cdn" / "release/release_v0100.json");
         check(idx.find("\"patches\": []") != std::string::npos,
               "a base index must publish an empty patches array");
         // A base has no predecessor to retain, but the key is still present and empty: a reader
@@ -7367,7 +7367,7 @@ void test_pack_auto_patch_and_client_release_index() {
 
     // ---- each delta writes the patch for its predecessor ----
     auto patch_name = [](uint32_t f, uint32_t t) {
-        return std::string("manifest_patch_v") + [](uint32_t v) {
+        return std::string("patch/manifest_patch_v") + [](uint32_t v) {
             char b[16];
             std::snprintf(b, sizeof(b), "%04u", v);
             return std::string(b);
@@ -7383,12 +7383,12 @@ void test_pack_auto_patch_and_client_release_index() {
 
     // ---- the index's manifest block matches the file on disk ----
     {
-        const std::string idx = read_text(dir / "cdn" / "release_v0103.json");
-        const std::string manifest_path = (dir / "cdn" / "manifest_v0103.bin").string();
+        const std::string idx = read_text(dir / "cdn" / "release/release_v0103.json");
+        const std::string manifest_path = (dir / "cdn" / "manifest/manifest_v0103.bin").string();
         std::ifstream mf(casvfs::fsutf8::path_from_utf8(manifest_path), std::ios::binary);
         const std::vector<uint8_t> mb((std::istreambuf_iterator<char>(mf)),
                                       std::istreambuf_iterator<char>());
-        check(!mb.empty(), "manifest_v0103.bin must exist");
+        check(!mb.empty(), "manifest/manifest_v0103.bin must exist");
         const Hash32 want = blake3_hash(mb.data(), mb.size());
 
         check(idx.find("\"bytes\": " + std::to_string(mb.size())) != std::string::npos,
@@ -7476,7 +7476,7 @@ void test_pack_auto_patch_and_client_release_index() {
                                            4u << 20);
     check(fresh != nullptr, "engine create (fresh) failed");
     check(casvfs_add_key(fresh, 0, key0.data()) == CASVFS_OK, "add key (fresh) failed");
-    mount(fresh, read_all(dir / "cdn" / "manifest_v0103.bin"), {});
+    mount(fresh, read_all(dir / "cdn" / "manifest/manifest_v0103.bin"), {});
 
     Hash32 fresh_hash{};
     check(casvfs_current_content_hash(fresh, fresh_hash.data()) == CASVFS_OK,
@@ -7493,7 +7493,7 @@ void test_pack_auto_patch_and_client_release_index() {
     for (const auto& e : r103.release_patches) {
         chain.push_back(read_all(dir / "cdn" / patch_name(e.from, e.to)));
     }
-    mount(chained, read_all(dir / "cdn" / "manifest_v0100.bin"), chain);
+    mount(chained, read_all(dir / "cdn" / "manifest/manifest_v0100.bin"), chain);
 
     Hash32 chain_hash{};
     check(casvfs_current_content_hash(chained, chain_hash.data()) == CASVFS_OK,
@@ -7612,7 +7612,7 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
     for (const char* step : {"v0100_to_v0101", "v0101_to_v0102", "v0102_to_v0103"}) {
-        const std::string p = cdn + "/manifest_patch_" + step + "_p0001.bin";
+        const std::string p = cdn + "/patch/manifest_patch_" + step + "_p0001.bin";
         check(fs::exists(casvfs::fsutf8::path_from_utf8(p)), ("missing " + p).c_str());
     }
 
@@ -7633,10 +7633,10 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
           ("a complete chain leaves nothing deletable: " + out).c_str());
 
     // Break the middle of the chain.
-    check(fs::remove(dir / "cdn" / "manifest_patch_v0101_to_v0102_p0001.bin", ec) && !ec,
+    check(fs::remove(dir / "cdn" / "patch/manifest_patch_v0101_to_v0102_p0001.bin", ec) && !ec,
           "removing the middle patch failed");
     check(run_cli(exe, {"retain", "--cdn", cdn}, &out) == 0, ("retain failed: " + out).c_str());
-    check(out.find("manifest_patch_v0100_to_v0101_p0001.bin") != std::string::npos,
+    check(out.find("patch/manifest_patch_v0100_to_v0101_p0001.bin") != std::string::npos,
           ("the stranded patch must be named: " + out).c_str());
     check(out.find("does not lead to v103") != std::string::npos ||
               out.find("is not counted: the chain was cut") != std::string::npos,
@@ -7658,8 +7658,8 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
 
     // When a patch bridges 103->300, its packs stay even with --base-version 300, while
     // unreachable pre-floor packs (p101) are deletable.
-    check(run_cli(exe, {"make-patch", "--from", cdn + "/manifest_v0103.bin",
-                        "--to", cdn + "/manifest_v0300.bin", "--out", cdn,
+    check(run_cli(exe, {"make-patch", "--from", cdn + "/manifest/manifest_v0103.bin",
+                        "--to", cdn + "/manifest/manifest_v0300.bin", "--out", cdn,
                         "--key", "0:" + key_hex}, &out) == 0,
           ("make-patch 103->300 failed: " + out).c_str());
     check(run_cli(exe, {"retain", "--cdn", cdn, "--base-version", "300"}, &out) == 0,
@@ -7733,7 +7733,7 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
 
     // Here the manifest is large and the patches are small, so every step fits the budget and the
     // whole chain survives.
-    const auto manifest_bytes = fs::file_size(dir / "cdn" / "manifest_v0103.bin", ec);
+    const auto manifest_bytes = fs::file_size(dir / "cdn" / "manifest/manifest_v0103.bin", ec);
     check(!ec && manifest_bytes > 0, "manifest must exist");
     uint64_t patch_total = 0;
     for (const char* step : {"v0100_to_v0101", "v0101_to_v0102", "v0102_to_v0103"}) {
@@ -7800,8 +7800,8 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
         o.salt_id          = 1;
         o.envelope_keys[0] = key0;
         std::error_code sec;
-        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn), sec), end;
-             !sec && it != end; it.increment(sec)) {
+        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn + "/manifest"), sec),
+             end; !sec && it != end; it.increment(sec)) {
             if (!it->is_regular_file(sec)) continue;
             const std::string name = casvfs::fsutf8::utf8_from_path(it->path().filename());
             if (name.rfind("manifest_v", 0) != 0 || it->path().extension() != ".bin") continue;
@@ -7838,15 +7838,15 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
     // content changes; only the set of patches in the directory does.
     {
         PatchBuildOptions po{};
-        po.from_manifest = cdn + "/manifest_v0100.bin";
-        po.to_manifest   = cdn + "/manifest_v0102.bin";
+        po.from_manifest = cdn + "/manifest/manifest_v0100.bin";
+        po.to_manifest   = cdn + "/manifest/manifest_v0102.bin";
         po.output_dir    = cdn;
         po.patch_id      = 77;
         po.keys[0]       = key0;
         PatchBuildReport prep{};
         std::string err;
         check(build_patch_between(po, prep, err), ("shortcut build failed: " + err).c_str());
-        check(fs::exists(dir / "cdn" / "manifest_patch_v0100_to_v0102_p0077.bin"),
+        check(fs::exists(dir / "cdn" / "patch/manifest_patch_v0100_to_v0102_p0077.bin"),
               "the shortcut patch must be on disk");
     }
 
@@ -7880,7 +7880,7 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
         char idbuf[16];
         std::snprintf(idbuf, sizeof(idbuf), "%04u", mid.patch_id);
         const std::string bad_name =
-            std::string("manifest_patch_v0101_to_v0102_p") + idbuf + ".bin";
+            std::string("patch/manifest_patch_v0101_to_v0102_p") + idbuf + ".bin";
         const fs::path bad = dir / "cdn" / bad_name;
         check(fs::exists(bad), ("the named middle patch must exist: " + bad.string()).c_str());
         std::ofstream out(bad, std::ios::binary | std::ios::trunc);
@@ -7948,8 +7948,8 @@ void test_base_release_still_patches_from_its_predecessor() {
         o.salt_id          = 1;
         o.envelope_keys[0] = key0;
         std::error_code sec;
-        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn), sec), end;
-             !sec && it != end; it.increment(sec)) {
+        for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(cdn + "/manifest"), sec),
+             end; !sec && it != end; it.increment(sec)) {
             if (!it->is_regular_file(sec)) continue;
             const std::string name = casvfs::fsutf8::utf8_from_path(it->path().filename());
             if (name.rfind("manifest_v", 0) != 0 || it->path().extension() != ".bin") continue;
@@ -7977,7 +7977,7 @@ void test_base_release_still_patches_from_its_predecessor() {
     // The rebase is a base pack, and it still has to hand v101 a short path.
     check(!r200.patch_path.empty(),
           "a base release must still emit the patch from its predecessor");
-    check(fs::exists(dir / "cdn" / "manifest_patch_v0101_to_v0200_p0001.bin"),
+    check(fs::exists(dir / "cdn" / "patch/manifest_patch_v0101_to_v0200_p0001.bin"),
           "the v101->v200 patch must be on disk");
 
     // v201's chain must reach back past the baseline v200: a client on v100 or v101 is exactly who
@@ -8005,9 +8005,9 @@ void test_base_release_still_patches_from_its_predecessor() {
     check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key failed");
 
     casvfs_target_t* t = casvfs_target_create(
-        read_all(dir / "cdn" / "manifest_v0100.bin").data(), 0);
+        read_all(dir / "cdn" / "manifest/manifest_v0100.bin").data(), 0);
     // The target takes a pointer and a length, so the buffer has to outlive it.
-    std::vector<uint8_t> base_manifest = read_all(dir / "cdn" / "manifest_v0100.bin");
+    std::vector<uint8_t> base_manifest = read_all(dir / "cdn" / "manifest/manifest_v0100.bin");
     casvfs_target_destroy(t);
     t = casvfs_target_create(base_manifest.data(), base_manifest.size());
     check(t != nullptr, "target create failed");
@@ -8015,7 +8015,7 @@ void test_base_release_still_patches_from_its_predecessor() {
     std::vector<std::vector<uint8_t>> chain;
     for (const auto& e : r201.release_patches) {
         char name[96];
-        std::snprintf(name, sizeof(name), "manifest_patch_v%04u_to_v%04u_p%04u.bin", e.from,
+        std::snprintf(name, sizeof(name), "patch/manifest_patch_v%04u_to_v%04u_p%04u.bin", e.from,
                       e.to, e.patch_id);
         chain.push_back(read_all(dir / "cdn" / name));
         check(!chain.back().empty(), ("missing chain file " + std::string(name)).c_str());
@@ -8492,7 +8492,10 @@ void test_readonly_seed_overlay_lifecycle() {
         const auto need = svfs.compute_missing_chunks(m, all);
         std::vector<VolumeStore::PendingChunk> pending;
         for (const auto& dp : need) {
-            const fs::path packdir = fsutf8::path_from_utf8(manifest_path).parent_path();
+            // Packs live beside the manifest tree, not inside it: resolve the CDN root the way
+            // the CLI does instead of assuming the manifest sits at the root.
+            const fs::path packdir =
+                fsutf8::path_from_utf8(infer_root_from_manifest_path(PathLayout{}, manifest_path));
             std::ifstream pfs(packdir / cdn_pack_name(m, dp),
                               std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open a seed source pack");
@@ -8551,7 +8554,7 @@ void test_readonly_seed_overlay_lifecycle() {
     // Planning the same release finds nothing to download: the seed already holds every chunk.
     {
         Manifest m{};
-        check(load_manifest_file((dir / "seed_cdn" / "manifest_v0100.bin").string(), m),
+        check(load_manifest_file((dir / "seed_cdn" / "manifest/manifest_v0100.bin").string(), m),
               "seed manifest unreadable");
         SyncFilter all{};
         CasVfs::UpdateSessionGuard session(*vfs);
@@ -8570,7 +8573,7 @@ void test_readonly_seed_overlay_lifecycle() {
     uint64_t storage_vol_bytes = 0;
     {
         Manifest m101{};
-        check(load_manifest_file((dir / "hot_cdn" / "manifest_v0101.bin").string(), m101),
+        check(load_manifest_file((dir / "hot_cdn" / "manifest/manifest_v0101.bin").string(), m101),
               "v101 manifest unreadable");
 
         // Copy the new release's packs next to the seed's so one cdn directory serves both. Packs
@@ -8662,7 +8665,7 @@ void test_readonly_seed_overlay_lifecycle() {
         // Build the v200 seed the way the installer would: a real store, not just the CDN output.
         // It carries its own current_manifest.bin, which is what makes it a mountable release.
         fs::remove_all(dir / "seed200", ec);
-        build_seed_store((dir / "big_cdn" / "manifest_v0200.bin").string(),
+        build_seed_store((dir / "big_cdn" / "manifest/manifest_v0200.bin").string(),
                          (dir / "seed200").string());
         check(fs::exists(dir / "seed200" / "current_manifest.bin"),
               "the v200 seed must carry its own current_manifest.bin");
@@ -8762,7 +8765,7 @@ void test_readonly_seed_overlay_lifecycle() {
         const std::string key_hex = to_hex(key0);
         // The v200 seed: the CLI cases want a directory whose release differs from any store.
         const std::string seed_str = (dir / "seed200").string();
-        const std::string m200 = (dir / "big_cdn" / "manifest_v0200.bin").string();
+        const std::string m200 = (dir / "big_cdn" / "manifest/manifest_v0200.bin").string();
 
         check(run_cli(cli, {"ls", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
                             "--key", "0:" + key_hex}, &out) == 0,
@@ -9410,7 +9413,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
 
     auto man = [&](uint32_t v) {
         std::ostringstream o;
-        o << (dir / "cdn" / "manifest_v").string() << std::setw(4) << std::setfill('0') << v
+        o << (dir / "cdn" / "manifest/manifest_v").string() << std::setw(4) << std::setfill('0') << v
           << ".bin";
         return o.str();
     };
@@ -9665,7 +9668,7 @@ void test_mode_a_runtime_download_and_gc() {
     check(run_ingest(opts, rep, err), ("mode_a ingest failed: " + err).c_str());
 
     Manifest m{};
-    check(load_manifest_file((root / "cdn/manifest_v0100.bin").string(), m), "mode_a load manifest failed");
+    check(load_manifest_file((root / "cdn/manifest/manifest_v0100.bin").string(), m), "mode_a load manifest failed");
     const auto pack_bytes = read_file(rep.pack_path);
 
     auto stage_ranges = [&](const std::vector<MergedRangeRequest>& ranges) {
@@ -9860,7 +9863,7 @@ void test_multi_tag_interning_and_filtering() {
     check(run_ingest(opts, rep, err), ("multi_tag ingest failed: " + err).c_str());
 
     Manifest m{};
-    check(load_manifest_file((root / "cdn/manifest_v0200.bin").string(), m),
+    check(load_manifest_file((root / "cdn/manifest/manifest_v0200.bin").string(), m),
           "multi_tag load manifest failed");
     const auto pack = read_file(rep.pack_path);
 
@@ -10052,7 +10055,7 @@ void test_incremental_rebind_and_offlock_fallback() {
     check(run_ingest(opts, rep, err), ("inc_rebind ingest failed: " + err).c_str());
 
     Manifest m{};
-    check(load_manifest_file((root / "cdn/manifest_v0500.bin").string(), m), "inc_rebind load manifest failed");
+    check(load_manifest_file((root / "cdn/manifest/manifest_v0500.bin").string(), m), "inc_rebind load manifest failed");
     const auto pack = read_file(rep.pack_path);
 
     auto stage = [&](const std::vector<MergedRangeRequest>& ranges) {
@@ -10513,13 +10516,13 @@ void test_blake3_abi_matches_the_published_digests() {
 
     // published_at must be echoed verbatim, which is what makes a reproducible build possible.
     {
-        const std::string idx = read_text_local(root / "cdn/release_v0800.json");
+        const std::string idx = read_text_local(root / "cdn/release/release_v0800.json");
         check(idx.find("\"published_at\": \"2026-12-04T09:15:30Z\"") != std::string::npos,
               ("published_at must round-trip exactly: " + idx).c_str());
     }
 
     // The digest of the manifest on disk must equal both the report and the ABI's own answer.
-    const auto manifest_bytes = read_file(root / "cdn/manifest_v0800.bin");
+    const auto manifest_bytes = read_file(root / "cdn/manifest/manifest_v0800.bin");
     check(!manifest_bytes.empty(), "manifest must exist");
     check(rep.manifest_bytes == manifest_bytes.size(), "manifest_bytes must describe the file");
 
@@ -10532,7 +10535,7 @@ void test_blake3_abi_matches_the_published_digests() {
     // And it must match the hex written into the release index, so a client comparing strings
     // does not need its own hex converter on both sides of the comparison.
     {
-        const std::string idx = read_text_local(root / "cdn/release_v0800.json");
+        const std::string idx = read_text_local(root / "cdn/release/release_v0800.json");
         const std::string want = to_hex(rep.manifest_hash);
         check(idx.find("\"blake3\": \"" + want + "\"") != std::string::npos,
               ("release index must carry the same manifest digest: " + idx).c_str());
@@ -10593,8 +10596,8 @@ void test_strict_update_session_and_target_cache() {
     check(run_ingest(opts, rep, err), ("strict_session ingest failed: " + err).c_str());
 
     Manifest m{};
-    check(load_manifest_file((root / "cdn/manifest_v0600.bin").string(), m), "load manifest failed");
-    const auto m_bytes = read_file(root / "cdn/manifest_v0600.bin");
+    check(load_manifest_file((root / "cdn/manifest/manifest_v0600.bin").string(), m), "load manifest failed");
+    const auto m_bytes = read_file(root / "cdn/manifest/manifest_v0600.bin");
     const auto pack    = read_file(rep.pack_path);
 
     // 1. C++ API strict session enforcement + nested refcounting + activate/GC outside session.
@@ -11115,12 +11118,12 @@ void test_path_layout_templates_and_validation() {
         check(validate_layout(def, err), ("default layout must be valid: " + err).c_str());
         check(pack_rel_path(def, sample_hash) == "pack/" + sample_hex + ".bin",
               "default pack path mismatch");
-        check(manifest_rel_path(def, 100) == "manifest_v0100.bin", "default manifest path mismatch");
-        check(release_rel_path(def, 100) == "release_v0100.json", "default release path mismatch");
-        check(build_record_rel_path(def, 100) == "build_v0100.conf", "default build path mismatch");
-        check(patch_rel_path(def, 100, 101, 1) == "manifest_patch_v0100_to_v0101_p0001.bin",
+        check(manifest_rel_path(def, 100) == "manifest/manifest_v0100.bin", "default manifest path mismatch");
+        check(release_rel_path(def, 100) == "release/release_v0100.json", "default release path mismatch");
+        check(build_record_rel_path(def, 100) == "build/build_v0100.conf", "default build path mismatch");
+        check(patch_rel_path(def, 100, 101, 1) == "patch/manifest_patch_v0100_to_v0101_p0001.bin",
               "default patch path mismatch");
-        check(md5_sidecar_rel_path(def, 100) == "manifest_v0100.bin.md5.zst",
+        check(md5_sidecar_rel_path(def, 100) == "manifest/manifest_v0100.bin.md5.zst",
               "default md5 sidecar path mismatch");
     }
 
@@ -11129,7 +11132,7 @@ void test_path_layout_templates_and_validation() {
     {
         PathLayout lay{};
         lay.pack     = "packs\\p_<hash>.pak";
-        lay.manifest = "v<version:0>/manifest_v<version:6>.bin";
+        lay.manifest = "v<version:0>/manifest/manifest_v<version:6>.bin";
         lay.release  = "meta/v<version:0>/release.json";
         lay.build    = "meta/v<version:0>/build.conf";
         lay.patch    = "patches/v<from:0>_to_v<to:0>_p<patch:2>.bin";
@@ -11139,9 +11142,9 @@ void test_path_layout_templates_and_validation() {
 
         check(pack_rel_path(lay, sample_hash) == "packs/p_" + sample_hex + ".pak",
               "custom pack path mismatch");
-        check(manifest_rel_path(lay, 100) == "v100/manifest_v000100.bin",
+        check(manifest_rel_path(lay, 100) == "v100/manifest/manifest_v000100.bin",
               "repeated placeholder with mixed widths failed");
-        check(md5_sidecar_rel_path(lay, 100) == "v100/manifest_v000100.bin.md5.zst",
+        check(md5_sidecar_rel_path(lay, 100) == "v100/manifest/manifest_v000100.bin.md5.zst",
               "md5 sidecar must follow manifest_rel_path");
         check(patch_rel_path(lay, 100, 101, 3) == "patches/v100_to_v101_p03.bin",
               "custom patch path mismatch");
@@ -11159,9 +11162,9 @@ void test_path_layout_templates_and_validation() {
               "short hex in <hash> must be rejected");
 
         uint32_t mver = 0;
-        check(parse_manifest_rel_path(lay, "v100/manifest_v000100.bin", mver) && mver == 100,
+        check(parse_manifest_rel_path(lay, "v100/manifest/manifest_v000100.bin", mver) && mver == 100,
               "custom manifest path must parse");
-        check(!parse_manifest_rel_path(lay, "v100/manifest_v000101.bin", mver),
+        check(!parse_manifest_rel_path(lay, "v100/manifest/manifest_v000101.bin", mver),
               "mismatched manifest versions must fail");
 
         uint32_t pf = 0, pt = 0, pp = 0;
@@ -11172,10 +11175,10 @@ void test_path_layout_templates_and_validation() {
               "over-padded <patch:2> must fail");
 
         // Root inference from nested manifest path.
-        check(fs::path(infer_root_from_manifest_path(lay, "/srv/cdn/v100/manifest_v000100.bin"))
+        check(fs::path(infer_root_from_manifest_path(lay, "/srv/cdn/v100/manifest/manifest_v000100.bin"))
                       .generic_string() == "/srv/cdn",
               "infer_root_from_manifest_path failed for absolute nested path");
-        check(infer_root_from_manifest_path(lay, "v100/manifest_v000100.bin") == ".",
+        check(infer_root_from_manifest_path(lay, "v100/manifest/manifest_v000100.bin") == ".",
               "infer_root_from_manifest_path failed for relative nested path");
         check(fs::path(infer_root_from_manifest_path(lay, "/tmp/stray.bin")).generic_string() ==
                   "/tmp",

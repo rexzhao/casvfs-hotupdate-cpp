@@ -105,13 +105,15 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
 
 **统一产物命名与目录隔离**
 
+每种产物一个目录，因为它们的清理和上传节奏不同：分卷内容寻址、越积越多；清单一版一份；补丁一版对一份，最早过期。
+
 - CDN 目录（`--out`）：
-  - 完整版本清单：`manifest_v0100.bin`
+  - 完整版本清单：`manifest/manifest_v0100.bin`
   - 内容寻址数据分卷：`pack/<32位小写hex>.bin`（默认 256 MiB 整卷冻结；未满尾卷下次发版自动 Copy-on-Append，不覆写旧分卷）
 - CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`，无需上传 CDN）：
-  - 发布入口：`release_v0100.json`（面向客户端，见下方说明）
-  - 构建记录：`build_vNNNN.conf`（每个版本都写，脱敏后的生效配置）
-  - 增量加速侧车：`manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
+  - 发布入口：`release/release_v0100.json`（面向客户端，见下方说明）
+  - 构建记录：`build/build_vNNNN.conf`（每个版本都写，脱敏后的生效配置）
+  - 增量加速侧车：`manifest/manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
 
 **自定义输出路径布局（`common.conf`）**
 
@@ -120,17 +122,19 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
 ```ini
 # common.conf（顶层全局段，模板相对于 --out / --meta-dir / --cdn，不会按 .conf 目录重定位）
 pack-path     = pack/<hash>.bin
-manifest-path = v<version:0>/manifest.bin
-release-path  = v<version:0>/release.json
-build-path    = v<version:0>/build.conf
-patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin
+manifest-path = manifest/manifest_v<version>.bin
+release-path  = release/release_v<version>.json
+build-path    = build/build_v<version>.conf
+patch-path    = patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin
 ```
+
+上面的值是默认布局，只为了说明写法；不改配置就是这些。
 
 - **可用占位符与默认最小补零宽度**：
   - `<hash>`：内容寻址分卷哈希（32 位小写十六进制；**`pack-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定）
   - `<version>`、`<from>`、`<to>`、`<patch>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出）
 - **自定义补零宽度**：支持 `<name:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零，`<patch:2>` 表示至少 2 位补零。
-- **MD5 加速侧车**：自动跟随 `manifest-path`，落在 `--meta-dir` 下的 `<manifest-path>.md5.zst`（如 `meta/v100/manifest.bin.md5.zst`），无需单独配置。
+- **MD5 加速侧车**：自动跟随 `manifest-path`，落在 `--meta-dir` 下的 `<manifest-path>.md5.zst`（如 `meta/manifest/manifest_v0100.bin.md5.zst`），无需单独配置。
 - **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），相邻占位符之间需有字面量分隔符，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
 
 `--max-pack-size <bytes>` 控制单卷冻结阈值，默认 `CASVFS_CDN_SEAL_VOLUME_BYTES`（`256 MiB`），设为 `0` 关闭分卷（全部写入单个未封卷，每次发版重写该唯一尾卷）。单个大于阈值的块允许独占一冻结卷。
@@ -214,7 +218,7 @@ if (casvfs_blake3(bytes, len, got) != CASVFS_OK || memcmp(want, got, 32) != 0) {
 
 **`--no-patch` 与 `--patch-id`**
 
-`delta` 模式默认会为**紧邻的上一版**自动生成 `manifest_patch_v<from>_to_v<to>_p<id>.bin`，让老客户端
+每次打包默认会为**紧邻的上一版**自动生成 `patch/manifest_patch_v<from>_to_v<to>_p<id>.bin`，让老客户端
 只下一个小补丁而不是整份清单。
 
 ```bash
@@ -240,7 +244,7 @@ base 模式下若给了 `--prev-manifest`，新块会被聚到包尾——在线
 
 ```bash
 --prev-manifest ./cdn                                  # 目录：目录里全部清单都是复用来源
---prev-manifest ./cdn/manifest_v261119.bin             # 单个文件：外加它的祖先链
+--prev-manifest ./cdn/manifest/manifest_v261119.bin    # 单个文件：外加它的祖先链
 --prev-manifest 261119                                 # 裸版本号：到 --out 再 --meta-dir 里找
 ```
 
@@ -298,7 +302,7 @@ prev-manifest = 102
 casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
 ```
 
-开启后若 `--out` 里已有 `manifest_v0100.bin`，CLI 会自动把它加进复用来源（不必再写 `--prev-manifest 100`）；没有则与首次打包相同。
+开启后若 `--out` 里已有 `manifest/manifest_v0100.bin`，CLI 会自动把它加进复用来源（不必再写 `--prev-manifest 100`）；没有则与首次打包相同。
 
 **只有最新版本可以重打。** `--out` 里已经存在更高版本时，重打低版本会被直接拒绝：
 
@@ -330,8 +334,8 @@ ab/ui/lobby.ab = core @aabcf4bf0dc1484b69137c949f82fa6b
 上一版的摘要来自 pack 自己写在 `--meta-dir`（默认 `--out`）里的 `<manifest>.md5.zst` 旁路文件（读取时兼容旧纯文本 `.md5`）：
 
 ```
-cdn/manifest_v0200.bin              清单（上传 CDN）
-meta/manifest_v0200.bin.md5.zst     zstd 压缩摘要旁路，解压后一行 "md5<TAB>path"
+cdn/manifest/manifest_v0200.bin              清单（上传 CDN）
+meta/manifest/manifest_v0200.bin.md5.zst     zstd 压缩摘要旁路，解压后一行 "md5<TAB>path"
 ```
 
 旁路文件缺失、摘要对不上、文件在上一版里不存在，或者内容变换插件改过内容而调用方没有声明确实没变（`assume-transform-unchanged`）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
