@@ -493,13 +493,13 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 
 `--threshold` 是卷的死块比例，超过就整理；`--max-volumes` 限制单次整理的卷数。
 
-### 3.9 `retain`（别名 `gc --cdn`）— 确定性 CDN 对象垃圾回收（Mark → Verify → Sweep）
+### 3.9 `retain` — 确定性 CDN 对象垃圾回收（Mark → Verify → Sweep）
 
 ```bash
 casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--json] [--verbose]
-# 等价别名（携带 --cdn / --out / --apply / --verify-hash / --json 且不带 --store 时）：
-casvfs_cli gc --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--json] [--verbose]
 ```
+
+`retain` 只清 CDN，`gc` 只清客户端本地 store，两者不是别名：`gc --apply` 会把本地卷回收当成 CDN 清理来理解，所以消歧规则已经去掉。
 
 以 `--meta-dir`（缺省 `--cdn`）下所有现存 `release/release_vNNNN.json` 为**唯一 GC Root**，执行严格三段式 **Mark → Verify → Sweep**，**完全不依赖文件 mtime 或系统时钟**（同一磁盘状态多次运行结果 100% 一致）：
 
