@@ -4,9 +4,9 @@
 // Clients never read this layout from the wire: it is a project-level convention shared via
 // common.conf across pack, make-patch, retain, verify, sync and plan.
 //
-// Built-in defaults keep the original flat layout for full backward compatibility:
+// Built-in defaults place content-addressed packs under pack/ and metadata/manifests at the root:
 //
-//   pack      pack_<hash>.bin
+//   pack      pack/<hash>.bin
 //   manifest  manifest_v<version>.bin
 //   release   release_v<version>.json
 //   build     build_v<version>.conf
@@ -74,21 +74,9 @@ inline bool parse_pack_hash_hex(const std::string& hex, PackHash16& out_hash) {
     return true;
 }
 
-// Canonical flat pack file name: "pack_<32-lowercase-hex>.bin" (exact length 41).
-inline std::string pack_name_for(const PackHash16& hash) {
-    return "pack_" + pack_hash_hex(hash) + ".bin";
-}
-
-inline bool parse_pack_name(const std::string& name, PackHash16& out_hash) {
-    if (name.size() != 41) return false;
-    if (name.compare(0, 5, "pack_") != 0) return false;
-    if (name.compare(37, 4, ".bin") != 0) return false;
-    return parse_pack_hash_hex(name.substr(5, 32), out_hash);
-}
-
 // Relative path templates under --out (pack/manifest/patch) and --meta-dir (release/build/md5).
 struct PathLayout {
-    std::string pack     = "pack_<hash>.bin";
+    std::string pack     = "pack/<hash>.bin";
     std::string manifest = "manifest_v<version>.bin";
     std::string release  = "release_v<version>.json";
     std::string build    = "build_v<version>.conf";
@@ -430,9 +418,20 @@ inline std::string legacy_md5_sidecar_rel_path(const PathLayout& layout, uint32_
     return manifest_rel_path(layout, version) + ".md5";
 }
 
+inline bool validate_pack_path_template(const std::string& tmpl, std::string& err) {
+    if (!validate_path_template(tmpl, {"hash"}, {}, err)) {
+        if (err.find("unknown placeholder") != std::string::npos) {
+            err = "invalid pack-path: pack-path may only use <hash> (" + err + ")";
+        } else {
+            err = "invalid pack-path: " + err;
+        }
+        return false;
+    }
+    return true;
+}
+
 inline bool validate_layout(const PathLayout& layout, std::string& err) {
-    if (!validate_path_template(layout.pack, {"hash"}, {}, err)) {
-        err = "invalid pack-path: " + err;
+    if (!validate_pack_path_template(layout.pack, err)) {
         return false;
     }
     if (!validate_path_template(layout.manifest, {"version"}, {}, err)) {
@@ -531,6 +530,15 @@ inline bool parse_pack_rel_path(const std::string& path, PackHash16& out_hash) {
 
 namespace detail {
 
+// GCC 15 emits a spurious -Wfree-nonheap-object here: `render_path_template(tmpl, {{"version", v}})`
+// builds a temporary vector of pairs, and the optimiser's inlining decides its destructor frees a
+// pointer with a nonzero offset. The allocation and the free are the same object; this is the
+// compiler's bug, not a lifetime error, and the alternative - hoisting the temporary into a named
+// vector - only moves the false positive to the caller's frame.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
+#endif
 inline bool parse_single_version_template(const std::string& tmpl, const std::string& raw_path,
                                           uint32_t& out_version) {
     const std::string path = normalize_template_slashes(raw_path);
@@ -552,6 +560,9 @@ inline bool parse_single_version_template(const std::string& tmpl, const std::st
     out_version = v;
     return true;
 }
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15
+#pragma GCC diagnostic pop
+#endif
 
 } // namespace detail
 
@@ -626,7 +637,13 @@ inline bool parse_patch_rel_path(const std::string& path, uint32_t& out_from, ui
     return parse_patch_rel_path(layout, path, out_from, out_to, out_patch_id);
 }
 
-// Compatibility aliases for existing flat-default callers and tests.
+// Compatibility aliases for default-layout callers and tests (single source of truth via PathLayout).
+inline std::string pack_name_for(const PackHash16& hash) {
+    return pack_rel_path(hash);
+}
+inline bool parse_pack_name(const std::string& name, PackHash16& out_hash) {
+    return parse_pack_rel_path(name, out_hash);
+}
 inline std::string patch_name_for(uint32_t from_version, uint32_t to_version, uint32_t patch_id) {
     return patch_rel_path(from_version, to_version, patch_id);
 }

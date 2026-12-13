@@ -49,6 +49,10 @@ struct casvfs_target {
 
 struct casvfs_plan {
     std::vector<casvfs::MergedRangeRequest> ranges;
+    // Lowercase hex of each range's pack hash, parallel to `ranges`. Materialised once at build
+    // time because the ABI hands out `const char*`: the string has to outlive the call and belong
+    // to the plan, which is what makes it valid until casvfs_plan_destroy().
+    std::vector<std::string>               pack_hex;
     // The engine that built it (checked by pointer identity) plus a non-owning weak_ptr to its
     // CasVfs impl so destroying the plan after casvfs_destroy(engine) cannot use-after-free.
     casvfs_engine_t*                engine = nullptr;
@@ -476,6 +480,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
             return plan->target->is_contiguous() ? CASVFS_ERR_CORRUPT : CASVFS_ERR_INVALID_ARG;
         }
         plan->ranges = std::move(ranges);
+        plan->pack_hex.clear();
+        plan->pack_hex.reserve(plan->ranges.size());
+        for (const auto& r : plan->ranges) {
+            plan->pack_hex.push_back(casvfs::pack_hash_hex(r.remote_pack_hash));
+        }
         plan->built  = true;
         // Release the shared references immediately after planning.
         plan->target.reset();
@@ -500,14 +509,17 @@ CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan)
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
                                                      size_t range_index,
-                                                     const char** out_pack_name,
+                                                     const char** out_pack_hash_hex,
                                                      uint64_t* out_start_offset,
                                                      uint64_t* out_end_offset) {
     if (plan == nullptr || !plan->built || range_index >= plan->ranges.size()) {
         return CASVFS_ERR_INVALID_ARG;
     }
     const auto& r = plan->ranges[range_index];
-    if (out_pack_name != nullptr) *out_pack_name = r.remote_pack_name.c_str();
+    if (out_pack_hash_hex != nullptr) {
+        // Filled in at build time, so this cannot fail after the bounds check above.
+        *out_pack_hash_hex = plan->pack_hex[range_index].c_str();
+    }
     if (out_start_offset != nullptr) *out_start_offset = r.start_offset;
     if (out_end_offset != nullptr) *out_end_offset = r.end_offset;
     return CASVFS_OK;

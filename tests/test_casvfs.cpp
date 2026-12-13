@@ -39,6 +39,20 @@
 namespace fs = std::filesystem;
 using namespace casvfs;
 
+// The default pack path for a hash, spelled once so a layout change is a one-line test edit.
+inline std::string test_pack_path(const PackHash16& h) {
+    return pack_rel_path(PathLayout{}, h);
+}
+
+// What a host does with the hex the ABI hands out: turn it back into a path. Anything testing the
+// C ABI goes through here, so the "engine returns a hash, not a URL" contract is exercised rather
+// than accidentally bypassed by a test that still had a file name lying around.
+inline std::string test_pack_path_from_hex(const char* hex) {
+    PackHash16 h{};
+    if (hex == nullptr || !parse_pack_hash_hex(hex, h)) return {};
+    return test_pack_path(h);
+}
+
 namespace {
 
 void check(bool cond, const char* msg) {
@@ -302,7 +316,7 @@ void test_end_to_end_lifecycle() {
 
             // What a host does with those coordinates: one HTTP GET. Here the "CDN" is a pack
             // volume file on disk.
-            const fs::path ppath = tmp_root / "cdn" / pack_name;
+            const fs::path ppath = tmp_root / "cdn" / test_pack_path_from_hex(pack_name);
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
             std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open the pack a range names");
@@ -1948,7 +1962,7 @@ void test_tag_filtered_sync_and_readiness() {
 
         std::vector<VolumeStore::PendingChunk> core_chunks;
         for (const auto& r : core_ranges) {
-            const auto pack = read_file(cdn / r.remote_pack_name);
+            const auto pack = read_file(cdn / casvfs::pack_rel_path(casvfs::PathLayout{}, r.remote_pack_hash));
             for (const auto& c : r.chunks) {
                 core_chunks.push_back({c.chunk_id,
                                        std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
@@ -1994,7 +2008,7 @@ void test_tag_filtered_sync_and_readiness() {
         check(file_ranges.size() == 1, "single-file plan should be a single range");
         std::vector<VolumeStore::PendingChunk> file_chunks;
         for (const auto& r : file_ranges) {
-            const auto pack = read_file(cdn / r.remote_pack_name);
+            const auto pack = read_file(cdn / casvfs::pack_rel_path(casvfs::PathLayout{}, r.remote_pack_hash));
             for (const auto& c : r.chunks) {
                 file_chunks.push_back({c.chunk_id,
                                        std::vector<uint8_t>(pack.begin() + static_cast<std::ptrdiff_t>(c.remote_offset),
@@ -5556,7 +5570,7 @@ void test_c_abi_target_chain_end_to_end() {
             check(casvfs_plan_get_range(plan, i, &pack_name, &start, &end) ==
                       CASVFS_OK,
                   "get_range");
-            const fs::path ppath = dir / "cdn" / pack_name;
+            const fs::path ppath = dir / "cdn" / test_pack_path_from_hex(pack_name);
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
             std::ifstream pfs(ppath, std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open pack");
@@ -5686,7 +5700,7 @@ void test_c_abi_target_chain_end_to_end() {
             check(casvfs_plan_get_range(plan, i, &pack_name, &start, &end) ==
                       CASVFS_OK,
                   "range");
-            const fs::path ppath = dir / "cdn" / pack_name;
+            const fs::path ppath = dir / "cdn" / test_pack_path_from_hex(pack_name);
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
             std::ifstream pfs(ppath, std::ios::binary);
             pfs.seekg(static_cast<std::streamoff>(start));
@@ -6153,7 +6167,7 @@ void test_plan_handle_rejects_bad_range_bytes() {
     check(want > 0 && pack_name != nullptr, "the range must not be empty");
 
     // Read the real bytes so a valid commit is possible later.
-    const fs::path ppath = dir / "cdn" / pack_name;
+    const fs::path ppath = dir / "cdn" / test_pack_path_from_hex(pack_name);
     std::vector<uint8_t> good(want);
     {
         std::ifstream pfs(ppath, std::ios::binary);
@@ -6684,9 +6698,12 @@ void test_cli_retain_and_verify() {
 
     // verify must catch a pack that is still referenced but gone.
     const fs::path base_pack = fs::path(cdn) / p201;
-    const fs::path parked = root / (p201 + ".parked");
+    // p201 is a relative path (the default layout puts packs under pack/), so the parked copy
+    // needs that subtree to exist before a rename into it can succeed.
+    const fs::path parked = root / "parked" / fs::path(p201).filename();
     {
         std::error_code ec;
+        fs::create_directories(parked.parent_path(), ec);
         fs::rename(base_pack, parked, ec);
         check(!ec, "parking the v201 pack failed");
     }
@@ -6729,15 +6746,20 @@ void test_cli_retain_and_verify() {
                             "--salt", salt_hex,
                             "--key", "0:" + key_hex}, &out) == 0,
               ("stray fixture pack failed: " + out).c_str());
-        const std::string orphan = "pack_0123456789abcdef0123456789abcdef.bin";
+        const std::string orphan = "pack/0123456789abcdef0123456789abcdef.bin";
+        fs::create_directories(dir / "pack");
         write_file(dir / orphan, {'x'});
-        write_file(dir / "pack_not_a_valid_hash.bin", {'x'});
+        // Same directory as real packs, but the name is not a canonical <hash> path: retain must
+        // report it and leave it alone rather than classifying it.
+        write_file(dir / "pack" / "pack_not_a_valid_hash.bin", {'x'});
 
         check(run_cli(exe, {"retain", "--cdn", dir.string()}, &out) == 0,
               ("retain on the stray fixture failed: " + out).c_str());
         check(out.find(orphan) != std::string::npos,
               ("orphan content-addressed pack must be listed as deletable: " + out).c_str());
-        check(out.find("ignoring pack_not_a_valid_hash.bin") != std::string::npos,
+        // A file named like a pack but with a malformed hash sits outside the template entirely,
+        // so retain reports it and leaves it alone.
+        check(out.find("pack_not_a_valid_hash.bin") != std::string::npos,
               ("the stray file should be called out: " + out).c_str());
     }
 
@@ -6994,14 +7016,14 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         check(ranges.size() == 3,
               ("ranges across distinct packs must stay separate, got " +
                std::to_string(ranges.size())).c_str());
-        check(ranges[0].remote_pack_name == pack_name_for(hA) &&
+        check(ranges[0].remote_pack_hash == hA &&
                   ranges[0].chunks.size() == 2 && ranges[0].start_offset == 0 &&
                   ranges[0].end_offset == 199,
               "first range must merge hA chunks");
-        check(ranges[1].remote_pack_name == pack_name_for(hB) &&
+        check(ranges[1].remote_pack_hash == hB &&
                   ranges[1].chunks.size() == 1,
               "second range must be hB");
-        check(ranges[2].remote_pack_name == pack_name_for(hC) &&
+        check(ranges[2].remote_pack_hash == hC &&
                   ranges[2].chunks.size() == 1,
               "third range must be hC");
         fs::remove_all(dir, ec);
@@ -7188,27 +7210,28 @@ void test_pack_name_roundtrips_past_the_padded_width() {
     h2.fill(0xFFu);
 
     for (const PackHash16& h : {h0, h1, h2}) {
-        const std::string name = pack_name_for(h);
+        const std::string name = test_pack_path(h);
         check(name.size() == 41, "pack_name_for must have exact length 41");
         PackHash16 parsed{};
-        check(parse_pack_name(name, parsed),
+        check(parse_pack_rel_path(PathLayout{}, name, parsed),
               ("a generated pack name must parse back: " + name).c_str());
         check(parsed == h, ("round-trip hash mismatch: " + name).c_str());
-        check(pack_name_for(parsed) == name,
+        check(test_pack_path(parsed) == name,
               ("regenerating from parsed hash must match: " + name).c_str());
     }
 
     auto rejects = [](const char* name) {
         PackHash16 parsed{};
-        return !parse_pack_name(name, parsed);
+        return !parse_pack_rel_path(PathLayout{}, name, parsed);
     };
-    check(rejects("pack_0123456789ABCDEF0123456789abcdef.bin"), "uppercase hex must be rejected");
-    check(rejects("pack_0123456789abcdef0123456789abcde.bin"), "31-char hex must be rejected");
-    check(rejects("pack_0123456789abcdef0123456789abcdef0.bin"), "33-char hex must be rejected");
-    check(rejects("pack_0123456789abcdef0123456789abcdeg.bin"), "non-hex char must be rejected");
-    check(rejects("pack_0123456789abcdef0123456789abcdef.pak"), "wrong suffix must be rejected");
-    check(rejects("pak__0123456789abcdef0123456789abcdef.bin"), "wrong prefix must be rejected");
+    check(rejects("pack/0123456789ABCDEF0123456789abcdef.bin"), "uppercase hex must be rejected");
+    check(rejects("pack/0123456789abcdef0123456789abcde.bin"), "31-char hex must be rejected");
+    check(rejects("pack/0123456789abcdef0123456789abcdef0.bin"), "33-char hex must be rejected");
+    check(rejects("pack/0123456789abcdef0123456789abcdeg.bin"), "non-hex char must be rejected");
+    check(rejects("pack/0123456789abcdef0123456789abcdef.pak"), "wrong suffix must be rejected");
+    check(rejects("pak/0123456789abcdef0123456789abcdef.bin"), "wrong prefix must be rejected");
     check(rejects("pack_v0100_base_000.bin"), "legacy pack name must be rejected");
+    check(rejects("0123456789abcdef0123456789abcdef.bin"), "a bare file name must be rejected");
 
     std::cout << "[PASS] test_pack_name_roundtrips_past_the_padded_width\n";
 }
@@ -7422,7 +7445,7 @@ void test_pack_auto_patch_and_client_release_index() {
             uint64_t start = 0, end = 0;
             check(casvfs_plan_get_range(plan, i, &pack_name, &start, &end) ==
                       CASVFS_OK, "get_range failed");
-            std::ifstream pfs(dir / "cdn" / pack_name,
+            std::ifstream pfs(dir / "cdn" / test_pack_path_from_hex(pack_name),
                               std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open a pack the plan named");
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
@@ -8007,7 +8030,7 @@ void test_base_release_still_patches_from_its_predecessor() {
         uint64_t start = 0, end = 0;
         check(casvfs_plan_get_range(plan, i, &pack_name, &start, &end) == CASVFS_OK,
               "get_range failed");
-        std::ifstream pfs(dir / "cdn" / pack_name, std::ios::binary);
+        std::ifstream pfs(dir / "cdn" / test_pack_path_from_hex(pack_name), std::ios::binary);
         check(static_cast<bool>(pfs), "cannot open a pack the plan named");
         std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
         pfs.seekg(static_cast<std::streamoff>(start));
@@ -8545,13 +8568,18 @@ void test_readonly_seed_overlay_lifecycle() {
         check(load_manifest_file((dir / "hot_cdn" / "manifest_v0101.bin").string(), m101),
               "v101 manifest unreadable");
 
-        // Copy the new release's packs next to the seed's so one cdn directory serves both.
-        for (fs::directory_iterator it(fsutf8::path_from_utf8((dir / "hot_cdn").string()), ec), end;
+        // Copy the new release's packs next to the seed's so one cdn directory serves both. Packs
+        // live under <cdn>/pack/, so the copy has to walk that subtree and land in the same place.
+        {
+            std::error_code mk_ec;
+            fs::create_directories(dir / "seed_cdn" / "pack", mk_ec);
+        }
+        for (fs::directory_iterator it(fsutf8::path_from_utf8((dir / "hot_cdn" / "pack").string()),
+                                       ec), end;
              !ec && it != end; it.increment(ec)) {
             if (it->path().extension() != ".bin") continue;
             const std::string name = fsutf8::utf8_from_path(it->path().filename());
-            if (name.rfind("pack_", 0) != 0) continue;
-            fs::copy_file(it->path(), dir / "seed_cdn" / name,
+            fs::copy_file(it->path(), dir / "seed_cdn" / "pack" / name,
                           fs::copy_options::overwrite_existing, ec);
         }
 
@@ -9445,7 +9473,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
             check(casvfs_plan_get_range(plan, i, &pack_name, &start, &end) ==
                       CASVFS_OK,
                   "get_range failed");
-            std::ifstream pfs(dir / "cdn" / pack_name,
+            std::ifstream pfs(dir / "cdn" / test_pack_path_from_hex(pack_name),
                               std::ios::binary);
             check(static_cast<bool>(pfs), "cannot open pack");
             std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
@@ -11075,12 +11103,12 @@ void test_path_layout_templates_and_validation() {
     for (size_t i = 0; i < 16; ++i) sample_hash[i] = static_cast<uint8_t>(i);
     const std::string sample_hex = pack_hash_hex(sample_hash);
 
-    // 1. Default layout matches the content-addressed flat convention.
+    // 1. Default layout puts packs under pack/, named by the content hash.
     {
         PathLayout def{};
         std::string err;
         check(validate_layout(def, err), ("default layout must be valid: " + err).c_str());
-        check(pack_rel_path(def, sample_hash) == "pack_" + sample_hex + ".bin",
+        check(pack_rel_path(def, sample_hash) == "pack/" + sample_hex + ".bin",
               "default pack path mismatch");
         check(manifest_rel_path(def, 100) == "manifest_v0100.bin", "default manifest path mismatch");
         check(release_rel_path(def, 100) == "release_v0100.json", "default release path mismatch");
@@ -11508,7 +11536,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         check(m1.pack_table.size() == 1 && m1.pack_table[0].flags == 0,
               "v1 must produce 1 unsealed tail volume");
         const PackHash16 h1 = m1.pack_table[0].pack_hash;
-        const fs::path p1_path = cdn / pack_name_for(h1);
+        const fs::path p1_path = cdn / test_pack_path(h1);
         const auto p1_bytes_orig = read_file(p1_path.string());
         check(file_blake3_16(p1_path) == h1, "v1 pack filename hash must match file content BLAKE3");
 
@@ -11524,7 +11552,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         check(read_file(p1_path.string()) == p1_bytes_orig,
               "v1 old tail file bytes must remain completely immutable");
 
-        const fs::path p2_path = cdn / pack_name_for(h2);
+        const fs::path p2_path = cdn / test_pack_path(h2);
         const auto p2_bytes_orig = read_file(p2_path.string());
 
         write_file(src / "a/f3.bin", f3);
@@ -11611,7 +11639,7 @@ void test_cdn_volume_lifecycle_and_compact() {
                 uint64_t s = 0, e = 0;
                 check(casvfs_plan_get_range(plan, i, &pname, &s, &e) == CASVFS_OK, "get_range");
                 std::vector<uint8_t> buf(static_cast<size_t>(e - s + 1));
-                std::ifstream pfs(cdn / pname, std::ios::binary);
+                std::ifstream pfs(cdn / test_pack_path_from_hex(pname), std::ios::binary);
                 check(static_cast<bool>(pfs), ("cannot open " + std::string(pname)).c_str());
                 pfs.seekg(static_cast<std::streamoff>(s));
                 pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -11808,10 +11836,10 @@ void test_cdn_volume_lifecycle_and_compact() {
             const std::string keep_sec = rout.substr(keep_pos, drop_pos - keep_pos);
             const std::string drop_sec = rout.substr(drop_pos);
             for (const auto& pv : m5.pack_table) {
-                check(keep_sec.find(pack_name_for(pv.pack_hash)) != std::string::npos,
+                check(keep_sec.find(pack_rel_path(casvfs::PathLayout{}, pv.pack_hash)) != std::string::npos,
                       "retain must keep every live pack of v5");
             }
-            check(drop_sec.find("pack_") != std::string::npos,
+            check(drop_sec.find("pack/") != std::string::npos,
                   ("retain must list superseded/compacted packs as deletable: " + rout).c_str());
         }
 
@@ -11831,7 +11859,7 @@ void test_cdn_volume_lifecycle_and_compact() {
                 break;
             }
         }
-        const fs::path tail_file = cdn / pack_name_for(tail_h);
+        const fs::path tail_file = cdn / test_pack_path(tail_h);
         check(fs::exists(tail_file), "tail file must exist before truncation test");
 
         // Snapshot directory entries before failed run.

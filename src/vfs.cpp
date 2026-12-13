@@ -1738,7 +1738,6 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
         }
         MergedRangeRequest req{};
         req.remote_pack_hash = item.pack_hash;
-        req.remote_pack_name = pack_name_for(item.pack_hash);
         req.start_offset     = c_start;
         req.end_offset       = c_end;
         req.chunks.push_back(c);

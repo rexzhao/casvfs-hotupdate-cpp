@@ -1127,8 +1127,8 @@ int cmd_plan(int argc, char** argv) {
     if (!manifest_path.empty() && !load_manifest_or_explain(manifest_path, release)) return 1;
 
     casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    cfg.seed_dir    = targs.seed_dir;
+    cfg.storage_dir        = store_dir;
+    cfg.seed_dir           = targs.seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir
@@ -1242,7 +1242,8 @@ int cmd_plan(int argc, char** argv) {
                   << "  \"ranges\": [\n";
         for (size_t i = 0; i < ranges.size(); ++i) {
             const auto& r = ranges[i];
-            std::cout << "    {\"pack_name\": \"" << r.remote_pack_name << "\""
+            std::cout << "    {\"pack_name\": \""
+                      << pack_rel_path(targs.path_layout, r.remote_pack_hash) << "\""
                       << ", \"start_offset\": " << r.start_offset
                       << ", \"end_offset\": " << r.end_offset
                       << ", \"length\": " << (r.end_offset - r.start_offset + 1)
@@ -1456,9 +1457,9 @@ int cmd_sync(int argc, char** argv) {
     casvfs::Manifest target = release;
 
     casvfs::VfsConfig cfg{};
-    cfg.storage_dir     = store_dir;
-    cfg.max_volume_size = max_volume_size;
-    cfg.seed_dir        = targs.seed_dir;
+    cfg.storage_dir        = store_dir;
+    cfg.max_volume_size    = max_volume_size;
+    cfg.seed_dir           = targs.seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
@@ -2482,7 +2483,11 @@ int cmd_retain(int argc, char** argv) {
             if (!parse_pack_rel_path(layout, file.name, file.hash)) {
                 const fs::path full_p = casvfs::fsutf8::path_from_utf8(kv.second);
                 const std::string fname = casvfs::fsutf8::utf8_from_path(full_p.filename());
-                if (fname.rfind("pack_", 0) == 0 && full_p.extension() == ".bin") {
+                const bool looks_like_stray_pack =
+                    full_p.extension() == ".bin" &&
+                    fname.rfind("manifest", 0) != 0 &&
+                    (fname.rfind("pack_", 0) == 0 || file.name.find('/') != std::string::npos);
+                if (looks_like_stray_pack) {
                     std::cout.flush();
                     std::cerr << "note: ignoring " << file.name
                               << " (does not match pack-path '" << layout.pack << "')\n";

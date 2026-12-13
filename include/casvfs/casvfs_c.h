@@ -185,9 +185,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
  *     size_t n = 0;
  *     casvfs_plan_build(plan, &n, NULL);
  *     for (size_t i = 0; i < n; ++i) {
- *         const char* pack_name; uint64_t start, end;
- *         casvfs_plan_get_range(plan, i, &pack_name, &start, &end);
- *         fetch(pack_name, start, end, &buf, &len); // the host's HTTP layer
+ *         const char* pack_hash; uint64_t start, end;
+ *         casvfs_plan_get_range(plan, i, &pack_hash, &start, &end);
+ *         fetch(pack_url(pack_hash), start, end, &buf, &len); // the host's HTTP layer
  *         casvfs_plan_commit_range(engine, plan, i, buf, len);
  *     }
  *     casvfs_plan_flush(engine, plan);
@@ -279,13 +279,22 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
 /* How many HTTP requests this plan describes. 0 before the plan is built. */
 CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan);
 
-/* The range at `range_index`: which pack volume to ask for (`out_pack_name` receives a read-only
- * NUL-terminated "pack_<32-lowercase-hex>.bin" pointer owned by `plan`), and an inclusive byte
- * span (HTTP "Range: bytes=start-end"). Returns CASVFS_ERR_INVALID_ARG for a NULL plan, an index
- * past the end, or a plan that has not been built. Any output pointer may be NULL to skip it. */
+/* The range at `range_index`: which pack to ask for and an inclusive byte span (HTTP
+ * "Range: bytes=start-end"). Returns CASVFS_ERR_INVALID_ARG for a NULL plan, an index past the
+ * end, or a plan that has not been built. Any output pointer may be NULL to skip it.
+ *
+ * `out_pack_hash_hex` receives a read-only NUL-terminated string owned by `plan`: 32 lowercase hex
+ * characters naming the pack by a hash of its own bytes. It stays valid until the plan is
+ * destroyed; do not free it.
+ *
+ * The engine deliberately does not return a path. Where packs live on the CDN is a project-level
+ * convention (a path template shared by the packer and the host), not something the wire should
+ * carry twice - a copy on the wire is a copy that can drift from the one that produced the
+ * files. Turn the hash into a URL with that same template: for the default layout that is
+ * "pack/<hex>.bin". */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
                                                      size_t range_index,
-                                                     const char** out_pack_name,
+                                                     const char** out_pack_hash_hex,
                                                      uint64_t* out_start_offset,
                                                      uint64_t* out_end_offset);
 

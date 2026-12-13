@@ -185,9 +185,10 @@ struct IndexRecord {
     uint32_t comp_len = 0;
 };
 
-// Merged HTTP Range download request
+// Merged HTTP Range download request. A pack is identified by the hash of its own bytes; turning
+// that into a URL is the host's business, because the layout is a project convention rather than
+// something the wire carries.
 struct MergedRangeRequest {
-    std::string                    remote_pack_name; // "pack_<32-lowercase-hex>.bin"
     PackHash16                     remote_pack_hash{};
     uint64_t                       start_offset     = 0;
     uint64_t                       end_offset       = 0; // inclusive byte end (HTTP Range: bytes=start-end)

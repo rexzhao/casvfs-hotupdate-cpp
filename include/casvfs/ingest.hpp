@@ -47,7 +47,7 @@ struct IngestOptions {
     // Directory for CI-side metadata (release_vNNNN.json, build_vNNNN.conf, manifest_vNNNN.bin.md5.zst).
     // Empty defaults to output_dir so co-located layouts keep working out of the box.
     std::string meta_dir;
-    // Directory holding historical pack_<hash>.bin volumes for tail carry-over and local compact.
+    // Directory holding historical pack/<hash>.bin volumes for tail carry-over and local compact.
     // Empty defaults to output_dir.
     std::string prev_pack_dir;
     uint32_t    version    = 1;
@@ -186,7 +186,7 @@ struct IngestReport {
     uint64_t bytes_skipped      = 0;
     std::string manifest_path;      // the manifest this run published
     std::string pack_path;          // first pack volume emitted by this run (if any)
-    std::vector<std::string> pack_paths; // pack_<hash>.bin paths emitted by this run
+    std::vector<std::string> pack_paths; // pack/<hash>.bin paths emitted by this run
     std::string release_index_path;
     std::string build_config_path;   // build_vNNNN.conf: the settings this run used
 
@@ -251,7 +251,7 @@ long read_digest_sidecar(const std::string& path,
 // Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
 // + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, carries over any
 // unsealed tail volume and compacts dead sealed volumes above compact_dead_ratio, and writes one
-// manifest and content-addressed pack_<32-hex>.bin volumes into opts.output_dir plus release
+// manifest and content-addressed pack/<32-hex>.bin volumes into opts.output_dir plus release
 // metadata into opts.meta_dir (defaulting to opts.output_dir).
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error);
 
