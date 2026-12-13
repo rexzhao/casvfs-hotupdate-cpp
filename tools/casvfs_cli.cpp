@@ -688,6 +688,30 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
+    // `--prev-manifest` says where reuse may come from, not what has already been published.
+    // Asking to pack v100 with `--prev-manifest 99` while v101 sits in --out would otherwise slip
+    // past the library's newest-version gate, so look at what the output directory actually holds.
+    {
+        std::vector<std::pair<std::string, std::string>> on_disk;
+        std::string scan_err;
+        if (casvfs::scan_layout_files(opts.output_dir, opts.path_layout.manifest, on_disk, scan_err)) {
+            uint32_t newest = 0;
+            for (const auto& kv : on_disk) {
+                uint32_t v = 0;
+                if (!casvfs::parse_manifest_rel_path(opts.path_layout, kv.first, v)) continue;
+                if (v > newest) newest = v;
+            }
+            if (newest > opts.version) {
+                std::cerr << "Cannot pack v" << opts.version << ": v" << newest
+                          << " already exists in " << opts.output_dir << " and is newer.\n"
+                          << "Re-packing an older version would invalidate the patches and the\n"
+                          << "retention chain that descend from it - pack the newest version, or\n"
+                          << "move forward to a new one.\n";
+                return 1;
+            }
+        }
+    }
+
     // Digests of the newest previous release, so an unchanged file can be carried over instead
     // of re-read. Missing or malformed is not an error: the sidecar only accelerates, and a
     // release packed before it existed simply takes the full path.

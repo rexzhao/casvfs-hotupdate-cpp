@@ -660,6 +660,24 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_map<Hash32, KnownChunkLoc, Hash32Hash> known_chunks;
     std::unordered_map<PackHash16, PackVolumeEntry, PackHash16Hash> hist_pack_info;
 
+    // A version may only be packed while it is the newest one. Rewriting an older version would
+    // invalidate everything that descends from it: the patch published as v100 -> v101 was
+    // computed against v100 as it was, and the retention chain says v101 keeps v100's bytes alive.
+    // Replacing v100's manifest afterwards leaves holders of that patch assembling a client out of
+    // two different v100 releases - silently, because every individual file still passes its own
+    // digest. The version is also what a client compares against, so an older one can never be
+    // delivered again anyway.
+    for (const auto& pm : opts.previous_manifests) {
+        if (pm.version > opts.version) {
+            out_error = "cannot pack v" + std::to_string(opts.version) +
+                        ": v" + std::to_string(pm.version) +
+                        " already exists and is newer. Re-packing an older version would "
+                        "invalidate the patches and the retention chain that descend from it - "
+                        "pack the newest version, or move forward to a new one.";
+            return false;
+        }
+    }
+
     // Sort previous manifests ascending by version so newest always overwrites older locations.
     std::vector<const Manifest*> prev_ordered;
     prev_ordered.reserve(opts.previous_manifests.size());

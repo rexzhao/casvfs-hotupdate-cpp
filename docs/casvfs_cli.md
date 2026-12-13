@@ -300,6 +300,14 @@ casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
 
 开启后若 `--out` 里已有 `manifest_v0100.bin`，CLI 会自动把它加进复用来源（不必再写 `--prev-manifest 100`）；没有则与首次打包相同。
 
+**只有最新版本可以重打。** `--out` 里已经存在更高版本时，重打低版本会被直接拒绝：
+
+```
+Cannot pack v100: v101 already exists in ./cdn and is newer.
+```
+
+发布是追加的——`v100 -> v101` 的补丁是针对当时那份 v100 算出来的，`retained_versions` 也承诺 v101 依赖的那些字节还在。事后再换掉 v100 的清单，手里有那个补丁的客户端会拼出两份不同 v100 混合的客户端，而且每个文件各自的摘要都能对上，静默出错。要改历史就是整条链重打；正常发布只能前进。
+
 **按 tag 分包进游戏**
 
 ```bash

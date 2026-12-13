@@ -11430,6 +11430,71 @@ void test_cli_custom_path_layout_end_to_end() {
     std::cout << "[PASS] test_cli_custom_path_layout_end_to_end\n";
 }
 
+// Publishing is append-only in practice, and the version number is what makes that work: a patch
+// is computed against one specific older release, and the retention chain keeps that release's
+// bytes alive for it. Re-packing an older version after a newer one exists would rewrite the
+// bytes under a promise already made about them.
+void test_repacking_an_older_version_is_rejected() {
+    const fs::path root = test_temp_root() / "casvfs_no_older_repack";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("OldSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("OldKey0"), 7);
+    const fs::path src = root / "src";
+    const fs::path cdn = root / "cdn";
+    write_file(src / "ab/a.bin", std::vector<uint8_t>(8000, 0x41));
+
+    auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, std::string& err) {
+        IngestOptions o{};
+        o.input_dir          = src.string();
+        o.output_dir         = cdn.string();
+        o.version            = ver;
+        o.salt_id            = 1;
+        o.global_salt        = salt;
+        o.envelope_keys[0]   = key0;
+        o.cdc_config         = FastCdcConfig{4096, 8192, 16384};
+        o.auto_patch         = false;
+        o.previous_manifests = prev;
+        o.reuse_same_version = true;  // a checkpoint must not be able to bypass the ordering rule
+        IngestReport rep{};
+        return run_ingest(o, rep, err);
+    };
+
+    auto load = [&](uint32_t ver, Manifest& out) {
+        return load_manifest_file((cdn / manifest_rel_path(ver)).string(), out);
+    };
+
+    std::string err;
+    check(pack(99, {}, err), ("v99 must pack: " + err).c_str());
+    Manifest m99{};
+    check(load(99, m99), "v99 manifest unreadable");
+    check(pack(100, {m99}, err), ("v100 must pack: " + err).c_str());
+    Manifest m100{};
+    check(load(100, m100), "v100 manifest unreadable");
+    check(pack(101, {m99, m100}, err), ("v101 must pack: " + err).c_str());
+    Manifest m101{};
+    check(load(101, m101), "v101 manifest unreadable");
+
+    // v100 is no longer the newest, so it may not be rewritten - not even with the checkpoint
+    // flag, which is about reuse sources and has nothing to say about ordering.
+    err.clear();
+    check(!pack(100, {m99, m100, m101}, err),
+          "re-packing v100 while v101 exists must be rejected");
+    check(err.find("is newer") != std::string::npos,
+          ("the rejection must say a newer version exists: " + err).c_str());
+    check(err.find("v101") != std::string::npos,
+          ("the rejection must name the newer version: " + err).c_str());
+
+    // The newest version itself is still re-packable.
+    err.clear();
+    check(pack(101, {m99, m100, m101}, err),
+          ("re-packing the newest version must stay allowed: " + err).c_str());
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_repacking_an_older_version_is_rejected\n";
+}
+
 // Developing a version means re-packing the same number repeatedly. Content-addressed packs make
 // that cheap to support: the previous attempt's bytes are still on disk under names that cannot be
 // confused with anything else, so it can serve as a read-only checkpoint instead of being thrown
@@ -12276,6 +12341,7 @@ int main() {
     test_blake3_abi_matches_the_published_digests();
     test_path_layout_templates_and_validation();
     test_cli_custom_path_layout_end_to_end();
+    test_repacking_an_older_version_is_rejected();
     test_reuse_same_version_repack_checkpoint();
     test_cdn_volume_lifecycle_and_compact();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
