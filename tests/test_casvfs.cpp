@@ -6440,6 +6440,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
     //    second volume once the smaller rebuild fits in one.
     write_file(src / "ab/c.bin", fill_bytes(48 * 1024, 3));
     write_file(src / "ab/d.bin", fill_bytes(48 * 1024, 4));
+    std::vector<std::string> first_attempt_packs;
     {
         IngestOptions d = base_opts;
         d.version       = 101;
@@ -6453,6 +6454,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
                std::to_string(r101a.pack_paths.size())).c_str());
         check(fs::exists(r101a.pack_paths[1]),
               "v101 first pack should produce volume 1");
+        first_attempt_packs = r101a.pack_paths;
     }
 
     // Shrink v101 so the rebuild writes fewer bytes/volumes than the first attempt and still
@@ -6476,6 +6478,37 @@ void test_repacking_the_same_version_acts_as_fresh() {
         const std::string idx(reinterpret_cast<const char*>(idx_bytes.data()), idx_bytes.size());
         check(idx.find("\"retained_versions\": [100]") != std::string::npos,
               ("v101 rebuild must not list itself in retained_versions: " + idx).c_str());
+
+        // The rebuild overwrote manifest_v0101.bin, so the volumes only the first attempt named
+        // are unreachable now. Developing a version means packing it over and over; if each
+        // attempt kept its volumes the pack directory would grow without bound.
+        for (const auto& p : first_attempt_packs) {
+            const bool still_published =
+                std::any_of(r101b.pack_paths.begin(), r101b.pack_paths.end(),
+                            [&](const std::string& q) { return q == p; });
+            if (still_published) continue;
+            check(!fs::exists(casvfs::fsutf8::path_from_utf8(p)),
+                  ("a volume the old manifest named and the new one does not must be deleted: " + p)
+                      .c_str());
+        }
+        // And nothing accumulated: the directory holds exactly what the current manifest names.
+        size_t on_disk = 0;
+        {
+            std::error_code ec_iter;
+            for (fs::directory_iterator it(casvfs::fsutf8::path_from_utf8(root.string() + "/cdn/pack"),
+                                           ec_iter),
+                 end; !ec_iter && it != end; it.increment(ec_iter)) {
+                if (it->is_regular_file(ec_iter)) ++on_disk;
+            }
+        }
+        // v100's volumes are still referenced by v100's manifest, so they stay; the only thing
+        // that must not survive is a volume no manifest names any more.
+        std::set<std::string> should_exist(r100.pack_paths.begin(), r100.pack_paths.end());
+        should_exist.insert(r101b.pack_paths.begin(), r101b.pack_paths.end());
+        check(on_disk == should_exist.size(),
+              ("the pack directory must hold exactly the volumes the manifests name, found " +
+               std::to_string(on_disk) + " for " + std::to_string(should_exist.size()) +
+               " referenced").c_str());
     }
 
     // 2. Re-packing v200 with the exact same config must still emit v101->v200 patch cleanly.

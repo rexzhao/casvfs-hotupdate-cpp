@@ -699,6 +699,29 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                      [](const Manifest* a, const Manifest* b) { return a->version < b->version; });
     const Manifest* newest_prev = prev_ordered.empty() ? nullptr : prev_ordered.back();
 
+    // Re-packing a version overwrites its manifest, so every volume only that manifest named is
+    // an orphan the moment this run commits - nothing written from here on can refer to it.
+    // Developing a version means packing it repeatedly, and without this each attempt leaves a
+    // full set of dead volumes behind.
+    //
+    // A release for a *new* version must not do this: its predecessor's manifest stays on disk
+    // and still points into those volumes, and they are exactly what the next release copies its
+    // unchanged chunks out of. Packing an older version is refused above, so a re-pack can never
+    // have a successor that still depends on it.
+    Manifest overwritten_manifest{};
+    bool overwriting_own_manifest = false;
+    {
+        const std::string self_path =
+            manifest_file_path(opts.output_dir, opts.path_layout, opts.version);
+        std::error_code self_ec;
+        if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(self_path), self_ec) && !self_ec) {
+            if (load_manifest_file(self_path, overwritten_manifest) &&
+                overwritten_manifest.version == opts.version) {
+                overwriting_own_manifest = true;
+            }
+        }
+    }
+
     for (const Manifest* pm : prev_ordered) {
         const bool is_newest = (pm == newest_prev);
         for (const auto& pv : pm->pack_table) {
@@ -1286,6 +1309,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Build Manifest::pack_table: only volumes actually referenced by this release, deduplicated
     // and sorted deterministically by pack_hash.
     std::map<PackHash16, PackVolumeEntry> live_pack_map;
+    // Kept past the manifest's scope: deleting the volumes this run orphaned happens after the
+    // commit, and this is the only place the surviving set is known.
+    std::unordered_set<PackHash16, PackHash16Hash> published_packs;
+    published_packs.reserve(64);
     for (const auto& kv : env_chunk_order) {
         for (const Hash32& cid : kv.second) {
             const auto fit = final_chunk_loc.find(cid);
@@ -1316,6 +1343,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     for (const auto& kv : live_pack_map) {
         const uint32_t idx = static_cast<uint32_t>(manifest.pack_table.size());
         manifest.pack_table.push_back(kv.second);
+        published_packs.insert(kv.first);
         pack_hash_to_idx[kv.first] = idx;
         if ((kv.second.flags & kPackFlagSealed) != 0) {
             out_report.sealed_pack_count++;
@@ -1397,6 +1425,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Publish in dependency order: all pack volumes first, then the manifest that points into them.
     if (!pack_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
+
+    // Delete what this re-pack orphaned. The manifest that named those volumes has just been
+    // overwritten, so they are unreachable and will stay that way.
+    if (overwriting_own_manifest) {
+        for (const auto& pv : overwritten_manifest.pack_table) {
+            if (published_packs.find(pv.pack_hash) != published_packs.end()) continue;
+            const std::string stale = join_layout_path(
+                opts.output_dir, pack_rel_path(opts.path_layout, pv.pack_hash));
+            std::error_code rm_ec;
+            fs::remove(casvfs::fsutf8::path_from_utf8(stale), rm_ec);
+        }
+    }
 
     // Size and digest of what was just published, read back from disk. Both are published in the
     // release index so a client can decide whether the manifest is worth its bytes before asking
