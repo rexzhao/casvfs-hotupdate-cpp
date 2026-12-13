@@ -1426,15 +1426,100 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (!pack_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
 
-    // Delete what this re-pack orphaned. The manifest that named those volumes has just been
-    // overwritten, so they are unreachable and will stay that way.
+    // Delete what this re-pack orphaned. Only volumes exclusive to the overwritten manifest may be
+    // removed: any volume still referenced by the newly published manifest, by another version's
+    // manifest (passed in previous_manifests or present in output_dir), or by a patch targeting an
+    // earlier version must stay intact. If scanning or reading an older manifest/patch fails, skip
+    // the sweep rather than risk deleting a live historical volume.
     if (overwriting_own_manifest) {
+        std::vector<PackHash16> candidates;
         for (const auto& pv : overwritten_manifest.pack_table) {
-            if (published_packs.find(pv.pack_hash) != published_packs.end()) continue;
-            const std::string stale = join_layout_path(
-                opts.output_dir, pack_rel_path(opts.path_layout, pv.pack_hash));
-            std::error_code rm_ec;
-            fs::remove(casvfs::fsutf8::path_from_utf8(stale), rm_ec);
+            if (published_packs.find(pv.pack_hash) == published_packs.end()) {
+                candidates.push_back(pv.pack_hash);
+            }
+        }
+        if (!candidates.empty()) {
+            std::unordered_set<PackHash16, PackHash16Hash> protected_packs = published_packs;
+            for (const auto& pm : opts.previous_manifests) {
+                if (pm.version == opts.version) continue;
+                for (const auto& pv : pm.pack_table) protected_packs.insert(pv.pack_hash);
+            }
+
+            bool scan_ok = true;
+            std::vector<std::pair<std::string, std::string>> manifest_files;
+            std::string scan_err;
+            if (!scan_layout_files(opts.output_dir, opts.path_layout.manifest, manifest_files,
+                                   scan_err)) {
+                scan_ok = false;
+            } else {
+                for (const auto& kv : manifest_files) {
+                    uint32_t ver = 0;
+                    if (!parse_manifest_rel_path(opts.path_layout, kv.first, ver)) continue;
+                    if (ver == opts.version) continue;
+                    Manifest other{};
+                    if (!load_manifest_file(kv.second, other)) {
+                        scan_ok = false;
+                        break;
+                    }
+                    for (const auto& pv : other.pack_table) protected_packs.insert(pv.pack_hash);
+                }
+            }
+
+            if (scan_ok) {
+                std::vector<std::pair<std::string, std::string>> patch_files;
+                if (!scan_layout_files(opts.output_dir, opts.path_layout.patch, patch_files,
+                                       scan_err)) {
+                    scan_ok = false;
+                } else {
+                    for (const auto& kv : patch_files) {
+                        uint32_t from = 0, to = 0, pid = 0;
+                        if (!parse_patch_rel_path(opts.path_layout, kv.first, from, to, pid)) continue;
+                        if (to == opts.version) continue;
+                        PatchManifest pm{};
+                        if (!load_patch_manifest_file(kv.second, pm)) {
+                            scan_ok = false;
+                            break;
+                        }
+                        for (const auto& pv : pm.manifest.pack_table) {
+                            protected_packs.insert(pv.pack_hash);
+                        }
+                    }
+                }
+            }
+
+            if (!scan_ok) {
+                std::fprintf(stderr,
+                             "warning: skipping re-pack orphan pack cleanup (could not read all "
+                             "historical manifests/patches in %s)\n",
+                             opts.output_dir.c_str());
+            } else {
+                for (const auto& ph : candidates) {
+                    if (protected_packs.find(ph) != protected_packs.end()) continue;
+                    const std::string stale = join_layout_path(
+                        opts.output_dir, pack_rel_path(opts.path_layout, ph));
+                    std::error_code rm_ec;
+                    fs::remove(casvfs::fsutf8::path_from_utf8(stale), rm_ec);
+                }
+            }
+        }
+    }
+
+    // Remove any pre-existing patches targeting this version (single-step or roll-up) from a prior
+    // attempt. Once manifest_v<version>.bin has been replaced, every older *->version patch was
+    // computed against the overwritten build and is stale: leaving it behind would accumulate dead
+    // patch files (bumping patch_id to p0002, ...) and risk collect_chain() publishing an old
+    // attempt's patch when this re-pack skips patch generation (--no-patch, identical content, etc.).
+    {
+        std::vector<std::pair<std::string, std::string>> patch_files;
+        std::string scan_err;
+        if (scan_layout_files(opts.output_dir, opts.path_layout.patch, patch_files, scan_err)) {
+            for (const auto& kv : patch_files) {
+                uint32_t from = 0, to = 0, pid = 0;
+                if (!parse_patch_rel_path(opts.path_layout, kv.first, from, to, pid)) continue;
+                if (to != opts.version) continue;
+                std::error_code rm_ec;
+                fs::remove(casvfs::fsutf8::path_from_utf8(kv.second), rm_ec);
+            }
         }
     }
 
@@ -1511,50 +1596,43 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             manifest_file_path(opts.output_dir, opts.path_layout, prev_tip->version);
         const std::string cur_path = out_report.manifest_path;
 
-        // An unchanged file table needs no patch: build_patch_between would happily emit one
-        // with zero files, and a client would download it to discover there is nothing to do.
-        // Skipping keeps the chain honest - the step simply does not exist, and the chain
-        // collector treats that gap the way it treats any other.
-        const std::vector<uint8_t> prev_bytes = slurp(prev_path);
-        const std::vector<uint8_t> cur_bytes  = slurp(cur_path);
-        single_step_identical = !prev_bytes.empty() && prev_bytes == cur_bytes;
+        uint32_t pid = opts.patch_id;
+        if (pid == 0) {
+            const auto existing = scan_patches(opts.output_dir, opts.path_layout);
+            const auto it = existing.find({prev_tip->version, opts.version});
+            pid = it == existing.end() ? 1u : it->second.patch_id + 1;
+        }
 
-        if (!single_step_identical) {
-            uint32_t pid = opts.patch_id;
-            if (pid == 0) {
-                const auto existing = scan_patches(opts.output_dir, opts.path_layout);
-                const auto it = existing.find({prev_tip->version, opts.version});
-                pid = it == existing.end() ? 1u : it->second.patch_id + 1;
+        PatchBuildOptions po{};
+        po.from_manifest     = prev_path;
+        po.to_manifest       = cur_path;
+        po.output_dir        = opts.output_dir;
+        po.patch_id          = pid;
+        po.keys              = opts.envelope_keys;
+        po.compression_level = opts.compression_level;
+        po.path_layout       = opts.path_layout;
+        PatchBuildReport prep{};
+        std::string patch_err;
+        const bool built = build_patch_between(po, prep, patch_err);
+        if (built && !prep.patch_path.empty()) {
+            const std::vector<uint8_t> pb = slurp(prep.patch_path);
+            if (!pb.empty()) {
+                out_report.patch_path  = prep.patch_path;
+                out_report.patch_bytes = pb.size();
+                out_report.patch_hash  = blake3_hash(pb.data(), pb.size());
             }
-
-            PatchBuildOptions po{};
-            po.from_manifest     = prev_path;
-            po.to_manifest       = cur_path;
-            po.output_dir        = opts.output_dir;
-            po.patch_id          = pid;
-            po.keys              = opts.envelope_keys;
-            po.compression_level = opts.compression_level;
-            po.path_layout       = opts.path_layout;
-            PatchBuildReport prep{};
-            std::string patch_err;
-            const bool built = build_patch_between(po, prep, patch_err);
-            if (built && !prep.patch_path.empty()) {
-                const std::vector<uint8_t> pb = slurp(prep.patch_path);
-                if (!pb.empty()) {
-                    out_report.patch_path  = prep.patch_path;
-                    out_report.patch_bytes = pb.size();
-                    out_report.patch_hash  = blake3_hash(pb.data(), pb.size());
-                }
-            } else if (!built) {
-                // Not fatal: a release without a patch is a release whose clients fetch the
-                // full manifest. Failing the pack over it would trade a bandwidth problem for
-                // an availability one.
-                out_error.clear();
-                std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
-                             patch_err.c_str());
-            }
-            // built but no path means build_patch_between decided there was nothing to do;
-            // its skipped_reason already says why and the chain simply has no step here.
+        } else if (built) {
+            // An unchanged file table needs no patch (po.max_files is 0 here): mark it so the
+            // roll-up logic preserves the anchor and keeps sealed segments connected.
+            single_step_identical =
+                (prep.files_added == 0 && prep.files_changed == 0 && prep.files_deleted == 0);
+        } else {
+            // Not fatal: a release without a patch is a release whose clients fetch the
+            // full manifest. Failing the pack over it would trade a bandwidth problem for
+            // an availability one.
+            out_error.clear();
+            std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
+                         patch_err.c_str());
         }
     }
 

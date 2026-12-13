@@ -12658,6 +12658,222 @@ void test_patch_rollup_epochs_and_retain() {
     std::cout << "[PASS] test_patch_rollup_epochs_and_retain\n";
 }
 
+// Re-packing the newest version must clean up every intermediate pack volume and patch that only
+// the overwritten attempt produced (making the CDN look as if this run were the first pack of that
+// version), while NEVER deleting a pack volume or patch still needed by any earlier version.
+void test_repack_cleans_intermediate_artifacts_without_breaking_history() {
+    const fs::path root = test_temp_root() / "casvfs_repack_clean_keep_history";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("RepackCleanSalt"), 15);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("RepackCleanKey0"), 15);
+    const fs::path src = root / "src";
+    const fs::path cdn = root / "cdn";
+
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        uint64_t x = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            v[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return v;
+    };
+
+    const uint64_t kThresh = 60000;
+    auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, bool auto_patch,
+                    bool reuse_same, IngestReport& rep) -> Manifest {
+        IngestOptions o{};
+        o.input_dir              = src.string();
+        o.output_dir             = cdn.string();
+        o.version                = ver;
+        o.salt_id                = 1;
+        o.global_salt            = salt;
+        o.envelope_keys[0]       = key0;
+        o.max_pack_size          = kThresh;
+        o.cdc_config             = FastCdcConfig{4096, 8192, 16384};
+        o.previous_manifests     = prev;
+        o.auto_patch             = auto_patch;
+        o.reuse_same_version     = reuse_same;
+        o.patch_rollup           = true;
+        o.patch_rollup_max_steps = 8;
+        o.patch_rollup_size_ratio = 0.90;
+        std::string err;
+        check(run_ingest(o, rep, err),
+              ("repack-clean pack v" + std::to_string(ver) + " failed: " + err).c_str());
+        Manifest m{};
+        check(load_manifest_file(rep.manifest_path, m), "load manifest failed");
+        return m;
+    };
+
+    auto list_dir_files = [](const fs::path& dir) {
+        std::vector<std::string> names;
+        std::error_code lec;
+        if (!fs::is_directory(dir, lec)) return names;
+        for (fs::directory_iterator it(dir, lec), end; !lec && it != end; it.increment(lec)) {
+            if (it->is_regular_file(lec)) {
+                names.push_back(casvfs::fsutf8::utf8_from_path(it->path().filename()));
+            }
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+
+    auto check_all_packs_exist = [&](const Manifest& m, const char* label) {
+        for (const auto& pv : m.pack_table) {
+            const fs::path p = cdn / pack_rel_path(pv.pack_hash);
+            check(fs::exists(p),
+                  (std::string(label) + ": historical pack was deleted: " + p.string()).c_str());
+        }
+    };
+
+    // Part 1: Historical pack protection across re-pack.
+    // v100 seals a full volume (a.bin > kThresh) + an unsealed tail (b.bin).
+    write_file(src / "ab/a.bin", shaped(1, 76000));
+    write_file(src / "ab/b.bin", shaped(2, 18000));
+    IngestReport r100{};
+    const Manifest m100 = pack(100, {}, true, false, r100);
+    check(m100.pack_table.size() >= 2, "v100 must produce a sealed volume plus an unsealed tail");
+
+    // 1a. v101 attempt 1 is a no-op (reuses v100's unsealed tail directly).
+    IngestReport r101_noop{};
+    const Manifest m101_noop = pack(101, {m100}, true, false, r101_noop);
+    check(r101_noop.pack_paths.empty(), "no-op v101 must emit no pack");
+    (void)m101_noop;
+
+    // 1b. v101 attempt 2 adds c.bin -> carries v100's tail into a new tail volume.
+    //     v100's original tail was in overwritten_manifest.pack_table, NOT in v101b's published
+    //     packs, yet MUST survive because v100 still references it.
+    write_file(src / "ab/c.bin", shaped(3, 22000));
+    IngestReport r101_b{};
+    const Manifest m101_b = pack(101, {m100}, true, false, r101_b);
+    check_all_packs_exist(m100, "after v101 no-op->add re-pack");
+    check_all_packs_exist(m101_b, "v101 attempt 2 packs");
+    std::set<PackHash16> v101_b_exclusive;
+    {
+        std::set<PackHash16> v100_set;
+        for (const auto& pv : m100.pack_table) v100_set.insert(pv.pack_hash);
+        for (const auto& pv : m101_b.pack_table) {
+            if (v100_set.count(pv.pack_hash) == 0) v101_b_exclusive.insert(pv.pack_hash);
+        }
+        check(!v101_b_exclusive.empty(), "v101 attempt 2 must have its own new volume");
+    }
+
+    // 1c. v101 attempt 3 deletes a.bin (dropping v100's sealed volume from v101) AND changes c.bin.
+    //     - v100's sealed volume MUST survive even though v101 no longer references it.
+    //     - v101 attempt 2's exclusive volume MUST be deleted.
+    fs::remove(src / "ab/a.bin", ec);
+    write_file(src / "ab/c.bin", shaped(4, 24000));
+    IngestReport r101_c{};
+    const Manifest m101_c = pack(101, {m100}, true, false, r101_c);
+    check_all_packs_exist(m100, "after v101 drops v100 sealed volume");
+    check_all_packs_exist(m101_c, "v101 attempt 3 packs");
+    for (const auto& ph : v101_b_exclusive) {
+        const fs::path p = cdn / pack_rel_path(ph);
+        check(!fs::exists(p),
+              ("v101 attempt 2 exclusive volume must be deleted: " + p.string()).c_str());
+    }
+    // Exact pack count on disk == union of m100 and m101_c.
+    {
+        std::set<PackHash16> live_union;
+        for (const auto& pv : m100.pack_table) live_union.insert(pv.pack_hash);
+        for (const auto& pv : m101_c.pack_table) live_union.insert(pv.pack_hash);
+        const auto on_disk = list_dir_files(cdn / "pack");
+        check(on_disk.size() == live_union.size(),
+              ("pack/ must hold exact live union, got " + std::to_string(on_disk.size()) +
+               " vs " + std::to_string(live_union.size())).c_str());
+    }
+
+    // Restore a.bin + stable files so manifests are larger than patches for Part 2 (patches & rollups).
+    write_file(src / "ab/a.bin", shaped(1, 76000));
+    for (int i = 0; i < 60; ++i) {
+        write_file(src / "stable" / ("s_" + std::to_string(i) + ".bin"),
+                   shaped(static_cast<uint8_t>(20 + i), 1024));
+    }
+    IngestReport r101_d{};
+    const Manifest m101_d = pack(101, {m100}, true, false, r101_d);
+
+    // Part 2: Re-packing v102 and v103 cleans stale *->vN patches (single-step + roll-up) and
+    // keeps patch_id at p0001 just like a first pack, without touching older patches.
+    write_file(src / "ab/c.bin", shaped(5, 2000));
+    IngestReport r102{};
+    const Manifest m102 = pack(102, {m100, m101_d}, true, false, r102);
+    check(fs::exists(cdn / patch_rel_path(101, 102, 1)), "v102 single-step p0001 missing");
+
+    // v103 attempt 1: emits 102->103 (p1) and unsealed rollup 100->103 (p1).
+    write_file(src / "ab/c.bin", shaped(6, 2000));
+    IngestReport r103_a{};
+    const Manifest m103_a = pack(103, {m100, m101_d, m102}, true, false, r103_a);
+    check(fs::exists(cdn / patch_rel_path(102, 103, 1)), "v103a single-step p0001 missing");
+    check(!r103_a.rollup_patch_path.empty(), "v103a must emit rollup 100->103");
+    check(fs::exists(cdn / patch_rel_path(100, 103, 1)), "v103a rollup p0001 missing");
+
+    // v103 attempt 2 (different content, with reuse_same_version=true):
+    // must clean up attempt 1's exclusive volumes & stale patches, keeping patch_id == 1 (no p0002).
+    write_file(src / "ab/c.bin", shaped(7, 2000));
+    IngestReport r103_b{};
+    const Manifest m103_b = pack(103, {m100, m101_d, m102, m103_a}, true, true, r103_b);
+    check(fs::exists(cdn / patch_rel_path(102, 103, 1)), "v103b single-step must stay p0001");
+    check(!fs::exists(cdn / patch_rel_path(102, 103, 2)), "v103b must not bump single-step to p0002");
+    check(fs::exists(cdn / patch_rel_path(100, 103, 1)), "v103b rollup must stay p0001");
+    check(!fs::exists(cdn / patch_rel_path(100, 103, 2)), "v103b must not bump rollup to p0002");
+    check(fs::exists(cdn / patch_rel_path(100, 101, 1)), "v100->v101 patch must stay intact");
+    check(fs::exists(cdn / patch_rel_path(101, 102, 1)), "v101->v102 patch must stay intact");
+    check_all_packs_exist(m100, "after v103b");
+    check_all_packs_exist(m101_d, "after v103b");
+    check_all_packs_exist(m102, "after v103b");
+    check_all_packs_exist(m103_b, "after v103b");
+    {
+        std::set<PackHash16> live_union;
+        for (const auto* m : {&m100, &m101_d, &m102, &m103_b}) {
+            for (const auto& pv : m->pack_table) live_union.insert(pv.pack_hash);
+        }
+        const auto on_disk = list_dir_files(cdn / "pack");
+        check(on_disk.size() == live_union.size(),
+              ("pack/ must hold exact live union after reuse_same_version repack, got " +
+               std::to_string(on_disk.size()) + " vs " + std::to_string(live_union.size())).c_str());
+    }
+
+    // v103 attempt 3 with --no-patch: must leave ZERO *_to_v0103_* patches on disk and
+    // release_patches must be empty (must NOT publish attempt 2's stale patch).
+    IngestReport r103_nopatch{};
+    const Manifest m103_nopatch = pack(103, {m100, m101_d, m102}, false, false, r103_nopatch);
+    (void)m103_nopatch;
+    check(!fs::exists(cdn / patch_rel_path(102, 103, 1)),
+          "re-packing v103 with --no-patch must delete stale single-step patch");
+    check(!fs::exists(cdn / patch_rel_path(100, 103, 1)),
+          "re-packing v103 with --no-patch must delete stale rollup patch");
+    check(r103_nopatch.release_patches.empty(),
+          "v103 with --no-patch must not advertise stale patches from an earlier attempt");
+    check(r103_nopatch.rollup_patches.empty(),
+          "v103 with --no-patch must not advertise stale rollups");
+
+    // v103 attempt 4 emits patches again, then attempt 5 reverts c.bin back to v102's bytes
+    // (identical file table): must clean attempt 4's patches and preserve patch_anchor == 100.
+    IngestReport r103_d{};
+    pack(103, {m100, m101_d, m102}, true, false, r103_d);
+    check(fs::exists(cdn / patch_rel_path(102, 103, 1)), "v103d single-step p0001 missing");
+
+    write_file(src / "ab/c.bin", shaped(5, 2000)); // matches v102 identically
+    IngestReport r103_ident{};
+    pack(103, {m100, m101_d, m102}, true, false, r103_ident);
+    check(!fs::exists(cdn / patch_rel_path(102, 103, 1)),
+          "re-packing v103 with identical content to v102 must delete stale single-step patch");
+    check(!fs::exists(cdn / patch_rel_path(100, 103, 1)),
+          "re-packing v103 with identical content to v102 must delete stale rollup patch");
+    check(r103_ident.release_patches.empty(),
+          "identical v103 must have empty release_patches");
+    check(r103_ident.patch_anchor == 100,
+          ("identical v103 must preserve patch_anchor=100, got " +
+           std::to_string(r103_ident.patch_anchor)).c_str());
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_repack_cleans_intermediate_artifacts_without_breaking_history\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -12744,6 +12960,7 @@ int main() {
     test_reuse_same_version_repack_checkpoint();
     test_cdn_volume_lifecycle_and_compact();
     test_patch_rollup_epochs_and_retain();
+    test_repack_cleans_intermediate_artifacts_without_breaking_history();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

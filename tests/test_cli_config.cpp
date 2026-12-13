@@ -696,6 +696,33 @@ int main() {
               "rollup options must not leak into ls");
     }
 
+    // 11. Bare numeric `manifest = <version>` is NOT rebased against the config directory, while
+    //     a relative path value still is.
+    {
+        const fs::path conf = root / "deploy/manifest_ver.conf";
+        write_file(conf,
+                   "[verify]\n"
+                   "cdn = ../cdn\n"
+                   "manifest = 201\n"
+                   "[plan]\n"
+                   "cdn = ../cdn\n"
+                   "manifest = ../cdn/manifest/manifest_v0201.bin\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "verify", "--config", conf.string()}, out, trace, err),
+              (std::string("verify bare manifest version expansion failed: ") + err).c_str());
+        check(last_token_value(out, "--manifest") == "201",
+              ("bare numeric manifest must not be rebased, got: " +
+               last_token_value(out, "--manifest")).c_str());
+
+        std::vector<std::string> pout, ptrace;
+        check(expand_args({"casvfs_cli", "plan", "--config", conf.string()}, pout, ptrace, err),
+              (std::string("plan path manifest expansion failed: ") + err).c_str());
+        check(last_token_value(pout, "--manifest") ==
+                  under(conf, "../cdn/manifest/manifest_v0201.bin"),
+              "relative path manifest must still rebase against the conf directory");
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] cli config expansion (env:/file:, include, sections, precedence, errors)\n";
     return 0;
