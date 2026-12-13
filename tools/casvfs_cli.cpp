@@ -216,8 +216,8 @@ void print_usage(const char* prog) {
         << "  dump          Extract/dump a virtual file from the local CAS store\n"
         << "  ls            List unlocked virtual files in the local CAS store\n"
         << "  activate      Activate a manifest on the local CAS store\n"
-        << "  gc            Run local store GC (--store) or CDN retain alias (--cdn)\n"
-        << "  retain        Mark-Verify-Sweep CDN cleanup rooted at release/*.json (alias: gc --cdn)\n"
+        << "  gc            Reclaim dead chunks inside a local store (--store)\n"
+        << "  retain        Mark-Verify-Sweep CDN cleanup rooted at release/*.json (--cdn)\n"
         << "  verify        Verify every pack volume referenced by a manifest\n"
         << "  rebuild-index Rebuild local_index.bin by scanning vol_XXXX.dat 44B frame headers\n"
         << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
@@ -2677,6 +2677,10 @@ int cmd_retain(int argc, char** argv) {
         std::string full;
         uint64_t    bytes = 0;
         std::string reason;
+        // Which root this file lives under. --meta-dir can point somewhere other than --cdn, and
+        // only the cdn ones belong in an object-storage delete batch; without this a CI script
+        // reading --json would send build records and md5 sidecars to the bucket as well.
+        const char* scope = "cdn";
     };
     std::vector<SweepEntry> deletable;
     std::set<std::string> seen_deletable_full;
@@ -2828,7 +2832,8 @@ int cmd_retain(int argc, char** argv) {
             if (live_versions.count(ver) != 0) continue;
             if (!seen_deletable_full.insert(kv.second).second) continue;
             const std::string reason = casvfs::release_rel_path(layout, ver) + " absent";
-            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second), reason});
+            deletable.push_back(
+                SweepEntry{kv.first, kv.second, stat_bytes(kv.second), reason, "meta"});
         }
     }
 
@@ -2846,7 +2851,8 @@ int cmd_retain(int argc, char** argv) {
             if (live_versions.count(ver) != 0) continue;
             if (!seen_deletable_full.insert(kv.second).second) continue;
             const std::string reason = casvfs::release_rel_path(layout, ver) + " absent";
-            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second), reason});
+            deletable.push_back(
+                SweepEntry{kv.first, kv.second, stat_bytes(kv.second), reason, "meta"});
         }
     }
 
@@ -2885,7 +2891,8 @@ int cmd_retain(int argc, char** argv) {
             std::cout << (i == 0 ? "\n" : ",\n")
                       << "    { \"path\": \""
                       << casvfs::detail::json_escape(deletable[i].rel)
-                      << "\", \"bytes\": " << deletable[i].bytes << " }";
+                      << "\", \"bytes\": " << deletable[i].bytes
+                      << ", \"scope\": \"" << deletable[i].scope << "\" }";
         }
         std::cout << (deletable.empty() ? "]" : "\n  ]") << ",\n"
                   << "  \"deletable_bytes\": " << deletable_bytes << ",\n"
@@ -3105,20 +3112,11 @@ int main(int argc, char** argv) {
     if (cmd == "dump")          return cmd_dump(argc, argv);
     if (cmd == "ls")            return cmd_ls(argc, argv);
     if (cmd == "activate")      return cmd_activate(argc, argv);
-    if (cmd == "gc") {
-        bool has_store = false;
-        bool has_cdn_flag = false;
-        for (int i = 2; i < argc; ++i) {
-            const std::string a = argv[i];
-            if (a == "--store") has_store = true;
-            if (a == "--cdn" || a == "--out" || a == "--apply" ||
-                a == "--verify-hash" || a == "--json") {
-                has_cdn_flag = true;
-            }
-        }
-        if (has_cdn_flag && !has_store) return cmd_retain(argc, argv);
-        return cmd_gc(argc, argv);
-    }
+    // Two different collectors, two different roots. `gc` reclaims dead chunks inside a client
+    // store (vol_*.dat under --store); `retain` reclaims unreferenced CDN objects (pack/, manifest/,
+    // patch/) rooted at release/*.json. They are not aliases: dispatching between them by sniffing
+    // for --cdn would send `gc --apply` to the wrong tool and say nothing about it.
+    if (cmd == "gc")              return cmd_gc(argc, argv);
     if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
     if (cmd == "inspect")       return cmd_inspect(argc, argv);
     if (cmd == "retain")        return cmd_retain(argc, argv);

@@ -563,24 +563,10 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
         rest.push_back(arg);
     }
 
-    // `gc` serves both local client store GC (`--store`) and as an alias for CDN `retain`
-    // (`--cdn`/`--out`/`--apply`/`--verify-hash`/`--json` without `--store`).
-    bool gc_as_retain = false;
-    if (command == "gc") {
-        bool has_store = false;
-        bool has_cdn_flag = false;
-        for (const auto& tok : rest) {
-            if (tok == "--store") has_store = true;
-            if (tok == "--cdn" || tok == "--out" || tok == "--apply" ||
-                tok == "--verify-hash" || tok == "--json") {
-                has_cdn_flag = true;
-            }
-        }
-        gc_as_retain = has_cdn_flag && !has_store;
-    }
-
-    const std::string effective_command = gc_as_retain ? std::string("retain") : command;
-    const std::vector<std::string>* supported = flags_for(effective_command);
+    // `gc` and `retain` are separate collectors with separate roots: gc reclaims chunks inside a
+    // client store, retain reclaims unreferenced CDN objects. Neither is an alias for the other,
+    // so each command sees only its own section and its own flag list.
+    const std::vector<std::string>* supported = flags_for(command);
     out.emplace_back(argv[0]);
     out.emplace_back(command);
 
@@ -592,10 +578,7 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
                   ": unknown option '" + entry.key + "'";
             return false;
         }
-        if (!entry.section.empty() && entry.section != command &&
-            !(gc_as_retain && entry.section == "retain")) {
-            continue;
-        }
+        if (!entry.section.empty() && entry.section != command) continue;
         if (supported != nullptr &&
             std::find(supported->begin(), supported->end(), entry.key) == supported->end()) {
             // Not accepted by this command: silently skipped so one file can be
@@ -603,13 +586,12 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
             trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
                             (entry.section.empty() ? "global" : entry.section) + "] " +
                             entry.key + " = " + detail::display_value(entry.key, entry.value) +
-                            "   (skipped: not accepted by '" +
-                            effective_command + "')");
+                            "   (skipped: not accepted by '" + command + "')");
             continue;
         }
         std::vector<std::string> tokens;
         std::string rendered;
-        if (!detail::tokens_for(effective_command, entry, tokens, rendered, err)) return false;
+        if (!detail::tokens_for(command, entry, tokens, rendered, err)) return false;
         for (auto& token : tokens) out.push_back(std::move(token));
         trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
                         (entry.section.empty() ? "global" : entry.section) + "] " +

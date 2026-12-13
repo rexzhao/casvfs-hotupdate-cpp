@@ -13157,8 +13157,8 @@ void test_full_cas_pure_append_and_zero_overwrite() {
     std::cout << "[PASS] test_full_cas_pure_append_and_zero_overwrite\n";
 }
 
-// New Suite 2: Delete release_v*.json -> deterministic Mark-Verify-Sweep via retain (and `gc --cdn`
-// alias), verbose provenance, full preservation of live v3, and idempotent second run.
+// New Suite 2: Delete release_v*.json -> deterministic Mark-Verify-Sweep via retain, verbose
+// provenance, full preservation of live v3, and idempotent second run.
 void test_retain_mark_verify_sweep_and_determinism() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -13242,12 +13242,11 @@ void test_retain_mark_verify_sweep_and_determinism() {
     check(fs::remove(meta / release_rel_path(1), ec) && !ec, "remove release_v0001.json");
     check(fs::remove(meta / release_rel_path(2), ec) && !ec, "remove release_v0002.json");
 
-    // Dry-run retain via `gc --cdn` alias with --verbose: must report missing release_v0001.json
-    // and must NOT delete any file on dry-run.
+    // Dry-run with --verbose: must report that release_v0001.json is gone and delete nothing.
     std::string out;
-    check(run_cli(exe, {"gc", "--cdn", cdn.string(), "--meta-dir", meta.string(), "--verbose"},
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(), "--verbose"},
                   &out) == 0,
-          ("gc --cdn dry-run failed: " + out).c_str());
+          ("retain dry-run failed: " + out).c_str());
     check(out.find("release/release_v0001.json") != std::string::npos,
           ("verbose dry-run must explain retired version missing release_v0001.json: " + out).c_str());
     check(fs::exists(m1) && fs::exists(m2) && fs::exists(m3_abandoned) && fs::exists(p23_abandoned),
@@ -13469,6 +13468,9 @@ void test_release_upload_files_and_retain_json() {
     const std::string orph2 = "patch/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.bin";
     write_file(cdn / orph1, std::vector<uint8_t>(100, 0x11));
     write_file(cdn / orph2, std::vector<uint8_t>(250, 0x22));
+    // An orphan on the meta side too: --meta-dir can live somewhere else entirely, and a CI
+    // script must be able to tell the two apart before it sends anything to a bucket.
+    write_file(meta / "build/build_v9999.conf", std::vector<uint8_t>(50, 0x33));
 
     // Dry-run JSON: applied=false, deletable_bytes=350, reclaimed_bytes=0.
     check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(), "--json"},
@@ -13478,14 +13480,20 @@ void test_release_upload_files_and_retain_json() {
           ("dry-run JSON must report applied=false: " + out).c_str());
     check(out.find("\"checked_releases\": 1") != std::string::npos,
           ("JSON must report checked_releases=1: " + out).c_str());
-    check(out.find("\"deletable_bytes\": 350") != std::string::npos,
-          ("JSON must report exact deletable_bytes=350: " + out).c_str());
+    check(out.find("\"deletable_bytes\": 400") != std::string::npos,
+          ("JSON must report exact deletable_bytes=400: " + out).c_str());
+    check(out.find("\"scope\": \"meta\"") != std::string::npos,
+          ("an orphan under --meta-dir must be marked meta scope: " + out).c_str());
     check(out.find("\"reclaimed_bytes\": 0") != std::string::npos,
           ("dry-run JSON must report reclaimed_bytes=0: " + out).c_str());
     check(out.find(orph1) != std::string::npos && out.find(orph2) != std::string::npos,
           ("JSON deletable_files must list both orphans: " + out).c_str());
+    // Every entry says which root it came from, so a CI script knows what it may send to a bucket.
+    check(out.find("\"scope\": \"cdn\"") != std::string::npos,
+          ("JSON deletable_files must mark cdn-scoped orphans: " + out).c_str());
 
-    // Apply JSON with --verify-hash: applied=true, verify_hash=true, reclaimed_bytes=350.
+    // Apply JSON with --verify-hash: applied=true, verify_hash=true, reclaimed_bytes=400 (the
+    // three planted orphans: 100 + 250 under --cdn, 50 under --meta-dir).
     check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
                         "--apply", "--verify-hash", "--json"}, &out) == 0,
           ("retain --apply --verify-hash --json failed: " + out).c_str());
@@ -13493,10 +13501,10 @@ void test_release_upload_files_and_retain_json() {
           ("apply JSON must report applied=true: " + out).c_str());
     check(out.find("\"verify_hash\": true") != std::string::npos,
           ("apply JSON must report verify_hash=true: " + out).c_str());
-    check(out.find("\"deletable_bytes\": 350") != std::string::npos,
-          ("apply JSON must report deletable_bytes=350: " + out).c_str());
-    check(out.find("\"reclaimed_bytes\": 350") != std::string::npos,
-          ("apply JSON must report reclaimed_bytes=350: " + out).c_str());
+    check(out.find("\"deletable_bytes\": 400") != std::string::npos,
+          ("apply JSON must report deletable_bytes=400: " + out).c_str());
+    check(out.find("\"reclaimed_bytes\": 400") != std::string::npos,
+          ("apply JSON must report reclaimed_bytes=400: " + out).c_str());
 
     // Second run JSON: 0 deletable files.
     check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(), "--json"},

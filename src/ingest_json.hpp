@@ -473,12 +473,19 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
     ReleaseIndexData data{};
     bool have_version = false;
     bool have_manifest = false;
+    // A repeated key is hand-edited JSON, not something this writer produces. Taking the last one
+    // silently would let a duplicated "patches" array hide objects from collection, so refuse the
+    // file instead - retain treats an unreadable index as a reason to delete nothing.
+    std::set<std::string> seen_keys;
 
     if (!r.consume('}')) {
         for (;;) {
             std::string key;
             if (!r.parse_string(key) || !r.consume(':')) {
                 return fail("malformed top-level key in " + index_path);
+            }
+            if (!seen_keys.insert(key).second) {
+                return fail("duplicate key \"" + key + "\" in " + index_path);
             }
             if (key == "version") {
                 if (!r.parse_u32(data.version) || data.version == 0) {

@@ -524,6 +524,17 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --json
 casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 ```
 
+`--json` 的 `deletable_files[]` 每项带 `path`、`bytes`、`scope`：
+
+| `scope` | 位置 | 能否直接删对象存储 |
+|---|---|---|
+| `cdn` | `--cdn` 下的 `pack/`、`manifest/`、`patch/` | 可以 |
+| `meta` | `--meta-dir` 下的 `build/`、`md5/` | 通常不能，这些是构建机本地元数据 |
+
+`--meta-dir` 和 `--cdn` 分开放时（元数据留本地、只有 `--cdn` 同步到 OSS/S3），CI 脚本要按 `scope == "cdn"` 过滤，否则会把 `build/build_vNNNN.conf` 这类路径也发给对象存储。
+
+`deletable_bytes` 是待删总量，`reclaimed_bytes` 是 dry-run 下恒为 0、`--apply` 下为实际成功删除的字节数。
+
 ### 3.10 `verify` — 核对 CDN 目录完整性
 
 ```bash
@@ -664,7 +675,8 @@ casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn
 **CDN 全对象不可变，以 `release_vNNNN.json` 为唯一发布与回收入口。**
 
 每次 `pack` 纯追加产出新的 `<32hex>.bin` 对象并在 `release_vNNNN.json` 中输出 `upload_files` 清单：
-- 发布时只需按 `upload_files` 把新增对象推上 CDN，再发布新的 `release_vNNNN.json` 即可（不会覆盖任何旧对象，不存在新旧版本并发读冲突）。
+- **上传顺序是有意的**：`upload_files` 只列出本次写入的不可变对象（`pack/`、`manifest/`、`patch/`），**不含** `release_vNNNN.json` 自己。先按清单上传全部对象，最后才上传 `release_vNNNN.json`——反过来会让客户端在对象就位之前就发现新版本入口，读到悬空引用。
+- 不会覆盖任何旧对象，不存在新旧版本并发读冲突。
 - 客户端总是从 `release_v<latest>.json` 读取 `manifest.blake3` / `patches[].blake3` / `rollup_patches[].blake3` 并用 `casvfs_blake3()` 校验。
 - 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`manifest/`、`patch/`、`build/`、`md5/`。
 

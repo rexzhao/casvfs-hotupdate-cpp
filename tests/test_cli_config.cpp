@@ -662,8 +662,8 @@ int main() {
         }
     }
 
-    // 9b. Retain Mark-Verify-Sweep options (apply, json, verify-hash) expand for retain and
-    //     for `gc --cdn` alias, and must NOT leak into pack or client `gc --store`.
+    // 9b. Retain Mark-Verify-Sweep options (apply, json, verify-hash) expand for retain, and
+    //     must NOT leak into pack or the client-side `gc --store`.
     {
         const fs::path conf = root / "deploy/retain_opts.conf";
         write_file(conf,
@@ -683,14 +683,14 @@ int main() {
         check(last_token_value(out, "--cdn") == under(conf, "../cdn"), "retain cdn should rebase");
         check(last_token_value(out, "--meta-dir") == under(conf, "../meta"), "retain meta-dir should rebase");
 
-        // `gc --cdn ...` routes to retain allow-list and loads [retain] section.
-        std::vector<std::string> gc_cdn_out, gc_cdn_trace;
-        check(expand_args({"casvfs_cli", "gc", "--cdn", "./override_cdn", "--config", conf.string()},
-                          gc_cdn_out, gc_cdn_trace, err),
-              (std::string("gc --cdn expansion failed: ") + err).c_str());
-        check(has_token(gc_cdn_out, "--apply") && has_token(gc_cdn_out, "--verify-hash") &&
-                  has_token(gc_cdn_out, "--json"),
-              "gc --cdn alias must inherit [retain] options");
+        // `gc` is the client-side collector and must not inherit any of the CDN-side flags.
+        std::vector<std::string> gc_out, gc_trace;
+        check(expand_args({"casvfs_cli", "gc", "--store", "./store", "--config", conf.string()},
+                          gc_out, gc_trace, err),
+              (std::string("gc expansion failed: ") + err).c_str());
+        check(!has_token(gc_out, "--apply") && !has_token(gc_out, "--verify-hash") &&
+                  !has_token(gc_out, "--json"),
+              "client gc must not inherit retain-only options");
 
         // `pack` must not receive retain-only flags even if placed in global section.
         const fs::path global_conf = root / "deploy/retain_global.conf";
