@@ -155,6 +155,18 @@ struct IngestOptions {
     // On by default because forgetting it produces a release that silently costs every client a
     // full manifest download - a mistake that shows up as bandwidth, not as a failure.
     bool auto_patch = true;
+    // Allow an already-published manifest of the *same* version to act as a read-only checkpoint
+    // while a version is being developed. A content-addressed pack is never overwritten by a
+    // re-pack - the name is its bytes - so the previous attempt's sealed volumes are still valid
+    // and its unsealed tail is still the tail to roll forward.
+    //
+    // Only the reuse sources see it: build_vNNNN.conf, auto_patch predecessor selection,
+    // base_version and retained_versions keep excluding `version` itself, so a development repack
+    // never claims to descend from itself.
+    //
+    // Off by default because the released meaning of "re-pack version N" is "as if the previous
+    // attempt never existed"; a caller that wants checkpoint reuse asks for it.
+    bool reuse_same_version = false;
     // Patch counter to use. 0 means "pick one": the highest patch_id already present in
     // output_dir for the same (from, to) pair, plus one, or 1 when there is none. A caller that
     // needs a specific number (an external scheduling system, say) sets it and the packer does

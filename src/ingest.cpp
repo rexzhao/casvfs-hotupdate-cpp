@@ -664,7 +664,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::vector<const Manifest*> prev_ordered;
     prev_ordered.reserve(opts.previous_manifests.size());
     for (const auto& pm : opts.previous_manifests) {
-        if (pm.version == opts.version) continue;
+        // A re-pack normally discards its own previous attempt. `reuse_same_version` keeps it as a
+        // checkpoint instead: the packs are content-addressed, so the earlier attempt's sealed
+        // volumes are still on disk and its tail is still the tail to roll forward.
+        if (!opts.reuse_same_version && pm.version == opts.version) continue;
         if (pm.salt_id != 0 && pm.salt_id != opts.salt_id && !opts.allow_salt_change) {
             out_error = "salt_id mismatch: previous manifest v" + std::to_string(pm.version) +
                         " uses salt_id=" + std::to_string(pm.salt_id) + " but this pack uses salt_id=" +
@@ -1038,13 +1041,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
         // 2. Old sealed volumes eligible for local compact.
         if (opts.compact_dead_ratio > 0.0 || opts.force_compact_all) {
-            std::unordered_set<PackHash16, PackHash16Hash> newest_sealed;
-            for (const auto& pv : newest_prev->pack_table) {
-                if ((pv.flags & kPackFlagSealed) != 0) {
-                    newest_sealed.insert(pv.pack_hash);
-                }
-            }
-
             struct CompactCandidate {
                 PackVolumeEntry pv;
                 double          dead_ratio = 0.0;

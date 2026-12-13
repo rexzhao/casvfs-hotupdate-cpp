@@ -237,6 +237,9 @@ void print_usage(const char* prog) {
         << "            --prev-manifest 261028 --prev-manifest 261114\n"
         << "                                                  # a bare number means that version's manifest,\n"
         << "                                                  # looked up in --out then --meta-dir\n"
+        << "            --reuse-same-version                  # development repack of the same version:\n"
+        << "                                                  # reuse the previous attempt as a\n"
+        << "                                                  # checkpoint (carry-over + tail roll)\n"
         << "       (every release writes content-addressed pack/<32hex>.bin volumes + manifest_vNNNN.bin)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
@@ -467,6 +470,8 @@ int cmd_pack(int argc, char** argv) {
             no_transform = true;
         } else if (a == "--no-patch") {
             opts.auto_patch = false;
+        } else if (a == "--reuse-same-version") {
+            opts.reuse_same_version = true;
         } else if (a == "--patch-id") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.patch_id)) {
@@ -656,15 +661,43 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
+    // `--reuse-same-version`: the previous attempt at *this* version is itself the best reuse
+    // source, and the chain above never yields it - a release index only names ancestors, and an
+    // ancestor cannot be a later version. Load it straight from the output directory when it is
+    // there. Nothing is loaded for a first pack, which is exactly the first one of a version.
+    if (opts.reuse_same_version) {
+        const bool have_same = std::any_of(
+            opts.previous_manifests.begin(), opts.previous_manifests.end(),
+            [&](const casvfs::Manifest& m) { return m.version == opts.version; });
+        if (!have_same) {
+            const std::string rel =
+                casvfs::manifest_rel_path(opts.path_layout, opts.version);
+            const std::string cand = casvfs::join_layout_path(opts.output_dir, rel);
+            std::error_code ec;
+            if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec)) {
+                casvfs::Manifest self{};
+                if (!casvfs::load_manifest_file(cand, self)) {
+                    std::cerr << "Cannot read the previous attempt at v" << opts.version
+                              << ": " << cand << "\n";
+                    return 1;
+                }
+                if (self.version == opts.version) {
+                    opts.previous_manifests.push_back(std::move(self));
+                }
+            }
+        }
+    }
+
     // Digests of the newest previous release, so an unchanged file can be carried over instead
     // of re-read. Missing or malformed is not an error: the sidecar only accelerates, and a
     // release packed before it existed simply takes the full path.
     if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
         uint32_t newest_version = 0;
         for (const auto& pm : opts.previous_manifests) {
-            // Skip this version itself: re-packing treats its previous attempt as absent, so
-            // digests come from the real predecessor instead of the overwritten build.
-            if (pm.version == opts.version) continue;
+            // Skip this version itself unless it is being reused as a checkpoint: without that
+            // flag a re-pack treats its previous attempt as absent, so digests come from the real
+            // predecessor instead of the overwritten build.
+            if (!opts.reuse_same_version && pm.version == opts.version) continue;
             newest_version = std::max(newest_version, pm.version);
         }
         if (newest_version != 0) {

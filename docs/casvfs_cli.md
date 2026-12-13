@@ -280,11 +280,25 @@ prev-manifest = 102
 
 **同一版本开发期反复重打**
 
-`version` 同时就是构建号与包编号（`manifest_v<version>.bin`、`pack_v<version>_<base|delta>_<vol>.bin`）。一旦上传 CDN，再发布必须递增版本号；而在开发期上传前，打包机可以直接用同一份 `build.conf` 反复执行 `pack`，每次重打都等价于**这次构建的上次产出不存在**：
+`version` 是构建号，不是包名——包名是内容哈希（`pack/<32hex>.bin`），所以重打一个版本**不会**覆盖上一次的包，两者可以同时存在于 CDN 目录。开发期上传前可以反复 `pack`，有两种语义：
 
-- `--prev-manifest` 即使扫到同目录里上一次打出的同版本清单，也会自动忽略它，只复用更早的正式历史版本（`retained_versions` 也不会把自己写进去）。
-- 若本次产出的分卷数比上次少，提交新清单后会自动清理多余的旧分卷（例如旧的 `_001.bin`）。
-- 重打同一版本时，上一次的 `build_vNNNN.conf` 不会被当成基线切点，配置里的 `prev-manifest` 照常生效，保持与首次构建一致。
+| 模式 | 行为 |
+|---|---|
+| 默认 | 等价于**这次构建的上次产出不存在**：同版本清单不进复用来源 |
+| `--reuse-same-version` | 把上次同版本产出当只读 Checkpoint：未变文件走 `.md5.zst` carry-over（不读盘/切块/压缩/加密），已冻结满卷直接复用，未满尾卷照常 Copy-on-Append 滚存；零改动重打直接 0 字节产出 |
+
+两种模式下以下三处都**严格排除**同版本，不会自引用：
+
+- `build_vNNNN.conf` 的 `prev-manifest`
+- `auto_patch` 的前驱选择（生成的仍是 `v99 -> v100`，不是 `v100 -> v100`）
+- `release_vNNNN.json` 的 `base_version` 与 `retained_versions`
+
+```bash
+# 开发期：固定 v100，改几个文件反复重打
+casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
+```
+
+开启后若 `--out` 里已有 `manifest_v0100.bin`，CLI 会自动把它加进复用来源（不必再写 `--prev-manifest 100`）；没有则与首次打包相同。
 
 **按 tag 分包进游戏**
 

@@ -132,6 +132,32 @@ int main() {
               "pack received options from the [sync] section");
     }
 
+    // 1a. --reuse-same-version is a pack option: written bare in the config it expands to the
+    // flag, and the other commands must not inherit it.
+    {
+        const fs::path dir = root / "reuse";
+        fs::create_directories(dir);
+        const fs::path conf = dir / "reuse.conf";
+        write_file(conf,
+                   "[pack]\n"
+                   "in = ../assets\n"
+                   "version = 100\n"
+                   "reuse-same-version = 1\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("reuse-same-version expansion failed: ") + err).c_str());
+        check(has_token(out, "--reuse-same-version"),
+              "reuse-same-version must expand to a bare pack flag");
+
+        std::vector<std::string> plan_out, plan_trace;
+        check(expand_args({"casvfs_cli", "plan", "--config", conf.string()}, plan_out, plan_trace,
+                          err),
+              (std::string("plan expansion failed: ") + err).c_str());
+        check(!has_token(plan_out, "--reuse-same-version"),
+              "reuse-same-version belongs to pack and must not reach plan");
+    }
+
     // 1b. A relative file: secret is resolved next to the .conf that declared it,
     //     the same way include = is, so the tool can be started from any cwd.
     {

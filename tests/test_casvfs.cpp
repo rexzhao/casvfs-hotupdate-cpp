@@ -77,6 +77,11 @@ std::vector<uint8_t> read_file(const fs::path& p) {
     return buf;
 }
 
+std::string read_file_text(const fs::path& p) {
+    const std::vector<uint8_t> b = read_file(p);
+    return std::string(b.begin(), b.end());
+}
+
 // Encrypts the way ingest does: one content key per envelope key, synthetic nonce from the
 // plaintext. Tests that hand-build a FileEntry must also set `content_key` (see
 // `test_content_key`) or the read path cannot decrypt what they sealed.
@@ -11425,6 +11430,170 @@ void test_cli_custom_path_layout_end_to_end() {
     std::cout << "[PASS] test_cli_custom_path_layout_end_to_end\n";
 }
 
+// Developing a version means re-packing the same number repeatedly. Content-addressed packs make
+// that cheap to support: the previous attempt's bytes are still on disk under names that cannot be
+// confused with anything else, so it can serve as a read-only checkpoint instead of being thrown
+// away. The flag is what lets a caller ask for that; without it a re-pack still means "as if the
+// previous attempt never existed".
+void test_reuse_same_version_repack_checkpoint() {
+    const fs::path root = test_temp_root() / "casvfs_reuse_same_version";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("RsvSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("RsvKey0"), 7);
+    const fs::path src = root / "src";
+    const fs::path cdn = root / "cdn";
+
+    // Incompressible on purpose: repetitive bytes would compress below the volume threshold and
+    // the fixture would never produce a sealed volume to reuse.
+    auto shaped = [](uint8_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        uint64_t x = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            v[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return v;
+    };
+
+    // A small threshold keeps one volume sealed and one tail in play.
+    const uint64_t kThresh = 60000;
+
+    auto pack = [&](uint32_t ver, bool reuse, const std::vector<Manifest>& prev,
+                    IngestReport& rep) {
+        IngestOptions o{};
+        o.input_dir            = src.string();
+        o.output_dir           = cdn.string();
+        o.version              = ver;
+        o.salt_id              = 1;
+        o.global_salt          = salt;
+        o.envelope_keys[0]     = key0;
+        o.max_pack_size        = kThresh;
+        o.previous_manifests   = prev;
+        o.cdc_config           = FastCdcConfig{4096, 8192, 16384};
+        o.reuse_same_version   = reuse;
+        std::string err;
+        check(run_ingest(o, rep, err),
+              ("pack v" + std::to_string(ver) + (reuse ? " (reuse)" : "") + ": " + err).c_str());
+    };
+
+    // a.bin alone exceeds the threshold, so it seals a full volume; b.bin lands in the tail.
+    // Changing b.bin then has to leave that sealed volume untouched.
+    write_file(src / "ab/a.bin", shaped(1, 76000));
+    write_file(src / "ab/b.bin", shaped(2, 18000));
+
+    IngestReport r99{};
+    pack(99, false, {}, r99);
+    Manifest m99{};
+    check(load_manifest_file((cdn / manifest_rel_path(99)).string(), m99), "v99 manifest unreadable");
+
+    IngestReport r100a{};
+    pack(100, false, {m99}, r100a);
+    Manifest m100a{};
+    check(load_manifest_file((cdn / manifest_rel_path(100)).string(), m100a),
+          "v100 first manifest unreadable");
+    check(!m100a.pack_table.empty(), "the first v100 build must publish packs");
+
+    // Remember which of v100's packs are sealed: a checkpoint reuse must keep pointing at them
+    // rather than re-emitting their bytes.
+    std::set<PackHash16> sealed_before;
+    for (const auto& pv : m100a.pack_table) {
+        if ((pv.flags & kPackFlagSealed) != 0) sealed_before.insert(pv.pack_hash);
+    }
+    check(!sealed_before.empty(), "the fixture must seal at least one volume");
+
+    // Re-pack v100 with the checkpoint enabled, changing only b.bin. The unchanged file must be
+    // carried over rather than re-read, and the sealed volume must be reused as-is.
+    // Only a.bin carries a digest: b.bin is about to change, and a digest that claims otherwise
+    // would let the carry-over path skip re-reading the file that actually did change.
+    std::unordered_map<std::string, std::string> expected_md5;
+    expected_md5["ab/a.bin"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    {
+        IngestOptions o{};
+        o.input_dir            = src.string();
+        o.output_dir           = cdn.string();
+        o.version              = 100;
+        o.salt_id              = 1;
+        o.global_salt          = salt;
+        o.envelope_keys[0]     = key0;
+        o.max_pack_size        = kThresh;
+        o.previous_manifests   = {m99, m100a};
+        o.cdc_config           = FastCdcConfig{4096, 8192, 16384};
+        o.reuse_same_version   = true;
+        o.expected_md5         = expected_md5;
+        o.previous_md5         = expected_md5;  // unchanged digests => carry-over eligible
+        o.auto_patch           = false;
+        // b.bin changes; a.bin keeps its digest and must be skipped.
+        write_file(src / "ab/b.bin", shaped(3, 18000));
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("v100 checkpoint re-pack failed: " + err).c_str());
+        check(rep.files_skipped >= 1,
+              ("the unchanged file must be carried over, skipped " +
+               std::to_string(rep.files_skipped)).c_str());
+
+        Manifest m100b{};
+        check(load_manifest_file((cdn / manifest_rel_path(100)).string(), m100b),
+              "re-packed v100 manifest unreadable");
+        // Every sealed volume from the first attempt is still referenced by hash.
+        std::set<PackHash16> sealed_after;
+        for (const auto& pv : m100b.pack_table) {
+            if ((pv.flags & kPackFlagSealed) != 0) sealed_after.insert(pv.pack_hash);
+        }
+        for (const auto& h : sealed_before) {
+            check(sealed_after.count(h) == 1,
+                  "a checkpoint re-pack must keep referencing the sealed volume it inherited");
+        }
+    }
+
+    // Release metadata still treats the version as its own release: no self-reference anywhere.
+    {
+        const std::string conf = read_file_text(cdn / build_record_rel_path(100));
+        check(conf.find("prev-manifest = 100") == std::string::npos,
+              ("build record must not name itself: " + conf).c_str());
+        check(conf.find("prev-manifest = 99") != std::string::npos,
+              ("build record must still name the real predecessor: " + conf).c_str());
+
+        const std::string idx = read_file_text(cdn / release_rel_path(100));
+        check(idx.find("\"retained_versions\": [99]") != std::string::npos,
+              ("retained_versions must exclude the version itself: " + idx).c_str());
+        check(idx.find("\"base_version\": 99") != std::string::npos,
+              ("base_version must point at the predecessor: " + idx).c_str());
+    }
+
+    // A checkpoint re-pack with nothing changed writes no pack at all.
+    {
+        IngestOptions o{};
+        o.input_dir            = src.string();
+        o.output_dir           = cdn.string();
+        o.version              = 100;
+        o.salt_id              = 1;
+        o.global_salt          = salt;
+        o.envelope_keys[0]     = key0;
+        o.max_pack_size        = kThresh;
+        o.cdc_config           = FastCdcConfig{4096, 8192, 16384};
+        o.reuse_same_version   = true;
+        o.auto_patch           = false;
+        Manifest prev{};
+        check(load_manifest_file((cdn / manifest_rel_path(100)).string(), prev),
+              "v100 manifest unreadable before the no-op re-pack");
+        o.previous_manifests = {m99, prev};
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), ("no-op checkpoint re-pack failed: " + err).c_str());
+        check(rep.pack_paths.empty(),
+              ("a no-op checkpoint re-pack must emit no pack, got " +
+               std::to_string(rep.pack_paths.size())).c_str());
+        check(rep.published_pack_bytes == 0, "a no-op re-pack must publish no pack bytes");
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_reuse_same_version_repack_checkpoint\n";
+}
+
 void test_cdn_volume_lifecycle_and_compact() {
     // 1. Macro default & runtime max_pack_size override priority.
     static_assert(CASVFS_CDN_SEAL_VOLUME_BYTES == 256ULL * 1024ULL * 1024ULL,
@@ -12107,6 +12276,7 @@ int main() {
     test_blake3_abi_matches_the_published_digests();
     test_path_layout_templates_and_validation();
     test_cli_custom_path_layout_end_to_end();
+    test_reuse_same_version_repack_checkpoint();
     test_cdn_volume_lifecycle_and_compact();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
