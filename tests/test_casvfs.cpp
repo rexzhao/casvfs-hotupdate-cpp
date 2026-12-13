@@ -11387,12 +11387,29 @@ void test_cli_custom_path_layout_end_to_end() {
     check(drop_sec.find("packs/" + orphan_name) != std::string::npos,
           ("retain must mark unreferenced pack as deletable: " + out).c_str());
 
+    // A bare version number is resolved through the configured templates, so a caller that knows
+    // the release does not also have to reproduce where this project files its manifests.
+    check(run_cli(exe, {"verify", "--config", cfg_str, "--cdn", cdn_str,
+                        "--manifest", "102"}, &out) == 0,
+          ("verify by bare version must resolve through the layout: " + out).c_str());
+    check(run_cli(exe, {"plan", "--config", cfg_str, "--store", store_dir.string(),
+                        "--cdn", cdn_str, "--manifest", "102"}, &out) == 0,
+          ("plan by bare version must resolve through the layout: " + out).c_str());
+    {
+        // A version nobody published must say which paths were tried, not just "not found".
+        check(run_cli(exe, {"verify", "--config", cfg_str, "--cdn", cdn_str,
+                            "--manifest", "424242"}, &out) != 0,
+              "verify must fail for a version that has no manifest");
+        check(out.find("looked for") != std::string::npos,
+              ("the failure must name what it looked for: " + out).c_str());
+    }
+
     // sync + dump end-to-end against custom layout CDN.
     check(run_cli(exe, {"sync", "--config", cfg_str, "--store", store_dir.string(),
                         "--cdn", cdn_str,
-                        "--manifest", (cdn_dir / "v102" / "manifest.bin").string(),
+                        "--manifest", "102",
                         "--activate"}, &out) == 0,
-          ("sync with custom layout failed: " + out).c_str());
+          ("sync by bare version with custom layout failed: " + out).c_str());
     const fs::path dumped = root / "dumped_c.bin";
     check(run_cli(exe, {"dump", "--config", cfg_str, "--store", store_dir.string(),
                         "--file", "ab/c.bin", "--out", dumped.string()}, &out) == 0,

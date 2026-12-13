@@ -337,12 +337,17 @@ hd/tex/hero.ab = hd
 ### 3.2 `plan` — 看还缺什么
 
 ```bash
-casvfs_cli plan --store <dir> --manifest <path> [--cdn <dir>] [--verbose] [--json] \
+casvfs_cli plan --store <dir> --manifest <path|version> [--cdn <dir>] [--verbose] [--json] \
                 [--tag T...] [--file P...] [--locked-key-id N...] [--patch <path>...] \
                 [--key id:64hex...]
 ```
 
 只读。打印缺失的块数、字节数、以及合并后的 HTTP Range 情况。
+
+**`--manifest` 可以只写版本号**（如 `--manifest 261204`），CLI 会按 `--config` 里的
+`manifest-path` 模板到 `--cdn`（再退到 `--meta-dir`）里找。这样不必手拼
+`ver261204/m.bin` 这种布局相关路径。`sync` / `activate` / `verify` 同理。不存在的版本会
+报出搜索过的完整路径，而不是只说一句 not found。
 
 **`--tag` / `--exclude-tag`**：两条独立选项，各自可重复出现，**都不做逗号分割**。
 

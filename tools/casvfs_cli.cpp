@@ -164,6 +164,45 @@ std::string cdn_pack_path(const std::string& cdn_dir, const casvfs::PathLayout& 
     return casvfs::join_layout_path(cdn_dir, pack_rel_path(layout, pack_hash));
 }
 
+// Resolves a --manifest value that may be a bare version number instead of a path.
+//
+// The manifest lives at a layout-dependent place ("manifest_v0100.bin" by default,
+// "v100/manifest.bin" under a versioned layout), and a caller who already knows the version should
+// not have to reproduce the template to name the file. A number is looked up through the same
+// templates every other command uses; anything else is passed through untouched, so a typo gets
+// the loader's message naming the path that was actually typed.
+std::string resolve_manifest_arg(const std::string& arg,
+                                 const std::string& cdn_dir,
+                                 const std::string& meta_dir,
+                                 const casvfs::PathLayout& layout,
+                                 std::string& err) {
+    err.clear();
+    if (arg.empty()) return arg;
+
+    uint32_t version = 0;
+    if (!parse_u32(arg, version)) return arg;  // not a number: a path, as before
+
+    const std::string rel = manifest_rel_path(layout, version);
+    std::vector<std::string> tried;
+    for (const std::string& dir : {cdn_dir, meta_dir}) {
+        if (dir.empty()) continue;
+        const std::string cand = casvfs::join_layout_path(dir, rel);
+        if (std::find(tried.begin(), tried.end(), cand) != tried.end()) continue;
+        tried.push_back(cand);
+        std::error_code ec;
+        if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec)) return cand;
+    }
+
+    err = "No manifest for version " + std::to_string(version) + ": looked for " + rel;
+    if (tried.empty()) {
+        err += " (neither --cdn nor --meta-dir is set)";
+    } else {
+        err += " under " + tried.front();
+        for (size_t i = 1; i < tried.size(); ++i) err += ", " + tried[i];
+    }
+    return {};
+}
+
 void print_usage(const char* prog) {
     std::cout
         << "casvfs_cli - FastCDC + CAS Game Hot-Update End-to-End Test & Ops CLI\n"
@@ -1103,9 +1142,8 @@ int cmd_plan(int argc, char** argv) {
     const auto&        filter        = targs.filter;
     const auto&        keys          = targs.keys;
     const auto&        opts          = targs.plan_opts;
-    // --cdn is accepted and ignored: a plan reads the manifest's own plans and never touches a
-    // pack, so the flag survives only so an existing command line keeps working.
-    (void)targs.cdn_dir;
+    // --cdn is not read for pack access during a plan, but a bare --manifest version is resolved
+    // against it, so the flag is not decorative any more.
 
     // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
     if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
@@ -1125,9 +1163,21 @@ int cmd_plan(int argc, char** argv) {
     }
 
     // Only load a release when one was named: a pure hotfix plan is priced against what the
-    // store already has mounted, and an empty --manifest is not an error there.
+    // store already has mounted, and an empty --manifest is not an error there. A bare version
+    // number is resolved through the layout, so the caller does not have to know where the
+    // manifest lives.
+    std::string manifest_resolve_err;
+    const std::string resolved_manifest =
+        resolve_manifest_arg(manifest_path, targs.cdn_dir, {}, targs.path_layout,
+                             manifest_resolve_err);
+    if (!manifest_resolve_err.empty()) {
+        std::cerr << manifest_resolve_err << "\n";
+        return 1;
+    }
     casvfs::Manifest release{};
-    if (!manifest_path.empty() && !load_manifest_or_explain(manifest_path, release)) return 1;
+    if (!resolved_manifest.empty() && !load_manifest_or_explain(resolved_manifest, release)) {
+        return 1;
+    }
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir        = store_dir;
@@ -1456,7 +1506,18 @@ int cmd_sync(int argc, char** argv) {
     }
 
     casvfs::Manifest release{};
-    if (!load_manifest_or_explain(manifest_path, release)) return 1;
+    // A bare version number is resolved through the layout templates against --cdn, so the caller
+    // names a release instead of reproducing where this particular project files its manifests.
+    {
+        std::string resolve_err;
+        const std::string resolved =
+            resolve_manifest_arg(manifest_path, cdn_dir, {}, targs.path_layout, resolve_err);
+        if (!resolve_err.empty()) {
+            std::cerr << resolve_err << "\n";
+            return 1;
+        }
+        if (!load_manifest_or_explain(resolved, release)) return 1;
+    }
     casvfs::Manifest target = release;
 
     casvfs::VfsConfig cfg{};
@@ -1782,12 +1843,15 @@ int cmd_activate(int argc, char** argv) {
     std::string store_dir;
     std::string seed_dir;
     std::string manifest_path;
+    std::string cdn_dir;
+    casvfs::PathLayout layout{};
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     casvfs::SyncFilter filter{};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
         else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
+        else if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
         else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
         else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0;
@@ -1802,6 +1866,9 @@ int cmd_activate(int argc, char** argv) {
             if (tag == ArgOutcome::bad_value) return 1;
         } else if (a == "--file" && i + 1 < argc) {
             filter.virtual_paths.emplace_back(argv[++i]);
+        } else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
+                   lo != ArgOutcome::not_mine) {
+            if (lo == ArgOutcome::bad_value) return 1;
         } else {
             std::cerr << "Unknown option for activate: " << a << "\n";
             return 1;
@@ -1828,7 +1895,16 @@ int cmd_activate(int argc, char** argv) {
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     casvfs::Manifest release{};
-    if (!load_manifest_or_explain(manifest_path, release)) return 1;
+    {
+        std::string resolve_err;
+        const std::string resolved =
+            resolve_manifest_arg(manifest_path, cdn_dir, {}, layout, resolve_err);
+        if (!resolve_err.empty()) {
+            std::cerr << resolve_err << "\n";
+            return 1;
+        }
+        if (!load_manifest_or_explain(resolved, release)) return 1;
+    }
     casvfs::Manifest m = release;
     // Readiness is this command's policy, not the library's: activate_manifest authenticates the
     // manifest and mounts it, and deliberately says nothing about which chunks are on disk (a
@@ -2592,6 +2668,16 @@ int cmd_verify(int argc, char** argv) {
         }
     }
     if (cdn_dir.empty()) cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
+    {
+        std::string resolve_err;
+        const std::string resolved =
+            resolve_manifest_arg(manifest_path, cdn_dir, {}, layout, resolve_err);
+        if (!resolve_err.empty()) {
+            std::cerr << resolve_err << "\n";
+            return 1;
+        }
+        manifest_path = resolved;
+    }
 
     ReleaseRefs refs{};
     std::string refs_err;

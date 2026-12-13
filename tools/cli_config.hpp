@@ -112,8 +112,10 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
                                                 "seed"};
     // activate takes the manifest by path and the filter on the command line; there is no
     // --version any more, because the store keeps no pending list to resolve it against.
-    static const std::vector<std::string> activate = {"store", "manifest", "tag", "exclude-tag",
-                                                      "file", "key", "seed"};
+    static const std::vector<std::string> activate = {"store", "manifest", "cdn", "out", "tag",
+                                                      "exclude-tag", "file", "key", "seed",
+                                                      "pack-path", "manifest-path", "release-path",
+                                                      "build-path", "patch-path"};
     static const std::vector<std::string> gc = {
         "store", "threshold", "max-volumes", "tag", "exclude-tag", "file", "keep-manifest",
         "key", "seed",
