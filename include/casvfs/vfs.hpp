@@ -432,10 +432,18 @@ public:
     bool current_envelope_content_hash(uint32_t key_id, Hash32& out) const;
 
 private:
+    struct LocatedMissingChunk {
+        DownloadPlanEntry dp;
+        PackHash16        pack_hash{};
+    };
+    std::vector<LocatedMissingChunk> compute_missing_located_chunks(
+        const ReleaseTarget& target,
+        const SyncFilter& filter,
+        std::string* why = nullptr) const;
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
-        std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts);
+        std::vector<LocatedMissingChunk> missing, const SyncPlanOptions& opts);
 
     // A SyncFilter indexed once, so matching a file is a couple of hash lookups instead of a
     // scan. Every place that filters a manifest builds one before its loop: the expensive shape

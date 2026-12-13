@@ -582,7 +582,7 @@ int main() {
     {
         const fs::path dir = root / "deploy_layout";
         write_file(dir / "common.conf",
-                   "pack-path     = v<version:0>/packs/p_<vol:3>.bin\n"
+                   "pack-path     = packs/p_<hash>.bin\n"
                    "manifest-path = v<version:0>/manifest.bin\n"
                    "release-path  = v<version:0>/release.json\n"
                    "build-path    = v<version:0>/build.conf\n"
@@ -595,7 +595,7 @@ int main() {
             std::string err;
             check(expand_args({"casvfs_cli", cmd, "--config", conf.string()}, out, trace, err),
                   (std::string("layout expansion failed for ") + cmd + ": " + err).c_str());
-            check(last_token_value(out, "--pack-path") == "v<version:0>/packs/p_<vol:3>.bin",
+            check(last_token_value(out, "--pack-path") == "packs/p_<hash>.bin",
                   "pack-path must not be rebased against the config file");
             check(last_token_value(out, "--manifest-path") == "v<version:0>/manifest.bin",
                   "manifest-path must not be rebased against the config file");
@@ -623,9 +623,9 @@ int main() {
             std::vector<std::string> out, trace;
             std::string err;
             check(expand_args({"casvfs_cli", "pack", "--config", conf.string(),
-                               "--pack-path", "alt/<version>_<vol>.pak"}, out, trace, err),
+                               "--pack-path", "alt/<hash>.pak"}, out, trace, err),
                   "CLI layout override expansion failed");
-            check(last_token_value(out, "--pack-path") == "alt/<version>_<vol>.pak",
+            check(last_token_value(out, "--pack-path") == "alt/<hash>.pak",
                   "command-line --pack-path must override common.conf");
         }
     }

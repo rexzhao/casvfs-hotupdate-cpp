@@ -255,8 +255,9 @@ bool load_release_snapshot(const std::string& manifest_path,
         err = "cannot read manifest " + manifest_path;
         return false;
     }
-    out.version = m.version;
-    out.salt_id = m.salt_id;
+    out.version    = m.version;
+    out.salt_id    = m.salt_id;
+    out.pack_table = m.pack_table;
     m.for_each_plan_entry(
         [&](const DownloadPlanEntry& dp) { out.download_plan.push_back(dp); });
     return absorb_manifest(m, keys, out, err);

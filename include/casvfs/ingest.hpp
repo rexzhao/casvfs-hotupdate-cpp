@@ -12,6 +12,10 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef CASVFS_CDN_SEAL_VOLUME_BYTES
+#define CASVFS_CDN_SEAL_VOLUME_BYTES (256ULL * 1024ULL * 1024ULL) // 256 MiB
+#endif
+
 namespace casvfs {
 
 struct EnvelopeRule {
@@ -19,17 +23,6 @@ struct EnvelopeRule {
     uint32_t    key_id = 0;      // Envelope key ID
     bool        use_domain_salt = false; // Optional high-security domain salt isolation
     Key32       domain_salt{};
-};
-
-// CDN output modes.
-//
-// Base and Delta are the two modes a release build picks from: Base publishes a
-// self-contained pack (and records itself as the baseline), Delta publishes only the
-// chunks that no previous version published.
-//
-enum class PackMode {
-    Delta = 0, // incremental pack; the manifest may reference historical packs
-    Base  = 1, // self-contained pack; becomes the baseline
 };
 
 // Progress snapshot handed to IngestOptions::on_progress. The library never prints
@@ -51,14 +44,23 @@ struct IngestProgress {
 struct IngestOptions {
     std::string input_dir;
     std::string output_dir;
-    // Directory for CI-side metadata (release_vNNNN.json, base.json, manifest_vNNNN.bin.md5.zst).
+    // Directory for CI-side metadata (release_vNNNN.json, build_vNNNN.conf, manifest_vNNNN.bin.md5.zst).
     // Empty defaults to output_dir so co-located layouts keep working out of the box.
     std::string meta_dir;
+    // Directory holding historical pack_<hash>.bin volumes for tail carry-over and local compact.
+    // Empty defaults to output_dir.
+    std::string prev_pack_dir;
     uint32_t    version    = 1;
     uint32_t    salt_id    = 1;
-    PackMode    pack_mode  = PackMode::Delta;
-    // Maximum bytes per CDN pack volume (default 2 GiB). 0 disables splitting (all chunks in _000.bin).
-    uint64_t    max_pack_size = 2ULL << 30;
+    // Maximum bytes per sealed CDN pack volume (default CASVFS_CDN_SEAL_VOLUME_BYTES = 256 MiB).
+    // 0 disables splitting (all new chunks go into a single unsealed volume).
+    uint64_t    max_pack_size = CASVFS_CDN_SEAL_VOLUME_BYTES;
+    // Dead-byte ratio threshold [0..1] for local compaction of old sealed volumes; <= 0.0 disables.
+    double      compact_dead_ratio = 0.40;
+    // Max number of old sealed volumes to compact per release (0 = unlimited).
+    uint32_t    max_compact_volumes = 1;
+    // When true, compact all old sealed volumes from the newest previous manifest (full repack).
+    bool        force_compact_all = false;
     Key32       global_salt{};
     std::unordered_map<uint32_t, Key32> envelope_keys; // key_id -> 32B envelope key
     std::vector<EnvelopeRule> rules;
@@ -183,9 +185,8 @@ struct IngestReport {
     uint64_t files_skipped      = 0;
     uint64_t bytes_skipped      = 0;
     std::string manifest_path;      // the manifest this run published
-    std::string pack_path;          // first volume this run published
-    std::vector<std::string> pack_paths; // all pack volumes published, in ascending vol_id order
-    std::vector<uint16_t>    pack_vols;  // corresponding volume ids (0..N-1)
+    std::string pack_path;          // first pack volume emitted by this run (if any)
+    std::vector<std::string> pack_paths; // pack_<hash>.bin paths emitted by this run
     std::string release_index_path;
     std::string build_config_path;   // build_vNNNN.conf: the settings this run used
 
@@ -227,29 +228,18 @@ struct IngestReport {
     std::vector<ReleasePatchEntry> release_patches;
     uint32_t                       base_version = 0;
 
-    // What this run wrote, in aggregate. A client derives each pack's path from the layout
-    // template it holds and never reads a file name from the release index, so the index carries
-    // only what a mirror operator needs to spot a short copy: how big the pack is and how many
-    // volumes it spans. `pack_paths` still holds the individual paths for callers that print them.
+    // Aggregate bytes emitted by this run (newly written + carried tail + compacted volumes).
     uint64_t published_pack_bytes = 0;
-    std::string pack_kind;  // "base" or "delta", matching the wire names
-};
 
-// The baseline a CDN directory currently serves, derived from the build records beside it.
-//
-// A release definition is an input to one pack run and may not outlive it, so the packer records
-// the settings that took effect as <meta_dir>/build_vNNNN.conf. The baseline is the newest of
-// those whose pack-mode is base: no separate declaration file, because a declaration can disagree
-// with the releases it claims to describe, while a record of what each run actually used cannot.
-struct BaseRecord {
-    uint32_t    base_version = 0;
-    std::string manifest;   // file name inside the CDN directory
+    // Observable CDN volume lifecycle stats (fmt 11).
+    uint64_t tail_carried_chunks = 0;
+    uint64_t tail_carried_bytes  = 0;
+    uint32_t compacted_volumes   = 0;
+    uint64_t compacted_chunks    = 0;
+    uint64_t compacted_bytes     = 0;
+    uint32_t sealed_pack_count   = 0;
+    bool     has_unsealed_tail   = false;
 };
-
-// Returns false when no build record marks a base release, so a directory that never had one
-// takes the unbounded path rather than inventing a baseline.
-bool read_base_record(const std::string& dir, BaseRecord& out,
-                      const PathLayout& layout = PathLayout{});
 
 // Reads a digest sidecar ("<manifest>.md5.zst" zstd-compressed, or legacy plain "<manifest>.md5")
 // into path -> lowercase hex md5. Returns the number of valid entries loaded, or -1 if the file
@@ -259,14 +249,10 @@ long read_digest_sidecar(const std::string& path,
 
 // Offline Ingest Pipeline:
 // Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
-// + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, and writes one
-// manifest and one or more pack volumes into opts.output_dir plus release metadata into
-// opts.meta_dir (defaulting to opts.output_dir):
-//
-//   PackMode::Base   every chunk of this version goes into the pack (self-contained), and
-//                    base.json records this version as the baseline
-//   PackMode::Delta  only chunks no previous manifest published go into the pack; the
-//                    manifest references the historical packs for everything else
+// + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, carries over any
+// unsealed tail volume and compacts dead sealed volumes above compact_dead_ratio, and writes one
+// manifest and content-addressed pack_<32-hex>.bin volumes into opts.output_dir plus release
+// metadata into opts.meta_dir (defaulting to opts.output_dir).
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error);
 
 // Loads one manifest file, or every manifest in a directory (ascending by version, so when two

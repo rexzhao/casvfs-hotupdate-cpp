@@ -98,12 +98,10 @@ inline std::string published_at_or_now(const IngestOptions& opts) {
 // included, so a reader never has to test for the key's presence.
 inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report) {
-    const bool base = opts.pack_mode == PackMode::Base;
     std::ostringstream js;
     js << "{\n"
        << "  \"version\": " << opts.version << ",\n"
        << "  \"base_version\": " << report.base_version << ",\n"
-       << "  \"mode\": \"" << (base ? "base" : "delta") << "\",\n"
        << "  \"salt_id\": " << opts.salt_id << ",\n"
        << "  \"published_at\": \""
        << json_escape(published_at_or_now(opts)) << "\",\n"
@@ -114,19 +112,18 @@ inline std::string build_release_index(const IngestOptions& opts,
        << "    \"blake3\": \"" << to_hex(report.manifest_hash) << "\"\n"
        << "  },\n"
        << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
-       // What this release wrote, so a mirror can be checked without scanning the CDN directory.
-       // `chunks` counts only the chunks physically in these volumes, matching `bytes`.
-       //
-       // Deliberately no per-volume file list. A client derives each pack's path from the layout
-       // template it already holds - it never reads a file name from here - and a mirror only needs
-       // to know how many volumes to expect and how big they should be in total. Listing the names
-       // would duplicate a project-wide convention onto the wire, where the two copies can only
-       // drift apart.
+       // What this release wrote and its volume lifecycle stats.
        << "  \"packs\": {\n"
-       << "    \"kind\": \"" << (base ? "base" : "delta") << "\",\n"
        << "    \"bytes\": " << report.published_pack_bytes << ",\n"
        << "    \"chunks\": " << report.new_unique_chunks << ",\n"
-       << "    \"volume_count\": " << report.pack_paths.size() << "\n"
+       << "    \"volume_count\": " << report.pack_paths.size() << ",\n"
+       << "    \"sealed_pack_count\": " << report.sealed_pack_count << ",\n"
+       << "    \"has_unsealed_tail\": " << (report.has_unsealed_tail ? "true" : "false") << ",\n"
+       << "    \"tail_carried_chunks\": " << report.tail_carried_chunks << ",\n"
+       << "    \"tail_carried_bytes\": " << report.tail_carried_bytes << ",\n"
+       << "    \"compacted_volumes\": " << report.compacted_volumes << ",\n"
+       << "    \"compacted_chunks\": " << report.compacted_chunks << ",\n"
+       << "    \"compacted_bytes\": " << report.compacted_bytes << "\n"
        << "  },\n"
        << "  \"envelope_content_hashes\": {";
     // Keyed by key_id as a string: JSON object keys are strings anyway, and a numeric key here
@@ -160,12 +157,7 @@ inline std::string build_release_index(const IngestOptions& opts,
         // De-duplicated: a caller that passed the same manifest twice would otherwise publish a
         // version twice, which tells a reader nothing.
         std::set<uint32_t> emitted_versions;
-        // A base is self-contained: every chunk it serves is in its own pack, so it references no
-        // historical manifest at all. Listing the manifests it was *built with* would claim a
-        // dependency that does not exist, and a reader following that claim walks back past the
-        // baseline - into packs retention is free to delete.
-        const auto previous = base ? std::vector<Manifest>{} : opts.previous_manifests;
-        for (const auto& pm : previous) {
+        for (const auto& pm : opts.previous_manifests) {
             // Re-packing a version must not list itself as its own base.
             if (pm.version == opts.version) continue;
             if (!emitted_versions.insert(pm.version).second) continue;
@@ -196,31 +188,7 @@ inline bool parse_manifest_filename(const std::string& name, uint32_t& version) 
     return true;
 }
 
-// Minimal reader for the base_versions array of a release index we wrote ourselves.
-// Pulls "base_version": <n> out of base.json. Returns false when the file is missing or the field
-// is absent, which callers treat as "no recorded baseline" rather than as an error: a delta-only
-// build directory legitimately has no base.json.
-inline bool read_base_json_version(const std::string& path, uint32_t& out_version) {
-    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary);
-    if (!ifs) return false;
-    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    const auto key_pos = text.find("\"base_version\"");
-    if (key_pos == std::string::npos) return false;
-    const auto colon = text.find(':', key_pos);
-    if (colon == std::string::npos) return false;
-    size_t i = colon + 1;
-    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
-    if (i >= text.size() || !std::isdigit(static_cast<unsigned char>(text[i]))) return false;
-    uint64_t parsed = 0;
-    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
-        parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
-        if (parsed > 0xFFFFFFFFull) return false;
-        ++i;
-    }
-    out_version = static_cast<uint32_t>(parsed);
-    return true;
-}
-
+// Minimal reader for the retained_versions array of a release index we wrote ourselves.
 inline bool read_index_base_versions(const std::string& index_path, std::vector<uint32_t>& out) {
     std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
     if (!ifs) return false;

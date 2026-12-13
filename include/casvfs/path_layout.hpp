@@ -6,7 +6,7 @@
 //
 // Built-in defaults keep the original flat layout for full backward compatibility:
 //
-//   pack      pack_v<version>_<kind>_<vol>.bin
+//   pack      pack_<hash>.bin
 //   manifest  manifest_v<version>.bin
 //   release   release_v<version>.json
 //   build     build_v<version>.conf
@@ -16,9 +16,8 @@
 //   <meta_dir>/<manifest_rel_path>.md5.zst  (legacy read fallback: .md5)
 //
 // Placeholders:
+//   <hash>     content-addressed pack hash (32 lowercase hex chars, no width specifier)
 //   <version>  release version      (default min width 4, e.g. 0100, 261029)
-//   <vol>      pack volume index    (default min width 3, e.g. 000)
-//   <kind>     "base" or "delta"    (optional in pack template; no width specifier)
 //   <from>     patch base version   (default min width 4)
 //   <to>       patch target version (default min width 4)
 //   <patch>    patch counter id     (default min width 4)
@@ -45,16 +44,51 @@
 namespace casvfs {
 
 constexpr int kPackVersionDigits = 4;
-constexpr int kPackVolumeDigits  = 3;
 constexpr int kMaxPadWidth       = 16;
 
-inline const char* pack_kind_tag(uint8_t pack_kind) {
-    return pack_kind == kPackKindBase ? "base" : "delta";
+inline std::string pack_hash_hex(const PackHash16& hash) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (size_t i = 0; i < 16; ++i) {
+        out[2 * i]     = kHex[hash[i] >> 4];
+        out[2 * i + 1] = kHex[hash[i] & 0x0Fu];
+    }
+    return out;
+}
+
+inline bool parse_pack_hash_hex(const std::string& hex, PackHash16& out_hash) {
+    if (hex.size() != 32) return false;
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return -1; // strictly lowercase [0-9a-f]
+    };
+    PackHash16 h{};
+    for (size_t i = 0; i < 16; ++i) {
+        const int hi = hex_nibble(hex[2 * i]);
+        const int lo = hex_nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        h[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    out_hash = h;
+    return true;
+}
+
+// Canonical flat pack file name: "pack_<32-lowercase-hex>.bin" (exact length 41).
+inline std::string pack_name_for(const PackHash16& hash) {
+    return "pack_" + pack_hash_hex(hash) + ".bin";
+}
+
+inline bool parse_pack_name(const std::string& name, PackHash16& out_hash) {
+    if (name.size() != 41) return false;
+    if (name.compare(0, 5, "pack_") != 0) return false;
+    if (name.compare(37, 4, ".bin") != 0) return false;
+    return parse_pack_hash_hex(name.substr(5, 32), out_hash);
 }
 
 // Relative path templates under --out (pack/manifest/patch) and --meta-dir (release/build/md5).
 struct PathLayout {
-    std::string pack     = "pack_v<version>_<kind>_<vol>.bin";
+    std::string pack     = "pack_<hash>.bin";
     std::string manifest = "manifest_v<version>.bin";
     std::string release  = "release_v<version>.json";
     std::string build    = "build_v<version>.conf";
@@ -69,14 +103,12 @@ struct PathToken {
     int         width = -1; // -1 = default for placeholder, >= 0 = explicit min width
 };
 
-inline int default_placeholder_width(const std::string& name) {
-    if (name == "vol") return kPackVolumeDigits;
+inline int default_placeholder_width(const std::string&) {
     return kPackVersionDigits;
 }
 
 inline bool is_numeric_placeholder(const std::string& name) {
-    return name == "version" || name == "vol" ||
-           name == "from" || name == "to" || name == "patch";
+    return name == "version" || name == "from" || name == "to" || name == "patch";
 }
 
 inline std::string normalize_template_slashes(const std::string& tmpl) {
@@ -259,16 +291,16 @@ inline bool match_tokens_from(const std::vector<PathToken>& tokens, size_t tok_i
         return match_tokens_from(tokens, tok_idx + 1, path, pos + t.text.size(), out);
     }
 
-    if (t.text == "kind") {
-        for (const char* tag : {"base", "delta"}) {
-            const size_t len = (tag[0] == 'b') ? 4u : 5u;
-            if (pos + len <= path.size() && path.compare(pos, len, tag) == 0) {
-                const size_t saved = out.size();
-                out.emplace_back(t.text, std::string(tag, len));
-                if (match_tokens_from(tokens, tok_idx + 1, path, pos + len, out)) return true;
-                out.resize(saved);
-            }
+    if (t.text == "hash") {
+        if (pos + 32 > path.size()) return false;
+        for (size_t i = 0; i < 32; ++i) {
+            const char c = path[pos + i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
         }
+        const size_t saved = out.size();
+        out.emplace_back(t.text, path.substr(pos, 32));
+        if (match_tokens_from(tokens, tok_idx + 1, path, pos + 32, out)) return true;
+        out.resize(saved);
         return false;
     }
 
@@ -367,22 +399,8 @@ inline bool validate_path_template(const std::string& tmpl,
     return true;
 }
 
-inline bool pack_layout_has_kind(const PathLayout& layout) {
-    std::vector<detail::PathToken> tokens;
-    std::string ignored;
-    if (!detail::tokenize_path_template(layout.pack, tokens, ignored)) return false;
-    for (const auto& t : tokens) {
-        if (t.is_placeholder && t.text == "kind") return true;
-    }
-    return false;
-}
-
-inline std::string pack_rel_path(const PathLayout& layout, uint8_t pack_kind, uint32_t version,
-                                 uint16_t vol_id) {
-    return detail::render_path_template(
-        layout.pack,
-        {{"version", version}, {"vol", static_cast<uint32_t>(vol_id)}},
-        {{"kind", pack_kind_tag(pack_kind)}});
+inline std::string pack_rel_path(const PathLayout& layout, const PackHash16& hash) {
+    return detail::render_path_template(layout.pack, {}, {{"hash", pack_hash_hex(hash)}});
 }
 
 inline std::string manifest_rel_path(const PathLayout& layout, uint32_t version) {
@@ -413,7 +431,7 @@ inline std::string legacy_md5_sidecar_rel_path(const PathLayout& layout, uint32_
 }
 
 inline bool validate_layout(const PathLayout& layout, std::string& err) {
-    if (!validate_path_template(layout.pack, {"version", "vol"}, {"kind"}, err)) {
+    if (!validate_path_template(layout.pack, {"hash"}, {}, err)) {
         err = "invalid pack-path: " + err;
         return false;
     }
@@ -435,9 +453,9 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
     }
 
     // Catch accidental copy-paste collisions between distinct artifact types.
-    // (pack base vs pack delta colliding is intentional when <kind> is omitted.)
+    const PackHash16 sample_hash{};
     const std::vector<std::pair<const char*, std::string>> samples = {
-        {"pack-path",     pack_rel_path(layout, kPackKindBase, 100, 0)},
+        {"pack-path",     pack_rel_path(layout, sample_hash)},
         {"manifest-path", manifest_rel_path(layout, 100)},
         {"release-path",  release_rel_path(layout, 100)},
         {"build-path",    build_record_rel_path(layout, 100)},
@@ -456,9 +474,9 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
 }
 
 // Default-layout overloads.
-inline std::string pack_rel_path(uint8_t pack_kind, uint32_t version, uint16_t vol_id) {
+inline std::string pack_rel_path(const PackHash16& hash) {
     static const PathLayout layout{};
-    return pack_rel_path(layout, pack_kind, version, vol_id);
+    return pack_rel_path(layout, hash);
 }
 inline std::string manifest_rel_path(uint32_t version) {
     static const PathLayout layout{};
@@ -485,58 +503,30 @@ inline std::string patch_rel_path(uint32_t from_version, uint32_t to_version, ui
 // must reproduce the input path byte-for-byte.
 
 inline bool parse_pack_rel_path(const PathLayout& layout, const std::string& raw_path,
-                                uint8_t& out_kind, uint32_t& out_version, uint16_t& out_vol_id,
-                                bool* out_has_kind = nullptr) {
+                                PackHash16& out_hash) {
     const std::string path = detail::normalize_template_slashes(raw_path);
     std::vector<std::pair<std::string, std::string>> fields;
     if (!detail::match_path_template(layout.pack, path, fields)) return false;
 
-    uint64_t version = 0, vol = 0;
-    uint8_t  kind = kPackKindDelta;
-    bool have_version = false, have_vol = false, have_kind = false;
+    PackHash16 hash{};
+    bool have_hash = false;
     for (const auto& kv : fields) {
-        if (kv.first == "version") {
-            uint64_t parsed = 0;
-            if (!detail::read_digits(kv.second, 0, kv.second.size(), parsed)) return false;
-            if (have_version && parsed != version) return false;
-            version = parsed;
-            have_version = true;
-        } else if (kv.first == "vol") {
-            uint64_t parsed = 0;
-            if (!detail::read_digits(kv.second, 0, kv.second.size(), parsed)) return false;
-            if (parsed > std::numeric_limits<uint16_t>::max()) return false;
-            if (have_vol && parsed != vol) return false;
-            vol = parsed;
-            have_vol = true;
-        } else if (kv.first == "kind") {
-            uint8_t parsed = kPackKindDelta;
-            if (kv.second == "base") parsed = kPackKindBase;
-            else if (kv.second == "delta") parsed = kPackKindDelta;
-            else return false;
-            if (have_kind && parsed != kind) return false;
-            kind = parsed;
-            have_kind = true;
-        } else {
-            return false;
-        }
+        if (kv.first != "hash") return false;
+        PackHash16 parsed{};
+        if (!parse_pack_hash_hex(kv.second, parsed)) return false;
+        if (have_hash && parsed != hash) return false;
+        hash = parsed;
+        have_hash = true;
     }
-    if (!have_version || !have_vol) return false;
-
-    const auto v = static_cast<uint32_t>(version);
-    const auto vid = static_cast<uint16_t>(vol);
-    if (pack_rel_path(layout, kind, v, vid) != path) return false;
-
-    out_kind    = have_kind ? kind : kPackKindDelta;
-    out_version = v;
-    out_vol_id  = vid;
-    if (out_has_kind != nullptr) *out_has_kind = have_kind;
+    if (!have_hash) return false;
+    if (pack_rel_path(layout, hash) != path) return false;
+    out_hash = hash;
     return true;
 }
 
-inline bool parse_pack_rel_path(const std::string& path, uint8_t& out_kind, uint32_t& out_version,
-                                uint16_t& out_vol_id) {
+inline bool parse_pack_rel_path(const std::string& path, PackHash16& out_hash) {
     static const PathLayout layout{};
-    return parse_pack_rel_path(layout, path, out_kind, out_version, out_vol_id);
+    return parse_pack_rel_path(layout, path, out_hash);
 }
 
 namespace detail {
@@ -637,13 +627,6 @@ inline bool parse_patch_rel_path(const std::string& path, uint32_t& out_from, ui
 }
 
 // Compatibility aliases for existing flat-default callers and tests.
-inline std::string pack_name_for(uint8_t pack_kind, uint32_t version, uint16_t vol_id) {
-    return pack_rel_path(pack_kind, version, vol_id);
-}
-inline bool parse_pack_name(const std::string& name, uint8_t& out_kind, uint32_t& out_version,
-                            uint16_t& out_vol_id) {
-    return parse_pack_rel_path(name, out_kind, out_version, out_vol_id);
-}
 inline std::string patch_name_for(uint32_t from_version, uint32_t to_version, uint32_t patch_id) {
     return patch_rel_path(from_version, to_version, patch_id);
 }

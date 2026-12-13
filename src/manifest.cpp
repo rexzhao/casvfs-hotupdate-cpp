@@ -72,8 +72,10 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     }
     return with_meta;
 }
-// fmt 10: chunk_id(32) + remote_pack_kind(1) + 4 LEB128 varints (at least 1 byte each).
-constexpr size_t kMinDownloadPlanEntryBytes = 32 + 1 + 4;
+// fmt 11: pack_table entry = pack_hash(16) + LEB128 byte_size(>=1) + flags(1).
+constexpr size_t kMinPackVolumeEntryBytes   = 16 + 1 + 1;
+// fmt 11: chunk_id(32) + 3 LEB128 varints (remote_pack_idx, remote_offset, comp_len; >=1B each).
+constexpr size_t kMinDownloadPlanEntryBytes = 32 + 3;
 constexpr size_t kMinEnvelopeEntryBytes     = 4 + 4 + 1 + 4 + 4;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
 // + file_tag_count(2) + chunk_count(4).
@@ -114,13 +116,6 @@ bool read_varint_u32(BinReader& r, uint32_t& out) {
     uint64_t v = 0;
     if (!read_varint_u64(r, v) || v > std::numeric_limits<uint32_t>::max()) return false;
     out = static_cast<uint32_t>(v);
-    return true;
-}
-
-bool read_varint_u16(BinReader& r, uint16_t& out) {
-    uint64_t v = 0;
-    if (!read_varint_u64(r, v) || v > std::numeric_limits<uint16_t>::max()) return false;
-    out = static_cast<uint16_t>(v);
     return true;
 }
 
@@ -730,20 +725,33 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
     w.write_u32(m.version);
     w.write_u32(m.salt_id);
 
+    // fmt 11: top-level content-addressed pack_table.
+    write_varint_u64(w, m.pack_table.size());
+    for (const auto& pv : m.pack_table) {
+        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) {
+            return {};
+        }
+        w.write_bytes(pv.pack_hash.data(), pv.pack_hash.size());
+        write_varint_u64(w, pv.byte_size);
+        w.write_u8(pv.flags);
+    }
+
     w.write_u32(static_cast<uint32_t>(m.envelopes.size()));
     for (const auto& env : m.envelopes) {
         w.write_u32(env.key_id);
         w.write_string(env.aad);
-        // fmt 10: the envelope's own location table, ahead of its sealed payload.
+        // fmt 11: the envelope's own location table, indexing into Manifest::pack_table.
         w.write_u32(static_cast<uint32_t>(env.download_plan.size()));
         for (const auto& dp : env.download_plan) {
-            if (dp.remote_pack_kind != kPackKindDelta && dp.remote_pack_kind != kPackKindBase) {
+            if (dp.remote_pack_idx >= m.pack_table.size()) {
+                return {};
+            }
+            const uint64_t vol_size = m.pack_table[dp.remote_pack_idx].byte_size;
+            if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) {
                 return {};
             }
             w.write_bytes(dp.chunk_id.data(), 32);
-            w.write_u8(dp.remote_pack_kind);
-            write_varint_u64(w, dp.remote_pack_id);
-            write_varint_u64(w, dp.remote_vol_id);
+            write_varint_u64(w, dp.remote_pack_idx);
             write_varint_u64(w, dp.remote_offset);
             write_varint_u64(w, dp.comp_len);
         }
@@ -773,6 +781,22 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         return false;
     }
 
+    uint64_t pack_count = 0;
+    if (!read_varint_u64(r, pack_count)) return false;
+    if (pack_count > r.remaining() / kMinPackVolumeEntryBytes) return false;
+    m.pack_table.resize(static_cast<size_t>(pack_count));
+    for (size_t i = 0; i < m.pack_table.size(); ++i) {
+        auto& pv = m.pack_table[i];
+        if (!r.read_bytes(pv.pack_hash.data(), pv.pack_hash.size()) ||
+            !read_varint_u64(r, pv.byte_size) ||
+            !r.read_u8(pv.flags)) {
+            return false;
+        }
+        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) {
+            return false;
+        }
+    }
+
     if (!r.read_u32(env_count)) return false;
     if (static_cast<size_t>(env_count) > r.remaining() / kMinEnvelopeEntryBytes) {
         return false;
@@ -796,12 +820,14 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
         for (uint32_t j = 0; j < dp_count; ++j) {
             auto& dp = env.download_plan[j];
             if (!r.read_bytes(dp.chunk_id.data(), 32) ||
-                !r.read_u8(dp.remote_pack_kind) ||
-                (dp.remote_pack_kind != kPackKindDelta && dp.remote_pack_kind != kPackKindBase) ||
-                !read_varint_u32(r, dp.remote_pack_id) ||
-                !read_varint_u16(r, dp.remote_vol_id) ||
+                !read_varint_u32(r, dp.remote_pack_idx) ||
                 !read_varint_u64(r, dp.remote_offset) ||
                 !read_varint_u32(r, dp.comp_len)) {
+                return false;
+            }
+            if (dp.remote_pack_idx >= m.pack_table.size()) return false;
+            const uint64_t vol_size = m.pack_table[dp.remote_pack_idx].byte_size;
+            if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) {
                 return false;
             }
         }

@@ -38,8 +38,9 @@ struct CompactEnvelopeData {
     std::vector<uint16_t>      tag_indices;
     std::vector<RawChunkRef>   chunks;
     std::vector<RawFile>       files;
-    // Non-owning pointer to the owning envelope's download_plan (valid while the Manifest lives).
+    // Non-owning pointers into the owning Manifest (valid while the Manifest lives).
     const std::vector<DownloadPlanEntry>* download_plan = nullptr;
+    const std::vector<PackVolumeEntry>*   pack_table    = nullptr;
 
     std::string_view file_path(const RawFile& f) const noexcept {
         return std::string_view(path_arena.data() + f.path_off, f.path_len);
@@ -714,8 +715,12 @@ struct TargetPlanCache {
     std::vector<CompactEnvelopeData> envelopes;
     // Surviving files after applying patch tombstones & overrides, sorted ascending by path.
     std::vector<MergedEntry>         sorted_files;
-    // Populated only when patch_count > 0; maps chunk_id -> newest layer's DownloadPlanEntry.
-    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> patch_locations;
+    struct LocatedPlanEntry {
+        DownloadPlanEntry dp;
+        PackHash16        pack_hash{};
+    };
+    // Populated only when patch_count > 0; maps chunk_id -> newest layer's (DownloadPlanEntry, PackHash16).
+    std::unordered_map<Hash32, LocatedPlanEntry, Hash32Hash> patch_locations;
 
     std::string_view entry_path(const MergedEntry& me) const noexcept {
         const auto& env = envelopes[me.env_idx];

@@ -4,6 +4,7 @@
 #include "bin_io.hpp"
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
+#include "casvfs/path_layout.hpp"
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -987,15 +988,23 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
     return true;
 }
 
-std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarget& target,
-                                                              const SyncFilter& filter,
-                                                              std::string* why) const {
-    std::vector<DownloadPlanEntry> missing;
+std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
+    const ReleaseTarget& target,
+    const SyncFilter& filter,
+    std::string* why) const {
+    std::vector<LocatedMissingChunk> missing;
     if (!in_update_session()) {
         if (why) *why = "update session is not active";
         return missing;
     }
     std::unordered_set<Hash32, Hash32Hash> seen;
+
+    auto resolve_pack_hash = [](const Manifest& m, const DownloadPlanEntry& dp,
+                                PackHash16& out_hash) -> bool {
+        if (dp.remote_pack_idx >= m.pack_table.size()) return false;
+        out_hash = m.pack_table[dp.remote_pack_idx].pack_hash;
+        return true;
+    };
 
     // Fast compact path when planning a base release without patches (the common hot-update and
     // runtime streaming-download shape): avoids building a 572k locations map and avoids
@@ -1025,7 +1034,11 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
                 if (!take_locked) continue;
                 for (const auto& dp : env.download_plan) {
                     if (!seen.insert(dp.chunk_id).second) continue;
-                    if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+                    PackHash16 ph{};
+                    if (!resolve_pack_hash(target.base, dp, ph)) continue;
+                    if (!store_.has_chunk(dp.chunk_id)) {
+                        missing.push_back(LocatedMissingChunk{dp, ph});
+                    }
                 }
                 continue;
             }
@@ -1100,8 +1113,10 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
                     const auto& rc = data.chunks[rf.chunk_begin + j];
                     const auto& dp = env.download_plan[rc.plan_pos];
                     if (!seen.insert(dp.chunk_id).second) continue;
+                    PackHash16 ph{};
+                    if (!resolve_pack_hash(target.base, dp, ph)) continue;
                     if (!store_.has_chunk(dp.chunk_id)) {
-                        missing.push_back(dp);
+                        missing.push_back(LocatedMissingChunk{dp, ph});
                         if (fi != FrontCodedPaths::kNotFound) {
                             uint32_t slot = 0;
                             if (get_file_chunk_slot(*table_, fi, j, slot)) {
@@ -1128,10 +1143,13 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
         return missing;
     }
 
-    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> locations;
+    std::unordered_map<Hash32, LocatedMissingChunk, Hash32Hash> locations;
     const auto index_layer = [&](const Manifest& m) {
-        m.for_each_plan_entry(
-            [&](const DownloadPlanEntry& dp) { locations[dp.chunk_id] = dp; });
+        m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            PackHash16 ph{};
+            if (!resolve_pack_hash(m, dp, ph)) return;
+            locations[dp.chunk_id] = LocatedMissingChunk{dp, ph};
+        });
     };
     index_layer(target.base);
     for (const auto& p : target.patches) index_layer(p.manifest);
@@ -1186,7 +1204,11 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
                 if (keyring_.get_key(env.key_id, key)) continue;
                 for (const auto& dp : env.download_plan) {
                     if (!seen.insert(dp.chunk_id).second) continue;
-                    if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+                    PackHash16 ph{};
+                    if (!resolve_pack_hash(m, dp, ph)) continue;
+                    if (!store_.has_chunk(dp.chunk_id)) {
+                        missing.push_back(LocatedMissingChunk{dp, ph});
+                    }
                 }
             }
         };
@@ -1230,7 +1252,11 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
             if (locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
             for (const auto& dp : env.download_plan) {
                 if (!seen.insert(dp.chunk_id).second) continue;
-                if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+                PackHash16 ph{};
+                if (!resolve_pack_hash(m, dp, ph)) continue;
+                if (!store_.has_chunk(dp.chunk_id)) {
+                    missing.push_back(LocatedMissingChunk{dp, ph});
+                }
             }
         }
     };
@@ -1241,11 +1267,21 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarge
     return missing;
 }
 
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarget& target,
+                                                              const SyncFilter& filter,
+                                                              std::string* why) const {
+    auto located = compute_missing_located_chunks(target, filter, why);
+    std::vector<DownloadPlanEntry> out;
+    out.reserve(located.size());
+    for (auto& lc : located) out.push_back(std::move(lc.dp));
+    return out;
+}
+
 std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const ReleaseTarget& target,
                                                               const SyncFilter& filter,
                                                               const SyncPlanOptions& opts,
                                                               std::string* why) const {
-    auto missing = compute_missing_chunks(target, filter, why);
+    auto missing = compute_missing_located_chunks(target, filter, why);
     if (why != nullptr && !why->empty()) return {};
     if (missing.empty()) return {};
     return merge_missing_into_ranges(std::move(missing), opts);
@@ -1349,6 +1385,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
                                            data)) {
                     return fail("the base release has an envelope that failed to authenticate");
                 }
+                data.pack_table = &target.base.pack_table;
                 built->envelopes.push_back(std::move(data));
             }
             sp.env_end = static_cast<uint32_t>(built->envelopes.size());
@@ -1371,6 +1408,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
                     return fail("patch p" + std::to_string(p.patch_id) +
                                 " has an envelope that failed to authenticate");
                 }
+                data.pack_table = &p.manifest.pack_table;
                 built->envelopes.push_back(std::move(data));
             }
             sp.env_end = static_cast<uint32_t>(built->envelopes.size());
@@ -1412,8 +1450,11 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
 
         if (!target.patches.empty()) {
             auto index_layer = [&](const Manifest& m) {
-                m.for_each_plan_entry(
-                    [&](const DownloadPlanEntry& dp) { built->patch_locations[dp.chunk_id] = dp; });
+                m.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+                    if (dp.remote_pack_idx >= m.pack_table.size()) return;
+                    built->patch_locations[dp.chunk_id] = TargetPlanCache::LocatedPlanEntry{
+                        dp, m.pack_table[dp.remote_pack_idx].pack_hash};
+                });
             };
             index_layer(target.base);
             for (const auto& p : target.patches) index_layer(p.manifest);
@@ -1427,7 +1468,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
     }
 
     // Query the warm TargetPlanCache.
-    std::vector<DownloadPlanEntry> missing;
+    std::vector<LocatedMissingChunk> missing;
     std::unordered_set<Hash32, Hash32Hash> seen;
     const bool has_selector = filter.has_selector();
     const CompiledFilter compiled(filter);
@@ -1451,14 +1492,22 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         for (uint32_t j = 0; j < rf.chunk_count; ++j) {
             const auto& rc = env.chunks[rf.chunk_begin + j];
             const DownloadPlanEntry* dp_ptr = &plan[rc.plan_pos];
+            PackHash16 ph{};
             if (!cache->patch_locations.empty()) {
                 const auto lit = cache->patch_locations.find(dp_ptr->chunk_id);
                 if (lit == cache->patch_locations.end()) continue;
-                dp_ptr = &lit->second;
+                dp_ptr = &lit->second.dp;
+                ph     = lit->second.pack_hash;
+            } else {
+                if (env.pack_table == nullptr ||
+                    dp_ptr->remote_pack_idx >= env.pack_table->size()) {
+                    continue;
+                }
+                ph = (*env.pack_table)[dp_ptr->remote_pack_idx].pack_hash;
             }
             if (!seen.insert(dp_ptr->chunk_id).second) continue;
             if (!store_.has_chunk(dp_ptr->chunk_id)) {
-                missing.push_back(*dp_ptr);
+                missing.push_back(LocatedMissingChunk{*dp_ptr, ph});
                 if (table_fi != FrontCodedPaths::kNotFound) {
                     uint32_t slot = 0;
                     if (get_file_chunk_slot(*table_, table_fi, j, slot)) {
@@ -1551,7 +1600,11 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
             if (has_selector && locked_wanted.find(env.key_id) == locked_wanted.end()) continue;
             for (const auto& dp : env.download_plan) {
                 if (!seen.insert(dp.chunk_id).second) continue;
-                if (!store_.has_chunk(dp.chunk_id)) missing.push_back(dp);
+                if (dp.remote_pack_idx >= m.pack_table.size()) continue;
+                if (!store_.has_chunk(dp.chunk_id)) {
+                    missing.push_back(
+                        LocatedMissingChunk{dp, m.pack_table[dp.remote_pack_idx].pack_hash});
+                }
             }
         }
     };
@@ -1645,39 +1698,31 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     const SyncPlanOptions& opts) const {
     ReleaseTarget target{};
     target.base = target_manifest;
-    auto missing = compute_missing_chunks(target, filter);
+    auto missing = compute_missing_located_chunks(target, filter);
     if (missing.empty()) return {};
-    return merge_missing_into_ranges(missing, opts);
+    return merge_missing_into_ranges(std::move(missing), opts);
 }
 
 std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
-    std::vector<DownloadPlanEntry> missing, const SyncPlanOptions& opts) {
+    std::vector<LocatedMissingChunk> missing, const SyncPlanOptions& opts) {
     if (missing.empty()) return {};
     std::sort(missing.begin(), missing.end(),
-              [](const DownloadPlanEntry& a, const DownloadPlanEntry& b) {
-                  if (a.remote_pack_kind != b.remote_pack_kind) {
-                      return a.remote_pack_kind < b.remote_pack_kind;
+              [](const LocatedMissingChunk& a, const LocatedMissingChunk& b) {
+                  if (a.pack_hash != b.pack_hash) {
+                      return a.pack_hash < b.pack_hash;
                   }
-                  if (a.remote_pack_id != b.remote_pack_id) {
-                      return a.remote_pack_id < b.remote_pack_id;
-                  }
-                  if (a.remote_vol_id != b.remote_vol_id) {
-                      return a.remote_vol_id < b.remote_vol_id;
-                  }
-                  return a.remote_offset < b.remote_offset;
+                  return a.dp.remote_offset < b.dp.remote_offset;
               });
 
     std::vector<MergedRangeRequest> ranges;
-    for (const auto& c : missing) {
+    for (const auto& item : missing) {
+        const auto& c = item.dp;
         if (c.comp_len == 0) continue;
         if (c.remote_offset > std::numeric_limits<uint64_t>::max() - c.comp_len) return {};
         const uint64_t c_start = c.remote_offset;
         const uint64_t c_end   = c.remote_offset + c.comp_len - 1;
 
-        if (!ranges.empty() &&
-            ranges.back().remote_pack_kind == c.remote_pack_kind &&
-            ranges.back().remote_pack_id == c.remote_pack_id &&
-            ranges.back().remote_vol_id == c.remote_vol_id) {
+        if (!ranges.empty() && ranges.back().remote_pack_hash == item.pack_hash) {
             auto& cur = ranges.back();
             const uint64_t gap =
                 (cur.end_offset == std::numeric_limits<uint64_t>::max() || c_start <= cur.end_offset + 1)
@@ -1692,9 +1737,8 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
             }
         }
         MergedRangeRequest req{};
-        req.remote_pack_id   = c.remote_pack_id;
-        req.remote_vol_id    = c.remote_vol_id;
-        req.remote_pack_kind = c.remote_pack_kind;
+        req.remote_pack_hash = item.pack_hash;
+        req.remote_pack_name = pack_name_for(item.pack_hash);
         req.start_offset     = c_start;
         req.end_offset       = c_end;
         req.chunks.push_back(c);

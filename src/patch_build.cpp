@@ -159,15 +159,26 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     from_chunks.reserve(from.download_plan.size());
     for (const auto& dp : from.download_plan) from_chunks.insert(dp.chunk_id);
 
+    std::unordered_map<PackHash16, uint32_t, PackHash16Hash> patch_pack_idx;
     auto locate = [&](const Hash32& id, uint32_t key_id) -> bool {
         auto& plan  = plan_by_key[key_id];
         auto& index = index_by_key[key_id];
         if (index.find(id) != index.end()) return true;
         const auto it = to_locations.find(id);
         if (it == to_locations.end()) return false;
+        DownloadPlanEntry dp = it->second;
+        if (dp.remote_pack_idx >= to.pack_table.size()) return false;
+        const PackVolumeEntry& pv = to.pack_table[dp.remote_pack_idx];
+        auto pit = patch_pack_idx.find(pv.pack_hash);
+        if (pit == patch_pack_idx.end()) {
+            const uint32_t new_idx = static_cast<uint32_t>(patch.manifest.pack_table.size());
+            patch.manifest.pack_table.push_back(pv);
+            pit = patch_pack_idx.emplace(pv.pack_hash, new_idx).first;
+        }
+        dp.remote_pack_idx = pit->second;
         index[id] = plan.size();
-        plan.push_back(it->second);
-        if (from_chunks.find(id) == from_chunks.end()) out.new_bytes += it->second.comp_len;
+        plan.push_back(dp);
+        if (from_chunks.find(id) == from_chunks.end()) out.new_bytes += dp.comp_len;
         return true;
     };
 

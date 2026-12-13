@@ -132,31 +132,6 @@ bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_
     return casvfs::from_hex(arg.substr(sep + 1), out_key);
 }
 
-bool parse_pack_mode(const std::string& s, casvfs::PackMode& out) {
-    if (s == "delta") { out = casvfs::PackMode::Delta; return true; }
-    if (s == "base")  { out = casvfs::PackMode::Base;  return true; }
-    return false;
-}
-
-const char* pack_mode_name(casvfs::PackMode m) {
-    return m == casvfs::PackMode::Base ? "base" : "delta";
-}
-
-struct PackKey {
-    uint8_t  kind    = casvfs::kPackKindDelta;
-    uint32_t pack_id = 0;
-    uint16_t vol_id  = 0;
-
-    bool operator<(const PackKey& o) const {
-        if (kind != o.kind) return kind < o.kind;
-        if (pack_id != o.pack_id) return pack_id < o.pack_id;
-        return vol_id < o.vol_id;
-    }
-    bool operator==(const PackKey& o) const {
-        return kind == o.kind && pack_id == o.pack_id && vol_id == o.vol_id;
-    }
-};
-
 using casvfs::pack_rel_path;
 using casvfs::parse_pack_rel_path;
 
@@ -185,8 +160,8 @@ ArgOutcome consume_layout_option(int argc, char** argv, int& i, casvfs::PathLayo
 }
 
 std::string cdn_pack_path(const std::string& cdn_dir, const casvfs::PathLayout& layout,
-                          uint8_t kind, uint32_t pack_id, uint16_t vol_id) {
-    return casvfs::join_layout_path(cdn_dir, pack_rel_path(layout, kind, pack_id, vol_id));
+                          const casvfs::PackHash16& pack_hash) {
+    return casvfs::join_layout_path(cdn_dir, pack_rel_path(layout, pack_hash));
 }
 
 void print_usage(const char* prog) {
@@ -214,15 +189,13 @@ void print_usage(const char* prog) {
         << "                   Prefer --config with env:/file: in production so secrets do not appear\n"
         << "                   in shell history or the process list.\n\n"
         << "Examples:\n"
-        << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex> \\\n"
-        << "            --pack-mode base     # self-contained base release\n"
+        << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex>\n"
         << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 261204 --salt <64hex> --key 0:<64hex> \\\n"
-        << "            --pack-mode delta --prev-manifest ./cdn   # incremental on top of history\n"
-        << "            --pack-mode delta --prev-manifest 261028 --prev-manifest 261114\n"
+        << "            --prev-manifest ./cdn   # incremental with tail carry-over & local compact\n"
+        << "            --prev-manifest 261028 --prev-manifest 261114\n"
         << "                                                  # a bare number means that version's manifest,\n"
         << "                                                  # looked up in --out then --meta-dir\n"
-        << "       (base and delta both write one manifest + one pack into --out;\n"
-        << "        release_vNNNN.json describes that single pair, base.json records the baseline.)\n"
+        << "       (every release writes content-addressed pack_<32hex>.bin volumes + manifest_vNNNN.bin)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest_v0100.bin --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
@@ -246,7 +219,7 @@ struct PackNeed {
 
 struct ReleaseRefs {
     uint32_t    version = 0;
-    std::map<PackKey, PackNeed> packs;
+    std::map<casvfs::PackHash16, PackNeed> packs;
 };
 
 // Defined further down, next to the retention tooling it was written for; the pack
@@ -421,12 +394,23 @@ int cmd_pack(int argc, char** argv) {
             r.use_domain_salt = true;
             if (!casvfs::from_hex(s.substr(p2 + 1), r.domain_salt)) { std::cerr << "Invalid domain salt hex\n"; return 1; }
             opts.rules.push_back(std::move(r));
-        } else if (a == "--pack-mode") {
+        } else if (a == "--prev-pack-dir") {
             const char* v = need_val(); if (!v) return 1;
-            if (!parse_pack_mode(v, opts.pack_mode)) {
-                std::cerr << "Invalid --pack-mode (expected base|delta)\n";
+            opts.prev_pack_dir = v;
+        } else if (a == "--compact-dead-ratio") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_double(v, opts.compact_dead_ratio)) {
+                std::cerr << "Invalid --compact-dead-ratio: " << v << "\n";
                 return 1;
             }
+        } else if (a == "--max-compact-volumes") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.max_compact_volumes)) {
+                std::cerr << "Invalid --max-compact-volumes: " << v << "\n";
+                return 1;
+            }
+        } else if (a == "--force-compact-all") {
+            opts.force_compact_all = true;
         } else if (a == "--allow-salt-change") {
             opts.allow_salt_change = true;
         } else if (a == "--assume-transform-unchanged") {
@@ -738,14 +722,15 @@ int cmd_pack(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Pack succeeded (codec=" << casvfs::active_codec_name()
-              << ", mode=" << pack_mode_name(opts.pack_mode) << ")\n"
+    std::cout << "Pack succeeded (codec=" << casvfs::active_codec_name() << ")\n"
               << "  Release Index:   " << rep.release_index_path << "\n"
               << "  Build Record:    " << rep.build_config_path << "\n";
     std::cout << "  Manifest:        " << rep.manifest_path << "\n"
-              << "  Pack Volumes:    " << rep.pack_paths.size() << "\n";
+              << "  Pack Volumes:    " << rep.pack_paths.size()
+              << " (sealed=" << rep.sealed_pack_count
+              << ", tail=" << (rep.has_unsealed_tail ? "yes" : "no") << ")\n";
     for (size_t vi = 0; vi < rep.pack_paths.size(); ++vi) {
-        std::cout << "    [" << rep.pack_vols[vi] << "] " << rep.pack_paths[vi] << "\n";
+        std::cout << "    [" << vi << "] " << rep.pack_paths[vi] << "\n";
     }
     std::cout << "  Files:           " << rep.total_files << "\n"
               << "  Raw Bytes:       " << rep.total_raw_bytes << "\n"
@@ -754,16 +739,17 @@ int cmd_pack(int argc, char** argv) {
               << "  Pack Chunks:     " << rep.new_unique_chunks << "\n"
               << "  Pack Bytes:      " << rep.new_pack_bytes << "\n"
               << "  Reused Chunks:   " << rep.reused_chunks << "\n"
-              // The canonical digest of the content this release serves. Independent of how it was
-              // delivered, so a base rebuild and a delta of the same files print the same value -
-              // which is the quickest way to confirm a repack changed nothing a client can see.
+              << "  Tail Carried:    " << rep.tail_carried_chunks << " chunks ("
+              << rep.tail_carried_bytes << " B)\n"
+              << "  Compacted:       " << rep.compacted_volumes << " vol(s), "
+              << rep.compacted_chunks << " chunks (" << rep.compacted_bytes << " B)\n"
               << "  Content Hash:    " << casvfs::to_hex(rep.content_hash) << "\n"
               << "  Manifest:        " << rep.manifest_bytes << " bytes, blake3 "
               << casvfs::to_hex(rep.manifest_hash) << "\n";
     if (!rep.patch_path.empty()) {
         std::cout << "  Patch:           " << rep.patch_path << " (" << rep.patch_bytes
                   << " bytes)\n";
-    } else if (opts.pack_mode == casvfs::PackMode::Delta) {
+    } else if (!opts.previous_manifests.empty()) {
         std::cout << "  Patch:           none\n";
     }
     if (!rep.release_patches.empty()) {
@@ -775,19 +761,16 @@ int cmd_pack(int argc, char** argv) {
     }
 
     // Operational aid: a release is only usable while the pack volumes its manifest still
-    // references are on the CDN, so print that set. In Base mode it is just this release's volumes.
+    // references are on the CDN, so print that set.
     const std::string refs_source = rep.manifest_path;
     if (!refs_source.empty()) {
         ReleaseRefs refs{};
         std::string refs_err;
         if (collect_release_refs(refs_source, opts.output_dir, false, refs, refs_err)) {
-            std::vector<PackKey> packs;
+            std::vector<casvfs::PackHash16> packs;
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
             std::sort(packs.begin(), packs.end());
             if (transform) {
-                // .load() so the line reads a value: operator<< has no atomic
-                // overload, and reading it through the implicit conversion would
-                // only compile by accident of the value type.
                 const auto rel = std::memory_order_relaxed;
                 const auto& ts = transform->stats();
                 std::cout << "  Transform:       " << ts.changed.load(rel) << " changed, "
@@ -800,9 +783,7 @@ int cmd_pack(int argc, char** argv) {
             std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);
             for (size_t i = 0; i < listed; ++i) {
-                std::cout << pack_rel_path(opts.path_layout, packs[i].kind, packs[i].pack_id,
-                                           packs[i].vol_id)
-                          << ' ';
+                std::cout << pack_rel_path(opts.path_layout, packs[i]) << ' ';
             }
             if (packs.size() > listed) std::cout << "... (" << packs.size() << " total)";
             std::cout << "\n";
@@ -936,11 +917,11 @@ int cmd_make_patch(int argc, char** argv) {
 // A release on disk is one file: manifest_vNNNN.bin. Every command that takes --manifest loads it
 // through here, so a file that is not a valid manifest is refused in one place.
 
-// Fetches one (pack_kind, pack_id, vol_id, offset, len) slice from the local CDN directory.
+// Fetches one (pack_hash, offset, len) slice from the local CDN directory.
 bool read_cdn_slice(const std::string& cdn_dir, const casvfs::PathLayout& layout,
-                    uint8_t pack_kind, uint32_t pack_id,
-                    uint16_t vol_id, uint64_t offset, uint32_t len, std::vector<uint8_t>& out) {
-    const std::string pack = cdn_pack_path(cdn_dir, layout, pack_kind, pack_id, vol_id);
+                    const casvfs::PackHash16& pack_hash,
+                    uint64_t offset, uint32_t len, std::vector<uint8_t>& out) {
+    const std::string pack = cdn_pack_path(cdn_dir, layout, pack_hash);
     std::ifstream ifs(casvfs::fsutf8::path_from_utf8(pack), std::ios::binary);
     if (!ifs) {
         std::cerr << "Failed to open local CDN pack: " << pack << "\n";
@@ -1262,9 +1243,7 @@ int cmd_plan(int argc, char** argv) {
                   << "  \"ranges\": [\n";
         for (size_t i = 0; i < ranges.size(); ++i) {
             const auto& r = ranges[i];
-            std::cout << "    {\"pack_kind\": " << static_cast<unsigned>(r.remote_pack_kind)
-                      << ", \"pack_id\": " << r.remote_pack_id
-                      << ", \"vol_id\": " << r.remote_vol_id
+            std::cout << "    {\"pack_name\": \"" << r.remote_pack_name << "\""
                       << ", \"start_offset\": " << r.start_offset
                       << ", \"end_offset\": " << r.end_offset
                       << ", \"length\": " << (r.end_offset - r.start_offset + 1)
@@ -1303,8 +1282,7 @@ int cmd_plan(int argc, char** argv) {
     for (size_t i = 0; i < ranges.size(); ++i) {
         const auto& r = ranges[i];
         std::cout << "  [" << i << "] "
-                  << pack_rel_path(targs.path_layout, r.remote_pack_kind, r.remote_pack_id,
-                                   r.remote_vol_id)
+                  << pack_rel_path(targs.path_layout, r.remote_pack_hash)
                   << "  bytes=" << r.start_offset << "-" << r.end_offset
                   << " (" << (r.end_offset - r.start_offset + 1) << " B, "
                   << r.chunks.size() << " chunks)\n";
@@ -1365,8 +1343,8 @@ int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
         for (const auto& dp : r.chunks) {
             if (vfs.store().has_chunk(dp.chunk_id)) continue;
             std::vector<uint8_t> bytes;
-            if (!read_cdn_slice(cdn_dir, layout, dp.remote_pack_kind, dp.remote_pack_id,
-                                dp.remote_vol_id, dp.remote_offset, dp.comp_len, bytes)) {
+            if (!read_cdn_slice(cdn_dir, layout, r.remote_pack_hash,
+                                dp.remote_offset, dp.comp_len, bytes)) {
                 return 1;
             }
             fetched += bytes.size();
@@ -1533,9 +1511,7 @@ int cmd_sync(int argc, char** argv) {
         if (delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         }
-        const std::string ppath =
-            cdn_pack_path(cdn_dir, targs.path_layout, r.remote_pack_kind, r.remote_pack_id,
-                          r.remote_vol_id);
+        const std::string ppath = cdn_pack_path(cdn_dir, targs.path_layout, r.remote_pack_hash);
         std::ifstream pfs(casvfs::fsutf8::path_from_utf8(ppath), std::ios::binary);
         if (!pfs) {
             std::cerr << "Failed to open local CDN pack: " << ppath << "\n";
@@ -2179,12 +2155,11 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
     }
     out.version = manifest.version;
     manifest.for_each_plan_entry([&](const casvfs::DownloadPlanEntry& dp) {
-        const PackKey key{dp.remote_pack_kind, dp.remote_pack_id, dp.remote_vol_id};
+        if (dp.remote_pack_idx >= manifest.pack_table.size()) return;
+        const casvfs::PackHash16& key = manifest.pack_table[dp.remote_pack_idx].pack_hash;
         auto& need = out.packs[key];
         ++need.chunks;
         need.first = std::min<uint64_t>(need.first, dp.remote_offset);
-        // A crafted or corrupted plan can carry an offset whose end wraps; saturating here means
-        // `verify` reports the pack as too short instead of computing an end that fits.
         const uint64_t end = (dp.remote_offset > std::numeric_limits<uint64_t>::max() - dp.comp_len)
                                  ? std::numeric_limits<uint64_t>::max()
                                  : dp.remote_offset + dp.comp_len;
@@ -2197,8 +2172,6 @@ int cmd_retain(int argc, char** argv) {
     std::string cdn_dir;
     std::string meta_dir;
     bool verbose = false;
-    // Explicit baseline, for a directory that serves more than one content line or when the
-    // operator wants to clean one line at a time. Build records remain the fallback.
     uint32_t explicit_base = 0;
     casvfs::PathLayout layout{};
     for (int i = 2; i < argc; ++i) {
@@ -2240,14 +2213,8 @@ int cmd_retain(int argc, char** argv) {
         std::cerr << "Not a directory: " << cdn_dir << "\n";
         return 1;
     }
+    (void)meta_dir;
 
-    const std::string effective_meta_dir = meta_dir.empty() ? cdn_dir : meta_dir;
-    casvfs::BaseRecord base{};
-    const bool has_base = casvfs::read_base_record(effective_meta_dir, base, layout);
-
-    // Manifests are the only source of pack references. A base release resets history, so
-    // anything older than the baseline is already folded into the base pack and must not be
-    // counted as still needed.
     struct ManifestOnDisk {
         uint32_t    version = 0;
         std::string rel;
@@ -2278,60 +2245,21 @@ int cmd_retain(int argc, char** argv) {
               });
 
     const uint32_t oldest = manifests.front().version;
-    const uint32_t floor_version =
-        explicit_base != 0 ? explicit_base : (has_base ? base.base_version : oldest);
+    const uint32_t floor_version = explicit_base != 0 ? explicit_base : oldest;
 
     std::set<std::string> keep;
     std::unordered_map<std::string, std::vector<uint32_t>> keep_reason; // pack volume rel -> versions
-    std::string base_anchor_name;
-
-    if (has_base) {
-        const std::string anchor_name = base.manifest;
-        if (!casvfs::is_valid_virtual_path(anchor_name)) {
-            std::cerr << "base record names an unacceptable manifest path: '" << anchor_name << "'\n";
-            return 1;
-        }
-        const std::string base_manifest_str = casvfs::join_layout_path(cdn_dir, anchor_name);
-        const fs::path base_manifest = casvfs::fsutf8::path_from_utf8(base_manifest_str);
-        if (anchor_name.empty() || !fs::exists(base_manifest, ec) || ec) {
-            std::cerr << "base record names v" << base.base_version << " (" << anchor_name
-                      << "), but that file is not in " << cdn_dir
-                      << "; refusing to classify anything as deletable\n";
-            return 1;
-        }
-        ReleaseRefs refs{};
-        std::string refs_err;
-        if (!collect_release_refs(base_manifest_str, cdn_dir, false, refs, refs_err)) {
-            std::cerr << "Cannot read the base release " << base_manifest_str << ": "
-                      << refs_err << "; refusing to classify anything as deletable\n";
-            return 1;
-        }
-        for (const auto& kv : refs.packs) {
-            const std::string name =
-                pack_rel_path(layout, kv.first.kind, kv.first.pack_id, kv.first.vol_id);
-            keep.insert(name);
-            keep_reason[name].push_back(base.base_version);
-        }
-        // The base's own volumes are already in refs.packs: a base manifest references nothing
-        // else. Listing them again here only invited the two lists to disagree.
-        base_anchor_name = anchor_name;
-    }
 
     for (const auto& m : manifests) {
         if (m.version < floor_version) continue;
-        if (has_base && m.rel == base_anchor_name) {
-            continue; // already counted above
-        }
-        ReleaseRefs refs{};
-        std::string refs_err;
-        if (!collect_release_refs(m.full, cdn_dir, false, refs, refs_err)) {
-            std::cerr << "Failed to read " << m.full << ": " << refs_err
+        casvfs::Manifest loaded{};
+        if (!load_manifest_or_explain(m.full, loaded)) {
+            std::cerr << "Failed to read " << m.full
                       << "; refusing to classify anything as deletable\n";
             return 1;
         }
-        for (const auto& kv : refs.packs) {
-            const std::string name =
-                pack_rel_path(layout, kv.first.kind, kv.first.pack_id, kv.first.vol_id);
+        for (const auto& pv : loaded.pack_table) {
+            const std::string name = pack_rel_path(layout, pv.pack_hash);
             keep.insert(name);
             keep_reason[name].push_back(m.version);
         }
@@ -2478,22 +2406,12 @@ int cmd_retain(int argc, char** argv) {
             const std::string label = pf.rel +
                                       " (base v" + std::to_string(pf.manifest.base_version) +
                                       ", p" + std::to_string(pf.patch_id) + ")";
-            std::set<PackKey> referenced;
-            pf.manifest.manifest.for_each_plan_entry([&](const casvfs::DownloadPlanEntry& dp) {
-                const PackKey k{dp.remote_pack_kind, dp.remote_pack_id, dp.remote_vol_id};
-                const std::string name = pack_rel_path(layout, k.kind, k.pack_id, k.vol_id);
+            std::set<casvfs::PackHash16> referenced;
+            for (const auto& pv : pf.manifest.manifest.pack_table) {
+                const std::string name = pack_rel_path(layout, pv.pack_hash);
                 keep.insert(name);
                 keep_reason[name].push_back(pf.manifest.base_version);
-                referenced.insert(k);
-            });
-            for (const auto& pk : referenced) {
-                if (pk.pack_id == 0 || pk.pack_id >= floor_version) continue;
-                std::cerr << "note: " << label << " references "
-                          << pack_rel_path(layout, pk.kind, pk.pack_id, pk.vol_id)
-                          << ", which predates the baseline v" << floor_version << ".\n"
-                          << "      That pack is kept because this patch still serves clients\n"
-                          << "      upgrading from v" << pf.manifest.base_version
-                          << ". Retire that upgrade path before removing either.\n";
+                referenced.insert(pv.pack_hash);
             }
             if (verbose) {
                 std::cout << "  patch " << label << " keeps " << referenced.size()
@@ -2546,9 +2464,9 @@ int cmd_retain(int argc, char** argv) {
 
     // Classify every pack volume on disk using strict bidirectional path template parsing.
     struct PackFile {
-        std::string name;
-        PackKey     key{};
-        uint64_t    bytes = 0;
+        std::string        name;
+        casvfs::PackHash16 hash{};
+        uint64_t           bytes = 0;
     };
     std::vector<PackFile> kept, droppable;
     uint64_t keep_bytes = 0, drop_bytes = 0;
@@ -2562,21 +2480,16 @@ int cmd_retain(int argc, char** argv) {
         for (const auto& kv : entries) {
             PackFile file{};
             file.name = kv.first;
-            bool has_kind = false;
-            if (!parse_pack_rel_path(layout, file.name, file.key.kind, file.key.pack_id,
-                                     file.key.vol_id, &has_kind)) {
-                // Called out only when it looks like a default-style pack: any other .bin in a CDN
-                // directory is something else entirely (a stray download, a notes file).
+            if (!parse_pack_rel_path(layout, file.name, file.hash)) {
                 const fs::path full_p = casvfs::fsutf8::path_from_utf8(kv.second);
                 const std::string fname = casvfs::fsutf8::utf8_from_path(full_p.filename());
-                if (fname.rfind("pack_v", 0) == 0 && full_p.extension() == ".bin") {
+                if (fname.rfind("pack_", 0) == 0 && full_p.extension() == ".bin") {
                     std::cout.flush();
                     std::cerr << "note: ignoring " << file.name
                               << " (does not match pack-path '" << layout.pack << "')\n";
                 }
                 continue;
             }
-            if (!has_kind) file.key.kind = 0;
             std::error_code stat_ec;
             file.bytes = static_cast<uint64_t>(
                 fs::file_size(casvfs::fsutf8::path_from_utf8(kv.second), stat_ec));
@@ -2590,17 +2503,11 @@ int cmd_retain(int argc, char** argv) {
             }
         }
     }
-    auto by_key = [](const PackFile& a, const PackFile& b) { return a.key < b.key; };
-    std::sort(kept.begin(), kept.end(), by_key);
-    std::sort(droppable.begin(), droppable.end(), by_key);
+    auto by_name = [](const PackFile& a, const PackFile& b) { return a.name < b.name; };
+    std::sort(kept.begin(), kept.end(), by_name);
+    std::sort(droppable.begin(), droppable.end(), by_name);
 
-    if (has_base) {
-        std::cout << "Base: v" << base.base_version << "  (" << base_anchor_name << ")\n";
-    } else {
-        std::cout << "Base: none (no build record marks a base); using the oldest manifest, v"
-                  << oldest << "\n";
-    }
-    std::cout << "\n";
+    std::cout << "Retention floor: v" << floor_version << "\n\n";
 
     std::vector<std::string> missing;
     for (const auto& name : keep) {
@@ -2632,24 +2539,11 @@ int cmd_retain(int argc, char** argv) {
               << cli_progress::human_bytes(drop_bytes) << "):\n";
     if (droppable.empty()) {
         std::cout << "  (none)\n";
-    } else if (verbose) {
-        for (const auto& file : droppable) std::cout << "  " << file.name << "  " << cli_progress::human_bytes(file.bytes) << "\n";
     } else {
-        size_t i = 0;
-        while (i < droppable.size()) {
-            size_t j = i;
-            while (j + 1 < droppable.size() &&
-                   droppable[j + 1].key.kind == droppable[j].key.kind &&
-                   ((droppable[j + 1].key.pack_id == droppable[j].key.pack_id &&
-                     droppable[j + 1].key.vol_id == droppable[j].key.vol_id + 1) ||
-                    (droppable[j].key.vol_id == 0 && droppable[j + 1].key.vol_id == 0 &&
-                     droppable[j + 1].key.pack_id == droppable[j].key.pack_id + 1))) {
-                ++j;
-            }
-            std::cout << "  " << droppable[i].name;
-            if (j > i) std::cout << " .. " << droppable[j].name;
+        for (const auto& file : droppable) {
+            std::cout << "  " << file.name;
+            if (verbose) std::cout << "  " << cli_progress::human_bytes(file.bytes);
             std::cout << "\n";
-            i = j + 1;
         }
     }
 
@@ -2705,8 +2599,7 @@ int cmd_verify(int argc, char** argv) {
 
     size_t problems = 0;
     for (const auto& kv : uses) {
-        const std::string pname =
-            pack_rel_path(layout, kv.first.kind, kv.first.pack_id, kv.first.vol_id);
+        const std::string pname = pack_rel_path(layout, kv.first);
         const fs::path path =
             casvfs::fsutf8::path_from_utf8(casvfs::join_layout_path(cdn_dir, pname));
         std::error_code ec;

@@ -86,157 +86,75 @@ bool commit_artifact(StagedArtifact& artifact, std::string& out_error) {
     return true;
 }
 
-// Multi-volume staged CDN pack writer.
+// Content-addressed multi-volume staged CDN pack writer (fmt 11).
 //
-// Each volume is written to its own per-writer staging file and atomically renamed into place
-// only after every volume passes its size and plan-bounds self-checks. On any failure path,
-// closing cur_ofs_ first (declared after volumes_ and closed in ~PackWriter) guarantees every
-// staging file is unlocked and removed cleanly, including on Windows.
-class PackWriter {
+// Each volume streams into a temporary staging file while feeding a streaming BLAKE3 hasher
+// (zero second disk read). On finalize(), the first 16 bytes of the digest become the volume's
+// PackHash16 and determine its final path (`pack_<32-lowercase-hex>.bin` under the configured
+// PathLayout). commit_all() idempotently reuses an existing file with matching size or atomically
+// renames the staging file into place. On any failure path, closing cur_ofs_ first (declared
+// after volumes_ and closed in ~ContentPackWriter) guarantees every staging file is unlocked and
+// removed cleanly, including on Windows.
+class ContentPackWriter {
 public:
     struct Volume {
         std::unique_ptr<StagedArtifact> staged;
         std::string                     rel_path;
-        uint16_t                        vol_id = 0;
-        uint64_t                        size   = 0;
+        PackHash16                      pack_hash{};
+        uint64_t                        byte_size = 0;
+        uint8_t                         flags     = 0;
     };
 
-    PackWriter(std::string output_dir, PathLayout layout, uint8_t pack_kind, uint32_t version,
-               uint64_t max_pack_size)
+    ContentPackWriter(std::string output_dir, PathLayout layout, uint64_t max_pack_size)
         : output_dir_(std::move(output_dir)),
           layout_(std::move(layout)),
-          pack_kind_(pack_kind),
-          version_(version),
           max_pack_size_(max_pack_size) {}
 
-    ~PackWriter() {
+    ~ContentPackWriter() {
         if (cur_ofs_.is_open()) cur_ofs_.close();
     }
 
-    PackWriter(const PackWriter&)            = delete;
-    PackWriter& operator=(const PackWriter&) = delete;
+    ContentPackWriter(const ContentPackWriter&)            = delete;
+    ContentPackWriter& operator=(const ContentPackWriter&) = delete;
 
     bool write_chunk(const uint8_t* data, uint32_t comp_len,
-                     uint16_t& out_vol_id, uint64_t& out_offset,
+                     size_t& out_vol_idx, uint64_t& out_offset,
                      std::string& out_error) {
-        // Roll to the next volume before writing if appending this chunk would exceed
-        // max_pack_size. An empty volume (cur_offset_ == 0) always accepts a single oversized
-        // chunk so a chunk larger than max_pack_size occupies its own volume instead of looping.
         if (!open_) {
             if (!open_next_volume(out_error)) return false;
         } else if (cur_offset_ > 0 && max_pack_size_ > 0 &&
                    (comp_len > max_pack_size_ || cur_offset_ > max_pack_size_ - comp_len)) {
+            if (!finalize_current_volume(kPackFlagSealed, out_error)) return false;
             if (!open_next_volume(out_error)) return false;
         }
 
-        out_vol_id = volumes_.back().vol_id;
-        out_offset = cur_offset_;
+        out_vol_idx = volumes_.size() - 1;
+        out_offset  = cur_offset_;
         if (comp_len > 0) {
             cur_ofs_.write(reinterpret_cast<const char*>(data),
                            static_cast<std::streamsize>(comp_len));
             if (!cur_ofs_) {
-                out_error = "Failed to write CDN pack volume: " + volumes_.back().staged->final_path;
+                out_error = "Failed to write CDN pack volume: " + volumes_.back().staged->stage_path;
                 return false;
             }
+            cur_hasher_.update(data, comp_len);
         }
         cur_offset_ += comp_len;
-        volumes_.back().size = cur_offset_;
-        return true;
-    }
+        volumes_.back().byte_size = cur_offset_;
 
-    // Flushes and closes the active stream without creating a dummy volume when empty.
-    bool close_stream(std::string& out_error) {
-        if (!open_) return true;
-        cur_ofs_.flush();
-        if (!cur_ofs_) {
-            out_error = "Failed to flush CDN pack volume: " + volumes_.back().staged->final_path;
-            cur_ofs_.close();
-            open_ = false;
-            return false;
+        // If an empty volume accepted a single oversized chunk (>= max_pack_size) or reached the
+        // exact threshold, seal it immediately so subsequent chunks start a fresh volume.
+        if (max_pack_size_ > 0 && cur_offset_ >= max_pack_size_) {
+            if (!finalize_current_volume(kPackFlagSealed, out_error)) return false;
         }
-        cur_ofs_.close();
-        open_ = false;
         return true;
     }
 
-    // Closes the active stream and ensures volume 0 exists even when zero bytes were written.
     bool finish(std::string& out_error) {
-        if (volumes_.empty()) {
-            if (!open_next_volume(out_error)) return false;
-        }
-        return close_stream(out_error);
-    }
-
-    // Appends the bytes of a single-volume tail staging file onto this writer's active last volume.
-    bool append_file_to_current_volume(const std::string& src_stage_path,
-                                       uint64_t expected_bytes,
-                                       std::string& out_error) {
-        if (!open_ || volumes_.empty()) {
-            out_error = "PackWriter has no open volume to append tail bytes into";
-            return false;
-        }
-        std::ifstream in(fsutf8::path_from_utf8(src_stage_path), std::ios::binary);
-        if (!in) {
-            out_error = "Failed to reopen tail staging volume: " + src_stage_path;
-            return false;
-        }
-        std::vector<char> buf(1u << 20);
-        uint64_t copied = 0;
-        while (true) {
-            in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-            const std::streamsize got = in.gcount();
-            if (got <= 0) break;
-            cur_ofs_.write(buf.data(), got);
-            if (!cur_ofs_) {
-                out_error = "Failed to append tail bytes to " + volumes_.back().staged->final_path;
-                return false;
-            }
-            copied += static_cast<uint64_t>(got);
-        }
-        if (in.bad() || copied != expected_bytes) {
-            out_error = "Failed to read complete tail staging volume: " + src_stage_path;
-            return false;
-        }
-        cur_offset_ += copied;
-        volumes_.back().size = cur_offset_;
-        return true;
-    }
-
-    // Zero-copy adoption: takes ownership of every staged volume from `tail` and assigns them
-    // consecutive volume IDs starting at `out_vol_offset = volumes_.size()`.
-    bool adopt_volumes_zero_copy(PackWriter& tail, uint16_t& out_vol_offset,
-                                 std::string& out_error) {
-        if (!close_stream(out_error)) return false;
-        if (!tail.close_stream(out_error)) return false;
-        const size_t base_idx = volumes_.size();
-        const size_t total    = base_idx + tail.volumes_.size();
-        if (total > static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1u) {
-            out_error = "Total pack volume count exceeds 65536 (uint16_t vol_id limit)";
-            return false;
-        }
-        out_vol_offset = static_cast<uint16_t>(base_idx);
-        for (size_t j = 0; j < tail.volumes_.size(); ++j) {
-            Volume v = std::move(tail.volumes_[j]);
-            const uint16_t new_vid = static_cast<uint16_t>(base_idx + j);
-            v.vol_id = new_vid;
-            // Deliberate decoupling: v.staged->stage_path keeps the temporary path created under
-            // tail's original 0-based volume id so zero bytes are copied or renamed twice.
-            // commit_all() performs the renumbering in one atomic_replace_file(stage_path,
-            // final_path), and ~StagedArtifact() always cleans up via stage_path directly — never
-            // infer stage_path from final_path.
-            v.rel_path = pack_rel_path(layout_, pack_kind_, version_, new_vid);
-            v.staged->final_path = join_layout_path(output_dir_, v.rel_path);
-            volumes_.push_back(std::move(v));
-        }
-        tail.volumes_.clear();
-        return true;
-    }
-
-    // Removes all staged volumes owned by this writer (e.g. after a tail volume was appended).
-    void discard_all() {
-        if (cur_ofs_.is_open()) cur_ofs_.close();
-        open_ = false;
-        volumes_.clear();
+        if (!open_) return true;
+        const uint8_t flags =
+            (max_pack_size_ > 0 && cur_offset_ >= max_pack_size_) ? kPackFlagSealed : 0u;
+        return finalize_current_volume(flags, out_error);
     }
 
     bool verify_volumes(uint64_t expected_total_bytes, std::string& out_error) const {
@@ -245,13 +163,13 @@ public:
         for (const auto& v : volumes_) {
             const uint64_t actual =
                 static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(v.staged->stage_path), ec));
-            if (ec || actual != v.size) {
+            if (ec || actual != v.byte_size) {
                 out_error = "Pack volume self-check failed for " + v.staged->final_path +
-                            ": expected " + std::to_string(v.size) + " bytes, on disk " +
+                            ": expected " + std::to_string(v.byte_size) + " bytes, on disk " +
                             (ec ? std::string("unreadable") : std::to_string(actual));
                 return false;
             }
-            sum += v.size;
+            sum += v.byte_size;
         }
         if (sum != expected_total_bytes) {
             out_error = "Pack volume self-check failed: volumes total " + std::to_string(sum) +
@@ -261,158 +179,96 @@ public:
         return true;
     }
 
-    bool check_plan_bounds(const std::map<uint32_t, std::vector<DownloadPlanEntry>>& plan,
-                           bool must_be_self_contained,
-                           std::string& out_error) const {
-        for (const auto& kv : plan) {
-            for (const auto& dp : kv.second) {
-                const bool is_ours = (dp.remote_pack_kind == pack_kind_ &&
-                                      dp.remote_pack_id == version_);
-                if (!is_ours) {
-                    if (must_be_self_contained) {
-                        out_error = "Base manifest references a foreign pack";
-                        return false;
-                    }
+    bool commit_all(std::string& out_error) {
+        if (open_) {
+            if (!finish(out_error)) return false;
+        }
+        for (auto& v : volumes_) {
+            std::error_code ec;
+            const fs::path dst = fsutf8::path_from_utf8(v.staged->final_path);
+            if (fs::exists(dst, ec) && !ec) {
+                const uint64_t existing_sz = static_cast<uint64_t>(fs::file_size(dst, ec));
+                if (!ec && existing_sz == v.byte_size) {
+                    // Content-addressed idempotent reuse: target already exists with exact size.
+                    std::error_code rm_ec;
+                    fs::remove(fsutf8::path_from_utf8(v.staged->stage_path), rm_ec);
+                    v.staged->committed = true;
                     continue;
                 }
-                if (dp.remote_vol_id >= volumes_.size()) {
-                    out_error = "Manifest references out-of-range volume " +
-                                std::to_string(dp.remote_vol_id) + " (only " +
-                                std::to_string(volumes_.size()) + " volume(s) written)";
-                    return false;
-                }
-                const uint64_t vol_sz = volumes_[dp.remote_vol_id].size;
-                if (dp.comp_len > vol_sz || dp.remote_offset > vol_sz - dp.comp_len) {
-                    out_error = "Manifest references bytes outside pack volume " +
-                                std::to_string(dp.remote_vol_id) + ": chunk at " +
-                                std::to_string(dp.remote_offset) + "+" +
-                                std::to_string(dp.comp_len) + " but volume holds " +
-                                std::to_string(vol_sz) + " bytes";
-                    return false;
-                }
             }
-        }
-        return true;
-    }
-
-    bool commit_all(std::string& out_error) {
-        if (!close_stream(out_error)) return false;
-        for (auto& v : volumes_) {
             if (!commit_artifact(*v.staged, out_error)) return false;
         }
         return true;
     }
 
-    // Removes leftover volumes from a larger previous attempt of the same version so re-packing
-    // leaves the output directory as if the earlier attempt had never existed. Call only after
-    // the new manifest is committed so a failure mid-run still leaves the previous release intact.
-    void prune_stale_volumes() const {
-        auto maybe_remove = [&](const std::string& rel, const fs::path& full) {
-            uint8_t kind = 0;
-            uint32_t ver = 0;
-            uint16_t vid = 0;
-            bool has_kind = false;
-            if (!parse_pack_rel_path(layout_, rel, kind, ver, vid, &has_kind)) return;
-            if (ver == version_ && (!has_kind || kind == pack_kind_) && vid >= volumes_.size()) {
-                std::error_code rm_ec;
-                fs::remove(full, rm_ec);
-            }
-        };
-
-        if (!pack_template_vol_in_dir(layout_)) {
-            // Fast path: <vol> is only in the filename, so every volume of this version lives in
-            // one directory.
-            const std::string vol0_rel = pack_rel_path(layout_, pack_kind_, version_, 0);
-            const size_t slash = vol0_rel.rfind('/');
-            const std::string rel_dir =
-                (slash == std::string::npos) ? std::string{} : vol0_rel.substr(0, slash);
-            const fs::path scan_dir =
-                rel_dir.empty()
-                    ? fsutf8::path_from_utf8(output_dir_)
-                    : (fsutf8::path_from_utf8(output_dir_) / fsutf8::path_from_utf8(rel_dir));
-            std::error_code ec;
-            fs::directory_iterator it(scan_dir, ec), end;
-            if (ec) return;
-            for (; it != end; it.increment(ec)) {
-                if (ec) break;
-                std::error_code stat_ec;
-                if (!it->is_regular_file(stat_ec) || stat_ec) continue;
-                const std::string fname = fsutf8::utf8_from_path(it->path().filename());
-                const std::string rel = rel_dir.empty() ? fname : (rel_dir + "/" + fname);
-                maybe_remove(rel, it->path());
-            }
-            return;
-        }
-
-        // <vol> appears in a directory segment, so scan at the template's exact depth.
-        std::vector<std::pair<std::string, std::string>> files;
-        std::string ignored_err;
-        if (!scan_layout_files(output_dir_, layout_.pack, files, ignored_err)) return;
-        for (const auto& kv : files) {
-            maybe_remove(kv.first, fsutf8::path_from_utf8(kv.second));
-        }
-    }
-
-    size_t volume_count() const { return volumes_.size(); }
-    uint64_t last_volume_size() const { return volumes_.empty() ? 0 : volumes_.back().size; }
-    uint64_t volume_size(size_t idx) const { return volumes_[idx].size; }
-    const std::string& stage_path(size_t idx) const { return volumes_[idx].staged->stage_path; }
+    const std::vector<Volume>& volumes() const { return volumes_; }
 
     void populate_report(IngestReport& report) const {
         report.pack_paths.clear();
-        report.pack_vols.clear();
         report.pack_paths.reserve(volumes_.size());
-        report.pack_vols.reserve(volumes_.size());
         report.published_pack_bytes = 0;
         for (const auto& v : volumes_) {
             report.pack_paths.push_back(v.staged->final_path);
-            report.pack_vols.push_back(v.vol_id);
-            report.published_pack_bytes += v.size;
+            report.published_pack_bytes += v.byte_size;
         }
         report.pack_path = report.pack_paths.empty() ? std::string{} : report.pack_paths.front();
     }
 
 private:
     bool open_next_volume(std::string& out_error) {
-        if (!close_stream(out_error)) return false;
-        const size_t next_idx = volumes_.size();
-        if (next_idx > static_cast<size_t>(std::numeric_limits<uint16_t>::max())) {
-            out_error = "Pack volume count exceeds 65536 (uint16_t vol_id limit)";
-            return false;
-        }
-        const uint16_t vid = static_cast<uint16_t>(next_idx);
         auto staged = std::make_unique<StagedArtifact>();
-        const std::string rel = pack_rel_path(layout_, pack_kind_, version_, vid);
-        staged->final_path = join_layout_path(output_dir_, rel);
-        if (!ensure_parent_dir(staged->final_path, out_error)) return false;
-        staged->stage_path = VolumeStore::staging_path_for(staged->final_path);
+        const std::string seed_path =
+            join_layout_path(output_dir_, "pack_stage_" + std::to_string(volumes_.size()) + ".bin");
+        if (!ensure_parent_dir(seed_path, out_error)) return false;
+        staged->stage_path = VolumeStore::staging_path_for(seed_path);
 
         cur_ofs_.open(fsutf8::path_from_utf8(staged->stage_path),
                       std::ios::binary | std::ios::trunc);
         if (!cur_ofs_) {
-            out_error = "Failed to open CDN pack volume for writing: " + staged->final_path;
+            out_error = "Failed to open staged CDN pack volume for writing: " + staged->stage_path;
             return false;
         }
         Volume v{};
-        v.staged   = std::move(staged);
-        v.rel_path = rel;
-        v.vol_id   = vid;
-        v.size     = 0;
+        v.staged    = std::move(staged);
+        v.byte_size = 0;
+        v.flags     = 0;
         volumes_.push_back(std::move(v));
+        cur_hasher_ = Blake3Hasher{};
         cur_offset_ = 0;
         open_       = true;
         return true;
     }
 
+    bool finalize_current_volume(uint8_t flags, std::string& out_error) {
+        if (!open_) return true;
+        cur_ofs_.flush();
+        if (!cur_ofs_) {
+            out_error = "Failed to flush CDN pack volume: " + volumes_.back().staged->stage_path;
+            cur_ofs_.close();
+            open_ = false;
+            return false;
+        }
+        cur_ofs_.close();
+        open_ = false;
+
+        const Hash32 full_digest = cur_hasher_.finalize();
+        auto& v = volumes_.back();
+        std::memcpy(v.pack_hash.data(), full_digest.data(), v.pack_hash.size());
+        v.byte_size          = cur_offset_;
+        v.flags              = flags;
+        v.rel_path           = pack_rel_path(layout_, v.pack_hash);
+        v.staged->final_path = join_layout_path(output_dir_, v.rel_path);
+        return true;
+    }
+
     std::string         output_dir_;
     PathLayout          layout_;
-    uint8_t             pack_kind_ = kPackKindDelta;
-    uint32_t            version_   = 0;
     uint64_t            max_pack_size_ = 0;
     std::vector<Volume> volumes_;
     // Declared after volumes_ so cur_ofs_ is destroyed first, releasing Windows file locks before
     // ~StagedArtifact unlinks any uncommitted staging files.
     std::ofstream       cur_ofs_;
+    Blake3Hasher        cur_hasher_{};
     uint64_t            cur_offset_ = 0;
     bool                open_       = false;
 };
@@ -800,19 +656,21 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // needs to skip unchanged files. It is an accelerator: deleting it costs a full re-pack and
     // nothing else.
     std::map<std::string, std::string> publish_md5;
-    // Build historical chunk lookup from previous manifests
-    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> known_chunks;
-    const uint8_t target_pack_kind =
-        opts.pack_mode == PackMode::Base ? kPackKindBase : kPackKindDelta;
-    const bool pack_has_kind = pack_layout_has_kind(opts.path_layout);
+
+    // Historical chunk lookup from previous manifests (newest manifest wins).
+    struct KnownChunkLoc {
+        PackHash16 pack_hash{};
+        uint64_t   remote_offset = 0;
+        uint32_t   comp_len      = 0;
+    };
+    std::unordered_map<Hash32, KnownChunkLoc, Hash32Hash> known_chunks;
+    std::unordered_map<PackHash16, PackVolumeEntry, PackHash16Hash> hist_pack_info;
+
+    // Sort previous manifests ascending by version so newest always overwrites older locations.
+    std::vector<const Manifest*> prev_ordered;
+    prev_ordered.reserve(opts.previous_manifests.size());
     for (const auto& pm : opts.previous_manifests) {
-        // Re-packing the same version acts as if its previous attempt did not exist: this run
-        // overwrites pack_v<version> and manifest_v<version>, so nothing from that earlier build
-        // may be reused or treated as a predecessor.
         if (pm.version == opts.version) continue;
-        // salt_id 0 means "unspecified" (manifests built by hand or by tooling).
-        // A real mismatch means no chunk_id can ever match: the delta pack would
-        // silently become a full baseline, so require an explicit opt-in.
         if (pm.salt_id != 0 && pm.salt_id != opts.salt_id && !opts.allow_salt_change) {
             out_error = "salt_id mismatch: previous manifest v" + std::to_string(pm.version) +
                         " uses salt_id=" + std::to_string(pm.salt_id) + " but this pack uses salt_id=" +
@@ -820,56 +678,41 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                         "; chunk reuse would be zero (pass allow_salt_change to override)";
             return false;
         }
-        bool collides = false;
-        pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (dp.remote_pack_id == opts.version &&
-                (!pack_has_kind || dp.remote_pack_kind == target_pack_kind)) {
-                collides = true;
-            }
-            known_chunks[dp.chunk_id] = dp;
-        });
-        if (collides) {
-            out_error = "Previous manifest v" + std::to_string(pm.version) +
-                        " locates chunks in " +
-                        std::string(target_pack_kind == kPackKindBase ? "base" : "delta") +
-                        " pack for version " + std::to_string(opts.version) +
-                        ", which this run overwrites; use a new version instead";
-            return false;
+        prev_ordered.push_back(&pm);
+    }
+    std::stable_sort(prev_ordered.begin(), prev_ordered.end(),
+                     [](const Manifest* a, const Manifest* b) { return a->version < b->version; });
+    const Manifest* newest_prev = prev_ordered.empty() ? nullptr : prev_ordered.back();
+
+    for (const Manifest* pm : prev_ordered) {
+        for (const auto& pv : pm->pack_table) {
+            hist_pack_info[pv.pack_hash] = pv;
         }
+        pm->for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            if (dp.remote_pack_idx >= pm->pack_table.size()) return;
+            const auto& pv = pm->pack_table[dp.remote_pack_idx];
+            known_chunks[dp.chunk_id] = KnownChunkLoc{pv.pack_hash, dp.remote_offset, dp.comp_len};
+        });
     }
 
     // Entries of the newest previous manifest, so an unchanged file can be carried over
-    // instead of re-read. Best-effort by design: a missing key, a missing sidecar or a file
-    // the previous release does not have all just mean "not reusable", and the file takes the
-    // normal path. Nothing here can make the run produce a wrong manifest - the entries that
-    // are reused come from a release that was already published and are copied verbatim,
-    // chunk ids included.
-    if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
-        // Newest predecessor wins (never this version itself, whose previous attempt is being
-        // replaced): a path present in several manifests resolves to the most recent, which is
-        // the one its digest was recorded against.
-        const Manifest* newest = nullptr;
-        for (const auto& pm : opts.previous_manifests) {
-            if (pm.version == opts.version) continue;
-            if (newest == nullptr || pm.version > newest->version) newest = &pm;
-        }
-        if (newest != nullptr) {
-            prev_salt_id    = newest->salt_id;
-            prev_salt_known = true;
-            for (const auto& env : newest->envelopes) {
-                const auto kit = opts.envelope_keys.find(env.key_id);
-                if (kit == opts.envelope_keys.end()) continue; // no key: entries unreadable
-                std::vector<FileEntry> entries;
-                if (!open_envelope(env, kit->second,
-                                   "v" + std::to_string(newest->version) + ":key" +
-                                       std::to_string(env.key_id),
-                                   entries)) {
-                    continue; // a damaged envelope just means fewer candidates
-                }
-                for (auto& fe : entries) {
-                    const std::string path = fe.virtual_path;
-                    prev_files.emplace(path, PrevFile{env.key_id, std::move(fe)});
-                }
+    // instead of re-read.
+    if (!opts.expected_md5.empty() && newest_prev != nullptr) {
+        prev_salt_id    = newest_prev->salt_id;
+        prev_salt_known = true;
+        for (const auto& env : newest_prev->envelopes) {
+            const auto kit = opts.envelope_keys.find(env.key_id);
+            if (kit == opts.envelope_keys.end()) continue; // no key: entries unreadable
+            std::vector<FileEntry> entries;
+            if (!open_envelope(env, kit->second,
+                               "v" + std::to_string(newest_prev->version) + ":key" +
+                                   std::to_string(env.key_id),
+                               entries)) {
+                continue; // a damaged envelope just means fewer candidates
+            }
+            for (auto& fe : entries) {
+                const std::string path = fe.virtual_path;
+                prev_files.emplace(path, PrevFile{env.key_id, std::move(fe)});
             }
         }
     }
@@ -893,101 +736,41 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     };
     publish_progress(std::string());
 
-    // One release publishes exactly one manifest and one or more pack volumes into --out.
-    // Base packs every chunk of the version (self-contained, becomes the baseline); Delta packs
-    // only the chunks no earlier version published.
-    const bool base_mode  = opts.pack_mode == PackMode::Base;
-    const bool want_base  = base_mode;
-    const bool want_delta = !base_mode;
-
     // The manifest that names this release; kept staged until every pack volume is published.
     StagedArtifact entry_artifact{};
-    // Tail clustering for the full pack (layout only).
-    //
-    // A rebased full pack is self-contained, so a new install reads it front to back. An
-    // online client coming from the previous release only misses the chunks that appeared
-    // since then; laying those out contiguously at the end turns its update into a couple
-    // of ranges instead of many scattered ones. The cluster is derived from --prev-manifest,
-    // so there is no new option, no client change and no runtime dependency on old packs.
-    //
-    // Only the *newest* previous manifest is used, not the whole known_chunks map: a chunk
-    // that existed long ago, was dropped and then came back is absent from the previous
-    // version, hence absent from its clients, so it belongs in the tail as well.
-    std::unordered_set<Hash32, Hash32Hash> prev_tip_chunks;
-    if (want_base && !opts.previous_manifests.empty()) {
-        // Several manifests may name the same tip version (a re-packed one, or a caller that
-        // passed more than one). Taking only the first would cluster just that file's chunks and
-        // scatter the rest into the tail, so collect every manifest of the tip version.
-        uint32_t tip_version = 0;
-        bool have_tip = false;
-        for (const auto& pm : opts.previous_manifests) {
-            // Skip this version itself: re-packing treats the previous attempt as absent, so
-            // tail clustering stays aligned with the real predecessor clients upgrade from.
-            if (pm.version == opts.version) continue;
-            if (!have_tip || pm.version > tip_version) {
-                tip_version = pm.version;
-                have_tip    = true;
-            }
-        }
-        if (have_tip) {
-            for (const auto& pm : opts.previous_manifests) {
-                if (pm.version != tip_version) continue;
-                pm.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-                    prev_tip_chunks.insert(dp.chunk_id);
-                });
-            }
-        }
-    }
-    const bool tail_clustering = want_base && !prev_tip_chunks.empty();
-
-    PackWriter delta_writer(opts.output_dir, opts.path_layout, kPackKindDelta, opts.version,
-                            opts.max_pack_size);
-    PackWriter full_writer(opts.output_dir, opts.path_layout, kPackKindBase, opts.version,
-                           opts.max_pack_size);
-    PackWriter full_tail_writer(opts.output_dir, opts.path_layout, kPackKindBase, opts.version,
-                                opts.max_pack_size);
 
     FastCdcChunker chunker(opts.cdc_config);
-    Manifest delta_manifest{};
-    Manifest full_manifest{};
-    delta_manifest.version = opts.version;
-    delta_manifest.salt_id = opts.salt_id;
-    full_manifest.version  = opts.version;
-    full_manifest.salt_id  = opts.salt_id;
+    Manifest manifest{};
+    manifest.version = opts.version;
+    manifest.salt_id = opts.salt_id;
 
-    // Group FileEntries by envelope key_id (ordered map for deterministic envelope ordering)
+    // Group FileEntries by envelope key_id (ordered map for deterministic envelope ordering).
     std::map<uint32_t, std::vector<FileEntry>> env_groups;
-    // Chunks emitted by this run, so a chunk shared by several files is written once.
-    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> emitted;
-    // Tail entries are collected with volume IDs and offsets relative to full_tail_writer, then
-    // either appended into full_writer's last volume or adopted zero-copy as volumes k, k+1, ...
-    std::map<uint32_t, std::vector<DownloadPlanEntry>> full_tail_plan;
+    // Per-envelope deduplicated chunk order, used to build download_plan in Stage 2.
+    std::map<uint32_t, std::vector<Hash32>> env_chunk_order;
+    std::unordered_map<uint32_t, std::unordered_set<Hash32, Hash32Hash>> env_chunk_seen;
+    // Complete set of live chunks referenced by this release (carried-over + scanned).
+    std::unordered_set<Hash32, Hash32Hash> live_chunks;
 
-    // Plan tables under construction, split the same way. A chunk is routed to the bucket of the
-    // key_id whose envelope will carry it, which is the same key_id that derived its content key.
-    std::map<uint32_t, std::vector<DownloadPlanEntry>> delta_plan;
-    std::map<uint32_t, std::vector<DownloadPlanEntry>> full_plan;
+    // Stage 1 temporary staging stream for brand-new chunks not present in known_chunks.
+    struct StagedNewChunk {
+        Hash32   chunk_id{};
+        uint64_t tmp_offset = 0;
+        uint32_t comp_len   = 0;
+    };
+    StagedArtifact new_chunks_stage{};
+    std::vector<StagedNewChunk> new_chunks;
+    std::unordered_set<Hash32, Hash32Hash> staged_new_ids;
+    uint64_t new_chunks_offset = 0;
 
-    // Every file is chunked first; envelopes are sealed afterwards because the v2
-    // envelope stores a download_plan index per chunk, so the plans must be complete.
     std::vector<PendingFile> pending_files;
 
-    // 4-6 concurrent reads by default: enough to hide a user-mode file system's per-file
-    // round trips (measured on 20k small files: 1 reader 15.6 s, 2 -> 9.8, 3 -> 8.9, 4 ->
-    // 8.7, 6 -> 8.5, 8 -> 9.2, so the curve flattens at 4-6 and more only adds contention).
     size_t reader_count = std::max(4u, std::min(6u, std::thread::hardware_concurrency()));
     if (opts.read_threads != 0) {
         reader_count = std::max(1u, std::min(64u, opts.read_threads));
     }
 
     // Classify BEFORE the prefetcher starts.
-    //
-    // The resolver reads only the virtual path, so its answer does not depend on file content -
-    // which means the excluded files never have to be read at all. Doing it up front is also the
-    // only correct option: the reader's backpressure is "at most readers_ files ahead of what
-    // take() consumed", and a file the caller never takes leaves that count behind. One skipped
-    // file made the window shrink; `readers` of them parked every worker - and a "skip()" that
-    // just released the slot raced the worker still writing into it.
     std::vector<detail::InputFile> reads;
     std::vector<std::vector<std::string>> read_tags;
     reads.reserve(files.size());
@@ -995,7 +778,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     for (size_t fi = 0; fi < files.size(); ++fi) {
         std::vector<std::string> tags;
         if (opts.tag_resolver && !opts.tag_resolver(files[fi].vpath, tags)) {
-            // Excluded by the packager. Count it as handled so the ratio stays honest.
             ++files_done;
             bytes_done += files[fi].bytes;
             publish_progress(files[fi].vpath);
@@ -1006,32 +788,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         read_tags.push_back(std::move(tags));
     }
 
-    // Carry-over pass, before any read starts: a file whose digest matches the previous release
-    // and whose previous entries are still reusable is copied straight into this run instead of
-    // being opened. This has to happen before FilePrefetcher is constructed, because the
-    // prefetcher starts pulling bytes for the whole list as soon as it exists - deciding late
-    // would still pay for the read it was meant to avoid.
-    //
-    // Rejection is silent and falls through to the normal path: the digest is a hint, and
-    // anything unusual simply means "pack it properly". Five conditions have to hold, and every
-    // one of them protects against publishing an entry a client cannot use:
-    //
-    //   * the caller declared a digest and the previous release recorded the same one;
-    //   * a previous entry for the path exists at all;
-    //   * it came from the SAME key_id - chunk ids are sealed per envelope key, so a file that
-    //     moved between envelopes has unrelated chunk ids in the new one;
-    //   * the salt is unchanged - chunk ids are derived from it too;
-    //   * the run is Delta. A Base pack is self-contained by contract (retain deletes every
-    //     earlier pack as soon as it lands), so nothing in it may reference an older pack id;
-    //   * the transform, if any, is asserted unchanged by the caller.
-    if (!prev_files.empty() && !opts.previous_md5.empty() && !want_base) {
+    // Carry-over pass, before any read starts: unchanged files with matching digest are copied
+    // straight from the newest previous manifest without opening the source file.
+    if (!prev_files.empty() && !opts.previous_md5.empty()) {
         const bool salt_matches = !prev_salt_known || prev_salt_id == 0 ||
                                   prev_salt_id == opts.salt_id;
-        // Rows already added to a plan by this pass. The normal chunk loop below tracks its own
-        // set (`emitted`), which cannot see these, so a changed file sharing a chunk with a
-        // carried one would otherwise append a second row for the same chunk_id - and plan_pos
-        // would make the two files disagree about which row is theirs.
-        std::unordered_map<uint32_t, std::unordered_set<Hash32, Hash32Hash>> delta_plan_seen;
         std::vector<detail::InputFile> remaining;
         std::vector<std::vector<std::string>> remaining_tags;
         remaining.reserve(reads.size());
@@ -1046,7 +807,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             const EnvelopeRule* carried_rule = match_rule(vpath, opts.rules);
             const uint32_t carried_key_id = carried_rule ? carried_rule->key_id : 0u;
 
-            // All of these have to line up; see the note above for why each one matters.
             const bool same_digest = enrich && was != opts.previous_md5.end() &&
                                      !want->second.empty() && want->second == was->second;
             const bool transform_ok = opts.content_transform == nullptr ||
@@ -1058,23 +818,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 remaining_tags.push_back(std::move(read_tags[i]));
                 continue;
             }
-            // The entry is copied verbatim - same chunk ids, same raw offsets - so the new
-            // manifest points at the bytes the old pack already holds. Its tags are replaced
-            // by this run's, because the tag table is this release's decision.
             FileEntry carried = have->second.entry;
             carried.tags      = std::move(read_tags[i]);
             const uint64_t bytes = carried.raw_size;
 
-            // Every chunk has to resolve before anything is recorded. Checking first and writing
-            // second is what makes the failure path a no-op: an earlier version inserted rows as
-            // it went and tried to undo them, which could erase a chunk a *previous* carried file
-            // also depended on (their shared row was already in `seen`), corrupting a file that
-            // had nothing to do with this one.
             bool plan_ok = true;
             for (const auto& c : carried.chunks) {
                 if (known_chunks.find(c.chunk_id) == known_chunks.end()) {
-                    // Should not happen: the entry came from the release those locations came
-                    // from. Falling back to a real pack is the safe answer if it ever does.
                     plan_ok = false;
                     break;
                 }
@@ -1085,13 +835,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 continue;
             }
 
-            // Commit: the entries name their chunks by plan_pos, so this run's plan has to
-            // contain them even though nothing was written.
             publish_md5[vpath] = want->second;
-            auto& plan = delta_plan[carried_key_id];
-            auto& seen = delta_plan_seen[carried_key_id];
+            auto& order = env_chunk_order[carried_key_id];
+            auto& seen  = env_chunk_seen[carried_key_id];
             for (const auto& c : carried.chunks) {
-                if (seen.insert(c.chunk_id).second) plan.push_back(known_chunks.at(c.chunk_id));
+                live_chunks.insert(c.chunk_id);
+                if (seen.insert(c.chunk_id).second) order.push_back(c.chunk_id);
             }
             out_report.files_skipped++;
             out_report.bytes_skipped += bytes;
@@ -1103,52 +852,48 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         reads     = std::move(remaining);
         read_tags = std::move(remaining_tags);
-        // Hand the rows this pass added to the normal loop, so a changed file sharing a chunk
-        // with a carried one reuses the existing row instead of appending a duplicate.
-        for (auto& kv : delta_plan_seen) {
-            for (const Hash32& id : kv.second) emitted.emplace(id, DownloadPlanEntry{});
-        }
     }
 
-    FilePrefetcher prefetcher(reads, reader_count, &opts.content_transform);
+    // ---------------------------------------------------------------------------------------
+    // Stage 1: Scan, chunk, collect live set, and stage brand-new chunks to a temporary file.
+    // ---------------------------------------------------------------------------------------
+    {
+        std::ofstream new_chunks_ofs;
+        FilePrefetcher prefetcher(reads, reader_count, &opts.content_transform);
 
-    for (size_t fi = 0; fi < reads.size(); ++fi) {
-        const std::string& vpath = reads[fi].vpath;
-        const fs::path& full_path = reads[fi].path;
-        std::vector<std::string> tags = std::move(read_tags[fi]);
-        for (const auto& tag : tags) {
-            if (tag.empty()) {
-                out_error = "Empty tag for " + vpath + " (tags must be non-empty strings)";
+        for (size_t fi = 0; fi < reads.size(); ++fi) {
+            const std::string& vpath = reads[fi].vpath;
+            const fs::path& full_path = reads[fi].path;
+            std::vector<std::string> tags = std::move(read_tags[fi]);
+            for (const auto& tag : tags) {
+                if (tag.empty()) {
+                    out_error = "Empty tag for " + vpath + " (tags must be non-empty strings)";
+                    return false;
+                }
+            }
+            std::sort(tags.begin(), tags.end());
+            tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+            if (tags.size() > 0xFFFFu) {
+                out_error = "Too many tags for " + vpath;
                 return false;
             }
-        }
-        // Sorted and de-duplicated here rather than trusting the caller: the tag table
-        // and the file's index list must not depend on the order the resolver used.
-        std::sort(tags.begin(), tags.end());
-        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
-        if (tags.size() > 0xFFFFu) {
-            out_error = "Too many tags for " + vpath;
-            return false;
-        }
 
-        const EnvelopeRule* rule = match_rule(vpath, opts.rules);
-        const uint32_t key_id = rule ? rule->key_id : 0u;
-        const Key32& chunk_salt = (rule && rule->use_domain_salt) ? rule->domain_salt : opts.global_salt;
+            const EnvelopeRule* rule = match_rule(vpath, opts.rules);
+            const uint32_t key_id = rule ? rule->key_id : 0u;
+            const Key32& chunk_salt = (rule && rule->use_domain_salt) ? rule->domain_salt : opts.global_salt;
 
-        if (opts.envelope_keys.find(key_id) == opts.envelope_keys.end()) {
-            out_error = "Missing envelope key for key_id=" + std::to_string(key_id);
-            return false;
-        }
-        // Derived once per file from the envelope key it will be sealed under; a reader
-        // recomputes the same value from the envelope, so it is never published.
-        const Key32 content_key = derive_content_key(opts.envelope_keys.at(key_id));
+            if (opts.envelope_keys.find(key_id) == opts.envelope_keys.end()) {
+                out_error = "Missing envelope key for key_id=" + std::to_string(key_id);
+                return false;
+            }
+            const Key32 content_key = derive_content_key(opts.envelope_keys.at(key_id));
 
-        FileEntry fe{};
-        fe.virtual_path = vpath;
-        fe.tags = std::move(tags);
+            FileEntry fe{};
+            fe.virtual_path = vpath;
+            fe.tags = std::move(tags);
 
-        std::string write_err;
-        auto emit_chunk = [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
+            std::string write_err;
+            auto emit_chunk = [&](uint64_t raw_off, const uint8_t* data, size_t len) -> bool {
                 fe.raw_size += len;
                 out_report.total_raw_bytes += len;
                 out_report.total_chunks++;
@@ -1158,200 +903,414 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     out_report.raw_fallback_chunks++;
                 }
 
-                // One content key per envelope key_id, derived from that envelope key: the
-                // client can rebuild it after opening the envelope, so the manifest never
-                // stores a per-chunk key.
                 MleEncryptedChunk mle = mle_encrypt_chunk(content_key, chunk_salt,
-                                                         cr.payload.data(), cr.payload.size());
+                                                          cr.payload.data(), cr.payload.size());
+                const auto comp_len = static_cast<uint32_t>(mle.ciphertext.size());
 
                 ChunkRef cref{};
                 cref.chunk_id   = mle.chunk_id;
                 cref.raw_offset = raw_off;
                 cref.raw_len    = static_cast<uint32_t>(len);
-                cref.comp_len   = static_cast<uint32_t>(mle.ciphertext.size());
+                cref.comp_len   = comp_len;
                 cref.flags      = cr.flags;
                 fe.chunks.push_back(cref);
 
-                // Deduplicate within this run, then route to the delta and/or full pack.
-                if (emitted.find(mle.chunk_id) != emitted.end()) {
+                live_chunks.insert(mle.chunk_id);
+                if (env_chunk_seen[key_id].insert(mle.chunk_id).second) {
+                    env_chunk_order[key_id].push_back(mle.chunk_id);
+                }
+
+                if (known_chunks.find(mle.chunk_id) != known_chunks.end() ||
+                    staged_new_ids.find(mle.chunk_id) != staged_new_ids.end()) {
                     out_report.reused_chunks++;
                     return true;
                 }
-                const auto comp_len = static_cast<uint32_t>(mle.ciphertext.size());
-                DownloadPlanEntry full_dp{};
-                if (want_base) {
-                    // Every chunk of this version goes into the self-contained pack,
-                    // regardless of whether an older version already published it. What
-                    // changes with a previous manifest is only *where*: the previous
-                    // version's chunks stay in front, everything new lands in the tail.
-                    const bool in_prev_tip = prev_tip_chunks.find(mle.chunk_id) !=
-                                             prev_tip_chunks.end();
-                    full_dp.chunk_id         = mle.chunk_id;
-                    full_dp.remote_pack_id   = opts.version;
-                    full_dp.remote_pack_kind = kPackKindBase;
-                    full_dp.comp_len         = comp_len;
 
-                    if (!tail_clustering || in_prev_tip) {
-                        if (!full_writer.write_chunk(mle.ciphertext.data(), comp_len,
-                                                     full_dp.remote_vol_id, full_dp.remote_offset,
-                                                     write_err)) {
-                            return false;
-                        }
-                        full_plan[key_id].push_back(full_dp);
-                    } else {
-                        if (!full_tail_writer.write_chunk(mle.ciphertext.data(), comp_len,
-                                                          full_dp.remote_vol_id,
-                                                          full_dp.remote_offset, write_err)) {
-                            return false;
-                        }
-                        full_tail_plan[key_id].push_back(full_dp);
-                    }
-                    out_report.new_pack_bytes += comp_len;
-                    out_report.new_unique_chunks++;
-                }
-                if (want_delta) {
-                    auto hist_it = known_chunks.find(mle.chunk_id);
-                    if (hist_it != known_chunks.end()) {
-                        out_report.reused_chunks++;
-                        delta_plan[key_id].push_back(hist_it->second);
-                    } else {
-                        DownloadPlanEntry dp{};
-                        dp.chunk_id         = mle.chunk_id;
-                        dp.remote_pack_id   = opts.version;
-                        dp.remote_pack_kind = kPackKindDelta;
-                        dp.comp_len         = comp_len;
-
-                        if (!delta_writer.write_chunk(mle.ciphertext.data(), comp_len,
-                                                      dp.remote_vol_id, dp.remote_offset,
-                                                      write_err)) {
-                            return false;
-                        }
-
-                        out_report.new_unique_chunks++;
-                        out_report.new_pack_bytes += comp_len;
-                        known_chunks[mle.chunk_id] = dp;
-                        delta_plan[key_id].push_back(dp);
+                // Brand-new chunk: append ciphertext to Stage 1 staging file.
+                if (!new_chunks_ofs.is_open()) {
+                    new_chunks_stage.stage_path =
+                        VolumeStore::staging_path_for(join_layout_path(opts.output_dir, "new_chunks.stage"));
+                    new_chunks_ofs.open(fsutf8::path_from_utf8(new_chunks_stage.stage_path),
+                                        std::ios::binary | std::ios::trunc);
+                    if (!new_chunks_ofs) {
+                        write_err = "Failed to open new-chunks staging file: " + new_chunks_stage.stage_path;
+                        return false;
                     }
                 }
-                emitted.emplace(mle.chunk_id, full_dp);
+                if (comp_len > 0) {
+                    new_chunks_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                                         static_cast<std::streamsize>(comp_len));
+                    if (!new_chunks_ofs) {
+                        write_err = "Failed to write new-chunks staging file: " + new_chunks_stage.stage_path;
+                        return false;
+                    }
+                }
+                new_chunks.push_back(StagedNewChunk{mle.chunk_id, new_chunks_offset, comp_len});
+                new_chunks_offset += comp_len;
+                staged_new_ids.insert(mle.chunk_id);
+                out_report.new_unique_chunks++;
+                out_report.new_pack_bytes += comp_len;
                 return true;
-        };
+            };
 
-        // The bytes arrive pre-read (see FilePrefetcher); chunking and emission stay on this
-        // thread and in file order, so two runs over the same input still produce identical
-        // pack bytes and identical manifests.
-        std::vector<uint8_t> content;
-        std::string read_error;
-        if (!prefetcher.take(fi, content, read_error)) {
-            // A whitelisted path that cannot be opened is nearly always a typo or a missing
-            // sync, so label it as such instead of a generic read failure.
-            std::error_code stat_ec;
-            if (!fs::exists(fsutf8::path_from_utf8(full_path), stat_ec)) {
-                out_error = "Whitelisted file does not exist: " + vpath;
-            } else {
-                out_error = "Failed to read " + vpath + ": " + read_error;
-            }
-            return false;
-        }
-
-        bool chunk_ok = true;
-        for (const auto& span : chunker.chunk_buffer(content.data(), content.size())) {
-            const size_t offset = static_cast<size_t>(span.offset);
-            if (!emit_chunk(span.offset, content.data() + offset, span.length)) {
-                chunk_ok = false;
-                break;
-            }
-        }
-        if (!chunk_ok) {
-            out_error = write_err.empty()
-                            ? ("Failed to chunk file: " + fsutf8::utf8_from_path(full_path))
-                            : write_err;
-            return false;
-        }
-        {
-            // A file that was read can only carry a digest forward if the caller declared one;
-            // computing an MD5 here would be a second pass over every byte, to feed a hint the
-            // next run may not even be able to use.
-            const auto declared = opts.expected_md5.find(vpath);
-            if (declared != opts.expected_md5.end() && !declared->second.empty()) {
-                publish_md5[vpath] = declared->second;
-            }
-        }
-        pending_files.push_back(PendingFile{key_id, std::move(fe)});
-        out_report.total_files++;
-        ++files_done;
-        bytes_done += reads[fi].bytes;
-        publish_progress(vpath);
-    }
-    if (want_delta) {
-        if (!delta_writer.finish(out_error)) return false;
-        if (!delta_writer.verify_volumes(out_report.new_pack_bytes, out_error)) return false;
-        if (!delta_writer.check_plan_bounds(delta_plan, false, out_error)) return false;
-    }
-    if (want_base) {
-        // Join front and tail sections when tail_clustering is active:
-        // - If the tail fits inside front's last volume (single tail volume and combined size <=
-        //   max_pack_size, or max_pack_size == 0), append its bytes and rebase offsets.
-        // - Otherwise adopt the tail's staged volumes zero-copy as volumes k, k+1, ... and shift
-        //   remote_vol_id in full_tail_plan by k.
-        if (tail_clustering) {
-            if (!full_tail_writer.close_stream(out_error)) return false;
-            if (full_tail_writer.volume_count() > 0) {
-                const size_t front_vols = full_writer.volume_count();
-                const uint64_t front_last = front_vols > 0 ? full_writer.last_volume_size() : 0;
-                const uint64_t tail_v0_size = full_tail_writer.volume_size(0);
-                const bool fits_in_front_last =
-                    front_vols > 0 && full_tail_writer.volume_count() == 1 &&
-                    (opts.max_pack_size == 0 ||
-                     (front_last <= opts.max_pack_size &&
-                      tail_v0_size <= opts.max_pack_size - front_last));
-                if (fits_in_front_last) {
-                    if (!full_writer.append_file_to_current_volume(full_tail_writer.stage_path(0),
-                                                                   tail_v0_size, out_error)) {
-                        return false;
-                    }
-                    const uint16_t target_vol = static_cast<uint16_t>(front_vols - 1);
-                    for (auto& kvtail : full_tail_plan) {
-                        for (auto& dp : kvtail.second) {
-                            dp.remote_vol_id  = target_vol;
-                            dp.remote_offset += front_last;
-                            full_plan[kvtail.first].push_back(dp);
-                        }
-                    }
-                    full_tail_writer.discard_all();
+            std::vector<uint8_t> content;
+            std::string read_error;
+            if (!prefetcher.take(fi, content, read_error)) {
+                std::error_code stat_ec;
+                if (!fs::exists(fsutf8::path_from_utf8(full_path), stat_ec)) {
+                    out_error = "Whitelisted file does not exist: " + vpath;
                 } else {
-                    uint16_t vol_offset = 0;
-                    if (!full_writer.adopt_volumes_zero_copy(full_tail_writer, vol_offset,
-                                                             out_error)) {
-                        return false;
-                    }
-                    for (auto& kvtail : full_tail_plan) {
-                        for (auto& dp : kvtail.second) {
-                            dp.remote_vol_id = static_cast<uint16_t>(dp.remote_vol_id + vol_offset);
-                            full_plan[kvtail.first].push_back(dp);
-                        }
+                    out_error = "Failed to read " + vpath + ": " + read_error;
+                }
+                return false;
+            }
+
+            bool chunk_ok = true;
+            for (const auto& span : chunker.chunk_buffer(content.data(), content.size())) {
+                const size_t offset = static_cast<size_t>(span.offset);
+                if (!emit_chunk(span.offset, content.data() + offset, span.length)) {
+                    chunk_ok = false;
+                    break;
+                }
+            }
+            if (!chunk_ok) {
+                out_error = write_err.empty()
+                                ? ("Failed to chunk file: " + fsutf8::utf8_from_path(full_path))
+                                : write_err;
+                return false;
+            }
+            {
+                const auto declared = opts.expected_md5.find(vpath);
+                if (declared != opts.expected_md5.end() && !declared->second.empty()) {
+                    publish_md5[vpath] = declared->second;
+                }
+            }
+            pending_files.push_back(PendingFile{key_id, std::move(fe)});
+            out_report.total_files++;
+            ++files_done;
+            bytes_done += reads[fi].bytes;
+            publish_progress(vpath);
+        }
+
+        if (new_chunks_ofs.is_open()) {
+            new_chunks_ofs.flush();
+            if (!new_chunks_ofs) {
+                out_error = "Failed to flush new-chunks staging file: " + new_chunks_stage.stage_path;
+                return false;
+            }
+            new_chunks_ofs.close();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Stage 2: Identify rewrite volumes (unsealed tails + dead sealed volumes), copy live
+    // ciphertext sequentially, append staged new chunks, and seal with streaming BLAKE3.
+    // ---------------------------------------------------------------------------------------
+    const std::string prev_pack_dir =
+        opts.prev_pack_dir.empty() ? opts.output_dir : opts.prev_pack_dir;
+
+    std::vector<PackVolumeEntry> rewrite_vols;
+    std::unordered_set<PackHash16, PackHash16Hash> rewrite_set;
+
+    if (newest_prev != nullptr) {
+        // 1. Unsealed tail volumes from newest previous manifest (when splitting is enabled).
+        if (opts.max_pack_size > 0) {
+            for (const auto& pv : newest_prev->pack_table) {
+                if ((pv.flags & kPackFlagSealed) == 0) {
+                    if (rewrite_set.insert(pv.pack_hash).second) {
+                        rewrite_vols.push_back(pv);
                     }
                 }
             }
         }
-        if (!full_writer.finish(out_error)) return false;
-        if (!full_writer.verify_volumes(out_report.new_pack_bytes, out_error)) return false;
-        if (!full_writer.check_plan_bounds(full_plan, true, out_error)) return false;
+
+        // 2. Old sealed volumes eligible for local compact.
+        if (opts.compact_dead_ratio > 0.0 || opts.force_compact_all) {
+            std::unordered_set<PackHash16, PackHash16Hash> newest_sealed;
+            for (const auto& pv : newest_prev->pack_table) {
+                if ((pv.flags & kPackFlagSealed) != 0) {
+                    newest_sealed.insert(pv.pack_hash);
+                }
+            }
+
+            std::unordered_map<PackHash16, uint64_t, PackHash16Hash> live_bytes_by_pack;
+            for (const Hash32& cid : live_chunks) {
+                const auto kit = known_chunks.find(cid);
+                if (kit == known_chunks.end()) continue;
+                if (newest_sealed.find(kit->second.pack_hash) != newest_sealed.end()) {
+                    live_bytes_by_pack[kit->second.pack_hash] += kit->second.comp_len;
+                }
+            }
+
+            struct CompactCandidate {
+                PackVolumeEntry pv;
+                double          dead_ratio = 0.0;
+            };
+            std::vector<CompactCandidate> candidates;
+            for (const auto& pv : newest_prev->pack_table) {
+                if ((pv.flags & kPackFlagSealed) == 0) continue;
+                const auto lit = live_bytes_by_pack.find(pv.pack_hash);
+                const uint64_t live_b = (lit == live_bytes_by_pack.end())
+                                            ? 0ull
+                                            : std::min(lit->second, pv.byte_size);
+                // 0 live bytes means nothing references this volume anymore; retain will reclaim it
+                // without copying anything or consuming a max_compact_volumes slot.
+                if (live_b == 0) continue;
+                const double dead_ratio =
+                    (pv.byte_size == 0)
+                        ? 1.0
+                        : (1.0 - static_cast<double>(live_b) / static_cast<double>(pv.byte_size));
+                if (opts.force_compact_all || dead_ratio >= opts.compact_dead_ratio) {
+                    candidates.push_back(CompactCandidate{pv, dead_ratio});
+                }
+            }
+
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const CompactCandidate& a, const CompactCandidate& b) {
+                          if (a.dead_ratio != b.dead_ratio) return a.dead_ratio > b.dead_ratio;
+                          return a.pv.pack_hash < b.pv.pack_hash;
+                      });
+
+            const size_t limit =
+                (opts.force_compact_all || opts.max_compact_volumes == 0)
+                    ? candidates.size()
+                    : std::min<size_t>(candidates.size(), opts.max_compact_volumes);
+            for (size_t i = 0; i < limit; ++i) {
+                if (rewrite_set.insert(candidates[i].pv.pack_hash).second) {
+                    rewrite_vols.push_back(candidates[i].pv);
+                }
+            }
+        }
     }
 
-    // Both plans are complete now, so the pre bit is applied in one linear sweep each. Doing it
-    // any earlier would have to re-scan a growing plan per chunk.
+    // Group live chunks belonging to rewrite_vols by pack_hash so each old volume is read once
+    // sequentially.
+    struct RewriteChunkItem {
+        Hash32   chunk_id{};
+        uint64_t remote_offset = 0;
+        uint32_t comp_len      = 0;
+    };
+    std::unordered_map<PackHash16, std::vector<RewriteChunkItem>, PackHash16Hash> rewrite_items;
+    std::unordered_map<Hash32, KnownChunkLoc, Hash32Hash> final_chunk_loc;
+    final_chunk_loc.reserve(live_chunks.size());
+
+    for (const Hash32& cid : live_chunks) {
+        const auto kit = known_chunks.find(cid);
+        if (kit == known_chunks.end()) continue;
+        if (rewrite_set.find(kit->second.pack_hash) != rewrite_set.end()) {
+            rewrite_items[kit->second.pack_hash].push_back(
+                RewriteChunkItem{cid, kit->second.remote_offset, kit->second.comp_len});
+        } else {
+            final_chunk_loc[cid] = kit->second;
+        }
+    }
+
+    ContentPackWriter pack_writer(opts.output_dir, opts.path_layout, opts.max_pack_size);
+    struct EmittedChunkRef {
+        Hash32   chunk_id{};
+        size_t   vol_idx    = 0;
+        uint64_t new_offset = 0;
+        uint32_t comp_len   = 0;
+    };
+    std::vector<EmittedChunkRef> emitted_refs;
+    uint64_t total_written_bytes = 0;
+    std::vector<uint8_t> copy_buf;
+
+    // 2a. Sequentially copy live ciphertext chunks from each rewrite volume (no decompress/decrypt).
+    for (const auto& pv : rewrite_vols) {
+        auto it = rewrite_items.find(pv.pack_hash);
+        if (it == rewrite_items.end() || it->second.empty()) continue;
+        auto& items = it->second;
+        std::sort(items.begin(), items.end(),
+                  [](const RewriteChunkItem& a, const RewriteChunkItem& b) {
+                      if (a.remote_offset != b.remote_offset) return a.remote_offset < b.remote_offset;
+                      return a.chunk_id < b.chunk_id;
+                  });
+
+        const std::string src_path =
+            join_layout_path(prev_pack_dir, pack_rel_path(opts.path_layout, pv.pack_hash));
+        std::error_code stat_ec;
+        if (!fs::exists(fsutf8::path_from_utf8(src_path), stat_ec) || stat_ec) {
+            out_error = "Missing previous CDN pack volume required for carry-over/compact: " + src_path;
+            return false;
+        }
+        const uint64_t file_size =
+            static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(src_path), stat_ec));
+        if (stat_ec) {
+            out_error = "Cannot stat previous CDN pack volume: " + src_path;
+            return false;
+        }
+        if (file_size < pv.byte_size) {
+            out_error = "Truncated previous CDN pack volume " + src_path + ": expected at least " +
+                        std::to_string(pv.byte_size) + " bytes, found " + std::to_string(file_size);
+            return false;
+        }
+        for (const auto& item : items) {
+            if (item.comp_len > file_size || item.remote_offset > file_size - item.comp_len) {
+                out_error = "Previous CDN pack volume " + src_path +
+                            " is truncated: chunk at " + std::to_string(item.remote_offset) + "+" +
+                            std::to_string(item.comp_len) + " exceeds file size " +
+                            std::to_string(file_size);
+                return false;
+            }
+        }
+
+        std::ifstream in(fsutf8::path_from_utf8(src_path), std::ios::binary);
+        if (!in) {
+            out_error = "Failed to open previous CDN pack volume: " + src_path;
+            return false;
+        }
+
+        uint64_t cur_pos = 0;
+        uint64_t copied_vol_bytes = 0;
+        for (const auto& item : items) {
+            if (item.remote_offset != cur_pos) {
+                in.seekg(static_cast<std::streamoff>(item.remote_offset), std::ios::beg);
+                if (!in) {
+                    out_error = "Failed to seek in previous CDN pack volume: " + src_path;
+                    return false;
+                }
+                cur_pos = item.remote_offset;
+            }
+            copy_buf.resize(item.comp_len);
+            if (item.comp_len > 0) {
+                in.read(reinterpret_cast<char*>(copy_buf.data()),
+                        static_cast<std::streamsize>(item.comp_len));
+                if (in.gcount() != static_cast<std::streamsize>(item.comp_len)) {
+                    out_error = "Short read from previous CDN pack volume: " + src_path;
+                    return false;
+                }
+                cur_pos += item.comp_len;
+            }
+            size_t vol_idx = 0;
+            uint64_t new_off = 0;
+            if (!pack_writer.write_chunk(copy_buf.data(), item.comp_len, vol_idx, new_off, out_error)) {
+                return false;
+            }
+            emitted_refs.push_back(EmittedChunkRef{item.chunk_id, vol_idx, new_off, item.comp_len});
+            copied_vol_bytes += item.comp_len;
+            total_written_bytes += item.comp_len;
+        }
+
+        if ((pv.flags & kPackFlagSealed) == 0) {
+            out_report.tail_carried_chunks += items.size();
+            out_report.tail_carried_bytes  += copied_vol_bytes;
+        } else {
+            out_report.compacted_volumes += 1;
+            out_report.compacted_chunks  += items.size();
+            out_report.compacted_bytes   += copied_vol_bytes;
+        }
+    }
+
+    // 2b. Append brand-new chunks staged in Stage 1, then remove the staging file.
+    if (!new_chunks.empty()) {
+        {
+            std::ifstream in(fsutf8::path_from_utf8(new_chunks_stage.stage_path), std::ios::binary);
+            if (!in) {
+                out_error = "Failed to reopen new-chunks staging file: " + new_chunks_stage.stage_path;
+                return false;
+            }
+            for (const auto& sc : new_chunks) {
+                copy_buf.resize(sc.comp_len);
+                if (sc.comp_len > 0) {
+                    in.read(reinterpret_cast<char*>(copy_buf.data()),
+                            static_cast<std::streamsize>(sc.comp_len));
+                    if (in.gcount() != static_cast<std::streamsize>(sc.comp_len)) {
+                        out_error = "Short read from new-chunks staging file: " +
+                                    new_chunks_stage.stage_path;
+                        return false;
+                    }
+                }
+                size_t vol_idx = 0;
+                uint64_t new_off = 0;
+                if (!pack_writer.write_chunk(copy_buf.data(), sc.comp_len, vol_idx, new_off,
+                                             out_error)) {
+                    return false;
+                }
+                emitted_refs.push_back(EmittedChunkRef{sc.chunk_id, vol_idx, new_off, sc.comp_len});
+                total_written_bytes += sc.comp_len;
+            }
+        }
+        std::error_code rm_ec;
+        fs::remove(fsutf8::path_from_utf8(new_chunks_stage.stage_path), rm_ec);
+        new_chunks_stage.stage_path.clear();
+    }
+
+    if (!pack_writer.finish(out_error)) return false;
+    if (!pack_writer.verify_volumes(total_written_bytes, out_error)) return false;
+
+    // Resolve finalized pack_hash for every emitted chunk and register emitted volumes.
+    std::unordered_map<PackHash16, PackVolumeEntry, PackHash16Hash> emitted_pack_info;
+    for (const auto& v : pack_writer.volumes()) {
+        emitted_pack_info[v.pack_hash] = PackVolumeEntry{v.pack_hash, v.byte_size, v.flags};
+    }
+    for (const auto& er : emitted_refs) {
+        const auto& v = pack_writer.volumes()[er.vol_idx];
+        final_chunk_loc[er.chunk_id] = KnownChunkLoc{v.pack_hash, er.new_offset, er.comp_len};
+    }
+
+    // Build Manifest::pack_table: only volumes actually referenced by this release, deduplicated
+    // and sorted deterministically by pack_hash.
+    std::map<PackHash16, PackVolumeEntry> live_pack_map;
+    for (const auto& kv : env_chunk_order) {
+        for (const Hash32& cid : kv.second) {
+            const auto fit = final_chunk_loc.find(cid);
+            if (fit == final_chunk_loc.end()) {
+                out_error = "Internal error: live chunk missing final pack location";
+                return false;
+            }
+            const PackHash16& ph = fit->second.pack_hash;
+            if (live_pack_map.find(ph) == live_pack_map.end()) {
+                auto eit = emitted_pack_info.find(ph);
+                if (eit != emitted_pack_info.end()) {
+                    live_pack_map[ph] = eit->second;
+                } else {
+                    auto hit = hist_pack_info.find(ph);
+                    if (hit == hist_pack_info.end()) {
+                        out_error = "Internal error: referenced historical pack missing metadata";
+                        return false;
+                    }
+                    live_pack_map[ph] = hit->second;
+                }
+            }
+        }
+    }
+
+    manifest.pack_table.reserve(live_pack_map.size());
+    std::unordered_map<PackHash16, uint32_t, PackHash16Hash> pack_hash_to_idx;
+    pack_hash_to_idx.reserve(live_pack_map.size());
+    for (const auto& kv : live_pack_map) {
+        const uint32_t idx = static_cast<uint32_t>(manifest.pack_table.size());
+        manifest.pack_table.push_back(kv.second);
+        pack_hash_to_idx[kv.first] = idx;
+        if ((kv.second.flags & kPackFlagSealed) != 0) {
+            out_report.sealed_pack_count++;
+        } else {
+            out_report.has_unsealed_tail = true;
+        }
+    }
+
+    // Build per-envelope download_plan using resolved remote_pack_idx.
+    std::map<uint32_t, std::vector<DownloadPlanEntry>> env_plans;
+    for (const auto& kv : env_chunk_order) {
+        auto& plan = env_plans[kv.first];
+        plan.reserve(kv.second.size());
+        for (const Hash32& cid : kv.second) {
+            const auto& loc = final_chunk_loc.at(cid);
+            DownloadPlanEntry dp{};
+            dp.chunk_id        = cid;
+            dp.remote_pack_idx = pack_hash_to_idx.at(loc.pack_hash);
+            dp.remote_offset   = loc.remote_offset;
+            dp.comp_len        = loc.comp_len;
+            plan.push_back(dp);
+        }
+    }
 
     {
-        // Group the chunked files by envelope key_id (ordered map keeps envelope order
-        // deterministic). The v2 envelope addresses chunks by their download_plan index,
-        // so a chunk can only be sealed into a plan that actually contains it.
         for (auto& pf : pending_files) {
             env_groups[pf.key_id].push_back(std::move(pf.entry));
         }
 
-        // Compressing and sealing every envelope is the last long phase; tell the front-end
-        // the ratio is about to stop moving so it can say what is happening.
         if (opts.on_progress) {
             files_done  = files.size();
             bytes_done  = bytes_total;
@@ -1364,16 +1323,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             opts.on_progress(sealing);
         }
 
-        // Seal each tiered envelope with version-bound AAD ("v<ver>:key<id>").
-        //
-        // The v2 envelope addresses every chunk by its download_plan index, so which plan
-        // to seal against matters: a delta plan may locate a chunk in a historical pack,
-        // while a full plan is self-contained. Neither output can borrow the other's
-        // envelope any more, so each manifest is sealed against its own plan.
-        // Canonical digests come from the same groups that are about to be sealed, so the released
-        // number describes exactly what this manifest will serve. Empty groups are skipped: an
-        // envelope with no files has nothing to describe, and the runtime reaches the same
-        // conclusion by dropping key_ids whose published file count reaches zero.
         for (const auto& kv : env_groups) {
             if (kv.second.empty()) continue;
             std::vector<const casvfs::FileEntry*> ptrs;
@@ -1388,59 +1337,32 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
             const Key32& env_key = opts.envelope_keys.at(kid);
 
-            if (want_delta) {
-                ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                        delta_plan[kid], opts.compression_level);
-                if (sealed.cipher_blob.empty()) {
-                    out_error = "Delta manifest cannot describe the files of key_id=" +
-                                std::to_string(kid) +
-                                " (chunk missing from its download plan or payload too large)";
-                    return false;
-                }
-                delta_manifest.envelopes.push_back(std::move(sealed));
+            ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
+                                                    env_plans[kid], opts.compression_level);
+            if (sealed.cipher_blob.empty()) {
+                out_error = "Manifest cannot describe the files of key_id=" +
+                            std::to_string(kid) +
+                            " (chunk missing from its download plan or payload too large)";
+                return false;
             }
-            if (want_base) {
-                ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                        full_plan[kid], opts.compression_level);
-                if (sealed.cipher_blob.empty()) {
-                    out_error = "Full manifest cannot describe the files of key_id=" +
-                                std::to_string(kid) +
-                                " (chunk missing from its download plan or payload too large)";
-                    return false;
-                }
-                full_manifest.envelopes.push_back(std::move(sealed));
-            }
+            manifest.envelopes.push_back(std::move(sealed));
         }
 
-        // Exactly one manifest is published per run, under the same plain name in both modes:
-        // Base describes the whole version, Delta describes the new chunks plus the historical
-        // packs it still references.
         const std::string man_path = manifest_file_path(opts.output_dir, opts.path_layout, opts.version);
         if (!ensure_parent_dir(man_path, out_error)) return false;
         entry_artifact.final_path = man_path;
-        // The store's own staging-name helper, not "<final>.tmp": that fixed name collides when two
-        // packers run against one output directory, and on Windows a leftover ".tmp" from a crash
-        // makes the next run write into a file something else may still hold open.
         entry_artifact.stage_path = casvfs::VolumeStore::staging_path_for(man_path);
-        if (!save_manifest_file(entry_artifact.stage_path,
-                                want_delta ? delta_manifest : full_manifest)) {
+        if (!save_manifest_file(entry_artifact.stage_path, manifest)) {
             out_error = "Failed to write manifest: " + man_path;
             return false;
         }
         out_report.manifest_path = man_path;
-        if (want_base) full_writer.populate_report(out_report);
-        else           delta_writer.populate_report(out_report);
-        out_report.pack_kind = want_base ? "base" : "delta";
+        pack_writer.populate_report(out_report);
     }
 
     // Publish in dependency order: all pack volumes first, then the manifest that points into them.
-    // Until these renames happen nothing above is visible, so every failure path so far leaves the
-    // previous release exactly as it was instead of truncated volumes in its place.
-    if (want_delta && !delta_writer.commit_all(out_error)) return false;
-    if (want_base && !full_writer.commit_all(out_error)) return false;
+    if (!pack_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
-    if (want_delta) delta_writer.prune_stale_volumes();
-    if (want_base)  full_writer.prune_stale_volumes();
 
     // Size and digest of what was just published, read back from disk. Both are published in the
     // release index so a client can decide whether the manifest is worth its bytes before asking
@@ -1472,16 +1394,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
            << ": the settings this release was built with.\n"
            << "# Inputs live in a build tree that may not exist any more; this does.\n"
            << "version   = " << opts.version << "\n"
-           << "pack-mode = " << (base_mode ? "base" : "delta") << "\n"
            << "salt-id   = " << opts.salt_id << "\n"
            << "min = " << opts.cdc_config.min_size << "\n"
            << "avg = " << opts.cdc_config.avg_size << "\n"
            << "max = " << opts.cdc_config.max_size << "\n";
-        if (!base_mode) {
-            for (const auto& pm : opts.previous_manifests) {
-                if (pm.version == opts.version) continue;
-                sc << "prev-manifest = " << pm.version << "\n";
-            }
+        for (const auto& pm : opts.previous_manifests) {
+            if (pm.version == opts.version) continue;
+            sc << "prev-manifest = " << pm.version << "\n";
         }
         const std::string snapshot_path =
             join_layout_path(meta_dir, build_record_rel_path(opts.path_layout, opts.version));
@@ -1573,12 +1492,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // itself; a delta inherits the oldest release its own chain still reaches, which is the
     // baseline by construction - a base references no history, so the walk stops there.
     {
-        uint32_t base_version = base_mode ? opts.version : 0;
-        if (!base_mode) {
-            for (const auto& pm : opts.previous_manifests) {
-                if (pm.version == opts.version) continue;
-                if (base_version == 0 || pm.version < base_version) base_version = pm.version;
-            }
+        uint32_t base_version = 0;
+        for (const auto& pm : opts.previous_manifests) {
+            if (pm.version == opts.version) continue;
+            if (base_version == 0 || pm.version < base_version) base_version = pm.version;
         }
         if (base_version == 0) {
             base_version = opts.version;
@@ -1762,62 +1679,6 @@ long read_digest_sidecar(const std::string& path,
     }
     return static_cast<long>(out.size());
 }
-
-namespace {
-
-// "key = value" out of a build record. Deliberately minimal: this file is written by the packer
-// above and only a handful of keys are ever asked for.
-bool build_conf_field(const std::string& text, const char* key, std::string& out) {
-    std::istringstream iss(text);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const size_t hash = line.find('#');
-        if (hash != std::string::npos) line.resize(hash);
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        auto trim = [](std::string s) {
-            size_t b = 0, e = s.size();
-            while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-            while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
-            return s.substr(b, e - b);
-        };
-        if (trim(line.substr(0, eq)) != key) continue;
-        out = trim(line.substr(eq + 1));
-        return true;
-    }
-    return false;
-}
-
-} // namespace
-
-bool read_base_record(const std::string& dir, BaseRecord& out, const PathLayout& layout) {
-    std::vector<std::pair<std::string, std::string>> files;
-    std::string ignored_err;
-    if (!scan_layout_files(dir, layout.build, files, ignored_err)) return false;
-    bool found = false;
-    BaseRecord best{};
-    for (const auto& kv : files) {
-        uint32_t version = 0;
-        if (!parse_build_record_rel_path(layout, kv.first, version)) {
-            continue;
-        }
-        std::ifstream ifs(fsutf8::path_from_utf8(kv.second), std::ios::binary);
-        if (!ifs) continue;
-        const std::string text((std::istreambuf_iterator<char>(ifs)),
-                               std::istreambuf_iterator<char>());
-        std::string mode;
-        if (!build_conf_field(text, "pack-mode", mode) || mode != "base") continue;
-        if (!found || version > best.base_version) {
-            found = true;
-            best.base_version = version;
-            best.manifest = manifest_rel_path(layout, version);
-            out = best;
-        }
-    }
-    return found;
-}
-
 
 namespace {
 // Ascending by version. Deliberately *not* deduplicated: two manifests can share a version and

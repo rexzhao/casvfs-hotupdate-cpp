@@ -500,18 +500,14 @@ CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan)
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_get_range(const casvfs_plan_t* plan,
                                                      size_t range_index,
-                                                     uint32_t* out_pack_id,
-                                                     uint16_t* out_vol_id,
-                                                     uint8_t*  out_pack_kind,
+                                                     const char** out_pack_name,
                                                      uint64_t* out_start_offset,
                                                      uint64_t* out_end_offset) {
     if (plan == nullptr || !plan->built || range_index >= plan->ranges.size()) {
         return CASVFS_ERR_INVALID_ARG;
     }
     const auto& r = plan->ranges[range_index];
-    if (out_pack_id != nullptr) *out_pack_id = r.remote_pack_id;
-    if (out_vol_id != nullptr) *out_vol_id = r.remote_vol_id;
-    if (out_pack_kind != nullptr) *out_pack_kind = r.remote_pack_kind;
+    if (out_pack_name != nullptr) *out_pack_name = r.remote_pack_name.c_str();
     if (out_start_offset != nullptr) *out_start_offset = r.start_offset;
     if (out_end_offset != nullptr) *out_end_offset = r.end_offset;
     return CASVFS_OK;

@@ -133,21 +133,6 @@ inline bool scan_layout_files(const std::string& root_dir, const std::string& tm
     return detail::scan_layout_dir_rec(root, {}, segs, 0, out, out_error);
 }
 
-inline bool pack_template_vol_in_dir(const PathLayout& layout) {
-    std::vector<std::string> segs = detail::split_template_segments(layout.pack);
-    if (segs.size() <= 1) return false;
-    segs.pop_back();
-    for (const auto& s : segs) {
-        std::vector<detail::PathToken> tokens;
-        std::string ignored;
-        if (!detail::tokenize_path_template(s, tokens, ignored)) continue;
-        for (const auto& t : tokens) {
-            if (t.is_placeholder && t.text == "vol") return true;
-        }
-    }
-    return false;
-}
-
 // Infers the CDN root directory from a manifest file path according to `layout.manifest`.
 // For example, with layout.manifest = "v<version>/manifest.bin", "/cdn/v0100/manifest.bin"
 // yields "/cdn". Falls back to manifest_path's parent directory if the path does not match the

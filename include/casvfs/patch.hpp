@@ -93,6 +93,7 @@ struct ReleaseFile {
 struct ReleaseSnapshot {
     uint32_t version = 0;
     uint32_t salt_id = 0;
+    std::vector<PackVolumeEntry> pack_table;
     std::map<std::string, ReleaseFile> files;
     // The release's chunk -> location map, read in the same pass as the file table so a caller
     // pays for one manifest parse rather than two.

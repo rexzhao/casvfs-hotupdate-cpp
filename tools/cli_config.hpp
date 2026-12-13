@@ -43,7 +43,9 @@ inline const std::vector<OptionSpec>& all_options() {
         {"cdn", true},             {"manifest", true},        {"file", true},
         {"old", true},             {"new", true},             {"version", true},
         {"salt", true},            {"salt-id", true},
-        {"pack-mode", true},       {"max-pack-size", true},   {"meta-dir", true},
+        {"max-pack-size", true},   {"meta-dir", true},
+        {"prev-pack-dir", true},   {"compact-dead-ratio", true},
+        {"max-compact-volumes", true}, {"force-compact-all", false},
         {"pack-path", true},       {"manifest-path", true},   {"release-path", true},
         {"build-path", true},      {"patch-path", true},
         {"key", true},
@@ -75,8 +77,9 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "delta-out", "meta-dir", "version", "salt", "salt-id",
-        "pack-mode", "max-pack-size", "allow-salt-change", "key", "rule", "domain-rule",
+        "in", "out", "delta-out", "meta-dir", "prev-pack-dir", "version", "salt", "salt-id",
+        "max-pack-size", "compact-dead-ratio", "max-compact-volumes", "force-compact-all",
+        "allow-salt-change", "key", "rule", "domain-rule",
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads",
         "assume-transform-unchanged", "no-patch", "patch-id",
@@ -342,7 +345,7 @@ inline bool is_path_option(const std::string& command, const std::string& key) {
     if (command == "pack") {
         // delta-out is the older spelling of out and names the same directory.
         return key == "in" || key == "out" || key == "delta-out" || key == "meta-dir" ||
-               key == "file-list" || key == "prev-manifest";
+               key == "prev-pack-dir" || key == "file-list" || key == "prev-manifest";
     }
     // A path written in a config file is relative to that file, so every option that names one has
     // to be listed here or the value silently stays relative to the caller's working directory.

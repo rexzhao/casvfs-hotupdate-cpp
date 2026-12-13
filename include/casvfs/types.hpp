@@ -11,9 +11,18 @@ namespace casvfs {
 
 using Hash32 = std::array<uint8_t, 32>;
 using Key32 = std::array<uint8_t, 32>;
+using PackHash16 = std::array<uint8_t, 16>; // BLAKE3(pack_bytes)[0..15]
 
 struct Hash32Hash {
     size_t operator()(const Hash32& h) const noexcept {
+        uint64_t v = 0;
+        std::memcpy(&v, h.data(), sizeof(v));
+        return static_cast<size_t>(v);
+    }
+};
+
+struct PackHash16Hash {
+    size_t operator()(const PackHash16& h) const noexcept {
         uint64_t v = 0;
         std::memcpy(&v, h.data(), sizeof(v));
         return static_cast<size_t>(v);
@@ -31,10 +40,14 @@ constexpr uint32_t kVolumeMagic = 0x56534143u; // "CASV" little-endian
 constexpr size_t   kVolumeFrameHeaderSize = 44; // Magic(4) + ChunkID(32) + CompLen(4) + CRC32(4)
 constexpr uint64_t kDefaultMaxVolumeSize = 256ULL * 1024ULL * 1024ULL; // 256 MB
 
-// Pack kind carried explicitly by DownloadPlanEntry and MergedRangeRequest (fmt 10).
-// 0 = Delta (pack_vNNNN_delta_VVV.bin), 1 = Base (pack_vNNNN_base_VVV.bin).
-constexpr uint8_t kPackKindDelta = 0;
-constexpr uint8_t kPackKindBase  = 1;
+// Pack volume flags (fmt 11). Only defined bits may be set; reserved bits must be 0.
+constexpr uint8_t kPackFlagSealed = 0x01; // bit0: 1 = sealed full volume, 0 = unsealed tail volume
+
+struct PackVolumeEntry {
+    PackHash16 pack_hash{};   // file name: pack_<32-lowercase-hex>.bin
+    uint64_t   byte_size = 0; // physical byte size (for stat-free dead-ratio calculation)
+    uint8_t    flags     = 0; // only kPackFlagSealed defined; reserved bits must be 0
+};
 
 // Manifest download_plan entry (public / opaque for a keyless client)
 //
@@ -42,21 +55,18 @@ constexpr uint8_t kPackKindBase  = 1;
 // either: the plan names every chunk of the release, and a client that wants fewer of them passes
 // a SyncFilter. That keeps the plan a pure location table.
 struct DownloadPlanEntry {
-    Hash32   chunk_id{};       // BLAKE3(ciphertext)
-    uint32_t remote_pack_id   = 0;
-    uint16_t remote_vol_id    = 0;
-    uint8_t  remote_pack_kind = kPackKindDelta; // 0 = Delta, 1 = Base
-    uint64_t remote_offset    = 0;
-    uint32_t comp_len         = 0;
+    Hash32   chunk_id{};        // BLAKE3(ciphertext)
+    uint32_t remote_pack_idx = 0; // index into Manifest::pack_table
+    uint64_t remote_offset   = 0;
+    uint32_t comp_len        = 0;
 };
 
 // Manifest wire format. Only this version is read; anything else is reported as a version
 // mismatch rather than parsed, so an old manifest cannot be half-understood.
 //
-// Each envelope carries its own download_plan, and location entries use LEB128 varints for
-// remote_pack_id / remote_vol_id / remote_offset / comp_len with an explicit 1-byte
-// remote_pack_kind. Variable widths are why an entry is not a fixed size on the wire.
-constexpr uint32_t kManifestFmtVer = 10u;
+// fmt 11: top-level content-addressed pack_table (PackHash16 + byte_size + flags); each envelope
+// carries its own download_plan with LEB128 varints for (remote_pack_idx, remote_offset, comp_len).
+constexpr uint32_t kManifestFmtVer = 11u;
 
 // Tag given to a file that the packager did not classify. A caller that filters by tag usually
 // wants to include it, since "no tag" must not silently mean "never downloaded".
@@ -103,8 +113,8 @@ struct ManifestEnvelope {
     std::string          aad;        // e.g., "v201:key20101"
     // Locations for the chunks this envelope's entries reference, in plan_pos order. Plaintext,
     // but authenticated: envelope_aad_with_meta() hashes (chunk_id, comp_len) of every entry, so
-    // editing a row in place invalidates the seal. remote_pack_id/remote_offset are deliberately
-    // not covered - mirroring the same blobs to another pack must stay possible.
+    // editing a row in place invalidates the seal. remote_pack_idx/remote_offset are deliberately
+    // not covered - mirroring or compacting blobs to another pack must stay possible.
     std::vector<DownloadPlanEntry> download_plan;
     // Compression of the serialized FileEntries performed before AEAD. Without the
     // codec bit set the payload is raw (this is also what an uncompressed /
@@ -149,6 +159,7 @@ struct FileEntry {
 struct Manifest {
     uint32_t                      version = 0;
     uint32_t                      salt_id = 0;
+    std::vector<PackVolumeEntry>  pack_table;
     std::vector<ManifestEnvelope> envelopes;
 
     // Number of location rows across every envelope.
@@ -176,9 +187,8 @@ struct IndexRecord {
 
 // Merged HTTP Range download request
 struct MergedRangeRequest {
-    uint32_t                       remote_pack_id   = 0;
-    uint16_t                       remote_vol_id    = 0;
-    uint8_t                        remote_pack_kind = kPackKindDelta; // 0 = Delta, 1 = Base
+    std::string                    remote_pack_name; // "pack_<32-lowercase-hex>.bin"
+    PackHash16                     remote_pack_hash{};
     uint64_t                       start_offset     = 0;
     uint64_t                       end_offset       = 0; // inclusive byte end (HTTP Range: bytes=start-end)
     std::vector<DownloadPlanEntry> chunks;
