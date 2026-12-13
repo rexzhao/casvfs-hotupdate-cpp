@@ -8,11 +8,13 @@
 
 #include "casvfs/crypto.hpp"
 #include "casvfs/manifest.hpp"
+#include "casvfs/volume_store.hpp"
 #include "fs_utf8.hpp"
 #include "pack_name.hpp"
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <map>
 #include <set>
@@ -43,11 +45,37 @@ bool same_file(const FileEntry& a, const FileEntry& b) {
     return true;
 }
 
-// Naming lives in path_layout.hpp so the packer, the retention pass and the CLI's directory scan
-// all agree; this wrapper only joins it onto the output directory.
+// Naming lives in path_layout.hpp so the packer, retain and CLI all agree; this wrapper only
+// joins the content-addressed relative path onto the output directory.
 std::string patch_file_path_for(const std::string& out_dir, const PathLayout& layout,
-                                uint32_t base, uint32_t target, uint32_t id) {
-    return join_layout_path(out_dir, patch_rel_path(layout, base, target, id));
+                                const PackHash16& hash) {
+    return join_layout_path(out_dir, patch_rel_path(layout, hash));
+}
+
+bool read_back_and_verify(const std::string& path, size_t expected_size, const Hash32& expected_hash,
+                          std::string& err) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        err = "cannot read back " + path;
+        return false;
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 0 || static_cast<size_t>(sz) != expected_size) {
+        err = "read-back size mismatch for " + path;
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(expected_size);
+    if (expected_size > 0 &&
+        !ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(expected_size))) {
+        err = "short read-back for " + path;
+        return false;
+    }
+    if (blake3_hash(buf.data(), buf.size()) != expected_hash) {
+        err = "read-back blake3 mismatch for " + path;
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -77,7 +105,10 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         return false;
     }
 
-    const uint32_t patch_id = opts.patch_id != 0 ? opts.patch_id : to.version;
+    // Patches are content-addressed (<32hex>.bin), so identical (from, to) content must serialize
+    // to identical bytes and hash; default patch_id is fixed at 1u rather than scanning or
+    // incrementing.
+    const uint32_t patch_id = opts.patch_id != 0 ? opts.patch_id : 1u;
 
     // The diff. "changed" means "a client holding the from-release needs this entry from the
     // patch"; everything else is already on its disk.
@@ -214,6 +245,21 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         patch.manifest.envelopes.push_back(std::move(env));
     }
 
+    const std::vector<uint8_t> serialized = serialize_patch_manifest(patch);
+    if (serialized.empty()) {
+        err = "failed to serialize patch";
+        return false;
+    }
+    out.patch_bytes = serialized.size();
+    out.patch_hash  = blake3_hash(serialized.data(), serialized.size());
+
+    if (opts.max_patch_bytes > 0 && serialized.size() >= opts.max_patch_bytes) {
+        out.skipped_reason = "patch size (" + std::to_string(serialized.size()) +
+                             " bytes) reached max_patch_bytes (" +
+                             std::to_string(opts.max_patch_bytes) + ")";
+        return true;
+    }
+
     // Default to the CDN root the target manifest lives under: a release script that names
     // --to but not --out means "put the patch under the same root", not "write to the current
     // directory" (and definitely not to an empty path).
@@ -222,10 +268,13 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         out_dir = infer_root_from_manifest_path(opts.path_layout, opts.to_manifest);
     }
     const std::string path =
-        patch_file_path_for(out_dir, opts.path_layout, from.version, to.version, patch_id);
+        patch_file_path_for(out_dir, opts.path_layout, hash32_to_pack_hash16(out.patch_hash));
     if (!ensure_parent_dir(path, err)) return false;
-    if (!save_patch_manifest_file(path, patch)) {
+    if (!VolumeStore::atomic_write_file(path, serialized.data(), serialized.size())) {
         err = "cannot write " + path;
+        return false;
+    }
+    if (!read_back_and_verify(path, serialized.size(), out.patch_hash, err)) {
         return false;
     }
     out.patch_path = path;

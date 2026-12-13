@@ -2,27 +2,25 @@
 // Configurable CDN & metadata output path templates (offline packer / CLI tooling only).
 //
 // Clients never read this layout from the wire: it is a project-level convention shared via
-// common.conf across pack, make-patch, retain, verify, sync and plan.
+// common.conf across pack, make-patch, retain, verify, sync, activate and plan.
 //
-// Built-in defaults place content-addressed packs under pack/ and metadata/manifests at the root:
+// Built-in defaults place every artifact kind in its own directory, with all three immutable CDN
+// object kinds content-addressed by the first 16 bytes of their BLAKE3 digest (32 lowercase hex):
 //
-//   pack      pack/<hash>.bin
-//   manifest  manifest_v<version>.bin
-//   release   release_v<version>.json
-//   build     build_v<version>.conf
-//   patch     manifest_patch_v<from>_to_v<to>_p<patch>.bin
-//
-// MD5 digest sidecars are derived directly from the manifest template:
-//   <meta_dir>/<manifest_rel_path>.md5.zst  (legacy read fallback: .md5)
+//   pack      pack/<hash>.bin                   (CDN object, immutable)
+//   manifest  manifest/<hash>.bin               (CDN object, immutable)
+//   patch     patch/<hash>.bin                  (CDN object, immutable)
+//   release   release/release_v<version>.json   (versioned entry pointer & sole GC root)
+//   build     build/build_v<version>.conf       (CI metadata, per version)
+//   md5       md5/manifest_v<version>.md5.zst   (CI digest sidecar, per version)
 //
 // Placeholders:
-//   <hash>     content-addressed pack hash (32 lowercase hex chars, no width specifier)
-//   <version>  release version      (default min width 4, e.g. 0100, 261029)
-//   <from>     patch base version   (default min width 4)
-//   <to>       patch target version (default min width 4)
-//   <patch>    patch counter id     (default min width 4)
+//   <hash>     content-addressed object hash (32 lowercase hex chars, no width specifier)
+//              required and sole placeholder for pack, manifest, patch
+//   <version>  release version (default min width 4, e.g. 0100, 261029)
+//              required and sole placeholder for release, build, md5
 //
-// Optional width override: <name:N> (N in 0..16). N=0 or N=1 disables zero-padding; N>=2
+// Optional width override: <version:N> (N in 0..16). N=0 or N=1 disables zero-padding; N>=2
 // zero-pads to at least N digits without truncating wider values.
 //
 // Both directions are strict: every parser re-renders from the extracted values and demands an
@@ -33,6 +31,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iomanip>
 #include <limits>
@@ -45,6 +44,12 @@ namespace casvfs {
 
 constexpr int kPackVersionDigits = 4;
 constexpr int kMaxPadWidth       = 16;
+
+inline PackHash16 hash32_to_pack_hash16(const Hash32& h) noexcept {
+    PackHash16 out{};
+    std::memcpy(out.data(), h.data(), out.size());
+    return out;
+}
 
 inline std::string pack_hash_hex(const PackHash16& hash) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -76,16 +81,16 @@ inline bool parse_pack_hash_hex(const std::string& hex, PackHash16& out_hash) {
 
 // Relative path templates under --out (pack/manifest/patch) and --meta-dir (release/build/md5).
 //
-// Each kind lands in its own directory because they are cleaned up and published on different
-// schedules: packs are content-addressed and accumulate, manifests are one per version, patches
-// are one per version pair and expire first. Keeping them apart means a retention sweep or an
-// upload can name a directory instead of a pattern.
+// Each kind lands in its own directory because they are published and swept on different
+// schedules: pack, manifest and patch are immutable content-addressed CDN objects; release, build
+// and md5 are per-version CI records where release/ is the sole GC root.
 struct PathLayout {
     std::string pack     = "pack/<hash>.bin";
-    std::string manifest = "manifest/manifest_v<version>.bin";
+    std::string manifest = "manifest/<hash>.bin";
     std::string release  = "release/release_v<version>.json";
     std::string build    = "build/build_v<version>.conf";
-    std::string patch    = "patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin";
+    std::string patch    = "patch/<hash>.bin";
+    std::string md5      = "md5/manifest_v<version>.md5.zst";
 };
 
 namespace detail {
@@ -101,7 +106,7 @@ inline int default_placeholder_width(const std::string&) {
 }
 
 inline bool is_numeric_placeholder(const std::string& name) {
-    return name == "version" || name == "from" || name == "to" || name == "patch";
+    return name == "version";
 }
 
 inline std::string normalize_template_slashes(const std::string& tmpl) {
@@ -298,8 +303,6 @@ inline bool match_tokens_from(const std::vector<PathToken>& tokens, size_t tok_i
     }
 
     // Numeric placeholder: consumes one or more ASCII digits (never '/').
-    // Fast path: when the next token is absent or starts with a non-digit (the 99.9% case),
-    // consume all contiguous digits in one step with no backtracking.
     size_t max_end = pos;
     while (max_end < path.size() && path[max_end] >= '0' && path[max_end] <= '9') ++max_end;
     if (max_end == pos) return false;
@@ -318,8 +321,6 @@ inline bool match_tokens_from(const std::vector<PathToken>& tokens, size_t tok_i
         return false;
     }
 
-    // Rare fallback when a literal right after a numeric placeholder starts with a digit
-    // (e.g. "<version>0<vol>"): try longest-to-shortest digit splits.
     for (size_t end = max_end; end > pos; --end) {
         const size_t saved = out.size();
         out.emplace_back(t.text, path.substr(pos, end - pos));
@@ -396,8 +397,12 @@ inline std::string pack_rel_path(const PathLayout& layout, const PackHash16& has
     return detail::render_path_template(layout.pack, {}, {{"hash", pack_hash_hex(hash)}});
 }
 
-inline std::string manifest_rel_path(const PathLayout& layout, uint32_t version) {
-    return detail::render_path_template(layout.manifest, {{"version", version}});
+inline std::string manifest_rel_path(const PathLayout& layout, const PackHash16& hash) {
+    return detail::render_path_template(layout.manifest, {}, {{"hash", pack_hash_hex(hash)}});
+}
+
+inline std::string patch_rel_path(const PathLayout& layout, const PackHash16& hash) {
+    return detail::render_path_template(layout.patch, {}, {{"hash", pack_hash_hex(hash)}});
 }
 
 inline std::string release_rel_path(const PathLayout& layout, uint32_t version) {
@@ -408,39 +413,36 @@ inline std::string build_record_rel_path(const PathLayout& layout, uint32_t vers
     return detail::render_path_template(layout.build, {{"version", version}});
 }
 
-inline std::string patch_rel_path(const PathLayout& layout, uint32_t from_version,
-                                  uint32_t to_version, uint32_t patch_id) {
-    return detail::render_path_template(
-        layout.patch,
-        {{"from", from_version}, {"to", to_version}, {"patch", patch_id}});
-}
-
 inline std::string md5_sidecar_rel_path(const PathLayout& layout, uint32_t version) {
-    return manifest_rel_path(layout, version) + ".md5.zst";
+    return detail::render_path_template(layout.md5, {{"version", version}});
 }
 
-inline std::string legacy_md5_sidecar_rel_path(const PathLayout& layout, uint32_t version) {
-    return manifest_rel_path(layout, version) + ".md5";
-}
-
-inline bool validate_pack_path_template(const std::string& tmpl, std::string& err) {
+inline bool validate_hash_path_template(const std::string& tmpl, const char* option_name,
+                                        std::string& err) {
     if (!validate_path_template(tmpl, {"hash"}, {}, err)) {
         if (err.find("unknown placeholder") != std::string::npos) {
-            err = "invalid pack-path: pack-path may only use <hash> (" + err + ")";
+            err = std::string("invalid ") + option_name + ": " + option_name +
+                  " may only use <hash> (" + err + ")";
         } else {
-            err = "invalid pack-path: " + err;
+            err = std::string("invalid ") + option_name + ": " + err;
         }
         return false;
     }
     return true;
 }
 
+inline bool validate_pack_path_template(const std::string& tmpl, std::string& err) {
+    return validate_hash_path_template(tmpl, "pack-path", err);
+}
+
 inline bool validate_layout(const PathLayout& layout, std::string& err) {
-    if (!validate_pack_path_template(layout.pack, err)) {
+    if (!validate_hash_path_template(layout.pack, "pack-path", err)) {
         return false;
     }
-    if (!validate_path_template(layout.manifest, {"version"}, {}, err)) {
-        err = "invalid manifest-path: " + err;
+    if (!validate_hash_path_template(layout.manifest, "manifest-path", err)) {
+        return false;
+    }
+    if (!validate_hash_path_template(layout.patch, "patch-path", err)) {
         return false;
     }
     if (!validate_path_template(layout.release, {"version"}, {}, err)) {
@@ -451,8 +453,8 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
         err = "invalid build-path: " + err;
         return false;
     }
-    if (!validate_path_template(layout.patch, {"from", "to", "patch"}, {}, err)) {
-        err = "invalid patch-path: " + err;
+    if (!validate_path_template(layout.md5, {"version"}, {}, err)) {
+        err = "invalid md5-path: " + err;
         return false;
     }
 
@@ -460,10 +462,11 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
     const PackHash16 sample_hash{};
     const std::vector<std::pair<const char*, std::string>> samples = {
         {"pack-path",     pack_rel_path(layout, sample_hash)},
-        {"manifest-path", manifest_rel_path(layout, 100)},
+        {"manifest-path", manifest_rel_path(layout, sample_hash)},
+        {"patch-path",    patch_rel_path(layout, sample_hash)},
         {"release-path",  release_rel_path(layout, 100)},
         {"build-path",    build_record_rel_path(layout, 100)},
-        {"patch-path",    patch_rel_path(layout, 100, 101, 1)},
+        {"md5-path",      md5_sidecar_rel_path(layout, 100)},
     };
     for (size_t i = 0; i < samples.size(); ++i) {
         for (size_t j = i + 1; j < samples.size(); ++j) {
@@ -482,9 +485,13 @@ inline std::string pack_rel_path(const PackHash16& hash) {
     static const PathLayout layout{};
     return pack_rel_path(layout, hash);
 }
-inline std::string manifest_rel_path(uint32_t version) {
+inline std::string manifest_rel_path(const PackHash16& hash) {
     static const PathLayout layout{};
-    return manifest_rel_path(layout, version);
+    return manifest_rel_path(layout, hash);
+}
+inline std::string patch_rel_path(const PackHash16& hash) {
+    static const PathLayout layout{};
+    return patch_rel_path(layout, hash);
 }
 inline std::string release_rel_path(uint32_t version) {
     static const PathLayout layout{};
@@ -494,44 +501,17 @@ inline std::string build_record_rel_path(uint32_t version) {
     static const PathLayout layout{};
     return build_record_rel_path(layout, version);
 }
-inline std::string patch_rel_path(uint32_t from_version, uint32_t to_version, uint32_t patch_id) {
+inline std::string md5_sidecar_rel_path(uint32_t version) {
     static const PathLayout layout{};
-    return patch_rel_path(layout, from_version, to_version, patch_id);
+    return md5_sidecar_rel_path(layout, version);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Strict reverse parsing.
 //
-// When a placeholder appears more than once (e.g. "v<version>/manifest_v<version>.bin"), every
+// When a placeholder appears more than once (e.g. "v<version>/release_v<version>.json"), every
 // occurrence must parse to the same value, and re-rendering the template from the parsed values
 // must reproduce the input path byte-for-byte.
-
-inline bool parse_pack_rel_path(const PathLayout& layout, const std::string& raw_path,
-                                PackHash16& out_hash) {
-    const std::string path = detail::normalize_template_slashes(raw_path);
-    std::vector<std::pair<std::string, std::string>> fields;
-    if (!detail::match_path_template(layout.pack, path, fields)) return false;
-
-    PackHash16 hash{};
-    bool have_hash = false;
-    for (const auto& kv : fields) {
-        if (kv.first != "hash") return false;
-        PackHash16 parsed{};
-        if (!parse_pack_hash_hex(kv.second, parsed)) return false;
-        if (have_hash && parsed != hash) return false;
-        hash = parsed;
-        have_hash = true;
-    }
-    if (!have_hash) return false;
-    if (pack_rel_path(layout, hash) != path) return false;
-    out_hash = hash;
-    return true;
-}
-
-inline bool parse_pack_rel_path(const std::string& path, PackHash16& out_hash) {
-    static const PathLayout layout{};
-    return parse_pack_rel_path(layout, path, out_hash);
-}
 
 namespace detail {
 
@@ -544,6 +524,28 @@ namespace detail {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wfree-nonheap-object"
 #endif
+inline bool parse_single_hash_template(const std::string& tmpl, const std::string& raw_path,
+                                       PackHash16& out_hash) {
+    const std::string path = normalize_template_slashes(raw_path);
+    std::vector<std::pair<std::string, std::string>> fields;
+    if (!match_path_template(tmpl, path, fields)) return false;
+
+    PackHash16 hash{};
+    bool have_hash = false;
+    for (const auto& kv : fields) {
+        if (kv.first != "hash") return false;
+        PackHash16 parsed{};
+        if (!parse_pack_hash_hex(kv.second, parsed)) return false;
+        if (have_hash && parsed != hash) return false;
+        hash = parsed;
+        have_hash = true;
+    }
+    if (!have_hash) return false;
+    if (render_path_template(tmpl, {}, {{"hash", pack_hash_hex(hash)}}) != path) return false;
+    out_hash = hash;
+    return true;
+}
+
 inline bool parse_single_version_template(const std::string& tmpl, const std::string& raw_path,
                                           uint32_t& out_version) {
     const std::string path = normalize_template_slashes(raw_path);
@@ -571,75 +573,58 @@ inline bool parse_single_version_template(const std::string& tmpl, const std::st
 
 } // namespace detail
 
-inline bool parse_manifest_rel_path(const PathLayout& layout, const std::string& path,
-                                    uint32_t& out_version) {
-    return detail::parse_single_version_template(layout.manifest, path, out_version);
+inline bool parse_pack_rel_path(const PathLayout& layout, const std::string& raw_path,
+                                PackHash16& out_hash) {
+    return detail::parse_single_hash_template(layout.pack, raw_path, out_hash);
+}
+inline bool parse_pack_rel_path(const std::string& path, PackHash16& out_hash) {
+    static const PathLayout layout{};
+    return parse_pack_rel_path(layout, path, out_hash);
 }
 
-inline bool parse_manifest_rel_path(const std::string& path, uint32_t& out_version) {
+inline bool parse_manifest_rel_path(const PathLayout& layout, const std::string& raw_path,
+                                    PackHash16& out_hash) {
+    return detail::parse_single_hash_template(layout.manifest, raw_path, out_hash);
+}
+inline bool parse_manifest_rel_path(const std::string& path, PackHash16& out_hash) {
     static const PathLayout layout{};
-    return parse_manifest_rel_path(layout, path, out_version);
+    return parse_manifest_rel_path(layout, path, out_hash);
+}
+
+inline bool parse_patch_rel_path(const PathLayout& layout, const std::string& raw_path,
+                                 PackHash16& out_hash) {
+    return detail::parse_single_hash_template(layout.patch, raw_path, out_hash);
+}
+inline bool parse_patch_rel_path(const std::string& path, PackHash16& out_hash) {
+    static const PathLayout layout{};
+    return parse_patch_rel_path(layout, path, out_hash);
 }
 
 inline bool parse_release_rel_path(const PathLayout& layout, const std::string& path,
                                    uint32_t& out_version) {
     return detail::parse_single_version_template(layout.release, path, out_version);
 }
+inline bool parse_release_rel_path(const std::string& path, uint32_t& out_version) {
+    static const PathLayout layout{};
+    return parse_release_rel_path(layout, path, out_version);
+}
 
 inline bool parse_build_record_rel_path(const PathLayout& layout, const std::string& path,
                                         uint32_t& out_version) {
     return detail::parse_single_version_template(layout.build, path, out_version);
 }
-
 inline bool parse_build_record_rel_path(const std::string& path, uint32_t& out_version) {
     static const PathLayout layout{};
     return parse_build_record_rel_path(layout, path, out_version);
 }
 
-inline bool parse_patch_rel_path(const PathLayout& layout, const std::string& raw_path,
-                                 uint32_t& out_from, uint32_t& out_to, uint32_t& out_patch_id) {
-    const std::string path = detail::normalize_template_slashes(raw_path);
-    std::vector<std::pair<std::string, std::string>> fields;
-    if (!detail::match_path_template(layout.patch, path, fields)) return false;
-
-    uint64_t from = 0, to = 0, pid = 0;
-    bool have_from = false, have_to = false, have_patch = false;
-    for (const auto& kv : fields) {
-        uint64_t value = 0;
-        if (!detail::read_digits(kv.second, 0, kv.second.size(), value)) return false;
-        if (kv.first == "from") {
-            if (have_from && value != from) return false;
-            from = value;
-            have_from = true;
-        } else if (kv.first == "to") {
-            if (have_to && value != to) return false;
-            to = value;
-            have_to = true;
-        } else if (kv.first == "patch") {
-            if (have_patch && value != pid) return false;
-            pid = value;
-            have_patch = true;
-        } else {
-            return false;
-        }
-    }
-    if (!have_from || !have_to || !have_patch) return false;
-
-    const auto f = static_cast<uint32_t>(from);
-    const auto t = static_cast<uint32_t>(to);
-    const auto p = static_cast<uint32_t>(pid);
-    if (patch_rel_path(layout, f, t, p) != path) return false;
-
-    out_from     = f;
-    out_to       = t;
-    out_patch_id = p;
-    return true;
+inline bool parse_md5_sidecar_rel_path(const PathLayout& layout, const std::string& path,
+                                       uint32_t& out_version) {
+    return detail::parse_single_version_template(layout.md5, path, out_version);
 }
-
-inline bool parse_patch_rel_path(const std::string& path, uint32_t& out_from, uint32_t& out_to,
-                                 uint32_t& out_patch_id) {
+inline bool parse_md5_sidecar_rel_path(const std::string& path, uint32_t& out_version) {
     static const PathLayout layout{};
-    return parse_patch_rel_path(layout, path, out_from, out_to, out_patch_id);
+    return parse_md5_sidecar_rel_path(layout, path, out_version);
 }
 
 // Compatibility aliases for default-layout callers and tests (single source of truth via PathLayout).
@@ -649,12 +634,17 @@ inline std::string pack_name_for(const PackHash16& hash) {
 inline bool parse_pack_name(const std::string& name, PackHash16& out_hash) {
     return parse_pack_rel_path(name, out_hash);
 }
-inline std::string patch_name_for(uint32_t from_version, uint32_t to_version, uint32_t patch_id) {
-    return patch_rel_path(from_version, to_version, patch_id);
+inline std::string manifest_name_for(const PackHash16& hash) {
+    return manifest_rel_path(hash);
 }
-inline bool parse_patch_name(const std::string& name, uint32_t& out_from, uint32_t& out_to,
-                             uint32_t& out_patch_id) {
-    return parse_patch_rel_path(name, out_from, out_to, out_patch_id);
+inline bool parse_manifest_name(const std::string& name, PackHash16& out_hash) {
+    return parse_manifest_rel_path(name, out_hash);
+}
+inline std::string patch_name_for(const PackHash16& hash) {
+    return patch_rel_path(hash);
+}
+inline bool parse_patch_name(const std::string& name, PackHash16& out_hash) {
+    return parse_patch_rel_path(name, out_hash);
 }
 
 } // namespace casvfs

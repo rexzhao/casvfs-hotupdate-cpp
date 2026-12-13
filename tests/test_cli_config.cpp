@@ -609,38 +609,41 @@ int main() {
         const fs::path dir = root / "deploy_layout";
         write_file(dir / "common.conf",
                    "pack-path     = packs/p_<hash>.bin\n"
-                   "manifest-path = v<version:0>/manifest.bin\n"
+                   "manifest-path = manifests/m_<hash>.bin\n"
+                   "patch-path    = patches/pt_<hash>.bin\n"
                    "release-path  = v<version:0>/release.json\n"
                    "build-path    = v<version:0>/build.conf\n"
-                   "patch-path    = patches/v<from:0>_to_v<to:0>_p<patch:2>.bin\n");
+                   "md5-path      = digests/v<version:0>.md5.zst\n");
         const fs::path conf = dir / "v100.conf";
         write_file(conf, "include = common.conf\n[pack]\nout = ../cdn\nversion = 100\n");
 
-        for (const char* cmd : {"pack", "make-patch", "retain", "verify", "sync", "plan"}) {
+        for (const char* cmd : {"pack", "make-patch", "retain", "verify", "sync", "plan", "activate"}) {
             std::vector<std::string> out, trace;
             std::string err;
             check(expand_args({"casvfs_cli", cmd, "--config", conf.string()}, out, trace, err),
                   (std::string("layout expansion failed for ") + cmd + ": " + err).c_str());
             check(last_token_value(out, "--pack-path") == "packs/p_<hash>.bin",
                   "pack-path must not be rebased against the config file");
-            check(last_token_value(out, "--manifest-path") == "v<version:0>/manifest.bin",
+            check(last_token_value(out, "--manifest-path") == "manifests/m_<hash>.bin",
                   "manifest-path must not be rebased against the config file");
+            check(last_token_value(out, "--patch-path") == "patches/pt_<hash>.bin",
+                  "patch-path must not be rebased against the config file");
             check(last_token_value(out, "--release-path") == "v<version:0>/release.json",
                   "release-path must not be rebased against the config file");
             check(last_token_value(out, "--build-path") == "v<version:0>/build.conf",
                   "build-path must not be rebased against the config file");
-            check(last_token_value(out, "--patch-path") ==
-                      "patches/v<from:0>_to_v<to:0>_p<patch:2>.bin",
-                  "patch-path must not be rebased against the config file");
+            check(last_token_value(out, "--md5-path") == "digests/v<version:0>.md5.zst",
+                  "md5-path must not be rebased against the config file");
         }
 
-        // Unrelated commands (ls, gc) skip the layout entries cleanly.
+        // Unrelated commands (ls, client gc --store) skip the layout entries cleanly.
         {
             std::vector<std::string> out, trace;
             std::string err;
             check(expand_args({"casvfs_cli", "ls", "--config", conf.string()}, out, trace, err),
                   "ls should skip layout options");
-            check(!has_token(out, "--pack-path") && !has_token(out, "--manifest-path"),
+            check(!has_token(out, "--pack-path") && !has_token(out, "--manifest-path") &&
+                      !has_token(out, "--md5-path"),
                   "layout options must not leak into ls");
         }
 
@@ -649,11 +652,64 @@ int main() {
             std::vector<std::string> out, trace;
             std::string err;
             check(expand_args({"casvfs_cli", "pack", "--config", conf.string(),
-                               "--pack-path", "alt/<hash>.pak"}, out, trace, err),
+                               "--pack-path", "alt/<hash>.pak",
+                               "--md5-path", "alt_md5/v<version>.zst"}, out, trace, err),
                   "CLI layout override expansion failed");
             check(last_token_value(out, "--pack-path") == "alt/<hash>.pak",
                   "command-line --pack-path must override common.conf");
+            check(last_token_value(out, "--md5-path") == "alt_md5/v<version>.zst",
+                  "command-line --md5-path must override common.conf");
         }
+    }
+
+    // 9b. Retain Mark-Verify-Sweep options (apply, json, verify-hash) expand for retain and
+    //     for `gc --cdn` alias, and must NOT leak into pack or client `gc --store`.
+    {
+        const fs::path conf = root / "deploy/retain_opts.conf";
+        write_file(conf,
+                   "[retain]\n"
+                   "cdn = ../cdn\n"
+                   "meta-dir = ../meta\n"
+                   "apply = true\n"
+                   "json = true\n"
+                   "verify-hash = true\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "retain", "--config", conf.string()}, out, trace, err),
+              (std::string("retain option expansion failed: ") + err).c_str());
+        check(has_token(out, "--apply"), "retain must accept apply");
+        check(has_token(out, "--json"), "retain must accept json");
+        check(has_token(out, "--verify-hash"), "retain must accept verify-hash");
+        check(last_token_value(out, "--cdn") == under(conf, "../cdn"), "retain cdn should rebase");
+        check(last_token_value(out, "--meta-dir") == under(conf, "../meta"), "retain meta-dir should rebase");
+
+        // `gc --cdn ...` routes to retain allow-list and loads [retain] section.
+        std::vector<std::string> gc_cdn_out, gc_cdn_trace;
+        check(expand_args({"casvfs_cli", "gc", "--cdn", "./override_cdn", "--config", conf.string()},
+                          gc_cdn_out, gc_cdn_trace, err),
+              (std::string("gc --cdn expansion failed: ") + err).c_str());
+        check(has_token(gc_cdn_out, "--apply") && has_token(gc_cdn_out, "--verify-hash") &&
+                  has_token(gc_cdn_out, "--json"),
+              "gc --cdn alias must inherit [retain] options");
+
+        // `pack` must not receive retain-only flags even if placed in global section.
+        const fs::path global_conf = root / "deploy/retain_global.conf";
+        write_file(global_conf, "apply = true\njson = true\nverify-hash = true\n");
+        std::vector<std::string> pack_out, pack_trace;
+        check(expand_args({"casvfs_cli", "pack", "--config", global_conf.string()},
+                          pack_out, pack_trace, err),
+              (std::string("pack skipping retain flags failed: ") + err).c_str());
+        check(!has_token(pack_out, "--apply") && !has_token(pack_out, "--json") &&
+                  !has_token(pack_out, "--verify-hash"),
+              "retain-only flags must not leak into pack");
+
+        // Client `gc --store` must not receive retain-only flags either.
+        std::vector<std::string> gc_store_out, gc_store_trace;
+        check(expand_args({"casvfs_cli", "gc", "--store", "./s", "--config", global_conf.string()},
+                          gc_store_out, gc_store_trace, err),
+              (std::string("gc --store skipping retain flags failed: ") + err).c_str());
+        check(!has_token(gc_store_out, "--apply") && !has_token(gc_store_out, "--verify-hash"),
+              "retain-only flags must not leak into client gc --store");
     }
 
     // 10. Epoch roll-up patch options expand for pack, do not leak to other commands, and CLI wins.

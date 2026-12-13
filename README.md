@@ -15,7 +15,7 @@
 | **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、cut-point skipping、双掩码归一化（MaskS / MaskL）。只在打包侧使用，不进客户端库 |
 | **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；压缩后不小于原体积则回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖——没有它读不了任何当前 pack |
 | **分块加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖 BLAKE3（标准 + Keyed）与 RFC 8439 ChaCha20-Poly1305。`K = derive_content_key(envelope_key)`，`nonce = BLAKE3_Keyed(salt, payload)[0..11]`，合成 nonce 随块一起存，`ChunkID = BLAKE3(密文)`。确定性：相同输入打两次包，字节完全一致 |
-| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | `fmt_ver=11`（旧版一律拒收）。顶层 `pack_table` 以内容哈希命名（默认 `pack/<32位小写hex>.bin`）并记录卷大小与 `kPackFlagSealed` 冻结标记（默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact）。位置表 `download_plan` 在**每个信封内部**，每条记录采用手写 LEB128 varint 编码 `(remote_pack_idx, remote_offset, comp_len)`。AAD 覆盖信封自带的 `(chunk_id, comp_len)` 摘要，位置表被改写或换序都会验证失败（位置坐标有意不绑定，镜像搬迁或 Compact 无需重签）。同一 `key_id` 重复出现直接拒收。`ChunkRef` 线上 9 B/块 |
+| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | `fmt_ver=11`（旧版一律拒收）。全部不可变 CDN 对象（`pack/`、`manifest/`、`patch/`）统一采用内容寻址 `<32位小写hex>.bin`（BLAKE3 前 16 字节），`release/release_vNNNN.json` 是唯一带版本号的入口指针与 GC Root。顶层 `pack_table` 记录卷哈希、卷大小与 `kPackFlagSealed` 冻结标记（默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact）。位置表 `download_plan` 在**每个信封内部**，每条记录采用手写 LEB128 varint 编码 `(remote_pack_idx, remote_offset, comp_len)`。AAD 覆盖信封自带的 `(chunk_id, comp_len)` 摘要，位置表被改写或换序都会验证失败（位置坐标有意不绑定，镜像搬迁或 Compact 无需重签）。同一 `key_id` 重复出现直接拒收。`ChunkRef` 线上 9 B/块 |
 | **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
 | **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
@@ -81,33 +81,33 @@ CLI=./build/make/casvfs_cli
 SALT=$($CLI genkey "ProdGlobalSalt_v1")
 PUB=$($CLI genkey "PublicEnvelopeKey_0")
 
-# 2. 打包首个版本（默认 256 MiB 整卷冻结，可选 --max-pack-size、--meta-dir 隔离 CI 元数据）
+# 2. 打包首个版本（默认 256 MiB 整卷冻结，可选 --max-pack-size、--meta-dir 隔离 CI 元数据；纯追加零覆盖）
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest/manifest_v0100.bin + pack/<32位小写hex>.bin（达阈值即冻结，未满作为尾卷）
-# ./meta: build/build_v0100.conf + release/release_v0100.json
-#         + manifest/manifest_v0100.bin.md5.zst
+# ./cdn:  manifest/<32hex>.bin + pack/<32hex>.bin（达阈值即冻结，未满作为尾卷）
+# ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 upload_files）
+#         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
 
 # 2b. 增量发布：自动复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
-$CLI pack --in ./assets_v101 --out ./cdn --version 101 \
-          --prev-manifest ./cdn --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest/manifest_v0101.bin + 新内容哈希 pack/<32位小写hex>.bin
-#         + patch/manifest_patch_v0100_to_v0101_p0001.bin（客户端只下这份小补丁）
+$CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
+          --prev-manifest 100 --salt "$SALT" --key "0:$PUB"
+# ./cdn:  manifest/<32hex>.bin + 新内容哈希 pack/<32hex>.bin + patch/<32hex>.bin
+# ./meta: release/release_v0101.json（记录 manifest/patches/rollup_patches 的完整 blake3 与 upload_files）
 # 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
 
-# 3. 客户端：看缺什么 → 下载 → 检查 → 挂载
-$CLI plan     --store ./store --manifest ./cdn/manifest/manifest_v0100.bin --cdn ./cdn
-$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest/manifest_v0100.bin --key "0:$PUB"
+# 3. 客户端：看缺什么 → 下载 → 检查 → 挂载（--manifest 可直接传版本号，通过 release_vNNNN.json 解析）
+$CLI plan     --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta
+$CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --key "0:$PUB"
 # 只取部分内容：--tag 要什么，--exclude-tag 不要什么（各自可重复）
-$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/manifest/manifest_v0100.bin \
+$CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 \
               --tag main --exclude-tag starter --key "0:$PUB"
-$CLI plan     --store ./store --manifest ./cdn/manifest/manifest_v0100.bin      # missing_chunks == 0
-$CLI activate --store ./store --manifest ./cdn/manifest/manifest_v0100.bin --key "0:$PUB"
+$CLI plan     --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta      # missing_chunks == 0
+$CLI activate --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta --key "0:$PUB"
 
 # 3b. 商店包内置只读底包：从 --seed 目录直接读，不复制、不重下
-$CLI plan     --store ./storage --seed ./seed_store --manifest ./cdn/manifest/manifest_v0100.bin
-$CLI sync     --store ./storage --seed ./seed_store --cdn ./cdn \
-              --manifest ./cdn/manifest/manifest_v0100.bin --key "0:$PUB"
+$CLI plan     --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
+$CLI sync     --store ./storage --seed ./seed_store --cdn ./cdn --meta-dir ./meta \
+              --manifest 100 --key "0:$PUB"
 
 # 4. 读取。密钥每次都要给：它只在内存里，进程退出即消失
 $CLI ls   --store ./store --key "0:$PUB"
@@ -146,10 +146,11 @@ $CLI sync --store ./store --cdn ./cdn --manifest ./cdn/m.bin --locked-key-id 201
 ### 热修
 
 ```bash
-$CLI make-patch --from ./cdn/manifest/manifest_v0100.bin --to ./cdn/manifest/manifest_v0101.bin \
+$CLI make-patch --from ./cdn/manifest/<hash_v100>.bin --to ./cdn/manifest/<hash_v101>.bin \
                 --out ./cdn --patch 1 --key "0:$PUB"
+# 产物：./cdn/patch/<32hex>.bin（内容寻址）
 $CLI sync --store ./store --cdn ./cdn \
-          --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin --key "0:$PUB"
+          --patch ./cdn/patch/<32hex>.bin --key "0:$PUB"
 # patch 是覆盖层，直接生效，不需要 activate；重启即消失
 ```
 

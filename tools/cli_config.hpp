@@ -47,7 +47,7 @@ inline const std::vector<OptionSpec>& all_options() {
         {"prev-pack-dir", true},   {"compact-dead-ratio", true},
         {"max-compact-volumes", true}, {"force-compact-all", false},
         {"pack-path", true},       {"manifest-path", true},   {"release-path", true},
-        {"build-path", true},      {"patch-path", true},
+        {"build-path", true},      {"patch-path", true},      {"md5-path", true},
         {"key", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
@@ -65,12 +65,12 @@ inline const std::vector<OptionSpec>& all_options() {
         {"transform-options", true}, {"transform-dll", true}, {"no-transform", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
-        {"patch", true},           {"base-version", true},  {"from", true},
+        {"patch", true},           {"from", true},
         {"to", true},              {"max-files", true},
         {"delay", true},
         {"keep-manifest", true},   {"locked-key-id", true},
         {"verbose", false},        {"json", false},
-        {"activate", false},
+        {"apply", false},          {"verify-hash", false},
     };
     return options;
 }
@@ -87,7 +87,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "assume-transform-unchanged", "no-patch", "patch-id", "reuse-same-version",
         "no-patch-rollup", "patch-rollup-max-steps", "patch-rollup-size-ratio",
         "transform-options", "transform-dll", "no-transform",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
     };
     // make-patch reads two published releases and writes the delta. It packs nothing, so none
     // of pack's input options apply - only the three paths, the identity and the keys.
@@ -95,30 +95,29 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     // lives in the packs those manifests describe.
     static const std::vector<std::string> make_patch = {
         "from", "to", "out", "patch", "max-files", "level", "key",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "exclude-tag",
         "file", "key", "locked-key-id", "seed",
-        // --cdn lets verify/plan read from the packs instead of only from what is installed.
-        "cdn", "patch",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+        // --cdn / --meta-dir resolve bare version numbers in --manifest via release json.
+        "cdn", "meta-dir", "patch",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
     };
     static const std::vector<std::string> sync = {
-        "store", "cdn", "manifest", "key",
+        "store", "cdn", "meta-dir", "manifest", "key",
         "max-gap", "max-range", "max-vol", "delay", "tag", "exclude-tag", "file", "patch",
         "locked-key-id", "seed", "activate", "progress",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "exclude-tag", "status",
                                                 "seed"};
-    // activate takes the manifest by path and the filter on the command line; there is no
-    // --version any more, because the store keeps no pending list to resolve it against.
-    static const std::vector<std::string> activate = {"store", "manifest", "cdn", "out", "tag",
-                                                      "exclude-tag", "file", "key", "seed",
+    // activate takes the manifest by path (or bare version via --cdn/--meta-dir) and the filter.
+    static const std::vector<std::string> activate = {"store", "manifest", "cdn", "out", "meta-dir",
+                                                      "tag", "exclude-tag", "file", "key", "seed",
                                                       "pack-path", "manifest-path", "release-path",
-                                                      "build-path", "patch-path"};
+                                                      "build-path", "patch-path", "md5-path"};
     static const std::vector<std::string> gc = {
         "store", "threshold", "max-volumes", "tag", "exclude-tag", "file", "keep-manifest",
         "key", "seed",
@@ -126,12 +125,12 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> rebuild = {"store"};
     static const std::vector<std::string> inspect = {"manifest", "key"};
     static const std::vector<std::string> retain = {
-        "cdn", "out", "meta-dir", "base-version", "verbose",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+        "cdn", "out", "meta-dir", "verbose", "apply", "json", "verify-hash",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
     };
     static const std::vector<std::string> verify = {
-        "manifest", "cdn", "out",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
+        "manifest", "cdn", "out", "meta-dir",
+        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
     };
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
 
@@ -564,7 +563,24 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
         rest.push_back(arg);
     }
 
-    const std::vector<std::string>* supported = flags_for(command);
+    // `gc` serves both local client store GC (`--store`) and as an alias for CDN `retain`
+    // (`--cdn`/`--out`/`--apply`/`--verify-hash`/`--json` without `--store`).
+    bool gc_as_retain = false;
+    if (command == "gc") {
+        bool has_store = false;
+        bool has_cdn_flag = false;
+        for (const auto& tok : rest) {
+            if (tok == "--store") has_store = true;
+            if (tok == "--cdn" || tok == "--out" || tok == "--apply" ||
+                tok == "--verify-hash" || tok == "--json") {
+                has_cdn_flag = true;
+            }
+        }
+        gc_as_retain = has_cdn_flag && !has_store;
+    }
+
+    const std::string effective_command = gc_as_retain ? std::string("retain") : command;
+    const std::vector<std::string>* supported = flags_for(effective_command);
     out.emplace_back(argv[0]);
     out.emplace_back(command);
 
@@ -576,7 +592,10 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
                   ": unknown option '" + entry.key + "'";
             return false;
         }
-        if (!entry.section.empty() && entry.section != command) continue;
+        if (!entry.section.empty() && entry.section != command &&
+            !(gc_as_retain && entry.section == "retain")) {
+            continue;
+        }
         if (supported != nullptr &&
             std::find(supported->begin(), supported->end(), entry.key) == supported->end()) {
             // Not accepted by this command: silently skipped so one file can be
@@ -585,12 +604,12 @@ inline bool expand(int argc, char** argv, std::vector<std::string>& out,
                             (entry.section.empty() ? "global" : entry.section) + "] " +
                             entry.key + " = " + detail::display_value(entry.key, entry.value) +
                             "   (skipped: not accepted by '" +
-                            command + "')");
+                            effective_command + "')");
             continue;
         }
         std::vector<std::string> tokens;
         std::string rendered;
-        if (!detail::tokens_for(command, entry, tokens, rendered, err)) return false;
+        if (!detail::tokens_for(effective_command, entry, tokens, rendered, err)) return false;
         for (auto& token : tokens) out.push_back(std::move(token));
         trace.push_back(entry.source + ":" + std::to_string(entry.line) + "  [" +
                         (entry.section.empty() ? "global" : entry.section) + "] " +

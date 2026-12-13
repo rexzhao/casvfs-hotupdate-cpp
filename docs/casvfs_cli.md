@@ -1,6 +1,6 @@
 # casvfs_cli 使用手册
 
-面向 **fmt 10**。若与 `casvfs_cli --help` 输出不一致，以程序为准。
+面向 **fmt 11**（全对象内容寻址 CAS + `release_vNNNN.json` 引用指针模型）。若与 `casvfs_cli --help` 输出不一致，以程序为准。
 
 ---
 
@@ -62,7 +62,6 @@ include  = common.conf
 in       = D:/assets/v0201
 out      = D:/cdn
 version  = 261204
-pack-mode = base
 key      = 0:env:CASVFS_KEY0
 ```
 
@@ -105,39 +104,40 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
 ```
 
-**统一产物命名与目录隔离**
+**全对象内容寻址（CAS）与目录隔离**
 
-每种产物一个目录，因为它们的清理和上传节奏不同：分卷内容寻址、越积越多；清单一版一份；补丁一版对一份，最早过期。
+所有需要上传 CDN 的不可变对象统一采用内容寻址（文件序列化后的 BLAKE3 摘要前 16 字节 -> 32 位小写十六进制），`pack` 严格**纯追加、零覆盖、不删任何历史文件**；按版本号命名的文件全部集中在元数据侧，其中 `release/release_vNNNN.json` 是唯一带版本号的发布入口和唯一 GC Root：
 
-- CDN 目录（`--out`）：
-  - 完整版本清单：`manifest/manifest_v0100.bin`
-  - 内容寻址数据分卷：`pack/<32位小写hex>.bin`（默认 256 MiB 整卷冻结；未满尾卷下次发版自动 Copy-on-Append，不覆写旧分卷）
-- CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`，无需上传 CDN）：
-  - 发布入口：`release/release_v0100.json`（面向客户端，见下方说明）
-  - 构建记录：`build/build_vNNNN.conf`（每个版本都写，脱敏后的生效配置）
-  - 增量加速侧车：`manifest/manifest_v0100.bin.md5.zst`（zstd 压缩存储，读取兼容旧纯文本 `.md5`）
+- CDN 目录（`--out`，全部不可变对象，可设 `Cache-Control: immutable`）：
+  - 数据分卷：`pack/<32位小写hex>.bin`（默认 256 MiB 整卷冻结；未满尾卷下次发版自动 Copy-on-Append，不覆写旧分卷）
+  - 完整版本清单：`manifest/<32位小写hex>.bin`
+  - 增量补丁：`patch/<32位小写hex>.bin`（含单步补丁与 epoch roll-up 补丁）
+- CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`）：
+  - 发布入口 / GC Root：`release/release_v0100.json`（唯一带版本号的入口指针，记录 `manifest` / `patches` / `rollup_patches` 的 `blake3` 与本次新增的 `upload_files`）
+  - 构建记录：`build/build_v0100.conf`（每个版本都写，脱敏后的生效配置）
+  - 增量加速侧车：`md5/manifest_v0100.md5.zst`（按版本号独立命名，zstd 压缩存储，便于 `retain` 按存量版本同步回收）
 
 **自定义输出路径布局（`common.conf`）**
 
-以上是未配置时的默认布局（分卷默认落在 `pack/<hash>.bin`）。若项目希望自定义目录结构或文件名，可在 `common.conf` 顶层（全局段）配置以下 5 个相对路径模板（同时支持同名 CLI 参数 `--pack-path` 等临时覆盖）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` 共享同一套配置：
+以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可在 `common.conf` 顶层（全局段）配置以下 6 个相对路径模板（同时支持同名 CLI 参数 `--pack-path` 等临时覆盖）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` 共享同一套配置：
 
 ```ini
 # common.conf（顶层全局段，模板相对于 --out / --meta-dir / --cdn，不会按 .conf 目录重定位）
 pack-path     = pack/<hash>.bin
-manifest-path = manifest/manifest_v<version>.bin
+manifest-path = manifest/<hash>.bin
+patch-path    = patch/<hash>.bin
 release-path  = release/release_v<version>.json
 build-path    = build/build_v<version>.conf
-patch-path    = patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin
+md5-path      = md5/manifest_v<version>.md5.zst
 ```
 
 上面的值是默认布局，只为了说明写法；不改配置就是这些。
 
 - **可用占位符与默认最小补零宽度**：
-  - `<hash>`：内容寻址分卷哈希（32 位小写十六进制；**`pack-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定）
-  - `<version>`、`<from>`、`<to>`、`<patch>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出）
-- **自定义补零宽度**：支持 `<name:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零，`<patch:2>` 表示至少 2 位补零。
-- **MD5 加速侧车**：自动跟随 `manifest-path`，落在 `--meta-dir` 下的 `<manifest-path>.md5.zst`（如 `meta/manifest/manifest_v0100.bin.md5.zst`），无需单独配置。
-- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），相邻占位符之间需有字面量分隔符，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
+  - `<hash>`：内容寻址哈希（32 位小写十六进制，BLAKE3 前 16 字节）。**`pack-path`、`manifest-path`、`patch-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定。
+  - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），用于 `release-path`、`build-path`、`md5-path`。
+- **自定义补零宽度**：支持 `<version:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零。
+- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），六个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
 
 `--max-pack-size <bytes>` 控制单卷冻结阈值，默认 `CASVFS_CDN_SEAL_VOLUME_BYTES`（`256 MiB`），设为 `0` 关闭分卷（全部写入单个未封卷，每次发版重写该唯一尾卷）。单个大于阈值的块允许独占一冻结卷。
 
@@ -145,14 +145,8 @@ patch-path    = patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin
 
 面向两类读者，它们想要的东西不同：
 
-- **客户端**要回答三个问题：拉哪份清单、怎么补到当前版本、补完应该是什么内容。它从不直接
-  寻址 pack，而是向引擎要 Range；每个分卷的 URL 由客户端自己持有的路径模板渲染（与打包侧
-  `path-layout` 同一套语义），不从这份 JSON 读。
-- **运维/CDN** 要在把客户端指过来之前确认镜像完整：这一版一共几个分卷、总共多大。
-  `packs` 就是为这个存在的。
-
-所以 `packs` 只公布**汇总**，不列举文件名——列出来就是把项目级的命名约定复制到线上，
-两份副本只会越差越远。
+- **客户端**通过 `release_vNNNN.json` 回答三个问题：拉哪份清单（用 `manifest.blake3` 前 32 位 hex 套 `manifest-path` 模板，默认 `manifest/<32hex>.bin`）、怎么补到当前版本（用 `patches[].blake3` / `rollup_patches[].blake3` 前 32 位 hex 套 `patch-path` 模板，默认 `patch/<32hex>.bin`）、补完应该是什么内容。数据分卷则向引擎要 Range，由客户端按 `pack-path` 模板拼 URL。
+- **运维 / CI / GC** 通过 `upload_files` 直接拿到本次 `pack` 新产出的全部 CDN 对象相对路径（无需 `find` 扫盘），并把 `release_v*.json` 作为 `retain` 垃圾回收的唯一 GC Root。
 
 ```json
 {
@@ -179,7 +173,13 @@ patch-path    = patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin
   "rollup_patches": [
     { "from": 100, "to": 103, "patch_id": 1, "bytes": 62400,  "blake3": "1122aa...", "sealed": false }
   ],
-  "retained_versions": [100, 101, 102]
+  "retained_versions": [100, 101, 102],
+  "upload_files": [
+    "pack/0123456789abcdef0123456789abcdef.bin",
+    "manifest/a1b2....bin",
+    "patch/ddeeff....bin",
+    "patch/1122aa....bin"
+  ]
 }
 ```
 
@@ -224,18 +224,17 @@ if (casvfs_blake3(bytes, len, got) != CASVFS_OK || memcmp(want, got, 32) != 0) {
 
 **`--no-patch` 与 `--patch-id`**
 
-每次打包默认会为**紧邻的上一版**自动生成 `patch/manifest_patch_v<from>_to_v<to>_p<id>.bin`，让老客户端
-只下一个小补丁而不是整份清单。
+每次打包默认会为**紧邻的上一版**自动生成内容寻址补丁 `patch/<32hex>.bin`（默认 `patch_id = 1`），让老客户端只下一个小补丁而不是整份清单，并将其哈希写入 `release_vNNNN.json` 的 `patches[]`。
 
 ```bash
 # 本次不生成 patch（客户端将下载完整清单）
 casvfs_cli pack ... --no-patch
 
-# 指定 patch 编号而不是自动取「同 (from,to) 的最大编号 + 1」
+# 显式指定写入 PatchManifest 头部的 patch_id（默认 1）
 casvfs_cli pack ... --patch-id 7
 ```
 
-内容完全没有变化时（新旧清单逐字节相同）不会生成 patch——一个零变更的补丁只会让客户端白下一次。
+内容完全没有变化时（新旧清单逐字节相同）不会生成 patch——一个零变更的补丁只会让客户端白下一次。`pack` 构建 `patches[]` 链时只从上一版 `release_v<prev>.json` 读取，绝不扫描 `patch/` 目录；目录中未被引用的旧补丁交由 `retain --apply` 确定性清理。
 
 **两种模式**
 
@@ -249,12 +248,12 @@ base 模式下若给了 `--prev-manifest`，新块会被聚到包尾——在线
 **`--prev-manifest` 三种写法**
 
 ```bash
---prev-manifest ./cdn                                  # 目录：目录里全部清单都是复用来源
---prev-manifest ./cdn/manifest/manifest_v261119.bin    # 单个文件：外加它的祖先链
---prev-manifest 261119                                 # 裸版本号：到 --out 再 --meta-dir 里找
+--prev-manifest ./cdn                            # 目录：扫描 release_v*.json 解析全部在役清单
+--prev-manifest ./cdn/manifest/<32hex>.bin       # 单个文件：外加它的祖先链
+--prev-manifest 261119                           # 裸版本号：读 release_v261119.json 解析 manifest/<hash>.bin
 ```
 
-裸版本号是给 `build.conf` 用的写法：运维知道的是版本号，手拼 `manifest_v` + 补零 + `.bin` 容易写成 `2611190000` 之类。已存在的路径优先，所以名为 `261119` 的目录仍然可用。
+裸版本号通过 `--meta-dir`（再退到 `--out`）里的 `release_v<version>.json` 解析为 `manifest/<32hex>.bin`；若该版本的 `release_vNNNN.json` 已被下线（`retain` 清理），会明确提示 `release_v<version>.json` 不存在、可能已被 `retain` 回收。已存在的路径优先，所以名为 `261119` 的目录仍然可用。
 
 配置文件里裸版本号**不会**被当成相对路径重定位——那样会变成 `<conf 所在目录>/261119`，一个谁也没写过的路径。
 
@@ -288,9 +287,9 @@ prev-manifest = 102
 
 实测同一份源：只写自己分支的 head 复用 3 块，两个都写上复用 4 块。
 
-**同一版本开发期反复重打**
+**同一版本开发期反复重打（纯追加零覆盖）**
 
-`version` 是构建号，不是包名——包名是内容哈希（`pack/<32hex>.bin`），所以重打一个版本**不会**覆盖上一次的包，两者可以同时存在于 CDN 目录。开发期上传前可以反复 `pack`，有两种语义：
+`pack/`、`manifest/`、`patch/` 全部采用内容寻址 `<32hex>.bin`，所以重打同一版本**永远不会覆盖或删除**上一次构建的 CDN 对象——只有 `release_vNNNN.json`（及 `build_vNNNN.conf`、`md5/manifest_vNNNN.md5.zst`）原子更新为指向最新一次构建。开发期可以反复 `pack`，最后统一执行一次 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply` 即可确定性收回未被任何 `release_v*.json` 引用的废弃对象。有两种复用语义：
 
 | 模式 | 行为 |
 |---|---|
@@ -306,11 +305,13 @@ prev-manifest = 102
 ```bash
 # 开发期：固定 v100，改几个文件反复重打
 casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
+# 发版前或定期清理未被引用的中间产物
+casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 ```
 
-开启后若 `--out` 里已有 `manifest/manifest_v0100.bin`，CLI 会自动把它加进复用来源（不必再写 `--prev-manifest 100`）；没有则与首次打包相同。
+开启 `--reuse-same-version` 后若已有 `release_v0100.json`，CLI 会自动把其指向的 `manifest/<32hex>.bin` 加进复用来源（不必再写 `--prev-manifest 100`）；没有则与首次打包相同。
 
-**只有最新版本可以重打。** `--out` 里已经存在更高版本时，重打低版本会被直接拒绝：
+**只有最新版本可以重打。** `--meta-dir` / `--out` 的 `release/` 目录里已经存在更高版本时，重打低版本会被直接拒绝：
 
 ```
 Cannot pack v100: v101 already exists in ./cdn and is newer.
@@ -337,11 +338,11 @@ ab/ui/lobby.ab = core @aabcf4bf0dc1484b69137c949f82fa6b
 
 配合 `--prev-manifest` 使用时，若这个摘要与上一版记录的相同，`pack` 就**不读这个文件**——切块、压缩、加密全部跳过，条目直接从上一版清单搬过来。一个没变的文件因此只花一次 stat，而不是一次完整读取。
 
-上一版的摘要来自 pack 自己写在 `--meta-dir`（默认 `--out`）里的 `<manifest>.md5.zst` 旁路文件（读取时兼容旧纯文本 `.md5`）：
+上一版的摘要来自 pack 自己写在 `--meta-dir`（默认 `--out`）里的 `md5/manifest_v<version>.md5.zst` 旁路文件（路径由 `md5-path` 模板控制）：
 
 ```
-cdn/manifest/manifest_v0200.bin              清单（上传 CDN）
-meta/manifest/manifest_v0200.bin.md5.zst     zstd 压缩摘要旁路，解压后一行 "md5<TAB>path"
+cdn/manifest/<32hex>.bin             内容寻址清单（上传 CDN）
+meta/md5/manifest_v0200.md5.zst      zstd 压缩摘要旁路，解压后一行 "md5<TAB>path"
 ```
 
 旁路文件缺失、摘要对不上、文件在上一版里不存在，或者内容变换插件改过内容而调用方没有声明确实没变（`assume-transform-unchanged`）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
@@ -369,17 +370,14 @@ hd/tex/hero.ab = hd
 ### 3.2 `plan` — 看还缺什么
 
 ```bash
-casvfs_cli plan --store <dir> --manifest <path|version> [--cdn <dir>] [--verbose] [--json] \
+casvfs_cli plan --store <dir> --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>] [--verbose] [--json] \
                 [--tag T...] [--file P...] [--locked-key-id N...] [--patch <path>...] \
                 [--key id:64hex...]
 ```
 
 只读。打印缺失的块数、字节数、以及合并后的 HTTP Range 情况。
 
-**`--manifest` 可以只写版本号**（如 `--manifest 261204`），CLI 会按 `--config` 里的
-`manifest-path` 模板到 `--cdn`（再退到 `--meta-dir`）里找。这样不必手拼
-`ver261204/m.bin` 这种布局相关路径。`sync` / `activate` / `verify` 同理。不存在的版本会
-报出搜索过的完整路径，而不是只说一句 not found。
+**`--manifest` 可以只写版本号**（如 `--manifest 261204`），CLI 会先在 `--meta-dir`（再退到 `--cdn`）读取 `release/release_v261204.json`，再按其 `manifest.blake3` 前 32 位 hex 套 `manifest-path` 模板定位 `manifest/<32hex>.bin`。`sync` / `activate` / `verify` 同理。若该版本的 `release_vNNNN.json` 不存在，会明确提示可能已被 `retain` 清理。
 
 **`--tag` / `--exclude-tag`**：两条独立选项，各自可重复出现，**都不做逗号分割**。
 
@@ -426,8 +424,8 @@ casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...
 
 ```bash
 casvfs_cli sync --store ./s --cdn ./cdn \
-                --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin \
-                --patch ./cdn/manifest_patch_v0101_to_v0102_p0002.bin --key 0:<hex>
+                --patch ./cdn/patch/<32hex_1>.bin \
+                --patch ./cdn/patch/<32hex_2>.bin --key 0:<hex>
 ```
 
 链的价值在**只下末端需要的块**：patch1 改过、patch2 又改的文件只按 v102 下载；patch1 加了、patch2 删了的文件一块都不下。断链（`base_version` 接不上）会被拒绝并指出差在哪一步。
@@ -451,11 +449,11 @@ casvfs_cli activate --store <dir> --manifest <path> [--tag T...] [--file P...] [
 ### 3.5 `make-patch` — 从两个版本导出热修
 
 ```bash
-casvfs_cli make-patch --from <manifest_vA.bin> --to <manifest_vB.bin> \
-                      --out <dir> --patch <id> --key id:hex... [--max-files N] [--level N]
+casvfs_cli make-patch --from <manifestA.bin> --to <manifestB.bin> \
+                      --out <dir> [--patch <id>] --key id:hex... [--max-files N] [--level N]
 ```
 
-需要**两个版本所有信封的密钥**。产物 `manifest_patch_v<A>_to_v<B>_p<id>.bin`。
+需要**两个版本所有信封的密钥**。产物为内容寻址的 `patch/<32hex>.bin`（`--patch` 缺省为 `1`）。
 
 patch 只描述「文件表从 A 到 B 的差量」：变了的文件带新块，删掉的文件进墓碑列表。构造算法在 `docs/casvfs_patch_design.md`。
 
@@ -495,29 +493,44 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 
 `--threshold` 是卷的死块比例，超过就整理；`--max-volumes` 限制单次整理的卷数。
 
-### 3.9 `retain` — 哪些 pack 还不能删
+### 3.9 `retain`（别名 `gc --cdn`）— 确定性 CDN 对象垃圾回收（Mark → Verify → Sweep）
 
 ```bash
-casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version N] [--verbose]
+casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--json] [--verbose]
+# 等价别名（携带 --cdn / --out / --apply / --verify-hash / --json 且不带 --store 时）：
+casvfs_cli gc --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--json] [--verbose]
 ```
 
-扫目录里的所有 `manifest_v*.bin` 与 `manifest_patch_v*.bin`，按 `(pack_kind, pack_id, vol_id)` 列出仍然引用的 `pack_v*_base_*.bin` / `pack_v*_delta_*.bin` 分卷；没被任何清单引用的孤儿分卷可以删。基线由 `build_vNNNN.conf` 里的 `pack-mode = base` 判定（取最新那个），删除了这些记录的目录会退化成“不设基线”。
+以 `--meta-dir`（缺省 `--cdn`）下所有现存 `release/release_vNNNN.json` 为**唯一 GC Root**，执行严格三段式 **Mark → Verify → Sweep**，**完全不依赖文件 mtime 或系统时钟**（同一磁盘状态多次运行结果 100% 一致）：
 
-patch 的保留不是逐个判断，而是从目录里**最新的 manifest** 往前回溯：
+1. **Mark（标活）**：解析全部 `release/release_vNNNN.json`（任一 JSON 损坏、版本号冲突、或目录为空无任何 release 时立即失败中止）：
+   - 保活该版本的 `manifest/<hash>.bin`、`build/build_vNNNN.conf`、`md5/manifest_vNNNN.md5.zst`；
+   - 保活该版本声明的全部 `patches[]` 与 `rollup_patches[]` 对应的 `patch/<hash>.bin`；
+   - 反序列化上述 `manifest` 与 `patch`，保活其中 `pack_table` 引用的全部 `pack/<hash>.bin`。
+2. **Verify（验活）**：对全部保活对象校验磁盘文件存在且大小完全匹配（`pack` 匹配 `pack_size`、`manifest`/`patch` 匹配 release JSON 中的 `bytes`）；传入 `--verify-hash` 时额外流式复算所有保活 `manifest`、`patch`、`pack` 的 BLAKE3（`manifest`/`patch` 校验完整 32 字节，`pack` 校验前 16 字节与文件名一致）。**只要任一在役版本或任一被引用对象缺失、截断或哈希不符，立即返回非零并中止，绝不删除任何文件。**
+3. **Sweep（清除）**：仅扫描 `pack/`、`manifest/`、`patch/`、`build/`、`md5/` 中符合对应路径模板的未被标活文件（绝不触碰 `release/` 或非模板文件）。默认 dry-run 只报告待删清单与字节数；传入 `--apply` 后才真正执行删除。
 
-* 遇到断链就停（某版本没有向前的 patch，更早的都到不了最新版）；
-* 累计 patch 字节超过目标 manifest 就停（三份补丁加起来等于 90% 的清单，那是更慢的下载）。
+**下线历史版本的运维流程**：
 
-停下来之前收集到的都会保留，所以停在旧线上的客户端仍能靠 patch 逐级升上来。
-被排除的 patch 会逐条说明原因。
+```bash
+# 1. 删掉不再提供服务的旧版本入口指针（唯一 GC Root）
+rm ./meta/release/release_v0100.json ./meta/release/release_v0101.json
+
+# 2. 先 dry-run 核对将要清理的孤儿对象（支持 --json 供脚本消费，--verbose 解释为何可删）
+casvfs_cli retain --cdn ./cdn --meta-dir ./meta --verbose
+casvfs_cli retain --cdn ./cdn --meta-dir ./meta --json
+
+# 3. 确认无误后执行清理（推荐带 --verify-hash 顺带对在役全量对象做一次完整校验）
+casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
+```
 
 ### 3.10 `verify` — 核对 CDN 目录完整性
 
 ```bash
-casvfs_cli verify --manifest <path> [--cdn <dir>]
+casvfs_cli verify --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>]
 ```
 
-按清单里每个 `(remote_pack_kind, remote_pack_id, remote_vol_id, remote_offset, comp_len)` 检查对应分卷是否存在、长度是否覆盖。
+按清单里每个 `(pack_hash, remote_offset, comp_len)` 检查对应内容寻址分卷 `pack/<32hex>.bin` 是否存在、长度是否覆盖。
 
 ### 3.11 `inspect` — 看一份清单
 
@@ -559,18 +572,18 @@ casvfs_cli genkey <label>
 
 ```bash
 casvfs_cli genkey prod-main            # 得到 salt 与 key0
-casvfs_cli pack --in ./assets_v1 --out ./cdn --version 261204 --pack-mode base \
+casvfs_cli pack --in ./assets_v1 --out ./cdn --meta-dir ./meta --version 261204 \
                 --salt <64hex> --key 0:<64hex>
-casvfs_cli verify --manifest ./cdn/manifest_v261204.bin --cdn ./cdn
+casvfs_cli verify --manifest 261204 --cdn ./cdn --meta-dir ./meta
 ```
 
 ### 客户端首装
 
 ```bash
-casvfs_cli plan     --store ./s --manifest ./cdn/manifest_v261204.bin --cdn ./cdn
-casvfs_cli sync     --store ./s --cdn ./cdn --manifest ./cdn/manifest_v261204.bin --key 0:<hex>
-casvfs_cli plan     --store ./s --manifest ./cdn/manifest_v261204.bin   # missing_chunks == 0
-casvfs_cli activate --store ./s --manifest ./cdn/manifest_v261204.bin --key 0:<hex>
+casvfs_cli plan     --store ./s --manifest 261204 --cdn ./cdn --meta-dir ./meta
+casvfs_cli sync     --store ./s --cdn ./cdn --meta-dir ./meta --manifest 261204 --key 0:<hex>
+casvfs_cli plan     --store ./s --manifest 261204 --cdn ./cdn --meta-dir ./meta   # missing_chunks == 0
+casvfs_cli activate --store ./s --manifest 261204 --cdn ./cdn --meta-dir ./meta --key 0:<hex>
 ```
 
 ### 只装核心资源，其余边玩边下
@@ -594,19 +607,22 @@ casvfs_cli sync --store ./s --cdn ./cdn --manifest ./cdn/m.bin --locked-key-id 2
 ### 热修
 
 ```bash
-casvfs_cli make-patch --from ./cdn/manifest_v0100.bin --to ./cdn/manifest_v0101.bin \
+casvfs_cli make-patch --from ./cdn/manifest/<hash_v100>.bin --to ./cdn/manifest/<hash_v101>.bin \
                       --out ./cdn --patch 1 --key 0:<hex>
 casvfs_cli sync --store ./s --cdn ./cdn \
-                --patch ./cdn/manifest_patch_v0100_to_v0101_p0001.bin --key 0:<hex>
+                --patch ./cdn/patch/<32hex>.bin --key 0:<hex>
 # patch 直接生效，不需要 activate
-casvfs_cli gc   --store ./s --threshold 0.35 --max-volumes 3 --keep-manifest ./cdn/m.bin
+casvfs_cli gc   --store ./s --threshold 0.35 --max-volumes 3 --keep-manifest ./cdn/manifest/<hash_v101>.bin
 ```
 
 ### 回收
 
 ```bash
-casvfs_cli retain --cdn ./cdn --verbose     # 哪些 pack 已经没人引用
-casvfs_cli gc     --store ./s --tag core    # 只保留 core，回收其余
+# CDN 侧：先删掉过期版本的 release_vNNNN.json，再 dry-run 检查，最后 --apply 清理
+casvfs_cli retain --cdn ./cdn --meta-dir ./meta --verbose
+casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
+# 客户端侧：只保留 core，回收其余
+casvfs_cli gc     --store ./s --tag core
 ```
 
 ---
@@ -617,7 +633,7 @@ casvfs_cli gc     --store ./s --tag core    # 只保留 core，回收其余
 目录**下面**。`plan` / `sync` / `activate` / `gc` / `ls` 都接受 `--seed <dir>`。
 
 ```bash
-casvfs_cli plan --store ./storage --seed ./seed_store --manifest ./cdn/manifest_v0100.bin
+casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
 ```
 
 好处有两个：
@@ -643,24 +659,15 @@ casvfs_cli plan --store ./storage --seed ./seed_store --manifest ./cdn/manifest_
 `gc` 只扫可写层，并且把 seed 已提供的块一律视为可回收：seed 是只读且已挂载的，可写层里的副本
 是纯重复。
 
-## 5. 发布运维
+## 6. 发布运维
 
-**分发按「清单是否可用」分，不按客户端版本分。**
+**CDN 全对象不可变，以 `release_vNNNN.json` 为唯一发布与回收入口。**
 
-最新一份 delta 清单引用的 pack 都在保留集合里（base 之前的块位置收敛到 base pack，之后的
-在各自己的 pack 里），所以**任何版本**的客户端——包括停在 base 之前的——都能直接用它完成增量
-更新。宿主不需要 `if client_version < base_version` 这类分流：
+每次 `pack` 纯追加产出新的 `<32hex>.bin` 对象并在 `release_vNNNN.json` 中输出 `upload_files` 清单：
+- 发布时只需按 `upload_files` 把新增对象推上 CDN，再发布新的 `release_vNNNN.json` 即可（不会覆盖任何旧对象，不存在新旧版本并发读冲突）。
+- 客户端总是从 `release_v<latest>.json` 读取 `manifest.blake3` / `patches[].blake3` / `rollup_patches[].blake3` 并用 `casvfs_blake3()` 校验。
+- 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`manifest/`、`patch/`、`build/`、`md5/`。
 
-```
-deliver release_v<latest>.json      # 默认，适用于任何已有内容的客户端
-deliver manifest_v<base>.bin        # 全新安装：单包顺序读，ranges 最少
-```
+**`verify` 把「pack 缺失」提前到发版时。** `verify --manifest <version|path> --cdn <dir> [--meta-dir <dir>]` 逐分卷检查存在性与字节区间覆盖，返回非零就是客户端会遇到的 404。
 
-只有**去拉早于 base 的旧清单**才会 404——那些清单引用的 pre-base pack 已被 `retain` 删除。
-
-**`verify` 把「pack 缺失」提前到发版时。** `verify --manifest <path> --cdn <dir>` 逐分卷检查
-存在性与字节区间覆盖，返回非零就是客户端会遇到的 404。
-
-**salt 变了，一切归零。** `chunk_id` 与 `enc_key` 都由 salt 派生，base 模型的所有收益都建立在
-salt 不变之上。轮换 salt 等于重开一条内容线，必须在没有存量客户端时单独处理。
-`--allow-salt-change` 存在但不要在正常发版里用。
+**salt 变了，一切归零。** `chunk_id` 与 `enc_key` 都由 salt 派生，所有增量去重收益都建立在 salt 不变之上。轮换 salt 等于重开一条内容线，必须在没有存量客户端时单独处理。`--allow-salt-change` 存在但不要在正常发版里用。

@@ -158,6 +158,7 @@ ArgOutcome consume_layout_option(int argc, char** argv, int& i, casvfs::PathLayo
     else if (a == "--release-path")  dst = &layout.release;
     else if (a == "--build-path")    dst = &layout.build;
     else if (a == "--patch-path")    dst = &layout.patch;
+    else if (a == "--md5-path")      dst = &layout.md5;
     else return ArgOutcome::not_mine;
 
     if (i + 1 >= argc) {
@@ -175,11 +176,9 @@ std::string cdn_pack_path(const std::string& cdn_dir, const casvfs::PathLayout& 
 
 // Resolves a --manifest value that may be a bare version number instead of a path.
 //
-// The manifest lives at a layout-dependent place ("manifest_v0100.bin" by default,
-// "v100/manifest.bin" under a versioned layout), and a caller who already knows the version should
-// not have to reproduce the template to name the file. A number is looked up through the same
-// templates every other command uses; anything else is passed through untouched, so a typo gets
-// the loader's message naming the path that was actually typed.
+// Manifests are content-addressed (manifest/<32hex>.bin), so a bare version number is resolved
+// through release/release_v<version>.json (in --meta-dir then --cdn) -> manifest.blake3[0..15] ->
+// manifest/<hash>.bin under --cdn. Anything that is not all digits is passed through untouched.
 std::string resolve_manifest_arg(const std::string& arg,
                                  const std::string& cdn_dir,
                                  const std::string& meta_dir,
@@ -191,25 +190,18 @@ std::string resolve_manifest_arg(const std::string& arg,
     uint32_t version = 0;
     if (!parse_u32(arg, version)) return arg;  // not a number: a path, as before
 
-    const std::string rel = manifest_rel_path(layout, version);
-    std::vector<std::string> tried;
-    for (const std::string& dir : {cdn_dir, meta_dir}) {
-        if (dir.empty()) continue;
-        const std::string cand = casvfs::join_layout_path(dir, rel);
-        if (std::find(tried.begin(), tried.end(), cand) != tried.end()) continue;
-        tried.push_back(cand);
-        std::error_code ec;
-        if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec)) return cand;
+    std::string resolved;
+    if (!casvfs::detail::resolve_manifest_path_for_version(cdn_dir, meta_dir, layout, version,
+                                                           resolved, err)) {
+        return {};
     }
-
-    err = "No manifest for version " + std::to_string(version) + ": looked for " + rel;
-    if (tried.empty()) {
-        err += " (neither --cdn nor --meta-dir is set)";
-    } else {
-        err += " under " + tried.front();
-        for (size_t i = 1; i < tried.size(); ++i) err += ", " + tried[i];
+    std::error_code ec;
+    if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(resolved), ec) || ec) {
+        err = "Manifest for version " + std::to_string(version) +
+              " (referenced by release index) is missing on disk: " + resolved;
+        return {};
     }
-    return {};
+    return resolved;
 }
 
 void print_usage(const char* prog) {
@@ -224,7 +216,9 @@ void print_usage(const char* prog) {
         << "  dump          Extract/dump a virtual file from the local CAS store\n"
         << "  ls            List unlocked virtual files in the local CAS store\n"
         << "  activate      Activate a manifest on the local CAS store\n"
-        << "  gc            Run Mark-Sweep-Compact volume garbage collection\n"
+        << "  gc            Run local store GC (--store) or CDN retain alias (--cdn)\n"
+        << "  retain        Mark-Verify-Sweep CDN cleanup rooted at release/*.json (alias: gc --cdn)\n"
+        << "  verify        Verify every pack volume referenced by a manifest\n"
         << "  rebuild-index Rebuild local_index.bin by scanning vol_XXXX.dat 44B frame headers\n"
         << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
         << "  diff-dedup    Measure FastCDC chunk & byte reuse ratio between two builds\n"
@@ -236,33 +230,32 @@ void print_usage(const char* prog) {
         << "                   Command line overrides the file. --dump-config shows the result.\n"
         << "                   Prefer --config with env:/file: in production so secrets do not appear\n"
         << "                   in shell history or the process list.\n"
-        << "                   The path templates (pack-path, manifest-path, ...) live in the same\n"
-        << "                   file: pass it to plan/sync/verify/retain/make-patch too, or they will\n"
-        << "                   look for packs under the default layout and not find them.\n\n"
+        << "                   The path templates (pack-path, manifest-path, patch-path, release-path,\n"
+        << "                   build-path, md5-path) live in the same file: pass it to\n"
+        << "                   plan/sync/verify/retain/make-patch too.\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex>\n"
         << "  " << prog << " pack --in ./assets_v2 --out ./cdn --version 261204 --salt <64hex> --key 0:<64hex> \\\n"
         << "            --prev-manifest ./cdn   # incremental with tail carry-over & local compact\n"
         << "            --prev-manifest 261028 --prev-manifest 261114\n"
-        << "                                                  # a bare number means that version's manifest,\n"
-        << "                                                  # looked up in --out then --meta-dir\n"
+        << "                                                  # bare version resolved via release/release_v<ver>.json\n"
         << "            --reuse-same-version                  # development repack of the same version:\n"
         << "                                                  # reuse the previous attempt as a\n"
         << "                                                  # checkpoint (carry-over + tail roll)\n"
         << "            [--no-patch-rollup] [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R]\n"
         << "                                                  # epoch roll-up patch controls\n"
-        << "       (every release writes content-addressed pack/<32hex>.bin volumes + manifest/manifest_vNNNN.bin)\n"
-        << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest/manifest_v0100.bin [--verbose]\n"
-        << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest/manifest_v0100.bin --key 0:<64hex>\n"
+        << "       (pure append-only: writes content-addressed pack/<32hex>.bin, manifest/<32hex>.bin,\n"
+        << "        patch/<32hex>.bin + release/release_vNNNN.json)\n"
+        << "  " << prog << " plan --store ./client_store --cdn ./cdn --manifest 100 [--verbose]\n"
+        << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest 100 --key 0:<64hex>\n"
         << "  " << prog << " ls   --store ./client_store\n"
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
-        << "  " << prog << " verify  --manifest ./cdn/manifest/manifest_v0100.bin [--cdn ./cdn]\n"
-        << "  " << prog << " pack ... --in ./tree --delta-out ./cdn --version 261110 --key 0:<hex>\n"
-        << "  " << prog << " make-patch --from ./cdn/manifest/manifest_v0100.bin --to ./cdn/manifest/manifest_v0101.bin --key 0:<hex>\n"
-        << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch/manifest_patch_v0100_to_v0101_p0001.bin\n"
-        << "  " << prog << " activate --store ./s --manifest ./cdn/manifest/manifest_v0100.bin --key 0:<hex>\n"
-        << "  " << prog << " retain  --cdn ./cdn [--meta-dir ./meta] [--verbose]\n"
+        << "  " << prog << " verify  --cdn ./cdn --manifest 100\n"
+        << "  " << prog << " make-patch --from ./cdn/manifest/<h100>.bin --to ./cdn/manifest/<h101>.bin --key 0:<hex>\n"
+        << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch/<hpatch>.bin\n"
+        << "  " << prog << " activate --store ./s --cdn ./cdn --manifest 100 --key 0:<hex>\n"
+        << "  " << prog << " retain  --cdn ./cdn [--meta-dir ./meta] [--verify-hash] [--apply] [--json] [--verbose]\n"
         << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
 }
 
@@ -592,26 +585,16 @@ int cmd_pack(int argc, char** argv) {
             return true;
         }
 
-        const std::string rel = casvfs::manifest_rel_path(opts.path_layout, version);
-        std::vector<std::string> tried;
-        for (const std::string& dir : {opts.meta_dir, opts.output_dir}) {
-            if (dir.empty()) continue;
-            const std::string cand = casvfs::join_layout_path(dir, rel);
-            if (std::find(tried.begin(), tried.end(), cand) != tried.end()) continue;
-            tried.push_back(cand);
-            if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec)) {
-                out = cand;
-                return true;
-            }
+        if (!casvfs::detail::resolve_manifest_path_for_version(
+                opts.output_dir, opts.meta_dir, opts.path_layout, version, out, err)) {
+            return false;
         }
-        err = "No manifest for version " + std::to_string(version) + ": looked for " + rel;
-        if (tried.empty()) {
-            err += " (neither --out nor --meta-dir is set)";
-        } else {
-            err += " in " + tried.front();
-            for (size_t i = 1; i < tried.size(); ++i) err += ", " + tried[i];
+        if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(out), ec) || ec) {
+            err = "Manifest for version " + std::to_string(version) +
+                  " (referenced by release index) is missing on disk: " + out;
+            return false;
         }
-        return false;
+        return true;
     };
 
     // --file-list turns the run into a strict whitelist: --in becomes only the root
@@ -690,72 +673,75 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
-    // `--reuse-same-version`: the previous attempt at *this* version is itself the best reuse
-    // source, and the chain above never yields it - a release index only names ancestors, and an
-    // ancestor cannot be a later version. Load it straight from the output directory when it is
-    // there. Nothing is loaded for a first pack, which is exactly the first one of a version.
+    // `--reuse-same-version`: resolve the previous attempt at *this* version via its release json
+    // and load its content-addressed manifest from --out. Nothing is loaded for a first pack.
     if (opts.reuse_same_version) {
         const bool have_same = std::any_of(
             opts.previous_manifests.begin(), opts.previous_manifests.end(),
             [&](const casvfs::Manifest& m) { return m.version == opts.version; });
         if (!have_same) {
-            const std::string rel =
-                casvfs::manifest_rel_path(opts.path_layout, opts.version);
-            const std::string cand = casvfs::join_layout_path(opts.output_dir, rel);
-            std::error_code ec;
-            if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec)) {
-                casvfs::Manifest self{};
-                if (!casvfs::load_manifest_file(cand, self)) {
-                    std::cerr << "Cannot read the previous attempt at v" << opts.version
-                              << ": " << cand << "\n";
-                    return 1;
+            std::string cand;
+            std::string resolve_err;
+            bool release_missing = false;
+            if (casvfs::detail::resolve_manifest_path_for_version(
+                    opts.output_dir, opts.meta_dir, opts.path_layout, opts.version, cand,
+                    resolve_err, nullptr, &release_missing)) {
+                std::error_code ec;
+                if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(cand), ec) && !ec) {
+                    casvfs::Manifest self{};
+                    if (!casvfs::load_manifest_file(cand, self)) {
+                        std::cerr << "Cannot read the previous attempt at v" << opts.version
+                                  << ": " << cand << "\n";
+                        return 1;
+                    }
+                    if (self.version == opts.version) {
+                        opts.previous_manifests.push_back(std::move(self));
+                    }
                 }
-                if (self.version == opts.version) {
-                    opts.previous_manifests.push_back(std::move(self));
-                }
-            }
-        }
-    }
-
-    // `--prev-manifest` says where reuse may come from, not what has already been published.
-    // Asking to pack v100 with `--prev-manifest 99` while v101 sits in --out would otherwise slip
-    // past the library's newest-version gate, so look at what the output directory actually holds.
-    {
-        std::vector<std::pair<std::string, std::string>> on_disk;
-        std::string scan_err;
-        if (casvfs::scan_layout_files(opts.output_dir, opts.path_layout.manifest, on_disk, scan_err)) {
-            uint32_t newest = 0;
-            for (const auto& kv : on_disk) {
-                uint32_t v = 0;
-                if (!casvfs::parse_manifest_rel_path(opts.path_layout, kv.first, v)) continue;
-                if (v > newest) newest = v;
-            }
-            if (newest > opts.version) {
-                std::cerr << "Cannot pack v" << opts.version << ": v" << newest
-                          << " already exists in " << opts.output_dir << " and is newer.\n"
-                          << "Re-packing an older version would invalidate the patches and the\n"
-                          << "retention chain that descend from it - pack the newest version, or\n"
-                          << "move forward to a new one.\n";
+            } else if (!release_missing) {
+                std::cerr << "Cannot read the previous release index at v" << opts.version
+                          << ": " << resolve_err << "\n";
                 return 1;
             }
         }
     }
 
+    // `--prev-manifest` says where reuse may come from, not what has already been published.
+    // Check release/ on disk (meta_dir and output_dir) so packing an older version is refused.
+    {
+        uint32_t newest = 0;
+        const std::string eff_meta = opts.meta_dir.empty() ? opts.output_dir : opts.meta_dir;
+        for (const std::string& rdir : {eff_meta, opts.output_dir}) {
+            std::vector<std::pair<std::string, std::string>> on_disk;
+            std::string scan_err;
+            if (!casvfs::scan_layout_files(rdir, opts.path_layout.release, on_disk, scan_err)) {
+                continue;
+            }
+            for (const auto& kv : on_disk) {
+                uint32_t v = 0;
+                if (!casvfs::parse_release_rel_path(opts.path_layout, kv.first, v)) continue;
+                if (v > newest) newest = v;
+            }
+        }
+        if (newest > opts.version) {
+            std::cerr << "Cannot pack v" << opts.version << ": v" << newest
+                      << " already exists in " << eff_meta << " and is newer.\n"
+                      << "Re-packing an older version would invalidate the patches and the\n"
+                      << "retention chain that descend from it - pack the newest version, or\n"
+                      << "move forward to a new one.\n";
+            return 1;
+        }
+    }
+
     // Digests of the newest previous release, so an unchanged file can be carried over instead
-    // of re-read. Missing or malformed is not an error: the sidecar only accelerates, and a
-    // release packed before it existed simply takes the full path.
+    // of re-read. Missing or malformed is not an error: the sidecar only accelerates.
     if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
         uint32_t newest_version = 0;
         for (const auto& pm : opts.previous_manifests) {
-            // Skip this version itself unless it is being reused as a checkpoint: without that
-            // flag a re-pack treats its previous attempt as absent, so digests come from the real
-            // predecessor instead of the overwritten build.
             if (!opts.reuse_same_version && pm.version == opts.version) continue;
             newest_version = std::max(newest_version, pm.version);
         }
         if (newest_version != 0) {
-            // Look for <manifest_rel>.md5.zst (preferred) or legacy .md5 in --meta-dir first,
-            // then in --out and in every resolved root the caller named via --prev-manifest.
             std::vector<std::string> search_dirs;
             if (!opts.meta_dir.empty()) search_dirs.push_back(opts.meta_dir);
             if (!opts.output_dir.empty()) search_dirs.push_back(opts.output_dir);
@@ -767,18 +753,12 @@ int cmd_pack(int argc, char** argv) {
                     is_dir ? p : casvfs::infer_root_from_manifest_path(opts.path_layout, p));
             }
             const std::string zst_rel = casvfs::md5_sidecar_rel_path(opts.path_layout, newest_version);
-            const std::string raw_rel = casvfs::legacy_md5_sidecar_rel_path(opts.path_layout, newest_version);
             std::string side;
             for (const auto& dir : search_dirs) {
                 std::error_code sec;
                 const std::string zst_cand = casvfs::join_layout_path(dir, zst_rel);
                 if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(zst_cand), sec)) {
                     side = zst_cand;
-                    break;
-                }
-                const std::string raw_cand = casvfs::join_layout_path(dir, raw_rel);
-                if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(raw_cand), sec)) {
-                    side = raw_cand;
                     break;
                 }
             }
@@ -884,11 +864,13 @@ int cmd_pack(int argc, char** argv) {
                   << rep.rollup_patch_bytes << " bytes, anchor=v" << rep.patch_anchor << ")\n";
     }
     if (!rep.release_patches.empty()) {
-        // The chain's own first step, not base_version: the chain deliberately reaches back past
-        // the baseline so older clients can use it.
         std::cout << "  Patch Chain:     " << rep.release_patches.size() << " step(s) from v"
                   << rep.release_patches.front().from << " to v"
                   << rep.release_patches.back().to << "\n";
+    }
+    std::cout << "  Upload Files:    " << rep.upload_files.size() << "\n";
+    for (const auto& uf : rep.upload_files) {
+        std::cout << "    " << uf << "\n";
     }
 
     // Operational aid: a release is only usable while the pack volumes its manifest still
@@ -1001,9 +983,8 @@ int cmd_make_patch(int argc, char** argv) {
             << "Usage: casvfs_cli make-patch --from <manifest|root> --to <manifest|root> "
                "[--out <dir>] [--patch <id>] "
                "--key id:64hex... [--max-files <n>] [--level <n>]\n"
-               "  Diffs the two releases' file tables and writes\n"
-               "  manifest_patch_v<from>_to_v<to>_p<id>.bin into --out (default: the root\n"
-               "  holding --to).\n"
+               "  Diffs the two releases' file tables and writes patch/<32hex>.bin\n"
+               "  into --out (default: the root holding --to).\n"
                "  No pack is written: every chunk the patch references already lives in the\n"
                "  packs the two manifests describe.\n";
         return 2;
@@ -1082,6 +1063,7 @@ struct TargetArgs {
     bool show_progress = false;
     std::string                                     store_dir;
     std::string                                     cdn_dir;
+    std::string                                     meta_dir;
     std::string                                     manifest_path;
     std::vector<std::string>                        patch_paths;
     casvfs::SyncFilter                              filter{};
@@ -1160,6 +1142,9 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     } else if (a == "--cdn") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.cdn_dir = v;
+    } else if (a == "--meta-dir") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        out.meta_dir = v;
     } else if (a == "--seed") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.seed_dir = v;
@@ -1258,7 +1243,7 @@ int cmd_plan(int argc, char** argv) {
     // manifest lives.
     std::string manifest_resolve_err;
     const std::string resolved_manifest =
-        resolve_manifest_arg(manifest_path, targs.cdn_dir, {}, targs.path_layout,
+        resolve_manifest_arg(manifest_path, targs.cdn_dir, targs.meta_dir, targs.path_layout,
                              manifest_resolve_err);
     if (!manifest_resolve_err.empty()) {
         std::cerr << manifest_resolve_err << "\n";
@@ -1601,7 +1586,8 @@ int cmd_sync(int argc, char** argv) {
     {
         std::string resolve_err;
         const std::string resolved =
-            resolve_manifest_arg(manifest_path, cdn_dir, {}, targs.path_layout, resolve_err);
+            resolve_manifest_arg(manifest_path, cdn_dir, targs.meta_dir, targs.path_layout,
+                                 resolve_err);
         if (!resolve_err.empty()) {
             std::cerr << resolve_err << "\n";
             return 1;
@@ -1934,6 +1920,7 @@ int cmd_activate(int argc, char** argv) {
     std::string seed_dir;
     std::string manifest_path;
     std::string cdn_dir;
+    std::string meta_dir;
     casvfs::PathLayout layout{};
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     casvfs::SyncFilter filter{};
@@ -1942,6 +1929,7 @@ int cmd_activate(int argc, char** argv) {
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
         else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
         else if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
+        else if (a == "--meta-dir" && i + 1 < argc) meta_dir = argv[++i];
         else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
         else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0;
@@ -1988,7 +1976,7 @@ int cmd_activate(int argc, char** argv) {
     {
         std::string resolve_err;
         const std::string resolved =
-            resolve_manifest_arg(manifest_path, cdn_dir, {}, layout, resolve_err);
+            resolve_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, resolve_err);
         if (!resolve_err.empty()) {
             std::cerr << resolve_err << "\n";
             return 1;
@@ -2337,23 +2325,61 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
     return true;
 }
 
+bool stream_blake3_file(const std::string& path, casvfs::Hash32& out_hash, uint64_t& out_size,
+                        std::string& err) {
+    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
+    if (!ifs) {
+        err = "cannot open " + path;
+        return false;
+    }
+    casvfs::Blake3Hasher hasher;
+    std::vector<uint8_t> buf(256u * 1024u);
+    uint64_t total = 0;
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            hasher.update(buf.data(), static_cast<size_t>(got));
+            total += static_cast<uint64_t>(got);
+        }
+    }
+    if (ifs.bad()) {
+        err = "I/O error while reading " + path;
+        return false;
+    }
+    out_hash = hasher.finalize();
+    out_size = total;
+    return true;
+}
+
+std::string format_version_set(const std::set<uint32_t>& vers) {
+    std::string out;
+    for (uint32_t v : vers) {
+        if (!out.empty()) out += ", ";
+        out += "v" + std::to_string(v);
+    }
+    return out;
+}
+
+// Deterministic Mark -> Verify -> Sweep CDN garbage collection rooted strictly at release/*.json.
+// Never uses mtime or wall-clock time. Any unreadable/corrupt release json or missing/truncated/
+// hash-mismatched live object aborts immediately with non-zero status and deletes nothing.
 int cmd_retain(int argc, char** argv) {
     std::string cdn_dir;
     std::string meta_dir;
     bool verbose = false;
-    uint32_t explicit_base = 0;
+    bool apply = false;
+    bool json_out = false;
+    bool verify_hash = false;
     casvfs::PathLayout layout{};
     for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
+        const std::string a = argv[i];
         if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
         else if (a == "--meta-dir" && i + 1 < argc) meta_dir = argv[++i];
-        else if (a == "--base-version" && i + 1 < argc) {
-            if (!parse_u32(argv[++i], explicit_base)) {
-                std::cerr << "Invalid --base-version\n";
-                return 1;
-            }
-        }
         else if (a == "--verbose") verbose = true;
+        else if (a == "--apply") apply = true;
+        else if (a == "--json") json_out = true;
+        else if (a == "--verify-hash") verify_hash = true;
         else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
                  lo != ArgOutcome::not_mine) {
             if (lo == ArgOutcome::bad_value) return 1;
@@ -2364,9 +2390,10 @@ int cmd_retain(int argc, char** argv) {
         }
     }
     if (cdn_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--base-version <n>] [--verbose]\n"
-                     "  Lists which pack volumes the manifests in <dir> still reference and which\n"
-                     "  ones nothing uses any more. Read-only.\n";
+        std::cerr << "Usage: casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--verify-hash] "
+                     "[--apply] [--json] [--verbose]\n"
+                     "  Deterministic Mark-Verify-Sweep rooted solely at release/*.json.\n"
+                     "  Dry-run by default; pass --apply to delete unreferenced objects.\n";
         return 1;
     }
     {
@@ -2378,460 +2405,548 @@ int cmd_retain(int argc, char** argv) {
     }
 
     std::error_code ec;
-    if (!fs::is_directory(casvfs::fsutf8::path_from_utf8(cdn_dir), ec)) {
+    if (!fs::is_directory(casvfs::fsutf8::path_from_utf8(cdn_dir), ec) || ec) {
         std::cerr << "Not a directory: " << cdn_dir << "\n";
         return 1;
     }
+    const std::string effective_meta_dir = meta_dir.empty() ? cdn_dir : meta_dir;
+    if (!fs::is_directory(casvfs::fsutf8::path_from_utf8(effective_meta_dir), ec) || ec) {
+        std::cerr << "Not a directory: " << effective_meta_dir << "\n";
+        return 1;
+    }
 
-    struct ManifestOnDisk {
+    // -------------------------------------------------------------------------
+    // Phase 1: MARK - scan release/*.json as the sole GC roots.
+    // -------------------------------------------------------------------------
+    struct ReleaseFileOnDisk {
         uint32_t    version = 0;
         std::string rel;
         std::string full;
     };
-    std::vector<ManifestOnDisk> manifests;
+    std::vector<ReleaseFileOnDisk> release_files;
     {
         std::vector<std::pair<std::string, std::string>> entries;
         std::string scan_err;
-        if (!casvfs::scan_layout_files(cdn_dir, layout.manifest, entries, scan_err)) {
-            std::cerr << scan_err << "\n";
+        if (!casvfs::scan_layout_files(effective_meta_dir, layout.release, entries, scan_err)) {
+            std::cerr << scan_err << "; refusing to delete anything\n";
             return 1;
         }
         for (const auto& kv : entries) {
-            uint32_t version = 0;
-            if (!casvfs::parse_manifest_rel_path(layout, kv.first, version)) continue;
-            manifests.push_back(ManifestOnDisk{version, kv.first, kv.second});
+            uint32_t ver = 0;
+            if (!casvfs::parse_release_rel_path(layout, kv.first, ver)) continue;
+            release_files.push_back(ReleaseFileOnDisk{ver, kv.first, kv.second});
         }
     }
-    if (manifests.empty()) {
-        std::cerr << "No manifest matching '" << layout.manifest << "' found in " << cdn_dir << "\n";
+    if (release_files.empty()) {
+        std::cerr << "No release index matching '" << layout.release << "' found in "
+                  << effective_meta_dir << "; refusing to classify anything as deletable\n";
         return 1;
     }
-    std::sort(manifests.begin(), manifests.end(),
-              [](const ManifestOnDisk& a, const ManifestOnDisk& b) {
+    std::sort(release_files.begin(), release_files.end(),
+              [](const ReleaseFileOnDisk& a, const ReleaseFileOnDisk& b) {
                   if (a.version != b.version) return a.version < b.version;
                   return a.rel < b.rel;
               });
 
-    const uint32_t oldest = manifests.front().version;
-    const uint32_t floor_version = explicit_base != 0 ? explicit_base : oldest;
+    struct MarkedObject {
+        uint64_t           expected_bytes = 0;
+        bool               has_hash32     = false;
+        casvfs::Hash32     expected_hash32{};
+        std::set<uint32_t> versions;
+    };
 
-    std::set<std::string> keep;
-    std::unordered_map<std::string, std::vector<uint32_t>> keep_reason; // pack volume rel -> versions
+    std::set<uint32_t> live_versions;
+    std::map<casvfs::PackHash16, MarkedObject> marked_manifests;
+    std::map<casvfs::PackHash16, MarkedObject> marked_patches;
+    std::map<casvfs::PackHash16, MarkedObject> marked_packs;
 
-    for (const auto& m : manifests) {
-        if (m.version < floor_version) continue;
-        casvfs::Manifest loaded{};
-        if (!load_manifest_or_explain(m.full, loaded)) {
-            std::cerr << "Failed to read " << m.full
-                      << "; refusing to classify anything as deletable\n";
+    auto mark_with_hash32 = [](std::map<casvfs::PackHash16, MarkedObject>& table,
+                               const char* kind,
+                               uint32_t version,
+                               uint64_t bytes,
+                               const casvfs::Hash32& hash32,
+                               std::string& err) -> bool {
+        const casvfs::PackHash16 h16 = casvfs::hash32_to_pack_hash16(hash32);
+        auto it = table.find(h16);
+        if (it == table.end()) {
+            MarkedObject obj{};
+            obj.expected_bytes  = bytes;
+            obj.has_hash32      = true;
+            obj.expected_hash32 = hash32;
+            obj.versions.insert(version);
+            table.emplace(h16, std::move(obj));
+            return true;
+        }
+        if (it->second.expected_bytes != bytes || it->second.expected_hash32 != hash32) {
+            err = std::string("conflicting metadata for ") + kind + " " +
+                  casvfs::pack_hash_hex(h16) + " referenced by v" + std::to_string(version);
+            return false;
+        }
+        it->second.versions.insert(version);
+        return true;
+    };
+
+    auto mark_pack = [&](const casvfs::PackVolumeEntry& pv,
+                         const std::set<uint32_t>& versions,
+                         std::string& err) -> bool {
+        auto it = marked_packs.find(pv.pack_hash);
+        if (it == marked_packs.end()) {
+            MarkedObject obj{};
+            obj.expected_bytes = pv.byte_size;
+            obj.has_hash32     = false;
+            obj.versions       = versions;
+            marked_packs.emplace(pv.pack_hash, std::move(obj));
+            return true;
+        }
+        if (it->second.expected_bytes != pv.byte_size) {
+            err = "conflicting byte_size for pack " + casvfs::pack_hash_hex(pv.pack_hash) +
+                  " (" + std::to_string(it->second.expected_bytes) + " vs " +
+                  std::to_string(pv.byte_size) + ")";
+            return false;
+        }
+        it->second.versions.insert(versions.begin(), versions.end());
+        return true;
+    };
+
+    for (const auto& rf : release_files) {
+        casvfs::detail::ReleaseIndexData idx{};
+        std::string parse_err;
+        if (!casvfs::detail::read_release_index(rf.full, idx, &parse_err)) {
+            std::cerr << "ERROR [v" << rf.version << "] corrupt release index " << rf.full
+                      << ": " << parse_err << "\n"
+                      << "retain ABORTED: refusing to delete any files\n";
             return 1;
         }
-        for (const auto& pv : loaded.pack_table) {
-            const std::string name = pack_rel_path(layout, pv.pack_hash);
-            keep.insert(name);
-            keep_reason[name].push_back(m.version);
+        if (idx.version != rf.version) {
+            std::cerr << "ERROR [v" << rf.version << "] release index " << rf.full
+                      << " declares version " << idx.version << "\n"
+                      << "retain ABORTED: refusing to delete any files\n";
+            return 1;
         }
-    }
+        live_versions.insert(rf.version);
 
-    struct DroppablePatch {
-        std::string rel;
-        uint64_t    bytes = 0;
-    };
-    std::vector<DroppablePatch> droppable_patches;
-    uint64_t drop_patch_bytes = 0;
-
-    // Hotfix patches.
-    //
-    // Patches are kept because of where they lead, not where they start. A client can be arbitrarily
-    // far behind - one still on v100 when v200 became the baseline needs v100->v101 before anything
-    // else can happen - so a patch is only dead once nothing reaches the newest release through it.
-    //
-    // The rule applied here is reachability from the newest manifest: walk the patch graph backwards
-    // from the highest version on disk, and keep every (from, to) edge that lies on some path into
-    // it. Edges that lead only into versions nobody can get to any more are reported and dropped.
-    // Scanning the directory rather than trusting one chain is what makes this independent of the
-    // order releases happened to be built in.
-    {
-        struct PatchFile {
-            uint32_t    from = 0;
-            uint32_t    to   = 0;
-            uint32_t    patch_id = 0;
-            std::string rel;
-            fs::path    path;
-            casvfs::PatchManifest manifest{};
-        };
-        std::vector<PatchFile> patches;
-        {
-            std::vector<std::pair<std::string, std::string>> entries;
-            std::string scan_err;
-            if (!casvfs::scan_layout_files(cdn_dir, layout.patch, entries, scan_err)) {
-                std::cerr << scan_err << "; refusing to classify anything as deletable\n";
+        std::string mark_err;
+        if (!mark_with_hash32(marked_manifests, "manifest", rf.version,
+                              idx.manifest_bytes, idx.manifest_blake3, mark_err)) {
+            std::cerr << "ERROR [v" << rf.version << "] " << mark_err << "\n"
+                      << "retain ABORTED: refusing to delete any files\n";
+            return 1;
+        }
+        for (const auto& p : idx.patches) {
+            if (!mark_with_hash32(marked_patches, "patch", rf.version,
+                                  p.bytes, p.blake3, mark_err)) {
+                std::cerr << "ERROR [v" << rf.version << "] " << mark_err << "\n"
+                          << "retain ABORTED: refusing to delete any files\n";
                 return 1;
             }
-            for (const auto& kv : entries) {
-                uint32_t from = 0, to = 0, pid = 0;
-                // Strict parser: a name this writer would not have produced is not a patch of ours,
-                // so it is left alone rather than skipped silently.
-                if (!casvfs::parse_patch_rel_path(layout, kv.first, from, to, pid)) continue;
-                PatchFile pf{};
-                pf.from     = from;
-                pf.to       = to;
-                pf.patch_id = pid;
-                pf.rel      = kv.first;
-                pf.path     = casvfs::fsutf8::path_from_utf8(kv.second);
-                if (!casvfs::load_patch_manifest_file(kv.second, pf.manifest)) {
-                    std::cerr << "Cannot read " << kv.second
-                              << "; refusing to classify anything as deletable\n";
-                    return 1;
-                }
-                patches.push_back(std::move(pf));
-            }
         }
-
-        // Newest manifest on disk - the version a patch chain has to reach to be worth anything.
-        const uint32_t newest = manifests.back().version;
-
-        // (from, to) -> the patch to keep for it. A repack that reused a pair leaves several; the
-        // highest patch_id is the one the release index would have named.
-        std::map<std::pair<uint32_t, uint32_t>, size_t> edges;
-        for (size_t i = 0; i < patches.size(); ++i) {
-            const auto key = std::make_pair(patches[i].from, patches[i].to);
-            auto it_edge = edges.find(key);
-            if (it_edge == edges.end() || patches[i].patch_id > patches[it_edge->second].patch_id) {
-                edges[key] = i;
-            }
-        }
-
-        // Which patches are worth keeping, walking backwards from the newest release.
-        //
-        // Two stopping conditions, both of which describe "a client would be better off fetching the
-        // whole manifest":
-        //
-        //   * the chain breaks - some version has no patch leading onwards, so nothing below it
-        //     can reach the newest release;
-        //   * the patches accumulated so far already cost more than the manifest they would save.
-        //     A three-step chain that adds up to 90% of the manifest is a slower download, not a
-        //     smaller one.
-        //
-        // Walking rather than testing each patch in isolation is what makes this correct regardless
-        // of which side of the baseline a patch sits on: a client can be arbitrarily far behind,
-        // and a patch that predates the baseline is exactly what such a client needs first.
-        std::set<size_t> live;
-        // Why the walk stopped, so the per-patch report below can say something true. An empty
-        // string means "no stop" - the chain reached as far back as patches exist.
-        std::string stop_reason;
-        uint32_t    stop_at = 0;
-        {
-            std::error_code size_ec;
-            const uint64_t manifest_bytes =
-                static_cast<uint64_t>(fs::file_size(
-                    casvfs::fsutf8::path_from_utf8(manifests.back().full), size_ec));
-            // A stat failure leaves the budget at zero, which stops the walk immediately: keeping
-            // nothing is the safe answer when the comparison cannot be made.
-            const uint64_t budget = size_ec ? 0 : manifest_bytes;
-            uint64_t accumulated = 0;
-            uint32_t cursor = newest;
-            bool growing = true;
-            while (growing) {
-                growing = false;
-
-                // Nearest predecessor wins: with both 100->101, 101->102 and a shortcut 100->102 on
-                // disk, taking the shortcut would strand a client on v101 and make 101->102 look
-                // unreachable. Ascending iteration means the last match is the nearest one.
-                size_t   step      = 0;
-                bool     have_step = false;
-                uint32_t step_from = 0;
-                for (const auto& kv : edges) {
-                    if (kv.first.second != cursor || kv.first.first >= kv.first.second) continue;
-                    if (have_step && kv.first.first <= step_from) continue;
-                    step      = kv.second;
-                    step_from = kv.first.first;
-                    have_step = true;
-                }
-                if (!have_step) break;
-
-                std::error_code psz_ec;
-                const uint64_t sz =
-                    static_cast<uint64_t>(fs::file_size(patches[step].path, psz_ec));
-                if (psz_ec) break;  // cannot size it, so cannot justify it
-
-                if (accumulated + sz > budget) {
-                    stop_reason = "budget";
-                    stop_at     = cursor;
-                    std::cerr << "note: stopping the patch chain at v" << cursor
-                              << ": adding " << patches[step].rel
-                              << " (" << sz << " bytes) would exceed the " << budget
-                              << "-byte manifest it replaces, so clients should fetch that\n";
-                    break;
-                }
-
-                live.insert(step);
-                accumulated += sz;
-                cursor   = patches[step].from;
-                growing  = true;
-            }
-
-            // Epoch roll-up patches declared in the newest release index: keep every sealed
-            // segment and the active tail rollup whose total path cost to `newest` is strictly
-            // below `budget` (manifest_bytes). Superseded unsealed rollups absent from
-            // `rollup_patches` (and not on the single-step chain) are left out of `live` and
-            // classified as deletable.
-            if (budget > 0) {
-                std::vector<casvfs::IngestReport::ReleasePatchEntry> rollups;
-                bool loaded_rollups = false;
-                if (!meta_dir.empty()) {
-                    const std::string p_meta =
-                        casvfs::join_layout_path(meta_dir, casvfs::release_rel_path(layout, newest));
-                    loaded_rollups = casvfs::detail::read_rollup_patches(p_meta, rollups);
-                }
-                if (!loaded_rollups) {
-                    const std::string p_cdn =
-                        casvfs::join_layout_path(cdn_dir, casvfs::release_rel_path(layout, newest));
-                    casvfs::detail::read_rollup_patches(p_cdn, rollups);
-                }
-
-                if (!rollups.empty()) {
-                    std::map<uint32_t, uint64_t> cost_to_newest;
-                    cost_to_newest[newest] = 0;
-                    auto relax_cost = [&](uint32_t v, uint64_t c) {
-                        auto it = cost_to_newest.find(v);
-                        if (it == cost_to_newest.end() || c < it->second) {
-                            cost_to_newest[v] = c;
-                        }
-                    };
-                    // Seed single-step suffix costs along the live single-step chain.
-                    {
-                        uint32_t cur_v = newest;
-                        uint64_t acc = 0;
-                        while (true) {
-                            size_t best_idx = 0;
-                            bool found = false;
-                            uint32_t best_from = 0;
-                            for (size_t idx : live) {
-                                if (patches[idx].to != cur_v || patches[idx].from >= cur_v) continue;
-                                if (!found || patches[idx].from > best_from) {
-                                    best_idx = idx;
-                                    best_from = patches[idx].from;
-                                    found = true;
-                                }
-                            }
-                            if (!found) break;
-                            std::error_code sec;
-                            const uint64_t ssz =
-                                static_cast<uint64_t>(fs::file_size(patches[best_idx].path, sec));
-                            if (sec) break;
-                            acc += ssz;
-                            relax_cost(best_from, acc);
-                            cur_v = best_from;
-                        }
-                    }
-
-                    // Sort declared rollups by from ascending, then walk backwards from highest
-                    // `from` down so chained sealed segments accumulate their exact suffix cost.
-                    std::sort(rollups.begin(), rollups.end(),
-                              [](const casvfs::IngestReport::ReleasePatchEntry& a,
-                                 const casvfs::IngestReport::ReleasePatchEntry& b) {
-                                  if (a.from != b.from) return a.from < b.from;
-                                  return a.to < b.to;
-                              });
-                    for (size_t ri = rollups.size(); ri > 0; --ri) {
-                        const auto& r = rollups[ri - 1];
-                        if (r.from >= r.to || r.to > newest) continue;
-                        const auto eit = edges.find({r.from, r.to});
-                        if (eit == edges.end()) continue;
-                        const size_t pidx = eit->second;
-                        if (patches[pidx].patch_id != r.patch_id) continue;
-                        std::error_code sec;
-                        const uint64_t rsz =
-                            static_cast<uint64_t>(fs::file_size(patches[pidx].path, sec));
-                        if (sec || rsz == 0) continue;
-                        const auto cit = cost_to_newest.find(r.to);
-                        if (cit == cost_to_newest.end()) continue;
-                        if (rsz >= budget || cit->second >= budget - rsz) continue;
-                        live.insert(pidx);
-                        relax_cost(r.from, rsz + cit->second);
-                    }
-                }
-            }
-        }
-
-        for (size_t i = 0; i < patches.size(); ++i) {
-            const auto& pf = patches[i];
-            const auto key = std::make_pair(pf.from, pf.to);
-            const bool is_best = edges.at(key) == i;
-            if (!is_best || live.count(i) == 0) continue;
-
-            const std::string label = pf.rel +
-                                      " (base v" + std::to_string(pf.manifest.base_version) +
-                                      ", p" + std::to_string(pf.patch_id) + ")";
-            std::set<casvfs::PackHash16> referenced;
-            for (const auto& pv : pf.manifest.manifest.pack_table) {
-                const std::string name = pack_rel_path(layout, pv.pack_hash);
-                keep.insert(name);
-                keep_reason[name].push_back(pf.manifest.base_version);
-                referenced.insert(pv.pack_hash);
-            }
-            if (verbose) {
-                std::cout << "  patch " << label << " keeps " << referenced.size()
-                          << " historical pack volume(s)\n";
-            }
-        }
-
-        // Name the patches that lead nowhere: an operator who expected a chain to work should see
-        // which edge broke it, and which files are now merely occupying the directory.
-        for (size_t i = 0; i < patches.size(); ++i) {
-            const auto& pf = patches[i];
-            const auto key = std::make_pair(pf.from, pf.to);
-            if (edges.at(key) != i) {
-                std::error_code dsec;
-                const uint64_t dsz = static_cast<uint64_t>(fs::file_size(pf.path, dsec));
-                droppable_patches.push_back(DroppablePatch{pf.rel, dsec ? 0 : dsz});
-                drop_patch_bytes += dsec ? 0 : dsz;
-                std::cerr << "note: " << pf.rel
-                          << " is superseded by a newer patch_id for v" << pf.from << "->v" << pf.to
-                          << "; its packs are not counted\n";
-                continue;
-            }
-            if (live.count(i) != 0) continue;
-            {
-                std::error_code dsec;
-                const uint64_t dsz = static_cast<uint64_t>(fs::file_size(pf.path, dsec));
-                droppable_patches.push_back(DroppablePatch{pf.rel, dsec ? 0 : dsz});
-                drop_patch_bytes += dsec ? 0 : dsz;
-            }
-            // Two different reasons, two different messages: a chain that got too expensive is a
-            // decision, one that has a hole is a problem. Saying "no patch onwards" for a budget
-            // cut would send an operator looking for a missing file that is right there.
-            // Three reasons, told apart because each sends an operator somewhere different.
-            bool superseded_by_nearer = false;
-            for (const auto& kv : edges) {
-                if (kv.first.second != pf.to || kv.first.first <= pf.from) continue;
-                if (kv.first.first < pf.to && live.count(kv.second) != 0) {
-                    superseded_by_nearer = true;
-                    break;
-                }
-            }
-
-            // Order matters: a shortcut past a version that has its own patch is not "dead", and
-            // saying so would send an operator looking for a file that is right there.
-            if (superseded_by_nearer) {
-                std::cerr << "note: " << pf.rel
-                          << " shortcuts past v" << pf.to
-                          << ", which has its own patch onwards; the nearer steps are used\n";
-            } else if (stop_reason == "budget" && pf.to <= stop_at) {
-                std::cerr << "note: " << pf.rel
-                          << " is not counted: the chain was cut at v" << stop_at
-                          << " because it already reached the manifest's size\n";
-            } else {
-                std::cerr << "warning: " << pf.rel
-                          << " does not lead to v" << newest << " (its target v" << pf.to
-                          << " has no patch onwards); nothing keeps it\n";
+        for (const auto& r : idx.rollup_patches) {
+            if (!mark_with_hash32(marked_patches, "rollup patch", rf.version,
+                                  r.bytes, r.blake3, mark_err)) {
+                std::cerr << "ERROR [v" << rf.version << "] " << mark_err << "\n"
+                          << "retain ABORTED: refusing to delete any files\n";
+                return 1;
             }
         }
     }
 
-    // Classify every pack volume on disk using strict bidirectional path template parsing.
-    struct PackFile {
-        std::string        name;
-        casvfs::PackHash16 hash{};
-        uint64_t           bytes = 0;
+    // -------------------------------------------------------------------------
+    // Phase 2: VERIFY (and expand manifest/patch -> pack references).
+    // -------------------------------------------------------------------------
+    std::vector<std::string> verify_errors;
+    auto verify_object_file = [&](const char* kind,
+                                  const std::string& full_path,
+                                  const casvfs::PackHash16& expected_h16,
+                                  const MarkedObject& obj) -> bool {
+        std::error_code sec;
+        if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(full_path), sec) || sec) {
+            verify_errors.push_back("MISSING " + std::string(kind) + " [" +
+                                    format_version_set(obj.versions) + "]: " + full_path);
+            return false;
+        }
+        const uint64_t disk_size =
+            static_cast<uint64_t>(fs::file_size(casvfs::fsutf8::path_from_utf8(full_path), sec));
+        if (sec) {
+            verify_errors.push_back("UNREADABLE " + std::string(kind) + " [" +
+                                    format_version_set(obj.versions) + "]: " + full_path +
+                                    " (" + sec.message() + ")");
+            return false;
+        }
+        if (disk_size != obj.expected_bytes) {
+            verify_errors.push_back("SIZE MISMATCH " + std::string(kind) + " [" +
+                                    format_version_set(obj.versions) + "]: " + full_path +
+                                    " (expected " + std::to_string(obj.expected_bytes) +
+                                    " B, on disk " + std::to_string(disk_size) + " B)");
+            return false;
+        }
+        if (verify_hash) {
+            casvfs::Hash32 got_hash{};
+            uint64_t hashed_size = 0;
+            std::string hash_err;
+            if (!stream_blake3_file(full_path, got_hash, hashed_size, hash_err)) {
+                verify_errors.push_back("READ ERROR " + std::string(kind) + " [" +
+                                        format_version_set(obj.versions) + "]: " + hash_err);
+                return false;
+            }
+            if (hashed_size != obj.expected_bytes) {
+                verify_errors.push_back("SIZE MISMATCH " + std::string(kind) + " [" +
+                                        format_version_set(obj.versions) + "]: " + full_path);
+                return false;
+            }
+            if (casvfs::hash32_to_pack_hash16(got_hash) != expected_h16) {
+                verify_errors.push_back("HASH MISMATCH " + std::string(kind) + " [" +
+                                        format_version_set(obj.versions) + "]: " + full_path +
+                                        " (filename hash " + casvfs::pack_hash_hex(expected_h16) +
+                                        " != content " +
+                                        casvfs::pack_hash_hex(casvfs::hash32_to_pack_hash16(got_hash)) +
+                                        ")");
+                return false;
+            }
+            if (obj.has_hash32 && got_hash != obj.expected_hash32) {
+                verify_errors.push_back("BLAKE3 MISMATCH " + std::string(kind) + " [" +
+                                        format_version_set(obj.versions) + "]: " + full_path +
+                                        " (expected " + casvfs::to_hex(obj.expected_hash32) +
+                                        ", got " + casvfs::to_hex(got_hash) + ")");
+                return false;
+            }
+        }
+        return true;
     };
-    std::vector<PackFile> kept, droppable;
-    uint64_t keep_bytes = 0, drop_bytes = 0;
+
+    for (const auto& kv : marked_manifests) {
+        const std::string rel = casvfs::manifest_rel_path(layout, kv.first);
+        const std::string full = casvfs::join_layout_path(cdn_dir, rel);
+        if (!verify_object_file("manifest", full, kv.first, kv.second)) continue;
+        casvfs::Manifest m{};
+        if (!casvfs::load_manifest_file(full, m)) {
+            verify_errors.push_back("CORRUPT manifest [" +
+                                    format_version_set(kv.second.versions) + "]: " + full);
+            continue;
+        }
+        for (const auto& pv : m.pack_table) {
+            std::string pack_err;
+            if (!mark_pack(pv, kv.second.versions, pack_err)) {
+                verify_errors.push_back("ERROR [" + format_version_set(kv.second.versions) +
+                                        "]: " + pack_err);
+            }
+        }
+    }
+
+    for (const auto& kv : marked_patches) {
+        const std::string rel = casvfs::patch_rel_path(layout, kv.first);
+        const std::string full = casvfs::join_layout_path(cdn_dir, rel);
+        if (!verify_object_file("patch", full, kv.first, kv.second)) continue;
+        casvfs::PatchManifest pm{};
+        if (!casvfs::load_patch_manifest_file(full, pm)) {
+            verify_errors.push_back("CORRUPT patch [" +
+                                    format_version_set(kv.second.versions) + "]: " + full);
+            continue;
+        }
+        for (const auto& pv : pm.manifest.pack_table) {
+            std::string pack_err;
+            if (!mark_pack(pv, kv.second.versions, pack_err)) {
+                verify_errors.push_back("ERROR [" + format_version_set(kv.second.versions) +
+                                        "]: " + pack_err);
+            }
+        }
+    }
+
+    for (const auto& kv : marked_packs) {
+        const std::string rel = casvfs::pack_rel_path(layout, kv.first);
+        const std::string full = casvfs::join_layout_path(cdn_dir, rel);
+        verify_object_file("pack", full, kv.first, kv.second);
+    }
+
+    if (!verify_errors.empty()) {
+        for (const auto& e : verify_errors) {
+            std::cerr << "  " << e << "\n";
+        }
+        std::cerr << "retain ABORTED: " << verify_errors.size()
+                  << " integrity error(s) found; no files were deleted\n";
+        return 1;
+    }
+
+    const size_t verified_objects =
+        marked_manifests.size() + marked_patches.size() + marked_packs.size();
+
+    // -------------------------------------------------------------------------
+    // Phase 3: SWEEP - classify strictly matching files not in the live set.
+    // -------------------------------------------------------------------------
+    struct SweepEntry {
+        std::string rel;
+        std::string full;
+        uint64_t    bytes = 0;
+        std::string reason;
+    };
+    std::vector<SweepEntry> deletable;
+    std::set<std::string> seen_deletable_full;
+    std::set<std::string> ignored_strays;
+
+    auto is_any_known_layout_rel = [&](const std::string& rel) -> bool {
+        casvfs::PackHash16 h{};
+        uint32_t v = 0;
+        return casvfs::parse_pack_rel_path(layout, rel, h) ||
+               casvfs::parse_manifest_rel_path(layout, rel, h) ||
+               casvfs::parse_patch_rel_path(layout, rel, h) ||
+               casvfs::parse_release_rel_path(layout, rel, v) ||
+               casvfs::parse_build_record_rel_path(layout, rel, v) ||
+               casvfs::parse_md5_sidecar_rel_path(layout, rel, v);
+    };
+
+    // For --verbose provenance: remember which pruned/orphaned manifest versions referenced packs.
+    std::map<casvfs::PackHash16, std::set<uint32_t>> orphan_pack_versions;
+
+    auto stat_bytes = [](const std::string& full_path) -> uint64_t {
+        std::error_code sec;
+        const uint64_t sz =
+            static_cast<uint64_t>(fs::file_size(casvfs::fsutf8::path_from_utf8(full_path), sec));
+        return sec ? 0ull : sz;
+    };
+
+    // 3a. Orphaned manifests under cdn_dir.
+    {
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::string scan_err;
+        if (!casvfs::scan_layout_files(cdn_dir, layout.manifest, entries, scan_err)) {
+            std::cerr << scan_err << "; refusing to delete anything\n";
+            return 1;
+        }
+        for (const auto& kv : entries) {
+            casvfs::PackHash16 h{};
+            if (!casvfs::parse_manifest_rel_path(layout, kv.first, h)) {
+                if (!is_any_known_layout_rel(kv.first)) ignored_strays.insert(kv.first);
+                continue;
+            }
+            if (marked_manifests.find(h) != marked_manifests.end()) continue;
+            if (!seen_deletable_full.insert(kv.second).second) continue;
+            std::string reason = "unreferenced manifest";
+            if (verbose) {
+                casvfs::Manifest om{};
+                if (casvfs::load_manifest_file(kv.second, om)) {
+                    for (const auto& pv : om.pack_table) {
+                        orphan_pack_versions[pv.pack_hash].insert(om.version);
+                    }
+                    if (live_versions.count(om.version) == 0) {
+                        reason = casvfs::release_rel_path(layout, om.version) +
+                                 " absent (v" + std::to_string(om.version) + " manifest)";
+                    } else {
+                        reason = "superseded v" + std::to_string(om.version) + " manifest";
+                    }
+                }
+            }
+            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second),
+                                           std::move(reason)});
+        }
+    }
+
+    // 3b. Orphaned patches under cdn_dir.
+    {
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::string scan_err;
+        if (!casvfs::scan_layout_files(cdn_dir, layout.patch, entries, scan_err)) {
+            std::cerr << scan_err << "; refusing to delete anything\n";
+            return 1;
+        }
+        for (const auto& kv : entries) {
+            casvfs::PackHash16 h{};
+            if (!casvfs::parse_patch_rel_path(layout, kv.first, h)) {
+                if (!is_any_known_layout_rel(kv.first)) ignored_strays.insert(kv.first);
+                continue;
+            }
+            if (marked_patches.find(h) != marked_patches.end()) continue;
+            if (!seen_deletable_full.insert(kv.second).second) continue;
+            std::string reason = "unreferenced patch";
+            if (verbose) {
+                casvfs::PatchManifest op{};
+                if (casvfs::load_patch_manifest_file(kv.second, op)) {
+                    if (live_versions.count(op.target_version) == 0) {
+                        reason = casvfs::release_rel_path(layout, op.target_version) +
+                                 " absent (patch v" + std::to_string(op.base_version) + "->v" +
+                                 std::to_string(op.target_version) + ")";
+                    } else {
+                        reason = "superseded patch v" + std::to_string(op.base_version) + "->v" +
+                                 std::to_string(op.target_version);
+                    }
+                }
+            }
+            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second),
+                                           std::move(reason)});
+        }
+    }
+
+    // 3c. Orphaned packs under cdn_dir.
     {
         std::vector<std::pair<std::string, std::string>> entries;
         std::string scan_err;
         if (!casvfs::scan_layout_files(cdn_dir, layout.pack, entries, scan_err)) {
-            std::cerr << scan_err << "\n";
+            std::cerr << scan_err << "; refusing to delete anything\n";
             return 1;
         }
         for (const auto& kv : entries) {
-            PackFile file{};
-            file.name = kv.first;
-            if (!parse_pack_rel_path(layout, file.name, file.hash)) {
-                const fs::path full_p = casvfs::fsutf8::path_from_utf8(kv.second);
-                const std::string fname = casvfs::fsutf8::utf8_from_path(full_p.filename());
-                const bool looks_like_stray_pack =
-                    full_p.extension() == ".bin" &&
-                    fname.rfind("manifest", 0) != 0 &&
-                    (fname.rfind("pack_", 0) == 0 || file.name.find('/') != std::string::npos);
-                if (looks_like_stray_pack) {
-                    std::cout.flush();
-                    std::cerr << "note: ignoring " << file.name
-                              << " (does not match pack-path '" << layout.pack << "')\n";
-                }
+            casvfs::PackHash16 h{};
+            if (!casvfs::parse_pack_rel_path(layout, kv.first, h)) {
+                if (!is_any_known_layout_rel(kv.first)) ignored_strays.insert(kv.first);
                 continue;
             }
-            std::error_code stat_ec;
-            file.bytes = static_cast<uint64_t>(
-                fs::file_size(casvfs::fsutf8::path_from_utf8(kv.second), stat_ec));
-            if (stat_ec) file.bytes = 0;
-            if (keep.count(file.name) != 0) {
-                kept.push_back(file);
-                keep_bytes += file.bytes;
+            if (marked_packs.find(h) != marked_packs.end()) continue;
+            if (!seen_deletable_full.insert(kv.second).second) continue;
+            std::string reason = "unreferenced pack";
+            if (verbose) {
+                const auto oit = orphan_pack_versions.find(h);
+                if (oit != orphan_pack_versions.end() && !oit->second.empty()) {
+                    bool all_pruned = true;
+                    for (uint32_t v : oit->second) {
+                        if (live_versions.count(v) != 0) all_pruned = false;
+                    }
+                    if (all_pruned) {
+                        const uint32_t first_v = *oit->second.begin();
+                        reason = casvfs::release_rel_path(layout, first_v) +
+                                 " absent (referenced only by orphaned " +
+                                 format_version_set(oit->second) + " manifest)";
+                    } else {
+                        reason = "referenced only by superseded " +
+                                 format_version_set(oit->second) + " manifest";
+                    }
+                }
+            }
+            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second),
+                                           std::move(reason)});
+        }
+    }
+
+    // 3d. Orphaned build records under effective_meta_dir.
+    {
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::string scan_err;
+        if (!casvfs::scan_layout_files(effective_meta_dir, layout.build, entries, scan_err)) {
+            std::cerr << scan_err << "; refusing to delete anything\n";
+            return 1;
+        }
+        for (const auto& kv : entries) {
+            uint32_t ver = 0;
+            if (!casvfs::parse_build_record_rel_path(layout, kv.first, ver)) continue;
+            if (live_versions.count(ver) != 0) continue;
+            if (!seen_deletable_full.insert(kv.second).second) continue;
+            const std::string reason = casvfs::release_rel_path(layout, ver) + " absent";
+            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second), reason});
+        }
+    }
+
+    // 3e. Orphaned md5 sidecars under effective_meta_dir.
+    {
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::string scan_err;
+        if (!casvfs::scan_layout_files(effective_meta_dir, layout.md5, entries, scan_err)) {
+            std::cerr << scan_err << "; refusing to delete anything\n";
+            return 1;
+        }
+        for (const auto& kv : entries) {
+            uint32_t ver = 0;
+            if (!casvfs::parse_md5_sidecar_rel_path(layout, kv.first, ver)) continue;
+            if (live_versions.count(ver) != 0) continue;
+            if (!seen_deletable_full.insert(kv.second).second) continue;
+            const std::string reason = casvfs::release_rel_path(layout, ver) + " absent";
+            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second), reason});
+        }
+    }
+
+    std::sort(deletable.begin(), deletable.end(),
+              [](const SweepEntry& a, const SweepEntry& b) {
+                  if (a.rel != b.rel) return a.rel < b.rel;
+                  return a.full < b.full;
+              });
+
+    uint64_t deletable_bytes = 0;
+    for (const auto& d : deletable) deletable_bytes += d.bytes;
+
+    uint64_t reclaimed_bytes = 0;
+    bool had_unlink_error = false;
+    if (apply) {
+        for (const auto& d : deletable) {
+            std::error_code rm_ec;
+            if (fs::remove(casvfs::fsutf8::path_from_utf8(d.full), rm_ec) && !rm_ec) {
+                reclaimed_bytes += d.bytes;
             } else {
-                droppable.push_back(file);
-                drop_bytes += file.bytes;
+                std::cerr << "ERROR deleting " << d.full << ": "
+                          << (rm_ec ? rm_ec.message() : "remove returned false") << "\n";
+                had_unlink_error = true;
             }
         }
     }
-    auto by_name = [](const PackFile& a, const PackFile& b) { return a.name < b.name; };
-    std::sort(kept.begin(), kept.end(), by_name);
-    std::sort(droppable.begin(), droppable.end(), by_name);
 
-    std::cout << "Retention floor: v" << floor_version << "\n\n";
-
-    std::vector<std::string> missing;
-    for (const auto& name : keep) {
-        const fs::path full =
-            casvfs::fsutf8::path_from_utf8(casvfs::join_layout_path(cdn_dir, name));
-        if (!fs::exists(full, ec)) missing.push_back(name);
-    }
-    if (!missing.empty()) {
-        std::cout.flush();
-        std::cerr << "MISSING: " << missing.size()
-                  << " pack volume(s) are still referenced but not in " << cdn_dir << ":\n";
-        for (const auto& name : missing) std::cerr << "  " << name << "\n";
-    }
-
-    std::cout << "Must keep (" << kept.size() << ", " << cli_progress::human_bytes(keep_bytes) << "):\n";
-    for (const auto& file : kept) {
-        std::cout << "  " << file.name;
-        if (verbose) {
-            std::cout << "   used by";
-            auto& users = keep_reason[file.name];
-            std::sort(users.begin(), users.end());
-            users.erase(std::unique(users.begin(), users.end()), users.end());
-            for (uint32_t v : users) std::cout << " v" << v;
+    if (json_out) {
+        std::cout << "{\n"
+                  << "  \"applied\": " << (apply ? "true" : "false") << ",\n"
+                  << "  \"verify_hash\": " << (verify_hash ? "true" : "false") << ",\n"
+                  << "  \"checked_releases\": " << release_files.size() << ",\n"
+                  << "  \"verified_objects\": " << verified_objects << ",\n"
+                  << "  \"deletable_files\": [";
+        for (size_t i = 0; i < deletable.size(); ++i) {
+            std::cout << (i == 0 ? "\n" : ",\n")
+                      << "    { \"path\": \""
+                      << casvfs::detail::json_escape(deletable[i].rel)
+                      << "\", \"bytes\": " << deletable[i].bytes << " }";
         }
-        std::cout << "  " << cli_progress::human_bytes(file.bytes) << "\n";
+        std::cout << (deletable.empty() ? "]" : "\n  ]") << ",\n"
+                  << "  \"deletable_bytes\": " << deletable_bytes << ",\n"
+                  << "  \"reclaimed_bytes\": " << reclaimed_bytes << "\n"
+                  << "}\n";
+        return had_unlink_error ? 1 : 0;
     }
 
-    std::cout << "\nDeletable, nothing references them (" << droppable.size() << ", "
-              << cli_progress::human_bytes(drop_bytes) << "):\n";
-    if (droppable.empty()) {
+    std::cout << "Checked releases: " << release_files.size()
+              << "  (" << format_version_set(live_versions) << ")\n"
+              << "Verified objects: " << verified_objects
+              << "  (manifests=" << marked_manifests.size()
+              << ", patches=" << marked_patches.size()
+              << ", packs=" << marked_packs.size()
+              << (verify_hash ? ", blake3=OK" : "") << ")\n\n";
+
+    if (verbose) {
+        std::cout << "Live objects:\n";
+        for (const auto& kv : marked_manifests) {
+            std::cout << "  " << casvfs::manifest_rel_path(layout, kv.first)
+                      << "   used by " << format_version_set(kv.second.versions)
+                      << "  " << cli_progress::human_bytes(kv.second.expected_bytes) << "\n";
+        }
+        for (const auto& kv : marked_patches) {
+            std::cout << "  " << casvfs::patch_rel_path(layout, kv.first)
+                      << "   used by " << format_version_set(kv.second.versions)
+                      << "  " << cli_progress::human_bytes(kv.second.expected_bytes) << "\n";
+        }
+        for (const auto& kv : marked_packs) {
+            std::cout << "  " << casvfs::pack_rel_path(layout, kv.first)
+                      << "   used by " << format_version_set(kv.second.versions)
+                      << "  " << cli_progress::human_bytes(kv.second.expected_bytes) << "\n";
+        }
+        std::cout << "\n";
+    }
+
+    std::cout << (apply ? "Deleted" : "Deletable") << " unreferenced files ("
+              << deletable.size() << ", " << cli_progress::human_bytes(deletable_bytes) << "):\n";
+    if (deletable.empty()) {
         std::cout << "  (none)\n";
     } else {
-        for (const auto& file : droppable) {
-            std::cout << "  " << file.name;
-            if (verbose) std::cout << "  " << cli_progress::human_bytes(file.bytes);
+        for (const auto& d : deletable) {
+            std::cout << "  " << d.rel;
+            if (verbose) {
+                std::cout << "  " << cli_progress::human_bytes(d.bytes)
+                          << "  [" << d.reason << "]";
+            }
             std::cout << "\n";
         }
     }
-
-    if (!droppable_patches.empty()) {
-        std::sort(droppable_patches.begin(), droppable_patches.end(),
-                  [](const DroppablePatch& a, const DroppablePatch& b) { return a.rel < b.rel; });
-        std::cout << "\nDeletable patches (" << droppable_patches.size() << ", "
-                  << cli_progress::human_bytes(drop_patch_bytes) << "):\n";
-        for (const auto& dp : droppable_patches) {
-            std::cout << "  " << dp.rel;
-            if (verbose) std::cout << "  " << cli_progress::human_bytes(dp.bytes);
-            std::cout << "\n";
+    if (!ignored_strays.empty()) {
+        std::cout << "\nIgnored non-matching files (" << ignored_strays.size()
+                  << ", left untouched):\n";
+        for (const auto& s : ignored_strays) {
+            std::cout << "  " << s << "\n";
         }
     }
-
-    return missing.empty() ? 0 : 1;
+    if (apply) {
+        std::cout << "\nReclaimed: " << cli_progress::human_bytes(reclaimed_bytes) << "\n";
+    }
+    return had_unlink_error ? 1 : 0;
 }
 
 // Confirms that every pack volume a manifest references exists and covers the byte ranges it
@@ -2840,11 +2955,13 @@ int cmd_retain(int argc, char** argv) {
 int cmd_verify(int argc, char** argv) {
     std::string manifest_path;
     std::string cdn_dir;
+    std::string meta_dir;
     casvfs::PathLayout layout{};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--manifest") && i + 1 < argc) manifest_path = argv[++i];
         else if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
+        else if (a == "--meta-dir" && i + 1 < argc) meta_dir = argv[++i];
         else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
                  lo != ArgOutcome::not_mine) {
             if (lo == ArgOutcome::bad_value) return 1;
@@ -2855,7 +2972,7 @@ int cmd_verify(int argc, char** argv) {
         }
     }
     if (manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli verify --manifest <path> [--cdn <dir>]\n"
+        std::cerr << "Usage: casvfs_cli verify --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>]\n"
                      "  Checks that every pack volume the manifest references exists and holds the\n"
                      "  byte ranges the plan points at. Defaults to the CDN root inferred from the\n"
                      "  manifest path. Read-only; exits 1 on any problem.\n";
@@ -2868,16 +2985,23 @@ int cmd_verify(int argc, char** argv) {
             return 1;
         }
     }
-    if (cdn_dir.empty()) cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
     {
+        uint32_t bare_ver = 0;
+        const bool is_bare_version = parse_u32(manifest_path, bare_ver);
+        if (cdn_dir.empty() && !is_bare_version) {
+            cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
+        }
         std::string resolve_err;
         const std::string resolved =
-            resolve_manifest_arg(manifest_path, cdn_dir, {}, layout, resolve_err);
+            resolve_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, resolve_err);
         if (!resolve_err.empty()) {
             std::cerr << resolve_err << "\n";
             return 1;
         }
         manifest_path = resolved;
+        if (cdn_dir.empty()) {
+            cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
+        }
     }
 
     ReleaseRefs refs{};
@@ -2981,7 +3105,20 @@ int main(int argc, char** argv) {
     if (cmd == "dump")          return cmd_dump(argc, argv);
     if (cmd == "ls")            return cmd_ls(argc, argv);
     if (cmd == "activate")      return cmd_activate(argc, argv);
-    if (cmd == "gc")            return cmd_gc(argc, argv);
+    if (cmd == "gc") {
+        bool has_store = false;
+        bool has_cdn_flag = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--store") has_store = true;
+            if (a == "--cdn" || a == "--out" || a == "--apply" ||
+                a == "--verify-hash" || a == "--json") {
+                has_cdn_flag = true;
+            }
+        }
+        if (has_cdn_flag && !has_store) return cmd_retain(argc, argv);
+        return cmd_gc(argc, argv);
+    }
     if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
     if (cmd == "inspect")       return cmd_inspect(argc, argv);
     if (cmd == "retain")        return cmd_retain(argc, argv);

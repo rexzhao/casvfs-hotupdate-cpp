@@ -267,11 +267,6 @@ private:
     bool                open_       = false;
 };
 
-std::string manifest_file_path(const std::string& output_dir, const PathLayout& layout,
-                               uint32_t version) {
-    return join_layout_path(output_dir, manifest_rel_path(layout, version));
-}
-
 std::string release_index_path(const std::string& output_dir, const PathLayout& layout,
                                uint32_t version) {
     return join_layout_path(output_dir, release_rel_path(layout, version));
@@ -532,64 +527,55 @@ std::vector<uint8_t> slurp(const std::string& path) {
     return buf;
 }
 
-// One candidate patch found in the output directory, keyed by the pair it bridges.
-struct PatchOnDisk {
-    uint32_t from     = 0;
-    uint32_t to       = 0;
-    uint32_t patch_id = 0;
-    std::string path;
-};
+// Builds the verified single-step patch chain for `opts.version` directly from `prev_idx.patches`
+// plus this run's newly emitted single-step patch. Never scans the patch/ directory: release json
+// is the sole authority for which patches belong to the chain, so stray or abandoned patch files
+// on disk cannot leak into a release index.
+//
+// Each inherited step is checked on disk (existence, exact size, exact blake3). An unreadable or
+// corrupted step clears everything before and including it so the surviving tail stays contiguous.
+void build_chain_from_release(const std::string& output_dir,
+                              const PathLayout& layout,
+                              uint32_t prev_version,
+                              const std::vector<IngestReport::ReleasePatchEntry>& prev_chain,
+                              const IngestReport::ReleasePatchEntry* new_step,
+                              std::vector<IngestReport::ReleasePatchEntry>& out) {
+    out.clear();
+    if (new_step == nullptr) return;
 
-// Every parseable patch in `dir`, keeping only the highest patch_id per (from, to). A re-pack that
-// reused an id leaves several files behind; the newest id is the one the release should name.
-std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> scan_patches(const std::string& dir,
-                                                                  const PathLayout& layout) {
-    std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk> out;
-    std::vector<std::pair<std::string, std::string>> files;
-    std::string ignored_err;
-    if (!scan_layout_files(dir, layout.patch, files, ignored_err)) return out;
-    for (const auto& kv : files) {
-        uint32_t f = 0, t = 0, pid = 0;
-        if (!parse_patch_rel_path(layout, kv.first, f, t, pid)) continue;
-        auto key = std::make_pair(f, t);
-        auto existing = out.find(key);
-        if (existing == out.end() || pid > existing->second.patch_id) {
-            out[key] = PatchOnDisk{f, t, pid, kv.second};
+    // Validate inherited chain from prev_tip's release json.
+    std::vector<IngestReport::ReleasePatchEntry> verified;
+    verified.reserve(prev_chain.size() + 1);
+    if (!prev_chain.empty() && prev_chain.back().to == prev_version) {
+        for (const auto& step : prev_chain) {
+            if (step.from == 0 || step.from >= step.to || step.bytes == 0) {
+                verified.clear();
+                continue;
+            }
+            if (!verified.empty() && verified.back().to != step.from) {
+                verified.clear();
+            }
+            const std::string p = join_layout_path(
+                output_dir, patch_rel_path(layout, hash32_to_pack_hash16(step.blake3)));
+            const std::vector<uint8_t> bytes = slurp(p);
+            if (bytes.empty() || bytes.size() != step.bytes ||
+                blake3_hash(bytes.data(), bytes.size()) != step.blake3) {
+                std::fprintf(stderr,
+                             "warning: cannot read or verify %s; the patch chain will stop there\n",
+                             p.c_str());
+                verified.clear();
+                continue;
+            }
+            verified.push_back(step);
+        }
+        // Only keep the inherited tail if it actually connects to prev_version.
+        if (!verified.empty() && verified.back().to != prev_version) {
+            verified.clear();
         }
     }
-    return out;
-}
 
-// Builds the chain that ends at `version`, walking backwards through `available` and stopping at
-// the first gap. Ascending order out.
-//
-// Two choices, both load-bearing:
-//
-//   * The predecessor picked at each step is the *nearest* one - the largest `from` below the
-//     cursor. A directory may hold both 100->101, 101->102 and a shortcut 100->102; taking the
-//     shortcut would skip v101, so a client on v101 could no longer move at all, and 101->102
-//     would look unreachable to retention. Nearest-first keeps every intermediate version on the
-//     path.
-//   * Truncating rather than erroring is deliberate: a release whose predecessor skipped its patch
-//     is still shippable, and the honest answer is a shorter chain. A chain with a hole would have
-//     the client applying a patch to a version it does not have.
-std::vector<PatchOnDisk> collect_chain(const std::map<std::pair<uint32_t, uint32_t>, PatchOnDisk>& available,
-                                       uint32_t base_version, uint32_t version) {
-    std::vector<PatchOnDisk> reversed;
-    uint32_t cursor = version;
-    while (cursor > base_version) {
-        const PatchOnDisk* step = nullptr;
-        for (const auto& kv : available) {
-            if (kv.second.to != cursor || kv.second.from >= kv.second.to) continue;
-            // Ascending iteration, so the last match is the nearest predecessor.
-            if (step == nullptr || kv.second.from > step->from) step = &kv.second;
-        }
-        if (step == nullptr) break;
-        reversed.push_back(*step);
-        cursor = step->from;
-    }
-    std::reverse(reversed.begin(), reversed.end());
-    return reversed;
+    verified.push_back(*new_step);
+    out = std::move(verified);
 }
 
 } // namespace
@@ -677,6 +663,29 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
     }
+    // Also check release/ on disk (meta_dir and output_dir) so even a caller passing an explicit
+    // subset of previous_manifests cannot silently re-pack a version older than the newest release.
+    {
+        uint32_t newest_on_disk = 0;
+        for (const std::string& rdir : {meta_dir, opts.output_dir}) {
+            std::vector<std::pair<std::string, std::string>> rel_files;
+            std::string scan_err;
+            if (!scan_layout_files(rdir, opts.path_layout.release, rel_files, scan_err)) continue;
+            for (const auto& kv : rel_files) {
+                uint32_t v = 0;
+                if (!parse_release_rel_path(opts.path_layout, kv.first, v)) continue;
+                if (v > newest_on_disk) newest_on_disk = v;
+            }
+        }
+        if (newest_on_disk > opts.version) {
+            out_error = "cannot pack v" + std::to_string(opts.version) +
+                        ": v" + std::to_string(newest_on_disk) +
+                        " already exists and is newer. Re-packing an older version would "
+                        "invalidate the patches and the retention chain that descend from it - "
+                        "pack the newest version, or move forward to a new one.";
+            return false;
+        }
+    }
 
     // Sort previous manifests ascending by version so newest always overwrites older locations.
     std::vector<const Manifest*> prev_ordered;
@@ -698,29 +707,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::stable_sort(prev_ordered.begin(), prev_ordered.end(),
                      [](const Manifest* a, const Manifest* b) { return a->version < b->version; });
     const Manifest* newest_prev = prev_ordered.empty() ? nullptr : prev_ordered.back();
-
-    // Re-packing a version overwrites its manifest, so every volume only that manifest named is
-    // an orphan the moment this run commits - nothing written from here on can refer to it.
-    // Developing a version means packing it repeatedly, and without this each attempt leaves a
-    // full set of dead volumes behind.
-    //
-    // A release for a *new* version must not do this: its predecessor's manifest stays on disk
-    // and still points into those volumes, and they are exactly what the next release copies its
-    // unchanged chunks out of. Packing an older version is refused above, so a re-pack can never
-    // have a successor that still depends on it.
-    Manifest overwritten_manifest{};
-    bool overwriting_own_manifest = false;
-    {
-        const std::string self_path =
-            manifest_file_path(opts.output_dir, opts.path_layout, opts.version);
-        std::error_code self_ec;
-        if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(self_path), self_ec) && !self_ec) {
-            if (load_manifest_file(self_path, overwritten_manifest) &&
-                overwritten_manifest.version == opts.version) {
-                overwriting_own_manifest = true;
-            }
-        }
-    }
 
     for (const Manifest* pm : prev_ordered) {
         const bool is_newest = (pm == newest_prev);
@@ -1309,10 +1295,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Build Manifest::pack_table: only volumes actually referenced by this release, deduplicated
     // and sorted deterministically by pack_hash.
     std::map<PackHash16, PackVolumeEntry> live_pack_map;
-    // Kept past the manifest's scope: deleting the volumes this run orphaned happens after the
-    // commit, and this is the only place the surviving set is known.
-    std::unordered_set<PackHash16, PackHash16Hash> published_packs;
-    published_packs.reserve(64);
     for (const auto& kv : env_chunk_order) {
         for (const Hash32& cid : kv.second) {
             const auto fit = final_chunk_loc.find(cid);
@@ -1343,7 +1325,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     for (const auto& kv : live_pack_map) {
         const uint32_t idx = static_cast<uint32_t>(manifest.pack_table.size());
         manifest.pack_table.push_back(kv.second);
-        published_packs.insert(kv.first);
         pack_hash_to_idx[kv.first] = idx;
         if ((kv.second.flags & kPackFlagSealed) != 0) {
             out_report.sealed_pack_count++;
@@ -1410,143 +1391,66 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             manifest.envelopes.push_back(std::move(sealed));
         }
 
-        const std::string man_path = manifest_file_path(opts.output_dir, opts.path_layout, opts.version);
+        const std::vector<uint8_t> man_bytes = serialize_manifest(manifest);
+        if (man_bytes.empty()) {
+            out_error = "Failed to serialize manifest for v" + std::to_string(opts.version);
+            return false;
+        }
+        const Hash32 man_hash = blake3_hash(man_bytes.data(), man_bytes.size());
+        const PackHash16 man_hash16 = hash32_to_pack_hash16(man_hash);
+        const std::string man_rel = manifest_rel_path(opts.path_layout, man_hash16);
+        const std::string man_path = join_layout_path(opts.output_dir, man_rel);
         if (!ensure_parent_dir(man_path, out_error)) return false;
         entry_artifact.final_path = man_path;
         entry_artifact.stage_path = casvfs::VolumeStore::staging_path_for(man_path);
-        if (!save_manifest_file(entry_artifact.stage_path, manifest)) {
+        if (!VolumeStore::atomic_write_file(entry_artifact.stage_path, man_bytes.data(),
+                                            man_bytes.size())) {
             out_error = "Failed to write manifest: " + man_path;
             return false;
         }
-        out_report.manifest_path = man_path;
+        out_report.manifest_path  = man_path;
+        out_report.manifest_bytes = man_bytes.size();
+        out_report.manifest_hash  = man_hash;
         pack_writer.populate_report(out_report);
     }
 
     // Publish in dependency order: all pack volumes first, then the manifest that points into them.
+    // Pure append-only: pack NEVER deletes any published object (pack, manifest, or patch).
     if (!pack_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
 
-    // Delete what this re-pack orphaned. Only volumes exclusive to the overwritten manifest may be
-    // removed: any volume still referenced by the newly published manifest, by another version's
-    // manifest (passed in previous_manifests or present in output_dir), or by a patch targeting an
-    // earlier version must stay intact. If scanning or reading an older manifest/patch fails, skip
-    // the sweep rather than risk deleting a live historical volume.
-    if (overwriting_own_manifest) {
-        std::vector<PackHash16> candidates;
-        for (const auto& pv : overwritten_manifest.pack_table) {
-            if (published_packs.find(pv.pack_hash) == published_packs.end()) {
-                candidates.push_back(pv.pack_hash);
-            }
-        }
-        if (!candidates.empty()) {
-            std::unordered_set<PackHash16, PackHash16Hash> protected_packs = published_packs;
-            for (const auto& pm : opts.previous_manifests) {
-                if (pm.version == opts.version) continue;
-                for (const auto& pv : pm.pack_table) protected_packs.insert(pv.pack_hash);
-            }
-
-            bool scan_ok = true;
-            std::vector<std::pair<std::string, std::string>> manifest_files;
-            std::string scan_err;
-            if (!scan_layout_files(opts.output_dir, opts.path_layout.manifest, manifest_files,
-                                   scan_err)) {
-                scan_ok = false;
-            } else {
-                for (const auto& kv : manifest_files) {
-                    uint32_t ver = 0;
-                    if (!parse_manifest_rel_path(opts.path_layout, kv.first, ver)) continue;
-                    if (ver == opts.version) continue;
-                    Manifest other{};
-                    if (!load_manifest_file(kv.second, other)) {
-                        scan_ok = false;
-                        break;
-                    }
-                    for (const auto& pv : other.pack_table) protected_packs.insert(pv.pack_hash);
-                }
-            }
-
-            if (scan_ok) {
-                std::vector<std::pair<std::string, std::string>> patch_files;
-                if (!scan_layout_files(opts.output_dir, opts.path_layout.patch, patch_files,
-                                       scan_err)) {
-                    scan_ok = false;
-                } else {
-                    for (const auto& kv : patch_files) {
-                        uint32_t from = 0, to = 0, pid = 0;
-                        if (!parse_patch_rel_path(opts.path_layout, kv.first, from, to, pid)) continue;
-                        if (to == opts.version) continue;
-                        PatchManifest pm{};
-                        if (!load_patch_manifest_file(kv.second, pm)) {
-                            scan_ok = false;
-                            break;
-                        }
-                        for (const auto& pv : pm.manifest.pack_table) {
-                            protected_packs.insert(pv.pack_hash);
-                        }
-                    }
-                }
-            }
-
-            if (!scan_ok) {
-                std::fprintf(stderr,
-                             "warning: skipping re-pack orphan pack cleanup (could not read all "
-                             "historical manifests/patches in %s)\n",
-                             opts.output_dir.c_str());
-            } else {
-                for (const auto& ph : candidates) {
-                    if (protected_packs.find(ph) != protected_packs.end()) continue;
-                    const std::string stale = join_layout_path(
-                        opts.output_dir, pack_rel_path(opts.path_layout, ph));
-                    std::error_code rm_ec;
-                    fs::remove(casvfs::fsutf8::path_from_utf8(stale), rm_ec);
-                }
-            }
-        }
-    }
-
-    // Remove any pre-existing patches targeting this version (single-step or roll-up) from a prior
-    // attempt. Once manifest_v<version>.bin has been replaced, every older *->version patch was
-    // computed against the overwritten build and is stale: leaving it behind would accumulate dead
-    // patch files (bumping patch_id to p0002, ...) and risk collect_chain() publishing an old
-    // attempt's patch when this re-pack skips patch generation (--no-patch, identical content, etc.).
-    {
-        std::vector<std::pair<std::string, std::string>> patch_files;
-        std::string scan_err;
-        if (scan_layout_files(opts.output_dir, opts.path_layout.patch, patch_files, scan_err)) {
-            for (const auto& kv : patch_files) {
-                uint32_t from = 0, to = 0, pid = 0;
-                if (!parse_patch_rel_path(opts.path_layout, kv.first, from, to, pid)) continue;
-                if (to != opts.version) continue;
-                std::error_code rm_ec;
-                fs::remove(casvfs::fsutf8::path_from_utf8(kv.second), rm_ec);
-            }
-        }
-    }
-
-    // Size and digest of what was just published, read back from disk. Both are published in the
-    // release index so a client can decide whether the manifest is worth its bytes before asking
-    // for it - which matters most for the releases where it is not.
+    // Read-back verification of the manifest just published: confirms the bytes on disk match the
+    // exact size and BLAKE3 digest we serialized (catches torn writes or filesystem corruption).
     {
         const std::vector<uint8_t> published = slurp(out_report.manifest_path);
         if (published.empty()) {
             out_error = "cannot read back the manifest just published: " + out_report.manifest_path;
             return false;
         }
-        out_report.manifest_bytes = published.size();
-        out_report.manifest_hash  = blake3_hash(published.data(), published.size());
+        if (published.size() != out_report.manifest_bytes ||
+            blake3_hash(published.data(), published.size()) != out_report.manifest_hash) {
+            out_error = "read-back verification failed for published manifest: " +
+                        out_report.manifest_path;
+            return false;
+        }
     }
 
+    // Track relative paths (under output_dir) of every CDN object written by this run for
+    // release_vNNNN.json `upload_files`.
+    auto record_upload_file = [&](const std::string& rel) {
+        if (rel.empty()) return;
+        if (std::find(out_report.upload_files.begin(), out_report.upload_files.end(), rel) ==
+            out_report.upload_files.end()) {
+            out_report.upload_files.push_back(rel);
+        }
+    };
+    for (const auto& v : pack_writer.volumes()) {
+        record_upload_file(v.rel_path);
+    }
+    record_upload_file(
+        manifest_rel_path(opts.path_layout, hash32_to_pack_hash16(out_report.manifest_hash)));
+
     // The settings this release was built with, side-loaded next to it.
-    //
-    // A release definition (build.conf) is an input to one pack run, and nothing guarantees it
-    // outlives the release - a build directory gets pruned, a branch gets deleted. Recording what
-    // actually took effect makes the CDN self-describing: which mode produced this version, which
-    // versions it was built on, and the FastCDC parameters its chunk boundaries came from. The
-    // last one matters because a changed parameter silently invalidates every chunk id, turning a
-    // delta into a full pack with nothing to show for it in the logs.
-    //
-    // Secrets are deliberately absent. The CDN is not a place for key material, and everything
-    // here is either public or derivable from the manifest.
     {
         std::ostringstream sc;
         sc << "# Written by the packer for v" << opts.version
@@ -1577,68 +1481,72 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // ---------------------------------------------------------------------------------------
     // Manifest patch from the newest previous release, then the chain the client will walk.
     // ---------------------------------------------------------------------------------------
-    //
-    // The patch is built from the manifest that was just published, so it describes exactly what
-    // is on the CDN now rather than what this run intended to write.
-    //
-    // Built in Base mode too. Packing a release as a base describes how the *server* stores it; a
-    // client sitting on the previous version still wants the short path from where it is, and
-    // that path exists regardless of which side published it as what.
     const Manifest* prev_tip = nullptr;
     for (const auto& pm : opts.previous_manifests) {
         if (pm.version >= opts.version) continue;
         if (prev_tip == nullptr || pm.version > prev_tip->version) prev_tip = &pm;
     }
-    bool single_step_identical = false;
 
-    if (opts.auto_patch && prev_tip != nullptr) {
-        const std::string prev_path =
-            manifest_file_path(opts.output_dir, opts.path_layout, prev_tip->version);
-        const std::string cur_path = out_report.manifest_path;
-
-        uint32_t pid = opts.patch_id;
-        if (pid == 0) {
-            const auto existing = scan_patches(opts.output_dir, opts.path_layout);
-            const auto it = existing.find({prev_tip->version, opts.version});
-            pid = it == existing.end() ? 1u : it->second.patch_id + 1;
-        }
-
-        PatchBuildOptions po{};
-        po.from_manifest     = prev_path;
-        po.to_manifest       = cur_path;
-        po.output_dir        = opts.output_dir;
-        po.patch_id          = pid;
-        po.keys              = opts.envelope_keys;
-        po.compression_level = opts.compression_level;
-        po.path_layout       = opts.path_layout;
-        PatchBuildReport prep{};
-        std::string patch_err;
-        const bool built = build_patch_between(po, prep, patch_err);
-        if (built && !prep.patch_path.empty()) {
-            const std::vector<uint8_t> pb = slurp(prep.patch_path);
-            if (!pb.empty()) {
-                out_report.patch_path  = prep.patch_path;
-                out_report.patch_bytes = pb.size();
-                out_report.patch_hash  = blake3_hash(pb.data(), pb.size());
-            }
-        } else if (built) {
-            // An unchanged file table needs no patch (po.max_files is 0 here): mark it so the
-            // roll-up logic preserves the anchor and keeps sealed segments connected.
-            single_step_identical =
-                (prep.files_added == 0 && prep.files_changed == 0 && prep.files_deleted == 0);
-        } else {
-            // Not fatal: a release without a patch is a release whose clients fetch the
-            // full manifest. Failing the pack over it would trade a bandwidth problem for
-            // an availability one.
-            out_error.clear();
-            std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
-                         patch_err.c_str());
+    detail::ReleaseIndexData prev_tip_idx{};
+    std::string prev_tip_manifest_path;
+    bool have_prev_tip_release = false;
+    if (prev_tip != nullptr) {
+        std::string resolve_err;
+        if (detail::resolve_manifest_path_for_version(opts.output_dir, meta_dir, opts.path_layout,
+                                                      prev_tip->version, prev_tip_manifest_path,
+                                                      resolve_err, &prev_tip_idx)) {
+            have_prev_tip_release = true;
         }
     }
 
-    // Which version a client should be able to start from. A base *is* the baseline, so it names
-    // itself; a delta inherits the oldest release its own chain still reaches, which is the
-    // baseline by construction - a base references no history, so the walk stops there.
+    bool single_step_identical = false;
+    bool has_single_step_patch = false;
+    IngestReport::ReleasePatchEntry single_step_entry{};
+
+    if (opts.auto_patch && prev_tip != nullptr) {
+        if (!have_prev_tip_release) {
+            std::fprintf(stderr,
+                         "warning: no manifest patch produced (cannot resolve release index for v%u)\n",
+                         prev_tip->version);
+        } else {
+            const uint32_t pid = (opts.patch_id != 0) ? opts.patch_id : 1u;
+
+            PatchBuildOptions po{};
+            po.from_manifest     = prev_tip_manifest_path;
+            po.to_manifest       = out_report.manifest_path;
+            po.output_dir        = opts.output_dir;
+            po.patch_id          = pid;
+            po.keys              = opts.envelope_keys;
+            po.compression_level = opts.compression_level;
+            po.path_layout       = opts.path_layout;
+            PatchBuildReport prep{};
+            std::string patch_err;
+            const bool built = build_patch_between(po, prep, patch_err);
+            if (built && !prep.patch_path.empty()) {
+                out_report.patch_path  = prep.patch_path;
+                out_report.patch_bytes = prep.patch_bytes;
+                out_report.patch_hash  = prep.patch_hash;
+
+                single_step_entry.from     = prev_tip->version;
+                single_step_entry.to       = opts.version;
+                single_step_entry.patch_id = pid;
+                single_step_entry.bytes    = prep.patch_bytes;
+                single_step_entry.blake3   = prep.patch_hash;
+                has_single_step_patch      = true;
+
+                record_upload_file(
+                    patch_rel_path(opts.path_layout, hash32_to_pack_hash16(prep.patch_hash)));
+            } else if (built) {
+                single_step_identical =
+                    (prep.files_added == 0 && prep.files_changed == 0 && prep.files_deleted == 0);
+            } else {
+                out_error.clear();
+                std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
+                             patch_err.c_str());
+            }
+        }
+    }
+
     {
         uint32_t base_version = 0;
         for (const auto& pm : opts.previous_manifests) {
@@ -1651,77 +1559,27 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (base_version > opts.version) base_version = opts.version;
         out_report.base_version = base_version;
 
-        // The chain the release index publishes is not bounded by this release's base_version.
-        //
-        // A client walks it from wherever it happens to be, so a chain that starts at the base
-        // leaves every client older than the base with nowhere to go - which is exactly the
-        // population a hot-update system exists for. Walking back as far as the patches on disk
-        // allow costs nothing here (the steps are already published) and lets a client start
-        // anywhere its own version appears as a `from`.
-        {
-            const auto available = scan_patches(opts.output_dir, opts.path_layout);
-            const auto chain = collect_chain(available, 0, opts.version);
-            // The chain arrives oldest-first. An unreadable step therefore invalidates everything
-            // collected so far, not just itself: those earlier steps no longer connect to this
-            // release through anything. Dropping only the bad step would leave a spliced array
-            // whose head points at a version no client can reach.
-            //
-            // Clearing and continuing is what leaves a valid answer: the steps after the gap keep
-            // accumulating and form the contiguous tail that does end at this release.
-            for (const auto& step : chain) {
-                IngestReport::ReleasePatchEntry e{};
-                e.from     = step.from;
-                e.to       = step.to;
-                e.patch_id = step.patch_id;
-                const std::vector<uint8_t> bytes = slurp(step.path);
-                if (bytes.empty()) {
-                    std::fprintf(stderr,
-                                 "warning: cannot read %s; the patch chain will stop there\n",
-                                 step.path.c_str());
-                    out_report.release_patches.clear();
-                    continue;
-                }
-                e.bytes  = bytes.size();
-                e.blake3 = blake3_hash(bytes.data(), bytes.size());
-                out_report.release_patches.push_back(e);
-            }
+        if (prev_tip != nullptr && has_single_step_patch) {
+            build_chain_from_release(opts.output_dir, opts.path_layout, prev_tip->version,
+                                     prev_tip_idx.patches, &single_step_entry,
+                                     out_report.release_patches);
         }
     }
 
     // Epoch roll-up patch (dual-trigger anchor rolling: size ratio, step limit, or hard manifest
     // size cap). Only runs alongside auto_patch; PatchManifest wire format and CasVfs runtime are
-    // untouched.
+    // untouched. Strictly pure append-only: oversized roll-ups are skipped before writing, and
+    // superseded unsealed roll-ups are left to retain.
     if (prev_tip == nullptr || !opts.auto_patch) {
         out_report.patch_anchor = opts.version;
     } else {
-        auto read_prev_index_anchor = [&](uint32_t ver, uint32_t& out_anchor) -> bool {
-            const std::string p_meta = release_index_path(meta_dir, opts.path_layout, ver);
-            if (detail::read_patch_anchor(p_meta, out_anchor)) return true;
-            if (meta_dir != opts.output_dir) {
-                const std::string p_out = release_index_path(opts.output_dir, opts.path_layout, ver);
-                if (detail::read_patch_anchor(p_out, out_anchor)) return true;
-            }
-            return false;
-        };
-        auto read_prev_index_rollups =
-            [&](uint32_t ver, std::vector<IngestReport::ReleasePatchEntry>& out_vec) {
-                const std::string p_meta = release_index_path(meta_dir, opts.path_layout, ver);
-                if (detail::read_rollup_patches(p_meta, out_vec)) return;
-                if (meta_dir != opts.output_dir) {
-                    const std::string p_out =
-                        release_index_path(opts.output_dir, opts.path_layout, ver);
-                    detail::read_rollup_patches(p_out, out_vec);
-                }
-            };
-
-        uint32_t anchor = 0;
-        if (!read_prev_index_anchor(prev_tip->version, anchor) || anchor == 0 ||
-            anchor > prev_tip->version) {
+        uint32_t anchor = have_prev_tip_release ? prev_tip_idx.patch_anchor : 0u;
+        if (anchor == 0 || anchor > prev_tip->version) {
             anchor = prev_tip->version;
         }
 
-        std::vector<IngestReport::ReleasePatchEntry> prev_rollups;
-        read_prev_index_rollups(prev_tip->version, prev_rollups);
+        const std::vector<IngestReport::ReleasePatchEntry>& prev_rollups =
+            prev_tip_idx.rollup_patches;
 
         bool has_new_rollup = false;
         IngestReport::ReleasePatchEntry new_rollup{};
@@ -1757,18 +1615,19 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 }
             }
 
-            const std::string anchor_manifest =
-                manifest_file_path(opts.output_dir, opts.path_layout, anchor);
+            std::string anchor_manifest;
+            std::string anchor_err;
             std::error_code am_ec;
             const bool anchor_manifest_exists =
+                detail::resolve_manifest_path_for_version(opts.output_dir, meta_dir,
+                                                          opts.path_layout, anchor,
+                                                          anchor_manifest, anchor_err) &&
                 fs::is_regular_file(fsutf8::path_from_utf8(anchor_manifest), am_ec) && !am_ec;
 
             if (steps_since_anchor < 2 || !anchor_manifest_exists) {
                 out_report.patch_anchor = prev_tip->version;
             } else {
-                const auto existing = scan_patches(opts.output_dir, opts.path_layout);
-                const auto it = existing.find({anchor, opts.version});
-                const uint32_t rollup_pid = (it == existing.end()) ? 1u : (it->second.patch_id + 1u);
+                const uint32_t rollup_pid = 1u;
 
                 PatchBuildOptions rpo{};
                 rpo.from_manifest     = anchor_manifest;
@@ -1777,6 +1636,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 rpo.patch_id          = rollup_pid;
                 rpo.keys              = opts.envelope_keys;
                 rpo.compression_level = opts.compression_level;
+                rpo.max_patch_bytes   = out_report.manifest_bytes;
                 rpo.path_layout       = opts.path_layout;
                 PatchBuildReport rprep{};
                 std::string rerr;
@@ -1785,45 +1645,46 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     std::fprintf(stderr, "warning: no roll-up patch produced (%s)\n", rerr.c_str());
                     out_report.patch_anchor = anchor;
                 } else if (rprep.patch_path.empty()) {
-                    // File table reverted to match anchor; nothing to publish.
-                    out_report.patch_anchor = anchor;
-                } else {
-                    const std::vector<uint8_t> rb = slurp(rprep.patch_path);
-                    const uint64_t rollup_bytes = rb.size();
-                    if (rollup_bytes == 0 || rollup_bytes >= out_report.manifest_bytes) {
-                        std::error_code rm_ec;
-                        fs::remove(fsutf8::path_from_utf8(rprep.patch_path), rm_ec);
+                    if (rprep.patch_bytes >= out_report.manifest_bytes) {
+                        // Hard red line (>= manifest_bytes): skipped without writing to disk, roll anchor.
                         out_report.patch_anchor = opts.version;
                     } else {
-                        const bool hit_ratio =
-                            (opts.patch_rollup_size_ratio > 0.0 &&
-                             rollup_bytes >= static_cast<uint64_t>(
-                                                 static_cast<double>(out_report.manifest_bytes) *
-                                                 opts.patch_rollup_size_ratio));
-                        const bool hit_steps =
-                            (opts.patch_rollup_max_steps > 0 &&
-                             steps_since_anchor >= opts.patch_rollup_max_steps);
-                        const bool sealed = (hit_ratio || hit_steps);
-
-                        out_report.rollup_patch_path  = rprep.patch_path;
-                        out_report.rollup_patch_bytes = rollup_bytes;
-                        new_rollup.from               = anchor;
-                        new_rollup.to                 = opts.version;
-                        new_rollup.patch_id           = rollup_pid;
-                        new_rollup.bytes              = rollup_bytes;
-                        new_rollup.blake3             = blake3_hash(rb.data(), rb.size());
-                        new_rollup.sealed             = sealed;
-                        has_new_rollup                = true;
-                        out_report.patch_anchor       = sealed ? opts.version : anchor;
+                        // File table reverted to match anchor; nothing to publish.
+                        out_report.patch_anchor = anchor;
                     }
+                } else {
+                    const uint64_t rollup_bytes = rprep.patch_bytes;
+                    const bool hit_ratio =
+                        (opts.patch_rollup_size_ratio > 0.0 &&
+                         rollup_bytes >= static_cast<uint64_t>(
+                                             static_cast<double>(out_report.manifest_bytes) *
+                                             opts.patch_rollup_size_ratio));
+                    const bool hit_steps =
+                        (opts.patch_rollup_max_steps > 0 &&
+                         steps_since_anchor >= opts.patch_rollup_max_steps);
+                    const bool sealed = (hit_ratio || hit_steps);
+
+                    out_report.rollup_patch_path  = rprep.patch_path;
+                    out_report.rollup_patch_bytes = rollup_bytes;
+                    out_report.rollup_patch_hash  = rprep.patch_hash;
+                    new_rollup.from               = anchor;
+                    new_rollup.to                 = opts.version;
+                    new_rollup.patch_id           = rollup_pid;
+                    new_rollup.bytes              = rollup_bytes;
+                    new_rollup.blake3             = rprep.patch_hash;
+                    new_rollup.sealed             = sealed;
+                    has_new_rollup                = true;
+                    out_report.patch_anchor       = sealed ? opts.version : anchor;
+
+                    record_upload_file(
+                        patch_rel_path(opts.path_layout, hash32_to_pack_hash16(rprep.patch_hash)));
                 }
             }
         }
 
         // Assemble rollup_patches:
         //   - Inherit sealed segments from prev_tip's release json that still exist on disk and
-        //     whose total path cost to opts.version (through subsequent sealed segments + active
-        //     tail rollup or single-step tail) is strictly < manifest_bytes.
+        //     whose total path cost to opts.version is strictly < manifest_bytes.
         //   - Never inherit unsealed (sealed == false) tail rollups from prev_tip.
         //   - Append this release's newly emitted rollup patch (sealed or unsealed), sorted by from.
         if (opts.patch_rollup) {
@@ -1858,18 +1719,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             for (const auto& r : prev_rollups) {
                 if (!r.sealed || r.from >= r.to || r.to > opts.version) continue;
                 const std::string p = join_layout_path(
-                    opts.output_dir, patch_rel_path(opts.path_layout, r.from, r.to, r.patch_id));
+                    opts.output_dir,
+                    patch_rel_path(opts.path_layout, hash32_to_pack_hash16(r.blake3)));
                 std::error_code sz_ec;
                 if (!fs::is_regular_file(fsutf8::path_from_utf8(p), sz_ec) || sz_ec) continue;
                 const uint64_t disk_sz =
                     static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(p), sz_ec));
-                if (sz_ec || disk_sz == 0) continue;
-                auto entry = r;
-                entry.bytes = disk_sz;
-                auto key = std::make_pair(entry.from, entry.to);
+                if (sz_ec || disk_sz == 0 || disk_sz != r.bytes) continue;
+                auto key = std::make_pair(r.from, r.to);
                 auto existing = sealed_map.find(key);
-                if (existing == sealed_map.end() || entry.patch_id > existing->second.patch_id) {
-                    sealed_map[key] = entry;
+                if (existing == sealed_map.end() || r.patch_id > existing->second.patch_id) {
+                    sealed_map[key] = r;
                 }
             }
 
@@ -1904,28 +1764,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                           return a.to < b.to;
                       });
             out_report.rollup_patches = std::move(kept_rollups);
-
-            // The tail roll-up this release just wrote replaces the one before it: only a single
-            // unsealed roll-up is ever live, and the moment this pack succeeds nothing will name
-            // the previous one again - release_v<this>.json lists the new tail only. Delete it
-            // here instead of leaving it for an operator, or the patch directory grows by one dead
-            // cumulative patch per release.
-            //
-            // Only same-anchor tails are removed. After a seal the anchor has moved, and a tail
-            // hanging off the old anchor is still the only path for a client sitting there; that
-            // one is retention's call, not this pack's.
-            if (has_new_rollup) {
-                for (const auto& r : prev_rollups) {
-                    if (r.sealed) continue;
-                    if (r.from != new_rollup.from) continue;
-                    if (r.to == new_rollup.to) continue;  // the file just rewritten, not a dead one
-                    const std::string stale = join_layout_path(
-                        opts.output_dir,
-                        patch_rel_path(opts.path_layout, r.from, r.to, r.patch_id));
-                    std::error_code rm_ec;
-                    fs::remove(fsutf8::path_from_utf8(stale), rm_ec);
-                }
-            }
         }
     }
 
@@ -2116,24 +1954,14 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         const uint32_t self_version = self.version;
         out_chain.push_back(std::move(self));
 
-        auto read_bases_for = [&](uint32_t version, std::vector<uint32_t>& out_bases) -> bool {
-            const std::string rel = release_rel_path(layout, version);
-            if (!meta_dir.empty() &&
-                detail::read_index_base_versions(join_layout_path(meta_dir, rel), out_bases)) {
-                return true;
-            }
-            return detail::read_index_base_versions(join_layout_path(dir, rel), out_bases);
-        };
-        auto manifest_of = [&](uint32_t version) {
-            return join_layout_path(dir, manifest_rel_path(layout, version));
-        };
-
         std::vector<uint32_t> pending;
         std::vector<uint32_t> visited{self_version};
         {
-            std::vector<uint32_t> bases;
-            if (read_bases_for(self_version, bases)) {
-                for (uint32_t v : bases) pending.push_back(v);
+            detail::ReleaseIndexData self_idx{};
+            std::string ignored_err;
+            if (detail::load_release_index_for_version(dir, meta_dir, layout, self_version,
+                                                       self_idx, ignored_err)) {
+                for (uint32_t v : self_idx.retained_versions) pending.push_back(v);
             }
         }
         while (!pending.empty()) {
@@ -2142,20 +1970,16 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             if (std::find(visited.begin(), visited.end(), version) != visited.end()) continue;
             visited.push_back(version);
 
-            Manifest ancestor{};
-            // A missing ancestor is skipped rather than fatal: the index records what a release
-            // was built on, and a directory that has since been pruned of an old pack is still
-            // a usable reuse source for everything else. The pack lookup would catch a genuine
-            // dangling reference later.
-            const std::string ancestor_path = manifest_of(version);
-            if (!load_manifest_file(ancestor_path, ancestor)) continue;
-            std::vector<uint32_t> ancestor_bases;
-            if (read_bases_for(version, ancestor_bases)) {
-                for (uint32_t v : ancestor_bases) pending.push_back(v);
+            std::string ancestor_path;
+            std::string ignored_err;
+            detail::ReleaseIndexData anc_idx{};
+            if (!detail::resolve_manifest_path_for_version(dir, meta_dir, layout, version,
+                                                           ancestor_path, ignored_err, &anc_idx)) {
+                continue;
             }
-            // Marked after the successful load: an ancestor already in the chain from an earlier
-            // --prev-manifest argument must not be added twice, but `visited` above is per-call
-            // and cannot see across calls.
+            Manifest ancestor{};
+            if (!load_manifest_file(ancestor_path, ancestor)) continue;
+            for (uint32_t v : anc_idx.retained_versions) pending.push_back(v);
             if (seen_paths != nullptr && !seen_paths->insert(ancestor_path).second) continue;
             out_chain.push_back(std::move(ancestor));
         }
@@ -2169,35 +1993,41 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         return false;
     }
 
-    // Version -> path. Both manifest forms share a directory, so a duplicate version is
-    // resolved by preferring the delta one: its chunk locations are the newest, and a reuse
-    // decision made from an older full manifest would miss where a chunk actually lives.
-    std::map<uint32_t, std::string> manifests;
-    std::vector<std::pair<std::string, std::string>> entries;
-    std::string scan_err;
-    if (!scan_layout_files(path_or_dir, layout.manifest, entries, scan_err)) {
-        out_error = "Cannot scan manifest directory: " + path_or_dir;
-        return false;
+    // Directory form: discover the newest release via release/release_v<version>.json (in meta_dir
+    // first if provided, then in path_or_dir), resolve its content-addressed manifest path under
+    // path_or_dir, and delegate to the single-file path so the chain follows retained_versions.
+    std::map<uint32_t, std::string> releases;
+    for (const std::string& rdir : {meta_dir, path_or_dir}) {
+        if (rdir.empty()) continue;
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::string scan_err;
+        if (!scan_layout_files(rdir, layout.release, entries, scan_err)) {
+            out_error = "Cannot scan release directory: " + rdir;
+            return false;
+        }
+        for (const auto& kv : entries) {
+            uint32_t version = 0;
+            if (!parse_release_rel_path(layout, kv.first, version)) continue;
+            releases.emplace(version, kv.second);
+        }
+        if (!releases.empty()) break;
     }
-    for (const auto& kv : entries) {
-        uint32_t version = 0;
-        if (!parse_manifest_rel_path(layout, kv.first, version)) continue;
-        // A directory should hold one manifest per version; if it holds more, the first wins and
-        // a re-pack is expected to have replaced it rather than added to it.
-        manifests.emplace(version, kv.second);
-    }
-    if (manifests.empty()) {
-        out_error = "No manifest matching '" + layout.manifest + "' found in " + path_or_dir;
+    if (releases.empty()) {
+        out_error = "No release index matching '" + layout.release + "' found in " +
+                    (meta_dir.empty() ? path_or_dir : (meta_dir + " or " + path_or_dir));
         return false;
     }
 
-    // The newest manifest in the directory, handed to the single-file path so the chain comes from
-    // each release index's retained_versions rather than from whatever files happen to be lying
-    // around.
-    //
-    // The recursion registers the path in `seen_paths` itself; marking it here as well would make
-    // the check inside the recursive call see it as already loaded and skip it entirely.
-    return load_previous_manifest_chain(manifests.rbegin()->second, out_chain, out_error, meta_dir,
+    const auto newest_it = releases.rbegin();
+    detail::ReleaseIndexData newest_idx{};
+    std::string idx_err;
+    if (!detail::read_release_index(newest_it->second, newest_idx, &idx_err)) {
+        out_error = "Cannot read release index " + newest_it->second + ": " + idx_err;
+        return false;
+    }
+    const std::string newest_manifest = join_layout_path(
+        path_or_dir, manifest_rel_path(layout, hash32_to_pack_hash16(newest_idx.manifest_blake3)));
+    return load_previous_manifest_chain(newest_manifest, out_chain, out_error, meta_dir,
                                         seen_paths, layout);
 }
 

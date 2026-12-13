@@ -118,8 +118,9 @@ struct PatchBuildOptions {
     std::string to_manifest;
     // Where the patch file is written. Defaults to the directory of to_manifest.
     std::string output_dir;
-    // Identifies the patch. `to_snapshot.version` by default, which is unique as long as one
-    // patch per release is published - the release script owns that rule (design §2).
+    // Identifies the patch. Defaults to 1u when 0: patches are content-addressed (<32hex>.bin),
+    // so identical (from, to) content must serialize to the same bytes and hash rather than
+    // incrementing a counter per attempt.
     uint32_t    patch_id = 0;
     // Envelope keys, by key_id. Only the ids the two releases use are required.
     std::unordered_map<uint32_t, Key32> keys;
@@ -127,8 +128,12 @@ struct PatchBuildOptions {
     // Safety valve: a "patch" touching more files than this is really a release, and shipping it
     // as a hotfix would hide that. 0 disables the check.
     size_t      max_files = 0;
+    // Hard byte ceiling: when > 0 and the serialized patch is >= max_patch_bytes, skip writing to
+    // disk (sets skipped_reason and leaves patch_path empty, patch_bytes set to serialized size).
+    // Used by epoch roll-up so pure-append pack never writes and deletes an oversized patch.
+    uint64_t    max_patch_bytes = 0;
     // Output path templates (uses patch for destination path, manifest to infer root when output_dir
-    // is omitted). Defaults to the historical flat layout.
+    // is omitted).
     PathLayout  path_layout{};
 };
 
@@ -141,13 +146,15 @@ struct PatchBuildReport {
     size_t   files_unchanged = 0;
     uint64_t chunk_count   = 0;  // chunks the patch's plan describes
     uint64_t new_bytes     = 0;  // bytes the client would fetch that it did not already have
+    uint64_t patch_bytes   = 0;  // serialized byte size of the patch (even when skipped by max_patch_bytes)
+    Hash32   patch_hash{};       // BLAKE3 of the serialized patch bytes
     std::string patch_path;
     // Set when no patch was written, and why. Not an error: "nothing changed" and "too many
     // files" are both legitimate answers a release script wants to see.
     std::string skipped_reason;
 };
 
-// Builds manifest_patch_v<from>_to_v<to>_p<id>.bin by diffing the two releases' file tables.
+// Builds patch/<32hex>.bin by diffing the two releases' file tables.
 //
 // Returns false only for a real failure (unreadable input, a key that does not open its
 // envelope, a malformed tombstone, I/O). A skipped patch returns true with `skipped_reason`

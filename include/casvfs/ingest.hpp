@@ -181,17 +181,14 @@ struct IngestOptions {
     // Off by default because the released meaning of "re-pack version N" is "as if the previous
     // attempt never existed"; a caller that wants checkpoint reuse asks for it.
     bool reuse_same_version = false;
-    // Patch counter to use. 0 means "pick one": the highest patch_id already present in
-    // output_dir for the same (from, to) pair, plus one, or 1 when there is none. A caller that
-    // needs a specific number (an external scheduling system, say) sets it and the packer does
-    // not look.
+    // Patch counter to use. 0 defaults to 1u: patches are content-addressed (<32hex>.bin), so
+    // identical (from, to) content hashes to the exact same filename instead of bumping a counter.
     uint32_t patch_id = 0;
     // ISO 8601 UTC timestamp recorded as `published_at` in release_vNNNN.json. Empty means "use
     // the wall clock at publish time". A build system that needs byte-identical output from the
     // same inputs sets it explicitly, because a wall clock makes every re-run differ.
     std::string published_at;
     // Output path templates under output_dir (pack/manifest/patch) and meta_dir (release/build/md5).
-    // Defaults to the historical flat layout.
     PathLayout  path_layout{};
 };
 
@@ -263,6 +260,11 @@ struct IngestReport {
     // The roll-up patch newly emitted by this run, if any (empty/0 when skipped or discarded).
     std::string                    rollup_patch_path;
     uint64_t                       rollup_patch_bytes = 0;
+    casvfs::Hash32                 rollup_patch_hash{};
+
+    // Relative paths (under output_dir) of every CDN object written by this run (new packs,
+    // manifest, single-step patch, roll-up patch), recorded in release_vNNNN.json `upload_files`.
+    std::vector<std::string>       upload_files;
 
     // Aggregate bytes emitted by this run (newly written + carried tail + compacted volumes).
     uint64_t published_pack_bytes = 0;

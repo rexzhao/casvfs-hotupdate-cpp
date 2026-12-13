@@ -172,8 +172,8 @@ inline std::string infer_root_from_manifest_path(const PathLayout& layout,
         if (!rel.empty()) rel += '/';
         rel += tail[i - 1];
     }
-    uint32_t ver = 0;
-    if (!parse_manifest_rel_path(layout, rel, ver)) return fallback();
+    PackHash16 hash{};
+    if (!parse_manifest_rel_path(layout, rel, hash)) return fallback();
 
     const std::string root = fsutf8::utf8_from_path(cur);
     return root.empty() ? std::string(".") : root;
