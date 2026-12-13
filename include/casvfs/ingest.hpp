@@ -16,6 +16,14 @@
 #define CASVFS_CDN_SEAL_VOLUME_BYTES (256ULL * 1024ULL * 1024ULL) // 256 MiB
 #endif
 
+#ifndef CASVFS_PATCH_ROLLUP_MAX_STEPS
+#define CASVFS_PATCH_ROLLUP_MAX_STEPS 8u
+#endif
+
+#ifndef CASVFS_PATCH_ROLLUP_SIZE_RATIO
+#define CASVFS_PATCH_ROLLUP_SIZE_RATIO 0.25
+#endif
+
 namespace casvfs {
 
 struct EnvelopeRule {
@@ -155,6 +163,12 @@ struct IngestOptions {
     // On by default because forgetting it produces a release that silently costs every client a
     // full manifest download - a mistake that shows up as bandwidth, not as a failure.
     bool auto_patch = true;
+    // Epoch roll-up patch settings (active only when auto_patch is true).
+    // When spanning >= 2 versions from `patch_anchor`, also emits a cumulative anchor->version
+    // patch and rolls the anchor forward on size ratio, step limit, or hard manifest-size cap.
+    bool     patch_rollup            = true;
+    uint32_t patch_rollup_max_steps  = CASVFS_PATCH_ROLLUP_MAX_STEPS; // 0 = unlimited
+    double   patch_rollup_size_ratio = CASVFS_PATCH_ROLLUP_SIZE_RATIO; // (0.0, 1.0)
     // Allow an already-published manifest of the *same* version to act as a read-only checkpoint
     // while a version is being developed. A content-addressed pack is never overwritten by a
     // re-pack - the name is its bytes - so the previous attempt's sealed volumes are still valid
@@ -232,6 +246,7 @@ struct IngestReport {
         uint32_t       patch_id = 0;
         uint64_t       bytes    = 0;
         casvfs::Hash32 blake3{};
+        bool           sealed   = false;
     };
     // The contiguous chain from base_version to this version, oldest step first. Always a valid
     // chain: every entry's `to` equals the next entry's `from`, and the last one ends at this
@@ -239,6 +254,15 @@ struct IngestReport {
     // client can walk it blindly.
     std::vector<ReleasePatchEntry> release_patches;
     uint32_t                       base_version = 0;
+
+    // Epoch roll-up patch state published in release_vNNNN.json.
+    // `patch_anchor` is the active anchor version for the next release.
+    // `rollup_patches` holds inherited sealed segments plus the active tail rollup (sorted by `from`).
+    uint32_t                       patch_anchor = 0;
+    std::vector<ReleasePatchEntry> rollup_patches;
+    // The roll-up patch newly emitted by this run, if any (empty/0 when skipped or discarded).
+    std::string                    rollup_patch_path;
+    uint64_t                       rollup_patch_bytes = 0;
 
     // Aggregate bytes emitted by this run (newly written + carried tail + compacted volumes).
     uint64_t published_pack_bytes = 0;

@@ -148,6 +148,17 @@ inline std::string build_release_index(const IngestOptions& opts,
            << ", \"blake3\": \"" << to_hex(p.blake3) << "\" }";
     }
     js << (report.release_patches.empty() ? "]" : "\n  ]") << ",\n"
+       << "  \"patch_anchor\": " << report.patch_anchor << ",\n"
+       << "  \"rollup_patches\": [";
+    for (size_t i = 0; i < report.rollup_patches.size(); ++i) {
+        const auto& r = report.rollup_patches[i];
+        js << (i == 0 ? "\n" : ",\n")
+           << "    { \"from\": " << r.from << ", \"to\": " << r.to
+           << ", \"patch_id\": " << r.patch_id << ", \"bytes\": " << r.bytes
+           << ", \"blake3\": \"" << to_hex(r.blake3) << "\""
+           << ", \"sealed\": " << (r.sealed ? "true" : "false") << " }";
+    }
+    js << (report.rollup_patches.empty() ? "]" : "\n  ]") << ",\n"
        // Emitted for every release, including base ones where it is empty: a reader that has to
        // test for the key's presence is a reader that will get it wrong on the one release that
        // omits it.
@@ -213,6 +224,146 @@ inline bool read_index_base_versions(const std::string& index_path, std::vector<
             ++i;
         }
         out.push_back(static_cast<uint32_t>(parsed));
+    }
+    return true;
+}
+
+inline bool parse_hex_hash32(const std::string& hex, Hash32& out) {
+    if (hex.size() != 64) return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    Hash32 h{};
+    for (size_t i = 0; i < 32; ++i) {
+        const int hi = nibble(hex[2 * i]);
+        const int lo = nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        h[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    out = h;
+    return true;
+}
+
+// Minimal reader for the `patch_anchor` integer field of a release index we wrote ourselves.
+// Returns false if the file cannot be read or the key is absent/malformed.
+inline bool read_patch_anchor(const std::string& index_path, uint32_t& out) {
+    std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
+    if (!ifs) return false;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto key_pos = text.find("\"patch_anchor\"");
+    if (key_pos == std::string::npos) return false;
+    const auto colon_pos = text.find(':', key_pos + 14);
+    if (colon_pos == std::string::npos) return false;
+    size_t i = colon_pos + 1;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+    if (i >= text.size() || !std::isdigit(static_cast<unsigned char>(text[i]))) return false;
+    uint64_t parsed = 0;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+        parsed = parsed * 10 + static_cast<uint64_t>(text[i] - '0');
+        if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+        ++i;
+    }
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+// Minimal reader for the `rollup_patches` array of a release index we wrote ourselves.
+// Returns false only if the file cannot be opened or the array is syntactically malformed;
+// an older release index lacking the key succeeds with `out` unchanged.
+inline bool read_rollup_patches(const std::string& index_path,
+                                std::vector<IngestReport::ReleasePatchEntry>& out) {
+    std::ifstream ifs(fsutf8::path_from_utf8(index_path), std::ios::binary);
+    if (!ifs) return false;
+    const std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const auto key_pos = text.find("\"rollup_patches\"");
+    if (key_pos == std::string::npos) return true;
+    const auto open_pos = text.find('[', key_pos + 16);
+    const auto close_pos =
+        open_pos == std::string::npos ? std::string::npos : text.find(']', open_pos);
+    if (close_pos == std::string::npos) return false;
+
+    auto extract_u64 = [](const std::string& obj, const char* key, uint64_t& val) -> bool {
+        const std::string needle = std::string("\"") + key + "\"";
+        const auto pos = obj.find(needle);
+        if (pos == std::string::npos) return false;
+        const auto colon = obj.find(':', pos + needle.size());
+        if (colon == std::string::npos) return false;
+        size_t i = colon + 1;
+        while (i < obj.size() && std::isspace(static_cast<unsigned char>(obj[i]))) ++i;
+        if (i >= obj.size() || !std::isdigit(static_cast<unsigned char>(obj[i]))) return false;
+        uint64_t parsed = 0;
+        while (i < obj.size() && std::isdigit(static_cast<unsigned char>(obj[i]))) {
+            const uint64_t digit = static_cast<uint64_t>(obj[i] - '0');
+            if (parsed > (std::numeric_limits<uint64_t>::max() - digit) / 10) return false;
+            parsed = parsed * 10 + digit;
+            ++i;
+        }
+        val = parsed;
+        return true;
+    };
+
+    auto extract_str = [](const std::string& obj, const char* key, std::string& val) -> bool {
+        const std::string needle = std::string("\"") + key + "\"";
+        const auto pos = obj.find(needle);
+        if (pos == std::string::npos) return false;
+        const auto colon = obj.find(':', pos + needle.size());
+        if (colon == std::string::npos) return false;
+        const auto q1 = obj.find('"', colon + 1);
+        if (q1 == std::string::npos) return false;
+        const auto q2 = obj.find('"', q1 + 1);
+        if (q2 == std::string::npos) return false;
+        val = obj.substr(q1 + 1, q2 - (q1 + 1));
+        return true;
+    };
+
+    auto extract_bool = [](const std::string& obj, const char* key, bool& val) -> bool {
+        const std::string needle = std::string("\"") + key + "\"";
+        const auto pos = obj.find(needle);
+        if (pos == std::string::npos) return false;
+        const auto colon = obj.find(':', pos + needle.size());
+        if (colon == std::string::npos) return false;
+        size_t i = colon + 1;
+        while (i < obj.size() && std::isspace(static_cast<unsigned char>(obj[i]))) ++i;
+        if (obj.compare(i, 4, "true") == 0) { val = true; return true; }
+        if (obj.compare(i, 5, "false") == 0) { val = false; return true; }
+        return false;
+    };
+
+    size_t pos = open_pos + 1;
+    while (pos < close_pos) {
+        const auto obj_open = text.find('{', pos);
+        if (obj_open == std::string::npos || obj_open >= close_pos) break;
+        const auto obj_close = text.find('}', obj_open + 1);
+        if (obj_close == std::string::npos || obj_close > close_pos) return false;
+        const std::string obj = text.substr(obj_open, obj_close - obj_open + 1);
+
+        uint64_t from_v = 0, to_v = 0, pid_v = 0, bytes_v = 0;
+        std::string hex_str;
+        bool sealed_v = false;
+        if (extract_u64(obj, "from", from_v) &&
+            extract_u64(obj, "to", to_v) &&
+            extract_u64(obj, "patch_id", pid_v) &&
+            extract_u64(obj, "bytes", bytes_v) &&
+            extract_str(obj, "blake3", hex_str) &&
+            extract_bool(obj, "sealed", sealed_v) &&
+            from_v <= std::numeric_limits<uint32_t>::max() &&
+            to_v <= std::numeric_limits<uint32_t>::max() &&
+            pid_v <= std::numeric_limits<uint32_t>::max() &&
+            from_v < to_v) {
+            IngestReport::ReleasePatchEntry e{};
+            e.from     = static_cast<uint32_t>(from_v);
+            e.to       = static_cast<uint32_t>(to_v);
+            e.patch_id = static_cast<uint32_t>(pid_v);
+            e.bytes    = bytes_v;
+            e.sealed   = sealed_v;
+            if (parse_hex_hash32(hex_str, e.blake3)) {
+                out.push_back(e);
+            }
+        }
+        pos = obj_close + 1;
     }
     return true;
 }

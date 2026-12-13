@@ -1459,66 +1459,62 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // Built in Base mode too. Packing a release as a base describes how the *server* stores it; a
     // client sitting on the previous version still wants the short path from where it is, and
     // that path exists regardless of which side published it as what.
-    if (opts.auto_patch && !opts.previous_manifests.empty()) {
-        // The predecessor is the *newest* previous version below this one. Anything newer is a
-        // re-pack of a later release and diffing against it would produce a patch no client can
-        // apply in sequence.
-        const Manifest* prev_tip = nullptr;
-        for (const auto& pm : opts.previous_manifests) {
-            if (pm.version >= opts.version) continue;
-            if (prev_tip == nullptr || pm.version > prev_tip->version) prev_tip = &pm;
-        }
+    const Manifest* prev_tip = nullptr;
+    for (const auto& pm : opts.previous_manifests) {
+        if (pm.version >= opts.version) continue;
+        if (prev_tip == nullptr || pm.version > prev_tip->version) prev_tip = &pm;
+    }
+    bool single_step_identical = false;
 
-        if (prev_tip != nullptr) {
-            const std::string prev_path =
-                manifest_file_path(opts.output_dir, opts.path_layout, prev_tip->version);
-            const std::string cur_path = out_report.manifest_path;
+    if (opts.auto_patch && prev_tip != nullptr) {
+        const std::string prev_path =
+            manifest_file_path(opts.output_dir, opts.path_layout, prev_tip->version);
+        const std::string cur_path = out_report.manifest_path;
 
-            // An unchanged file table needs no patch: build_patch_between would happily emit one
-            // with zero files, and a client would download it to discover there is nothing to do.
-            // Skipping keeps the chain honest - the step simply does not exist, and the chain
-            // collector treats that gap the way it treats any other.
-            const std::vector<uint8_t> prev_bytes = slurp(prev_path);
-            const std::vector<uint8_t> cur_bytes  = slurp(cur_path);
-            const bool identical = !prev_bytes.empty() && prev_bytes == cur_bytes;
+        // An unchanged file table needs no patch: build_patch_between would happily emit one
+        // with zero files, and a client would download it to discover there is nothing to do.
+        // Skipping keeps the chain honest - the step simply does not exist, and the chain
+        // collector treats that gap the way it treats any other.
+        const std::vector<uint8_t> prev_bytes = slurp(prev_path);
+        const std::vector<uint8_t> cur_bytes  = slurp(cur_path);
+        single_step_identical = !prev_bytes.empty() && prev_bytes == cur_bytes;
 
-            if (!identical) {
-                uint32_t pid = opts.patch_id;
-                if (pid == 0) {
-                    const auto existing = scan_patches(opts.output_dir, opts.path_layout);
-                    const auto it = existing.find({prev_tip->version, opts.version});
-                    pid = it == existing.end() ? 1u : it->second.patch_id + 1;
-                }
-
-                PatchBuildOptions po{};
-                po.from_manifest     = prev_path;
-                po.to_manifest       = cur_path;
-                po.output_dir        = opts.output_dir;
-                po.patch_id          = pid;
-                po.keys              = opts.envelope_keys;
-                po.compression_level = opts.compression_level;
-                po.path_layout       = opts.path_layout;
-                PatchBuildReport prep{};
-                std::string patch_err;
-                const bool built = build_patch_between(po, prep, patch_err);
-                if (built && !prep.patch_path.empty()) {
-                    const std::vector<uint8_t> pb = slurp(prep.patch_path);
-                    if (!pb.empty()) {
-                        out_report.patch_path  = prep.patch_path;
-                        out_report.patch_bytes = pb.size();
-                        out_report.patch_hash  = blake3_hash(pb.data(), pb.size());
-                    }
-                } else if (!built) {
-                    // Not fatal: a release without a patch is a release whose clients fetch the
-                    // full manifest. Failing the pack over it would trade a bandwidth problem for
-                    // an availability one.
-                    out_error.clear();
-                    std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
-                                 patch_err.c_str());
-                }
-                // built but no path means build_patch_between decided there was nothing to do;
-                // its skipped_reason already says why and the chain simply has no step here.
+        if (!single_step_identical) {
+            uint32_t pid = opts.patch_id;
+            if (pid == 0) {
+                const auto existing = scan_patches(opts.output_dir, opts.path_layout);
+                const auto it = existing.find({prev_tip->version, opts.version});
+                pid = it == existing.end() ? 1u : it->second.patch_id + 1;
             }
+
+            PatchBuildOptions po{};
+            po.from_manifest     = prev_path;
+            po.to_manifest       = cur_path;
+            po.output_dir        = opts.output_dir;
+            po.patch_id          = pid;
+            po.keys              = opts.envelope_keys;
+            po.compression_level = opts.compression_level;
+            po.path_layout       = opts.path_layout;
+            PatchBuildReport prep{};
+            std::string patch_err;
+            const bool built = build_patch_between(po, prep, patch_err);
+            if (built && !prep.patch_path.empty()) {
+                const std::vector<uint8_t> pb = slurp(prep.patch_path);
+                if (!pb.empty()) {
+                    out_report.patch_path  = prep.patch_path;
+                    out_report.patch_bytes = pb.size();
+                    out_report.patch_hash  = blake3_hash(pb.data(), pb.size());
+                }
+            } else if (!built) {
+                // Not fatal: a release without a patch is a release whose clients fetch the
+                // full manifest. Failing the pack over it would trade a bandwidth problem for
+                // an availability one.
+                out_error.clear();
+                std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
+                             patch_err.c_str());
+            }
+            // built but no path means build_patch_between decided there was nothing to do;
+            // its skipped_reason already says why and the chain simply has no step here.
         }
     }
 
@@ -1571,6 +1567,225 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 e.blake3 = blake3_hash(bytes.data(), bytes.size());
                 out_report.release_patches.push_back(e);
             }
+        }
+    }
+
+    // Epoch roll-up patch (dual-trigger anchor rolling: size ratio, step limit, or hard manifest
+    // size cap). Only runs alongside auto_patch; PatchManifest wire format and CasVfs runtime are
+    // untouched.
+    if (prev_tip == nullptr || !opts.auto_patch) {
+        out_report.patch_anchor = opts.version;
+    } else {
+        auto read_prev_index_anchor = [&](uint32_t ver, uint32_t& out_anchor) -> bool {
+            const std::string p_meta = release_index_path(meta_dir, opts.path_layout, ver);
+            if (detail::read_patch_anchor(p_meta, out_anchor)) return true;
+            if (meta_dir != opts.output_dir) {
+                const std::string p_out = release_index_path(opts.output_dir, opts.path_layout, ver);
+                if (detail::read_patch_anchor(p_out, out_anchor)) return true;
+            }
+            return false;
+        };
+        auto read_prev_index_rollups =
+            [&](uint32_t ver, std::vector<IngestReport::ReleasePatchEntry>& out_vec) {
+                const std::string p_meta = release_index_path(meta_dir, opts.path_layout, ver);
+                if (detail::read_rollup_patches(p_meta, out_vec)) return;
+                if (meta_dir != opts.output_dir) {
+                    const std::string p_out =
+                        release_index_path(opts.output_dir, opts.path_layout, ver);
+                    detail::read_rollup_patches(p_out, out_vec);
+                }
+            };
+
+        uint32_t anchor = 0;
+        if (!read_prev_index_anchor(prev_tip->version, anchor) || anchor == 0 ||
+            anchor > prev_tip->version) {
+            anchor = prev_tip->version;
+        }
+
+        std::vector<IngestReport::ReleasePatchEntry> prev_rollups;
+        read_prev_index_rollups(prev_tip->version, prev_rollups);
+
+        bool has_new_rollup = false;
+        IngestReport::ReleasePatchEntry new_rollup{};
+
+        if (single_step_identical) {
+            out_report.patch_anchor = anchor;
+        } else if (prev_tip->version == anchor) {
+            // Step 1 away from anchor: the single-step patch IS anchor -> opts.version.
+            // Never emit a duplicate second file; only decide whether anchor rolls forward.
+            if (!opts.patch_rollup || out_report.patch_path.empty()) {
+                out_report.patch_anchor = opts.version;
+            } else {
+                const bool hit_hard = (out_report.patch_bytes >= out_report.manifest_bytes);
+                const bool hit_ratio =
+                    (opts.patch_rollup_size_ratio > 0.0 &&
+                     out_report.patch_bytes >=
+                         static_cast<uint64_t>(static_cast<double>(out_report.manifest_bytes) *
+                                               opts.patch_rollup_size_ratio));
+                const bool hit_steps = (opts.patch_rollup_max_steps == 1u);
+                out_report.patch_anchor =
+                    (hit_hard || hit_ratio || hit_steps) ? opts.version : anchor;
+            }
+        } else if (!opts.patch_rollup) {
+            out_report.patch_anchor = opts.version;
+        } else {
+            // Spanning >= 2 versions from anchor: count steps along the verified single-step chain.
+            uint32_t steps_since_anchor = 0;
+            for (size_t i = 0; i < out_report.release_patches.size(); ++i) {
+                if (out_report.release_patches[i].from == anchor) {
+                    steps_since_anchor =
+                        static_cast<uint32_t>(out_report.release_patches.size() - i);
+                    break;
+                }
+            }
+
+            const std::string anchor_manifest =
+                manifest_file_path(opts.output_dir, opts.path_layout, anchor);
+            std::error_code am_ec;
+            const bool anchor_manifest_exists =
+                fs::is_regular_file(fsutf8::path_from_utf8(anchor_manifest), am_ec) && !am_ec;
+
+            if (steps_since_anchor < 2 || !anchor_manifest_exists) {
+                out_report.patch_anchor = prev_tip->version;
+            } else {
+                const auto existing = scan_patches(opts.output_dir, opts.path_layout);
+                const auto it = existing.find({anchor, opts.version});
+                const uint32_t rollup_pid = (it == existing.end()) ? 1u : (it->second.patch_id + 1u);
+
+                PatchBuildOptions rpo{};
+                rpo.from_manifest     = anchor_manifest;
+                rpo.to_manifest       = out_report.manifest_path;
+                rpo.output_dir        = opts.output_dir;
+                rpo.patch_id          = rollup_pid;
+                rpo.keys              = opts.envelope_keys;
+                rpo.compression_level = opts.compression_level;
+                rpo.path_layout       = opts.path_layout;
+                PatchBuildReport rprep{};
+                std::string rerr;
+                const bool built = build_patch_between(rpo, rprep, rerr);
+                if (!built) {
+                    std::fprintf(stderr, "warning: no roll-up patch produced (%s)\n", rerr.c_str());
+                    out_report.patch_anchor = anchor;
+                } else if (rprep.patch_path.empty()) {
+                    // File table reverted to match anchor; nothing to publish.
+                    out_report.patch_anchor = anchor;
+                } else {
+                    const std::vector<uint8_t> rb = slurp(rprep.patch_path);
+                    const uint64_t rollup_bytes = rb.size();
+                    if (rollup_bytes == 0 || rollup_bytes >= out_report.manifest_bytes) {
+                        std::error_code rm_ec;
+                        fs::remove(fsutf8::path_from_utf8(rprep.patch_path), rm_ec);
+                        out_report.patch_anchor = opts.version;
+                    } else {
+                        const bool hit_ratio =
+                            (opts.patch_rollup_size_ratio > 0.0 &&
+                             rollup_bytes >= static_cast<uint64_t>(
+                                                 static_cast<double>(out_report.manifest_bytes) *
+                                                 opts.patch_rollup_size_ratio));
+                        const bool hit_steps =
+                            (opts.patch_rollup_max_steps > 0 &&
+                             steps_since_anchor >= opts.patch_rollup_max_steps);
+                        const bool sealed = (hit_ratio || hit_steps);
+
+                        out_report.rollup_patch_path  = rprep.patch_path;
+                        out_report.rollup_patch_bytes = rollup_bytes;
+                        new_rollup.from               = anchor;
+                        new_rollup.to                 = opts.version;
+                        new_rollup.patch_id           = rollup_pid;
+                        new_rollup.bytes              = rollup_bytes;
+                        new_rollup.blake3             = blake3_hash(rb.data(), rb.size());
+                        new_rollup.sealed             = sealed;
+                        has_new_rollup                = true;
+                        out_report.patch_anchor       = sealed ? opts.version : anchor;
+                    }
+                }
+            }
+        }
+
+        // Assemble rollup_patches:
+        //   - Inherit sealed segments from prev_tip's release json that still exist on disk and
+        //     whose total path cost to opts.version (through subsequent sealed segments + active
+        //     tail rollup or single-step tail) is strictly < manifest_bytes.
+        //   - Never inherit unsealed (sealed == false) tail rollups from prev_tip.
+        //   - Append this release's newly emitted rollup patch (sealed or unsealed), sorted by from.
+        if (opts.patch_rollup) {
+            std::map<uint32_t, uint64_t> cost_to_tip;
+            cost_to_tip[opts.version] = 0;
+            if (single_step_identical) {
+                cost_to_tip[prev_tip->version] = 0;
+            }
+            auto relax_cost = [&](uint32_t ver, uint64_t cost) {
+                auto it = cost_to_tip.find(ver);
+                if (it == cost_to_tip.end() || cost < it->second) {
+                    cost_to_tip[ver] = cost;
+                }
+            };
+            if (has_new_rollup) {
+                relax_cost(new_rollup.from, new_rollup.bytes);
+            }
+            {
+                uint64_t suffix_bytes = 0;
+                for (size_t i = out_report.release_patches.size(); i > 0; --i) {
+                    const auto& step = out_report.release_patches[i - 1];
+                    if (suffix_bytes > std::numeric_limits<uint64_t>::max() - step.bytes) {
+                        suffix_bytes = std::numeric_limits<uint64_t>::max();
+                    } else {
+                        suffix_bytes += step.bytes;
+                    }
+                    relax_cost(step.from, suffix_bytes);
+                }
+            }
+
+            std::map<std::pair<uint32_t, uint32_t>, IngestReport::ReleasePatchEntry> sealed_map;
+            for (const auto& r : prev_rollups) {
+                if (!r.sealed || r.from >= r.to || r.to > opts.version) continue;
+                const std::string p = join_layout_path(
+                    opts.output_dir, patch_rel_path(opts.path_layout, r.from, r.to, r.patch_id));
+                std::error_code sz_ec;
+                if (!fs::is_regular_file(fsutf8::path_from_utf8(p), sz_ec) || sz_ec) continue;
+                const uint64_t disk_sz =
+                    static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(p), sz_ec));
+                if (sz_ec || disk_sz == 0) continue;
+                auto entry = r;
+                entry.bytes = disk_sz;
+                auto key = std::make_pair(entry.from, entry.to);
+                auto existing = sealed_map.find(key);
+                if (existing == sealed_map.end() || entry.patch_id > existing->second.patch_id) {
+                    sealed_map[key] = entry;
+                }
+            }
+
+            std::vector<IngestReport::ReleasePatchEntry> sealed_list;
+            sealed_list.reserve(sealed_map.size());
+            for (const auto& kv : sealed_map) sealed_list.push_back(kv.second);
+            std::sort(sealed_list.begin(), sealed_list.end(),
+                      [](const IngestReport::ReleasePatchEntry& a,
+                         const IngestReport::ReleasePatchEntry& b) {
+                          if (a.from != b.from) return a.from < b.from;
+                          return a.to < b.to;
+                      });
+
+            std::vector<IngestReport::ReleasePatchEntry> kept_rollups;
+            for (size_t i = sealed_list.size(); i > 0; --i) {
+                const auto& seg = sealed_list[i - 1];
+                const auto it = cost_to_tip.find(seg.to);
+                if (it == cost_to_tip.end()) continue;
+                if (seg.bytes >= out_report.manifest_bytes) continue;
+                if (it->second >= out_report.manifest_bytes - seg.bytes) continue;
+                const uint64_t total_cost = seg.bytes + it->second;
+                kept_rollups.push_back(seg);
+                relax_cost(seg.from, total_cost);
+            }
+            if (has_new_rollup) {
+                kept_rollups.push_back(new_rollup);
+            }
+            std::sort(kept_rollups.begin(), kept_rollups.end(),
+                      [](const IngestReport::ReleasePatchEntry& a,
+                         const IngestReport::ReleasePatchEntry& b) {
+                          if (a.from != b.from) return a.from < b.from;
+                          return a.to < b.to;
+                      });
+            out_report.rollup_patches = std::move(kept_rollups);
         }
     }
 

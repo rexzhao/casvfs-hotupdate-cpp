@@ -12262,6 +12262,347 @@ void test_cdn_volume_lifecycle_and_compact() {
     std::cout << "[PASS] test_cdn_volume_lifecycle_and_compact\n";
 }
 
+void test_patch_rollup_epochs_and_retain() {
+    const fs::path root = test_temp_root() / "casvfs_patch_rollup";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("RollupSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("RollupKey0"), 10);
+
+    auto make_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> b(n);
+        uint32_t x = 0x51A5A51Au ^ (seed * 0x9E3779B9u);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            b[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        return b;
+    };
+
+    // ---- 1 & 3. Step-triggered sealing (max_steps=3), cross-epoch client upgrade, and retain ----
+    {
+        const fs::path dir = root / "steps_and_retain";
+        const fs::path src = dir / "src";
+        const fs::path cdn = dir / "cdn";
+
+        // 200 baseline files make manifest_bytes large (~20 KiB) so tiny 1-file edits stay well
+        // below the 0.90 size ratio and sealing is driven strictly by max_steps = 3.
+        for (int i = 0; i < 200; ++i) {
+            write_file(src / "base" / ("f_" + std::to_string(i) + ".bin"),
+                       make_bytes(512, static_cast<uint32_t>(100 + i)));
+        }
+
+        auto pack_v = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
+            IngestOptions o{};
+            o.input_dir               = src.string();
+            o.output_dir              = cdn.string();
+            o.version                 = ver;
+            o.salt_id                 = 1;
+            o.global_salt             = salt;
+            o.envelope_keys[0]        = key0;
+            o.previous_manifests      = prev;
+            o.auto_patch              = true;
+            o.patch_rollup            = true;
+            o.patch_rollup_max_steps  = 3;
+            o.patch_rollup_size_ratio = 0.90;
+            o.cdc_config              = FastCdcConfig{4096, 8192, 16384};
+            std::string err;
+            check(run_ingest(o, rep, err),
+                  ("rollup step v" + std::to_string(ver) + " failed: " + err).c_str());
+            Manifest m{};
+            check(load_manifest_file(rep.manifest_path, m), "load rollup manifest failed");
+            return m;
+        };
+
+        IngestReport r1{};
+        const Manifest m1 = pack_v(1, {}, r1);
+        check(r1.patch_anchor == 1, "v1 anchor must be 1");
+        check(r1.rollup_patches.empty(), "v1 must have no rollup_patches");
+        check(r1.rollup_patch_path.empty() && r1.rollup_patch_bytes == 0,
+              "v1 must not emit a rollup patch");
+
+        // v2: step 1 from anchor v1 -> single-step patch only, no duplicate rollup, anchor stays 1.
+        const auto v2_edit = make_bytes(512, 2002);
+        write_file(src / "base/f_0.bin", v2_edit);
+        IngestReport r2{};
+        const Manifest m2 = pack_v(2, {m1}, r2);
+        check(!r2.patch_path.empty(), "v2 must emit single-step v1->v2");
+        check(r2.rollup_patch_path.empty() && r2.rollup_patch_bytes == 0,
+              "v2 (step 1) must not duplicate single-step patch as rollup");
+        check(r2.patch_anchor == 1, "v2 anchor must stay at 1");
+        check(r2.rollup_patches.empty(), "v2 rollup_patches must be empty");
+
+        // v3: step 2 from anchor v1 -> unsealed tail rollup v1->v3, anchor stays 1.
+        const auto v3_edit = make_bytes(512, 2003);
+        write_file(src / "base/f_1.bin", v3_edit);
+        IngestReport r3{};
+        const Manifest m3 = pack_v(3, {m1, m2}, r3);
+        check(!r3.patch_path.empty(), "v3 must emit single-step v2->v3");
+        check(!r3.rollup_patch_path.empty() && r3.rollup_patch_bytes > 0,
+              "v3 (step 2) must emit unsealed tail rollup v1->v3");
+        check(r3.patch_anchor == 1, "v3 anchor must stay at 1");
+        check(r3.rollup_patches.size() == 1 &&
+                  r3.rollup_patches[0].from == 1 &&
+                  r3.rollup_patches[0].to == 3 &&
+                  !r3.rollup_patches[0].sealed,
+              "v3 rollup_patches must hold unsealed v1->v3");
+        const std::string v1_to_v3_rel =
+            patch_rel_path(PathLayout{}, 1, 3, r3.rollup_patches[0].patch_id);
+
+        // v4: step 3 from anchor v1 -> hits max_steps=3 -> seals v1->v4, anchor rolls to 4.
+        const auto v4_edit = make_bytes(512, 2004);
+        write_file(src / "base/f_2.bin", v4_edit);
+        IngestReport r4{};
+        const Manifest m4 = pack_v(4, {m1, m2, m3}, r4);
+        check(!r4.patch_path.empty(), "v4 must emit single-step v3->v4");
+        check(!r4.rollup_patch_path.empty() && r4.rollup_patch_bytes > 0,
+              "v4 (step 3) must emit sealed rollup v1->v4");
+        check(r4.patch_anchor == 4, "v4 must roll patch_anchor to 4 on max_steps=3");
+        check(r4.rollup_patches.size() == 1 &&
+                  r4.rollup_patches[0].from == 1 &&
+                  r4.rollup_patches[0].to == 4 &&
+                  r4.rollup_patches[0].sealed,
+              "v4 rollup_patches must hold sealed v1->v4 and drop superseded unsealed v1->v3");
+        const std::string v1_to_v4_rel =
+            patch_rel_path(PathLayout{}, 1, 4, r4.rollup_patches[0].patch_id);
+
+        // v5: step 1 from new anchor v4 -> single-step v4->v5 only, inherits sealed v1->v4.
+        const auto v5_edit = make_bytes(512, 2005);
+        write_file(src / "base/f_3.bin", v5_edit);
+        IngestReport r5{};
+        const Manifest m5 = pack_v(5, {m1, m2, m3, m4}, r5);
+        (void)m5;
+        check(!r5.patch_path.empty(), "v5 must emit single-step v4->v5");
+        check(r5.rollup_patch_path.empty() && r5.rollup_patch_bytes == 0,
+              "v5 (step 1 from anchor v4) must not emit a rollup patch");
+        check(r5.patch_anchor == 4, "v5 anchor must stay at 4");
+        check(r5.rollup_patches.size() == 1 &&
+                  r5.rollup_patches[0].from == 1 &&
+                  r5.rollup_patches[0].to == 4 &&
+                  r5.rollup_patches[0].sealed,
+              "v5 must inherit sealed rollup v1->v4");
+
+        // Cross-epoch client upgrade: v1 -> apply sealed rollup (v1->v4) + single-step (v4->v5).
+        casvfs_engine_t* eng =
+            casvfs_create((dir / "client_store").string().c_str(), 1u << 20, 4u << 20);
+        check(eng != nullptr, "rollup client engine create failed");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add_key failed");
+
+        auto sync_target = [&](casvfs_target_t* t) {
+            check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session");
+            casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+            check(plan != nullptr, "plan_create");
+            size_t n = 0;
+            uint64_t total_bytes = 0;
+            check(casvfs_plan_build(plan, &n, &total_bytes) == CASVFS_OK, "plan_build");
+            for (size_t i = 0; i < n; ++i) {
+                const char* phex = nullptr;
+                uint64_t s = 0, e = 0;
+                check(casvfs_plan_get_range(plan, i, &phex, &s, &e) == CASVFS_OK, "get_range");
+                PackHash16 ph{};
+                check(parse_pack_hash_hex(phex, ph), "parse_pack_hash_hex");
+                std::vector<uint8_t> buf(static_cast<size_t>(e - s + 1));
+                std::ifstream pfs(cdn / pack_rel_path(ph), std::ios::binary);
+                check(static_cast<bool>(pfs), "open pack for rollup client");
+                pfs.seekg(static_cast<std::streamoff>(s));
+                pfs.read(reinterpret_cast<char*>(buf.data()),
+                         static_cast<std::streamsize>(buf.size()));
+                check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                      "commit_range");
+            }
+            check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush");
+            casvfs_plan_destroy(plan);
+            check(casvfs_end_update_session(eng) == CASVFS_OK, "end session");
+            check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate");
+        };
+
+        const auto m1_bytes = read_file(r1.manifest_path);
+        casvfs_target_t* t1 = casvfs_target_create(m1_bytes.data(), m1_bytes.size());
+        sync_target(t1);
+        casvfs_target_destroy(t1);
+
+        const auto p14 = read_file(r4.rollup_patch_path);
+        const auto p45 = read_file(r5.patch_path);
+        casvfs_target_t* t5_jump = casvfs_target_from_mounted(eng);
+        check(casvfs_target_add_patch(t5_jump, p14.data(), p14.size()) == CASVFS_OK,
+              "attach sealed rollup v1->v4");
+        check(casvfs_target_add_patch(t5_jump, p45.data(), p45.size()) == CASVFS_OK,
+              "attach single-step v4->v5");
+        sync_target(t5_jump);
+        casvfs_target_destroy(t5_jump);
+
+        Hash32 client_hash{};
+        check(casvfs_current_content_hash(eng, client_hash.data()) == CASVFS_OK,
+              "current_content_hash");
+        check(client_hash == r5.content_hash,
+              "client upgraded via v1->v4 rollup + v4->v5 must match full v5 content_hash");
+
+        auto check_file = [&](const char* vp, const std::vector<uint8_t>& want) {
+            casvfs_file_t* fh = casvfs_open(eng, vp);
+            check(fh != nullptr, (std::string("missing ") + vp).c_str());
+            std::vector<uint8_t> got(want.size());
+            check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
+                      static_cast<int64_t>(want.size()),
+                  "short read");
+            check(got == want, (std::string("mismatch ") + vp).c_str());
+            casvfs_close(fh);
+        };
+        check_file("base/f_0.bin", v2_edit);
+        check_file("base/f_1.bin", v3_edit);
+        check_file("base/f_2.bin", v4_edit);
+        check_file("base/f_3.bin", v5_edit);
+        casvfs_destroy(eng);
+
+        // Retain check: sealed v1->v4 must be kept; superseded old tail v1->v3 must be deletable.
+        const std::string exe = cli_bin();
+        if (!exe.empty()) {
+            std::string rout;
+            check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--verbose"}, &rout) == 0,
+                  ("retain on rollup fixture failed: " + rout).c_str());
+            const auto dp_pos = rout.find("Deletable patches");
+            check(dp_pos != std::string::npos,
+                  ("retain must report Deletable patches section: " + rout).c_str());
+            const std::string before_dp = rout.substr(0, dp_pos);
+            const std::string after_dp  = rout.substr(dp_pos);
+            check(before_dp.find("patch " + v1_to_v4_rel) != std::string::npos,
+                  ("retain must keep sealed rollup v1->v4: " + rout).c_str());
+            check(after_dp.find(v1_to_v4_rel) == std::string::npos,
+                  ("retain must NOT mark sealed rollup v1->v4 deletable: " + rout).c_str());
+            check(after_dp.find(v1_to_v3_rel) != std::string::npos,
+                  ("retain must mark superseded unsealed v1->v3 deletable: " + rout).c_str());
+        }
+    }
+
+    // ---- 2a. Size-ratio early sealing (before reaching max_steps) ----
+    {
+        const fs::path dir = root / "ratio_seal";
+        const fs::path src = dir / "src";
+        const fs::path cdn = dir / "cdn";
+
+        for (int i = 0; i < 120; ++i) {
+            write_file(src / "r" / ("f_" + std::to_string(i) + ".bin"),
+                       make_bytes(256, static_cast<uint32_t>(300 + i)));
+        }
+
+        auto pack_r = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
+            IngestOptions o{};
+            o.input_dir               = src.string();
+            o.output_dir              = cdn.string();
+            o.version                 = ver;
+            o.salt_id                 = 1;
+            o.global_salt             = salt;
+            o.envelope_keys[0]        = key0;
+            o.previous_manifests      = prev;
+            o.auto_patch              = true;
+            o.patch_rollup            = true;
+            o.patch_rollup_max_steps  = 8;
+            o.patch_rollup_size_ratio = 0.25;
+            o.cdc_config              = FastCdcConfig{4096, 8192, 16384};
+            std::string err;
+            check(run_ingest(o, rep, err), ("ratio v" + std::to_string(ver) + " failed: " + err).c_str());
+            Manifest m{};
+            check(load_manifest_file(rep.manifest_path, m), "load ratio manifest");
+            return m;
+        };
+
+        IngestReport r1{};
+        const Manifest m1 = pack_r(1, {}, r1);
+
+        // v2: small change (< 25% of manifest) -> anchor stays 1.
+        for (int i = 0; i < 5; ++i) {
+            write_file(src / "r" / ("f_" + std::to_string(i) + ".bin"),
+                       make_bytes(256, static_cast<uint32_t>(4000 + i)));
+        }
+        IngestReport r2{};
+        const Manifest m2 = pack_r(2, {m1}, r2);
+        check(r2.patch_anchor == 1, "v2 small change must keep anchor at 1");
+
+        // v3: modify 45 more files (~42% of manifest, well above 25% and below 100%) -> early seal!
+        for (int i = 5; i < 50; ++i) {
+            write_file(src / "r" / ("f_" + std::to_string(i) + ".bin"),
+                       make_bytes(256, static_cast<uint32_t>(5000 + i)));
+        }
+        IngestReport r3{};
+        const Manifest m3 = pack_r(3, {m1, m2}, r3);
+        (void)m3;
+        check(!r3.rollup_patch_path.empty(),
+              "v3 ratio-sealed rollup must be published");
+        check(r3.rollup_patch_bytes * 4 >= r3.manifest_bytes &&
+                  r3.rollup_patch_bytes < r3.manifest_bytes,
+              "v3 rollup size must fall in [0.25*manifest, manifest)");
+        check(r3.patch_anchor == 3,
+              "v3 hitting size ratio before max_steps must roll patch_anchor to 3");
+        check(r3.rollup_patches.size() == 1 && r3.rollup_patches[0].sealed,
+              "v3 ratio-triggered rollup must be marked sealed=true");
+    }
+
+    // ---- 2b. Hard red line: rollup_bytes >= manifest_bytes -> discard & roll anchor ----
+    {
+        const fs::path dir = root / "hard_cap";
+        const fs::path src = dir / "src";
+        const fs::path cdn = dir / "cdn";
+
+        for (int i = 0; i < 40; ++i) {
+            write_file(src / "h" / ("long_asset_name_for_delete_list_" + std::to_string(i) + ".bin"),
+                       make_bytes(256, static_cast<uint32_t>(700 + i)));
+        }
+
+        auto pack_h = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
+            IngestOptions o{};
+            o.input_dir               = src.string();
+            o.output_dir              = cdn.string();
+            o.version                 = ver;
+            o.salt_id                 = 1;
+            o.global_salt             = salt;
+            o.envelope_keys[0]        = key0;
+            o.previous_manifests      = prev;
+            o.auto_patch              = true;
+            o.patch_rollup            = true;
+            o.patch_rollup_max_steps  = 8;
+            o.patch_rollup_size_ratio = 0.25;
+            o.cdc_config              = FastCdcConfig{4096, 8192, 16384};
+            std::string err;
+            check(run_ingest(o, rep, err), ("hard_cap v" + std::to_string(ver) + " failed: " + err).c_str());
+            Manifest m{};
+            check(load_manifest_file(rep.manifest_path, m), "load hard_cap manifest");
+            return m;
+        };
+
+        IngestReport r1{};
+        const Manifest m1 = pack_h(1, {}, r1);
+
+        // v2: tiny change so anchor stays 1.
+        write_file(src / "h/long_asset_name_for_delete_list_0.bin", make_bytes(256, 9001));
+        IngestReport r2{};
+        const Manifest m2 = pack_h(2, {m1}, r2);
+        check(r2.patch_anchor == 1, "hard_cap v2 anchor must stay 1");
+
+        // v3: remove 39 of the 40 files -> v3 manifest has only 1 file, while v1->v3 patch must
+        // carry 39 deleted paths + modified file, making rollup_bytes >= manifest_bytes!
+        for (int i = 1; i < 40; ++i) {
+            fs::remove(src / "h" / ("long_asset_name_for_delete_list_" + std::to_string(i) + ".bin"), ec);
+        }
+        write_file(src / "h/long_asset_name_for_delete_list_0.bin", make_bytes(256, 9002));
+        IngestReport r3{};
+        const Manifest m3 = pack_h(3, {m1, m2}, r3);
+        (void)m3;
+        check(r3.rollup_patch_path.empty() && r3.rollup_patch_bytes == 0,
+              "hard red line (>= manifest_bytes) must discard the rollup patch");
+        check(!fs::exists(cdn / patch_rel_path(PathLayout{}, 1, 3, 1)),
+              "discarded rollup patch file must be removed from disk");
+        check(r3.patch_anchor == 3,
+              "hard red line must roll patch_anchor to current version (3)");
+        check(r3.rollup_patches.empty(),
+              "discarded rollup patch must not appear in rollup_patches");
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_patch_rollup_epochs_and_retain\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -12347,6 +12688,7 @@ int main() {
     test_repacking_an_older_version_is_rejected();
     test_reuse_same_version_repack_checkpoint();
     test_cdn_volume_lifecycle_and_compact();
+    test_patch_rollup_epochs_and_retain();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

@@ -60,6 +60,8 @@ inline const std::vector<OptionSpec>& all_options() {
         {"read-threads", true},
         {"assume-transform-unchanged", false},
         {"no-patch", false},       {"patch-id", true},        {"reuse-same-version", false},
+        {"no-patch-rollup", false}, {"patch-rollup-max-steps", true},
+        {"patch-rollup-size-ratio", true},
         {"transform-options", true}, {"transform-dll", true}, {"no-transform", false},
         // make-patch reads two releases and writes the delta; these three name them and
         // bound the result.
@@ -83,6 +85,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads",
         "assume-transform-unchanged", "no-patch", "patch-id", "reuse-same-version",
+        "no-patch-rollup", "patch-rollup-max-steps", "patch-rollup-size-ratio",
         "transform-options", "transform-dll", "no-transform",
         "pack-path", "manifest-path", "release-path", "build-path", "patch-path",
     };

@@ -99,6 +99,8 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
                 [--meta-dir <dir>] [--prev-pack-dir <dir>] \
                 [--max-pack-size <bytes>] [--prev-manifest <path>...] \
                 [--compact-dead-ratio R] [--max-compact-volumes N] [--force-compact-all] \
+                [--no-patch] [--no-patch-rollup] \
+                [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R] \
                 [--file-list F] [--tags T...] [--tag-prefix P...] [--exclude-tags T...] \
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
 ```
@@ -172,6 +174,10 @@ patch-path    = patch/manifest_patch_v<from>_to_v<to>_p<patch>.bin
     { "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
     { "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
     { "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
+  ],
+  "patch_anchor": 100,
+  "rollup_patches": [
+    { "from": 100, "to": 103, "patch_id": 1, "bytes": 62400,  "blake3": "1122aa...", "sealed": false }
   ],
   "retained_versions": [100, 101, 102]
 }

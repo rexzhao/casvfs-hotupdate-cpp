@@ -9,6 +9,7 @@
 #include "transform_plugin.hpp"
 #include "utf8_argv.hpp"
 #include "../src/fs_utf8.hpp"
+#include "../src/ingest_json.hpp"
 #include "../src/pack_name.hpp"
 #include "../src/virtual_path.hpp"
 #include <algorithm>
@@ -240,6 +241,8 @@ void print_usage(const char* prog) {
         << "            --reuse-same-version                  # development repack of the same version:\n"
         << "                                                  # reuse the previous attempt as a\n"
         << "                                                  # checkpoint (carry-over + tail roll)\n"
+        << "            [--no-patch-rollup] [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R]\n"
+        << "                                                  # epoch roll-up patch controls\n"
         << "       (every release writes content-addressed pack/<32hex>.bin volumes + manifest/manifest_vNNNN.bin)\n"
         << "  " << prog << " plan --store ./client_store --manifest ./cdn/manifest/manifest_v0100.bin [--verbose]\n"
         << "  " << prog << " sync --store ./client_store --cdn ./cdn --manifest ./cdn/manifest/manifest_v0100.bin --key 0:<64hex>\n"
@@ -470,6 +473,28 @@ int cmd_pack(int argc, char** argv) {
             no_transform = true;
         } else if (a == "--no-patch") {
             opts.auto_patch = false;
+        } else if (a == "--no-patch-rollup") {
+            opts.patch_rollup = false;
+        } else if (a == "--patch-rollup-max-steps") {
+            const char* v = need_val(); if (!v) return 1;
+            if (!parse_u32(v, opts.patch_rollup_max_steps)) {
+                std::cerr << "Invalid --patch-rollup-max-steps: " << v << "\n";
+                return 1;
+            }
+        } else if (a == "--patch-rollup-size-ratio") {
+            const char* v = need_val(); if (!v) return 1;
+            try {
+                size_t end_pos = 0;
+                const double r = std::stod(v, &end_pos);
+                if (end_pos != std::strlen(v) || r < 0.0 || r >= 1.0) {
+                    std::cerr << "Invalid --patch-rollup-size-ratio (must be in [0, 1)): " << v << "\n";
+                    return 1;
+                }
+                opts.patch_rollup_size_ratio = r;
+            } catch (...) {
+                std::cerr << "Invalid --patch-rollup-size-ratio: " << v << "\n";
+                return 1;
+            }
         } else if (a == "--reuse-same-version") {
             opts.reuse_same_version = true;
         } else if (a == "--patch-id") {
@@ -849,6 +874,10 @@ int cmd_pack(int argc, char** argv) {
                   << " bytes)\n";
     } else if (!opts.previous_manifests.empty()) {
         std::cout << "  Patch:           none\n";
+    }
+    if (!rep.rollup_patch_path.empty()) {
+        std::cout << "  Roll-up Patch:   " << rep.rollup_patch_path << " ("
+                  << rep.rollup_patch_bytes << " bytes, anchor=v" << rep.patch_anchor << ")\n";
     }
     if (!rep.release_patches.empty()) {
         // The chain's own first step, not base_version: the chain deliberately reaches back past
@@ -2349,7 +2378,6 @@ int cmd_retain(int argc, char** argv) {
         std::cerr << "Not a directory: " << cdn_dir << "\n";
         return 1;
     }
-    (void)meta_dir;
 
     struct ManifestOnDisk {
         uint32_t    version = 0;
@@ -2400,6 +2428,13 @@ int cmd_retain(int argc, char** argv) {
             keep_reason[name].push_back(m.version);
         }
     }
+
+    struct DroppablePatch {
+        std::string rel;
+        uint64_t    bytes = 0;
+    };
+    std::vector<DroppablePatch> droppable_patches;
+    uint64_t drop_patch_bytes = 0;
 
     // Hotfix patches.
     //
@@ -2531,6 +2566,89 @@ int cmd_retain(int argc, char** argv) {
                 cursor   = patches[step].from;
                 growing  = true;
             }
+
+            // Epoch roll-up patches declared in the newest release index: keep every sealed
+            // segment and the active tail rollup whose total path cost to `newest` is strictly
+            // below `budget` (manifest_bytes). Superseded unsealed rollups absent from
+            // `rollup_patches` (and not on the single-step chain) are left out of `live` and
+            // classified as deletable.
+            if (budget > 0) {
+                std::vector<casvfs::IngestReport::ReleasePatchEntry> rollups;
+                bool loaded_rollups = false;
+                if (!meta_dir.empty()) {
+                    const std::string p_meta =
+                        casvfs::join_layout_path(meta_dir, casvfs::release_rel_path(layout, newest));
+                    loaded_rollups = casvfs::detail::read_rollup_patches(p_meta, rollups);
+                }
+                if (!loaded_rollups) {
+                    const std::string p_cdn =
+                        casvfs::join_layout_path(cdn_dir, casvfs::release_rel_path(layout, newest));
+                    casvfs::detail::read_rollup_patches(p_cdn, rollups);
+                }
+
+                if (!rollups.empty()) {
+                    std::map<uint32_t, uint64_t> cost_to_newest;
+                    cost_to_newest[newest] = 0;
+                    auto relax_cost = [&](uint32_t v, uint64_t c) {
+                        auto it = cost_to_newest.find(v);
+                        if (it == cost_to_newest.end() || c < it->second) {
+                            cost_to_newest[v] = c;
+                        }
+                    };
+                    // Seed single-step suffix costs along the live single-step chain.
+                    {
+                        uint32_t cur_v = newest;
+                        uint64_t acc = 0;
+                        while (true) {
+                            size_t best_idx = 0;
+                            bool found = false;
+                            uint32_t best_from = 0;
+                            for (size_t idx : live) {
+                                if (patches[idx].to != cur_v || patches[idx].from >= cur_v) continue;
+                                if (!found || patches[idx].from > best_from) {
+                                    best_idx = idx;
+                                    best_from = patches[idx].from;
+                                    found = true;
+                                }
+                            }
+                            if (!found) break;
+                            std::error_code sec;
+                            const uint64_t ssz =
+                                static_cast<uint64_t>(fs::file_size(patches[best_idx].path, sec));
+                            if (sec) break;
+                            acc += ssz;
+                            relax_cost(best_from, acc);
+                            cur_v = best_from;
+                        }
+                    }
+
+                    // Sort declared rollups by from ascending, then walk backwards from highest
+                    // `from` down so chained sealed segments accumulate their exact suffix cost.
+                    std::sort(rollups.begin(), rollups.end(),
+                              [](const casvfs::IngestReport::ReleasePatchEntry& a,
+                                 const casvfs::IngestReport::ReleasePatchEntry& b) {
+                                  if (a.from != b.from) return a.from < b.from;
+                                  return a.to < b.to;
+                              });
+                    for (size_t ri = rollups.size(); ri > 0; --ri) {
+                        const auto& r = rollups[ri - 1];
+                        if (r.from >= r.to || r.to > newest) continue;
+                        const auto eit = edges.find({r.from, r.to});
+                        if (eit == edges.end()) continue;
+                        const size_t pidx = eit->second;
+                        if (patches[pidx].patch_id != r.patch_id) continue;
+                        std::error_code sec;
+                        const uint64_t rsz =
+                            static_cast<uint64_t>(fs::file_size(patches[pidx].path, sec));
+                        if (sec || rsz == 0) continue;
+                        const auto cit = cost_to_newest.find(r.to);
+                        if (cit == cost_to_newest.end()) continue;
+                        if (rsz >= budget || cit->second >= budget - rsz) continue;
+                        live.insert(pidx);
+                        relax_cost(r.from, rsz + cit->second);
+                    }
+                }
+            }
         }
 
         for (size_t i = 0; i < patches.size(); ++i) {
@@ -2561,12 +2679,22 @@ int cmd_retain(int argc, char** argv) {
             const auto& pf = patches[i];
             const auto key = std::make_pair(pf.from, pf.to);
             if (edges.at(key) != i) {
+                std::error_code dsec;
+                const uint64_t dsz = static_cast<uint64_t>(fs::file_size(pf.path, dsec));
+                droppable_patches.push_back(DroppablePatch{pf.rel, dsec ? 0 : dsz});
+                drop_patch_bytes += dsec ? 0 : dsz;
                 std::cerr << "note: " << pf.rel
                           << " is superseded by a newer patch_id for v" << pf.from << "->v" << pf.to
                           << "; its packs are not counted\n";
                 continue;
             }
             if (live.count(i) != 0) continue;
+            {
+                std::error_code dsec;
+                const uint64_t dsz = static_cast<uint64_t>(fs::file_size(pf.path, dsec));
+                droppable_patches.push_back(DroppablePatch{pf.rel, dsec ? 0 : dsz});
+                drop_patch_bytes += dsec ? 0 : dsz;
+            }
             // Two different reasons, two different messages: a chain that got too expensive is a
             // decision, one that has a hole is a problem. Saying "no patch onwards" for a budget
             // cut would send an operator looking for a missing file that is right there.
@@ -2683,6 +2811,18 @@ int cmd_retain(int argc, char** argv) {
         for (const auto& file : droppable) {
             std::cout << "  " << file.name;
             if (verbose) std::cout << "  " << cli_progress::human_bytes(file.bytes);
+            std::cout << "\n";
+        }
+    }
+
+    if (!droppable_patches.empty()) {
+        std::sort(droppable_patches.begin(), droppable_patches.end(),
+                  [](const DroppablePatch& a, const DroppablePatch& b) { return a.rel < b.rel; });
+        std::cout << "\nDeletable patches (" << droppable_patches.size() << ", "
+                  << cli_progress::human_bytes(drop_patch_bytes) << "):\n";
+        for (const auto& dp : droppable_patches) {
+            std::cout << "  " << dp.rel;
+            if (verbose) std::cout << "  " << cli_progress::human_bytes(dp.bytes);
             std::cout << "\n";
         }
     }

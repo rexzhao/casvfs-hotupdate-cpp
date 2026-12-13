@@ -656,6 +656,46 @@ int main() {
         }
     }
 
+    // 10. Epoch roll-up patch options expand for pack, do not leak to other commands, and CLI wins.
+    {
+        const fs::path conf = root / "deploy/rollup.conf";
+        write_file(conf,
+                   "[pack]\n"
+                   "no-patch-rollup = true\n"
+                   "patch-rollup-max-steps = 5\n"
+                   "patch-rollup-size-ratio = 0.30\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
+              (std::string("pack rollup option expansion failed: ") + err).c_str());
+        check(has_token(out, "--no-patch-rollup"), "no-patch-rollup must reach pack");
+        check(last_token_value(out, "--patch-rollup-max-steps") == "5",
+              "patch-rollup-max-steps must reach pack");
+        check(last_token_value(out, "--patch-rollup-size-ratio") == "0.30",
+              "patch-rollup-size-ratio must reach pack");
+
+        // CLI override wins over config.
+        std::vector<std::string> ov_out, ov_trace;
+        check(expand_args({"casvfs_cli", "pack", "--config", conf.string(),
+                           "--patch-rollup-max-steps", "12",
+                           "--patch-rollup-size-ratio", "0.40"},
+                          ov_out, ov_trace, err),
+              "CLI override of rollup options failed");
+        check(last_token_value(ov_out, "--patch-rollup-max-steps") == "12",
+              "CLI --patch-rollup-max-steps must override config");
+        check(last_token_value(ov_out, "--patch-rollup-size-ratio") == "0.40",
+              "CLI --patch-rollup-size-ratio must override config");
+
+        // Non-pack commands skip pack-only rollup options cleanly.
+        std::vector<std::string> ls_out, ls_trace;
+        check(expand_args({"casvfs_cli", "ls", "--config", conf.string()}, ls_out, ls_trace, err),
+              "ls should skip pack-only rollup options");
+        check(!has_token(ls_out, "--no-patch-rollup") &&
+                  !has_token(ls_out, "--patch-rollup-max-steps") &&
+                  !has_token(ls_out, "--patch-rollup-size-ratio"),
+              "rollup options must not leak into ls");
+    }
+
     fs::remove_all(root);
     std::cout << "[PASS] cli config expansion (env:/file:, include, sections, precedence, errors)\n";
     return 0;
