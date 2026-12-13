@@ -11429,6 +11429,19 @@ void test_cli_custom_path_layout_end_to_end() {
                         "--version", "103", "--pack-path", "../escape/<hash>.bin"}, &out) != 0,
           "invalid --pack-path override must be rejected");
 
+    // NaN compares false against every bound, so a range check written as "reject the bad ends"
+    // accepts it. The ratio reaches a multiplication with manifest_bytes, where NaN would make
+    // every sealing decision false - a silent "never seal" rather than an error.
+    for (const char* bad : {"nan", "NaN", "inf", "-inf"}) {
+        check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                            "--version", "104", "--patch-rollup-size-ratio", bad},
+                      &out) != 0,
+              (std::string("non-finite --patch-rollup-size-ratio must be rejected: ") + bad).c_str());
+    }
+    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+                        "--version", "104", "--patch-rollup-size-ratio", "1.0"}, &out) != 0,
+          "a ratio of 1.0 must be rejected (it seals on every release)");
+
     fs::remove_all(root, ec);
     std::cout << "[PASS] test_cli_custom_path_layout_end_to_end\n";
 }

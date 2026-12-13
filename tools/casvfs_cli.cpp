@@ -119,6 +119,14 @@ bool parse_double(const std::string& s, double& out) {
         size_t idx = 0;
         double v = std::stod(s, &idx);
         if (idx != s.size()) return false;
+        // std::stod accepts "nan" and "inf", and both compare false against every bound, so a
+        // caller that range-checks afterwards would let them through. Reject them here, where
+        // every fractional option passes.
+        //
+        // Written as `v - v == 0` rather than std::isfinite: on MSVC the latter expands to a
+        // fpclassify macro that is ambiguous for a plain double and does not compile. This is
+        // exact for every input - NaN stays NaN, inf - inf is NaN, a finite number is 0.
+        if (!(v - v == 0.0)) return false;
         out = v;
         return true;
     } catch (...) {
@@ -483,18 +491,14 @@ int cmd_pack(int argc, char** argv) {
             }
         } else if (a == "--patch-rollup-size-ratio") {
             const char* v = need_val(); if (!v) return 1;
-            try {
-                size_t end_pos = 0;
-                const double r = std::stod(v, &end_pos);
-                if (end_pos != std::strlen(v) || r < 0.0 || r >= 1.0) {
-                    std::cerr << "Invalid --patch-rollup-size-ratio (must be in [0, 1)): " << v << "\n";
-                    return 1;
-                }
-                opts.patch_rollup_size_ratio = r;
-            } catch (...) {
-                std::cerr << "Invalid --patch-rollup-size-ratio: " << v << "\n";
+            double r = 0.0;
+            // Tested as "is it inside" rather than "is it outside", because a NaN fails both
+            // halves of an exclusion test and would be accepted.
+            if (!parse_double(v, r) || !(r >= 0.0 && r < 1.0)) {
+                std::cerr << "Invalid --patch-rollup-size-ratio (must be in [0, 1)): " << v << "\n";
                 return 1;
             }
+            opts.patch_rollup_size_ratio = r;
         } else if (a == "--reuse-same-version") {
             opts.reuse_same_version = true;
         } else if (a == "--patch-id") {
