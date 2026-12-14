@@ -14404,7 +14404,7 @@ void test_target_manifest_abi_contract_and_failure_preservation() {
 //           unlock -> reads v103 bytes! Then v104 retires key_id=20101 -> GC reclaims event chunks!
 //   Part C: File migration between envelopes (key_id=20101 -> key_id=0 AND key_id=0 -> key_id=20101),
 //           verifying per-key_id tombstone scoping, zero duplicates, exact content_hash parity, and GC!
-void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
+void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
     const fs::path root = test_temp_root() / "casvfs_plan2_submanifest_e2e";
     std::error_code ec;
     fs::remove_all(root, ec);
@@ -14774,17 +14774,17 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
     casvfs_destroy(meng);
 
     fs::remove_all(root, ec);
-    std::cout << "[PASS] test_submanifest_locked_reuse_replace_retire_and_envelope_migration\n";
+    std::cout << "[PASS] test_shard_locked_reuse_replace_retire_and_envelope_migration\n";
 }
 
 // Retain over a container release: one manifest object per version, no submanifest/ tree. Covers
 // what the three-tier test used to cover where it still applies - a live release is never swept,
 // a corrupted object aborts the whole sweep, and leftovers from the older split layout are still
 // recognized and reclaimed.
-void test_three_tier_retain_submanifest_gc() {
+void test_two_tier_retain_manifest_gc() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
-        std::cout << "[SKIP] test_three_tier_retain_submanifest_gc (CASVFS_CLI_BIN unset)\n";
+        std::cout << "[SKIP] test_two_tier_retain_manifest_gc (CASVFS_CLI_BIN unset)\n";
         return;
     }
 
@@ -14898,7 +14898,7 @@ void test_three_tier_retain_submanifest_gc() {
           ("second 3tier retain must report empty deletable_files: " + out).c_str());
 
     fs::remove_all(root, ec);
-    std::cout << "[PASS] test_three_tier_retain_submanifest_gc\n";
+    std::cout << "[PASS] test_two_tier_retain_manifest_gc\n";
 }
 
 // Spec III.1: Sorted-CDC sharding stability and locality under >= 1000 files.
@@ -15737,8 +15737,8 @@ int main() {
     test_mounted_version_after_patch_chain_and_same_base_no_rewrite();
     test_activate_target_persist_restart_gc_and_chaining();
     test_target_manifest_abi_contract_and_failure_preservation();
-    test_submanifest_locked_reuse_replace_retire_and_envelope_migration();
-    test_three_tier_retain_submanifest_gc();
+    test_shard_locked_reuse_replace_retire_and_envelope_migration();
+    test_two_tier_retain_manifest_gc();
     test_sorted_cdc_sharding_stability_and_locality();
     test_keyless_hotupdate_byte_isomorphism_and_locked_gc();
     test_shard_anti_tamper_duplicate_path_and_compaction();

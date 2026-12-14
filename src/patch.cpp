@@ -180,7 +180,9 @@ bool peek_patch_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) 
 bool merge_patch(const Manifest& base,
                  const PatchManifest& patch,
                  Manifest& out,
-                 std::string* why) {
+                 std::string* why,
+                 std::vector<uint8_t>* out_bytes) {
+    if (out_bytes) out_bytes->clear();
     auto fail = [&](std::string msg) {
         if (why) *why = std::move(msg);
         return false;
@@ -268,7 +270,7 @@ bool merge_patch(const Manifest& base,
     }
 
     // 5. Serialize merged CMNF v13 and enforce exact byte-for-byte BLAKE3 identity.
-    const std::vector<uint8_t> merged_bytes = serialize_manifest(merged);
+    std::vector<uint8_t> merged_bytes = serialize_manifest(merged);
     if (merged_bytes.empty()) {
         return fail("merged manifest failed canonical serialization");
     }
@@ -278,6 +280,7 @@ bool merge_patch(const Manifest& base,
     }
 
     out = std::move(merged);
+    if (out_bytes) *out_bytes = std::move(merged_bytes);
     return true;
 }
 

@@ -45,7 +45,8 @@ struct PatchManifest {
 bool merge_patch(const Manifest& base,
                  const PatchManifest& patch,
                  Manifest& out,
-                 std::string* why = nullptr);
+                 std::string* why = nullptr,
+                 std::vector<uint8_t>* out_bytes = nullptr);
 
 // ---- single patch ("CPAT" fmt 4) ----
 

@@ -103,7 +103,11 @@ struct ReleaseTarget {
     bool is_contiguous() const;
     // Keyless merge: folds `base` + `patches` sequentially via merge_patch() into a single
     // canonical CMNF fmt 13 Manifest, enforcing base_manifest_blake3 and target_manifest_blake3.
-    bool resolve_merged(Manifest& out, std::string* why = nullptr) const;
+    // When `out_bytes` is non-null, returns the already-verified canonical CMNF fmt 13 bytes
+    // without re-serializing.
+    bool resolve_merged(Manifest& out,
+                        std::string* why = nullptr,
+                        std::vector<uint8_t>* out_bytes = nullptr) const;
     // Full validation (runs keyless resolve_merged).
     bool validate(std::string* why = nullptr) const;
 };

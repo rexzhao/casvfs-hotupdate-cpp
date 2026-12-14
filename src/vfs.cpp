@@ -153,19 +153,31 @@ bool ReleaseTarget::is_contiguous() const {
     return patches_version_contiguous(base, patches, nullptr);
 }
 
-bool ReleaseTarget::resolve_merged(Manifest& out, std::string* why) const {
+bool ReleaseTarget::resolve_merged(Manifest& out,
+                                   std::string* why,
+                                   std::vector<uint8_t>* out_bytes) const {
     out = Manifest{};
+    if (out_bytes) out_bytes->clear();
     if (!patches_version_contiguous(base, patches, why)) {
         return false;
     }
     if (patches.empty()) {
+        if (out_bytes) {
+            std::vector<uint8_t> bytes = serialize_manifest(base);
+            if (bytes.empty()) {
+                if (why) *why = "base manifest could not be serialized canonically";
+                return false;
+            }
+            *out_bytes = std::move(bytes);
+        }
         out = base;
         return true;
     }
     Manifest cur = base;
-    for (const auto& p : patches) {
+    for (size_t i = 0; i < patches.size(); ++i) {
         Manifest next{};
-        if (!merge_patch(cur, p, next, why)) {
+        std::vector<uint8_t>* step_bytes = (i + 1 == patches.size()) ? out_bytes : nullptr;
+        if (!merge_patch(cur, patches[i], next, why, step_bytes)) {
             return false;
         }
         cur = std::move(next);
@@ -195,11 +207,11 @@ bool serialize_release_target_manifest(const ReleaseTarget& target,
         return fail(CASVFS_ERR_INVALID_ARG, std::move(cwhy));
     }
     Manifest merged{};
+    std::vector<uint8_t> bytes;
     std::string mwhy;
-    if (!target.resolve_merged(merged, &mwhy)) {
+    if (!target.resolve_merged(merged, &mwhy, &bytes)) {
         return fail(CASVFS_ERR_CORRUPT, std::move(mwhy));
     }
-    std::vector<uint8_t> bytes = serialize_manifest(merged);
     if (bytes.empty()) {
         return fail(CASVFS_ERR_INTERNAL, "failed to serialize merged CMNF fmt 13 manifest");
     }
@@ -971,8 +983,9 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
     }
 
     Manifest merged{};
+    std::vector<uint8_t> merged_bytes;
     std::string merge_why;
-    if (!target.resolve_merged(merged, &merge_why)) {
+    if (!target.resolve_merged(merged, &merge_why, &merged_bytes)) {
         return fail(CASVFS_ERR_CORRUPT, std::move(merge_why));
     }
 
@@ -1013,7 +1026,6 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
                     "manifest contains duplicate virtual_path across shards: " + dup_path);
     }
 
-    const std::vector<uint8_t> merged_bytes = serialize_manifest(merged);
     if (merged_bytes.empty()) {
         return fail(CASVFS_ERR_INTERNAL, "merged CMNF fmt 13 manifest could not be serialized");
     }
