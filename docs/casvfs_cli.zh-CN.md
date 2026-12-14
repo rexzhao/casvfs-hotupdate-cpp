@@ -575,6 +575,64 @@ casvfs_cli genkey <label>
 
 ## 4. 典型流程
 
+### 客户端如何把 `release_vNNNN.json` 变成一条更新路线
+
+这是宿主策略，不是库的行为，也是大多数接入方会写两遍的地方。能跑的形态：
+
+```
+route(current, release) -> Plan
+    if current == release.version:
+        return NothingToDo                       // casvfs_mounted_version()，O(1)
+
+    // 1. 先做最便宜的判断：当前挂载视图是否已经等于发布的内容？
+    //    能抓住「重打过但内容相同」和「更新只做了一半」。
+    if casvfs_current_content_hash() == release.content_hash:
+        return NothingToDo
+
+    // 2. 收集候选路线。roll-up 是从更早锚点一跳到位，线性链是一版一跳。
+    //    两者在 release index 里都是内容寻址的，算代价只需要把大小加起来。
+    chain  = contiguous_suffix(release.patches, ending_at = release.version)
+    rollup = release.rollup_patches where from <= current < to
+
+    // 3. 在所有「第一步正好从 current 出发」的路线里挑总字节最小的。
+    //    起点对不上的路线再小也用不了——补丁根本叠不上去。
+    best = argmin(total_bytes) over { rollup_steps(current) } + { chain_steps(current) }
+    if best is empty:
+        return FullManifest                      // 没有可用路线：直接下整份清单
+
+    // 4. 上限：比清单还贵的路线是「更慢的下载」，不是「更小的下载」。
+    //    打包器发布 roll-up 时用的是同一条规则，所以这里很少触发——但手工造的发布仍可能踩。
+    if best.total_bytes >= release.manifest.bytes:
+        return FullManifest
+
+    return PatchRoute(best)
+
+apply(route):
+    // 不要信任传输。在库里看到字节之前先验。
+    fetched_manifest = http_get(release.manifest.blake3 -> manifest/<32hex>.bin)
+    assert blake3(fetched_manifest) == release.manifest.blake3
+
+    for step in route.steps:
+        bytes = http_get(patch_path(step.blake3))
+        assert blake3(bytes) == step.blake3           // 用 casvfs_blake3()，不要自己再实现一份
+        assert step.from == target.tip_version()      // 链必须首尾相接
+        casvfs_target_add_patch(target, bytes, len)   // 断链会被拒绝，并说明断在哪
+
+    plan_ranges(target)      // casvfs_plan_build：只按链末端计价
+    fetch_and_commit(...)
+    casvfs_activate_target_persist(target)            // 无密钥合并，原子落盘
+    assert casvfs_mounted_version() == release.version
+```
+
+三个容易做错的细节：
+
+- **用 `casvfs_blake3()` 校验**，不要再实现一份 BLAKE3。`release.manifest.blake3` 与
+  `patches[].blake3` 就是这个函数的输出。
+- **防降级由宿主负责。** `activate_target_persist` 刻意不拒绝更低版本，紧急回滚才做得到。要禁止
+  降级，就在激活前跟你持久化的高水位版本比——库不会替你做。
+- **`begin_update_session` / `end_update_session` 必须配对。** 漏一次会让块索引常驻内存，并让
+  `casvfs_run_gc` 一直返回 `CASVFS_ERR_BUSY`。
+
 ### 首次发布
 
 ```bash

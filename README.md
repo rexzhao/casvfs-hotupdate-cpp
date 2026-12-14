@@ -277,6 +277,13 @@ It is diagnostic only: switch on the return code, never parse the text.
 The full surface is in [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h). String parameters
 are UTF-8 `char*`; `.NET Standard 2.0` has no `UnmanagedType.LPUTF8Str`, so bindings pass `byte[]`.
 
+## Examples
+
+| Example | What it shows |
+| :--- | :--- |
+| [`examples/minimal_c/`](examples/minimal_c/main.c) | A whole round trip in plain C: plan, fetch ranges, persist, read a file back. The only function you replace is the HTTP call |
+| [`examples/unity_csharp/`](examples/unity_csharp/CasVfsNative.cs) | P/Invoke declarations plus a read-only `System.IO.Stream` for `AssetBundle.LoadFromStream` |
+
 ## Documentation
 
 | Document | Contents |

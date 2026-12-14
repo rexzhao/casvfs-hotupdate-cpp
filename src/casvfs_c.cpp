@@ -996,8 +996,13 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
                     "the engine that opened this handle has been destroyed");
     }
     try {
-        int64_t n = engine->impl->read_at(*file->handle, pos, dst, len);
-        return n >= 0 ? n : CASVFS_ERR_IO;
+        const int64_t n = engine->impl->read_at(*file->handle, pos, dst, len);
+        if (n >= 0) return static_cast<int32_t>(n);
+        return fail(CASVFS_ERR_IO,
+                    "read failed at offset " + std::to_string(pos) + " for " +
+                        std::to_string(len) +
+                        " byte(s): the chunks behind this range are missing from the store or "
+                        "could not be decrypted with the keys currently added");
     } catch (const std::bad_alloc&) {
         return fail(CASVFS_ERR_INTERNAL, "out of memory");
     } catch (const std::exception& ex) {

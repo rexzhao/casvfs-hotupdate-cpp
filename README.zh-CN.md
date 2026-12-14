@@ -222,6 +222,13 @@ casvfs_target_destroy(t);                                                /* 销�
 
 完整入口见 [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h)。字符串参数是 UTF-8 `char*`；`.NET Standard 2.0` 没有 `UnmanagedType.LPUTF8Str`，绑定时按 `byte[]` 传。
 
+## 示例
+
+| 示例 | 演示什么 |
+| :--- | :--- |
+| [`examples/minimal_c/`](examples/minimal_c/main.c) | 纯 C 的完整往返：规划、拉 Range、持久化、读回文件。只需要替换那个 HTTP 函数 |
+| [`examples/unity_csharp/`](examples/unity_csharp/CasVfsNative.cs) | P/Invoke 声明，外加一个只读 `System.IO.Stream`，可直接喂给 `AssetBundle.LoadFromStream` |
+
 ## 文档
 
 | 文档 | 内容 |

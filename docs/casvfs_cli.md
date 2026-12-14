@@ -696,6 +696,69 @@ and local reproduction; production keys belong to a CSPRNG.
 
 ## 4. Typical flows
 
+### How a client turns `release_vNNNN.json` into a route
+
+This is host policy, not library behaviour, and it is the part most integrators write twice. The
+shape that works:
+
+```
+route(current, release) -> Plan
+    if current == release.version:
+        return NothingToDo                       // casvfs_mounted_version(), O(1)
+
+    // 1. Cheapest check first: does the mounted view already hash to the published content?
+    //    This catches a rebuilt-but-identical release and a half-applied update.
+    if casvfs_current_content_hash() == release.content_hash:
+        return NothingToDo
+
+    // 2. Collect candidate routes. A roll-up is a single hop from an older anchor; the linear
+    //    chain is one hop per version. Both are already content-addressed in the release index,
+    //    so pricing them costs nothing but a size sum.
+    chain  = contiguous_suffix(release.patches, ending_at = release.version)
+    rollup = release.rollup_patches where from <= current < to
+
+    // 3. Pick the cheapest route whose *first* step starts at current.
+    //    A route is only usable if it begins where the client actually is - otherwise the
+    //    patches cannot be applied at all, no matter how small they are.
+    best = argmin(total_bytes) over { rollup_steps(current) } + { chain_steps(current) }
+    if best is empty:
+        return FullManifest                      // no route: download the whole manifest
+
+    // 4. The ceiling: a route costing more than the manifest is a slower download, not a
+    //    smaller one. The packer applies the same rule when it decides whether to publish a
+    //    roll-up, so this should rarely trigger - keep it anyway, releases can be hand-made.
+    if best.total_bytes >= release.manifest.bytes:
+        return FullManifest
+
+    return PatchRoute(best)
+
+apply(route):
+    // Never trust the transport. Verify before the library ever sees the bytes.
+    fetched_manifest = http_get(release.manifest.blake3 -> manifest/<32hex>.bin)
+    assert blake3(fetched_manifest) == release.manifest.blake3
+
+    for step in route.steps:
+        bytes = http_get(patch_path(step.blake3))
+        assert blake3(bytes) == step.blake3           // casvfs_blake3(), not your own BLAKE3
+        assert step.from == target.tip_version()      // the chain must be contiguous
+        casvfs_target_add_patch(target, bytes, len)   // refuses a broken chain and says why
+
+    plan_ranges(target)      // casvfs_plan_build: only the tail's chunks are priced
+    fetch_and_commit(...)
+    casvfs_activate_target_persist(target)            // keyless merge, persisted atomically
+    assert casvfs_mounted_version() == release.version
+```
+
+Three details that are easy to get wrong:
+
+- **Verify with `casvfs_blake3()`**, not a second BLAKE3 implementation. `release.manifest.blake3`
+  and `patches[].blake3` are exactly that function's output.
+- **Anti-rollback is yours.** `activate_target_persist` deliberately does not refuse a lower
+  version, so an emergency rollback works. If you want to forbid it, compare against a persisted
+  high-water mark *before* activating - the library will not do it for you.
+- **`begin_update_session` / `end_update_session` must pair.** A leaked session keeps the chunk
+  index resident and makes `casvfs_run_gc` return `CASVFS_ERR_BUSY` forever.
+
 ### First release
 
 ```bash
