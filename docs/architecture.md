@@ -1,0 +1,51 @@
+# Architecture
+
+English | [简体中文](architecture.zh-CN.md)
+
+How the pieces are built and which of them ship in the client runtime. If this disagrees with the
+code, the code wins; the format details live in [casvfs_patch_design.md](casvfs_patch_design.md).
+
+## Three trade-offs that shape the code
+
+- **The library owns the mechanism, the host owns the policy.** Formats, encryption, atomic writes
+  and GC belong here. "When to download, what to download, is it ready yet" belongs to the host.
+  Shipping a game in tag-scoped pieces — pull the 2 GB `core` set now, stream the rest while the
+  player is in a level — is the central use case, and the library has no business deciding it.
+- **The disk has exactly one source of truth.** `current_manifest.bin` (`CMNF` fmt 13) is the
+  client's only persisted version state, in **100% the same byte format** as the CDN's published
+  `manifest/<32hex>.bin`. `casvfs_activate_target()` mounts a patch chain as an in-memory overlay;
+  `casvfs_activate_target_persist()` merges `base + patches` **without any key**, enforces
+  `BLAKE3 == target_manifest_blake3` (byte-identical to a full server-side pack), and atomically
+  writes the result back to `current_manifest.bin` — there is no `current_patches.bin`. Keys are
+  memory-only; subscription state is the host's.
+- **One filter condition, one implementation.** `CompiledFilter` answers plan, activate and gc
+  alike; three copies of that logic means fixing one and leaving two wrong.
+
+## Modules
+
+| Module | Files | Notes |
+| :--- | :--- | :--- |
+| **FastCDC chunking** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear rolling hash, cut-point skipping, normalised two-mask bounds (MaskS / MaskL). Packer-side only; not linked into the client runtime |
+| **Compression with fallback** | `include/casvfs/codec.hpp`, `src/codec.cpp` | Chunk first, then compress; a chunk that does not shrink is stored `Raw` (`flags` bit0=0). zstd is the only codec and a hard dependency — without it nothing current can be read |
+| **Per-chunk encryption** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | Zero-dependency BLAKE3 (plain + keyed) and RFC 8439 ChaCha20-Poly1305. `K = derive_content_key(envelope_key)`, `nonce = BLAKE3_Keyed(salt, payload)[0..11]`, the synthetic nonce travels with the chunk, `ChunkID = BLAKE3(ciphertext)`. Deterministic: packing the same input twice yields identical bytes |
+| **Sorted-CDC sharded manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | Two wire formats in the whole library: `Manifest` (`CMNF` fmt 13, CDN `manifest/<32hex>.bin` byte-identical to the client's `current_manifest.bin`) and `PatchManifest` (`CPAT` fmt 4). Within one `key_id`, files sort by UTF-8 `virtual_path` and are cut by fixed Sorted-CDC parameters (`min=128 / avg_mask=0x7F / max=512`) into `EnvelopeShard`s. An unchanged shard keeps its `shard_version`, nonce and ciphertext across releases; AAD is `shard:v<shard_version>:key<key_id>` plus meta plus a `download_plan` digest, deliberately not bound to an array index. Every immutable CDN object (`pack/`, `manifest/`, `patch/`) is content-addressed `<32 lowercase hex>.bin` (first 16 bytes of BLAKE3), and `release/release_vNNNN.json` is the only versioned entry point and the only GC root. Volumes seal at 256 MiB by default, the unsealed tail is Copy-on-Append, and older sealed volumes with a high dead ratio get compacted locally. `download_plan` uses LEB128 varints; a `ChunkRef` is 9 B on the wire |
+| **File tags and on-demand download** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | Packer-side `TagResolver` / `--file-list`; runtime `SyncFilter` (tag ∪ single file ∪ unlocked `key_id`). `is_file_ready`, `file_missing_bytes` and `list_files_by_tag` are pure in-memory queries. Subscription state belongs to the host; the library only receives the filter |
+| **Volume container and index** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | Append-only 256 MB volumes `vol_XXXX.dat` with a 44 B fixed frame header (`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`) plus an in-memory index. A torn trailing frame is truncated and rebuilt; commits are three-phase and crash-safe. Read handles hold their snapshot through `shared_ptr` and do I/O outside the lock |
+| **Streaming VFS and LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`, a thread-safe byte-budgeted plaintext LRU (32 MB default), HTTP-Range coalescing plans, graceful EOF truncation, and `extract_to_file` on demand |
+| **Volume garbage collection** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact, marked **per shard**: unlocked shards are judged by the filter, shards that cannot be authenticated stay live wholesale (that shard only — nothing else is implicated). `DeadRatio==100%` updates the index before deleting, `>35%` relocates live chunks with a per-run volume cap |
+| **Keyless shard patch** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4: one shard-delta patch covering every `key_id`. **Building, rolling up and client-side merge-to-disk need no key at all** — no decryption, no re-encryption, and no plaintext tombstones (a deleted file is simply absent from every shard). Unchanged shards are matched by a 16 B content identity `ShardKey16`; a merge enforces `BLAKE3 == target_manifest_blake3`, so the result is byte-identical to the server's full `CMNF` fmt 13 pack. Read/apply lives in `patch.cpp`, building in `patch_build.cpp` |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | Internal symbols hidden; exactly 49 `CASVFS_API` entry points (including `casvfs_activate_target_persist` and the keyless `casvfs_target_manifest`). Download plans are an opaque `casvfs_plan_t`: the host gets "which volume, which ranges" and hands bytes back; slicing and verification stay inside the library |
+| **CLI toolchain** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
+| **Read-only seed layer** | `VolumeStore`'s `seed_dir`; `casvfs_create_with_seed` | A store shipped inside the game package mounts read-only underneath the writable one. Existing chunks are read in place, never copied; a newer seed takes over the mount, and `gc` reclaims hot-update residue it superseded |
+| **Content transform plugin** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | Before packing, source files go to a shared library loaded at run time (`casvfs_transform.dll` / `libcasvfs_transform.so` next to the CLI) that decides what bytes are stored. Without it, files are packed verbatim. What to transform is project-specific and does not live in this repository |
+
+## Library layering
+
+| Target | Contents | Who links it |
+| :--- | :--- | :--- |
+| `casvfs_shared` | Runtime: `crypto` `codec` `manifest` `patch` (read + apply) `volume_store` `vfs` `casvfs_c` | The game client (Android `.so`, iOS, desktop DLL) |
+| `casvfs_static` | The above plus `fastcdc` `ingest` `patch_build` | CLI, tests, the packing machine |
+
+The client does not pack, so neither the chunker nor the ingest pipeline goes into the `.so`.
+Verified on the build output: the runtime `.so` exports the 49 declared `CASVFS_API` entry points and
+zero offline symbols.

@@ -1,0 +1,39 @@
+# 架构
+
+[English](architecture.md) | 简体中文
+
+各部分是怎么实现的，以及哪些会随客户端运行时一起发出去。若与代码冲突，以代码为准；线格式细节见
+[casvfs_patch_design.zh-CN.md](casvfs_patch_design.zh-CN.md)。
+
+## 贯穿全部代码的三个取舍
+
+- **库管机制，宿主管策略。** 库负责格式、加密、原子写入和 GC 的机制；「何时下载、下载哪些、准备好没有」是宿主的判断。按 tag 分包进游戏（只下 `core` 2 GB，其余边玩边下）是核心场景，库不该替宿主决定。
+- **磁盘只有一个真值。** `current_manifest.bin`（`CMNF` fmt 13）是客户端唯一的版本持久化文件，与 CDN 发布的 `manifest/<32hex>.bin` 采用 **100% 相同的字节格式**。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 通过完全无密钥的分片合并把 `base + patches` 合成标准 `CMNF` fmt 13（强制校验 `BLAKE3 == target_manifest_blake3`，与服务端全量打包结果逐字节完全一致）并原子写回 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
+- **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
+
+## 模块
+
+| 模块 | 实现文件 | 设计要点 |
+| :--- | :--- | :--- |
+| **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、cut-point skipping、双掩码归一化（MaskS / MaskL）。只在打包侧使用，不进客户端库 |
+| **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；压缩后不小于原体积则回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖——没有它读不了任何当前 pack |
+| **分块加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖 BLAKE3（标准 + Keyed）与 RFC 8439 ChaCha20-Poly1305。`K = derive_content_key(envelope_key)`，`nonce = BLAKE3_Keyed(salt, payload)[0..11]`，合成 nonce 随块一起存，`ChunkID = BLAKE3(密文)`。确定性：相同输入打两次包，字节完全一致 |
+| **Sorted-CDC 分片信封清单** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | 全库仅保留 2 种线格式：`Manifest`（`CMNF` fmt 13，CDN `manifest/<32hex>.bin` 与客户端 `<store>/current_manifest.bin` 100% 逐字节统一）与 `PatchManifest`（`CPAT` fmt 4）。同一 `key_id` 下文件按 UTF-8 `virtual_path` 排序后使用固定参数（`min=128 / avg_mask=0x7F / max=512`）的 Sorted-CDC 确定性切分分片（`EnvelopeShard`）；未改动分片跨版本原样复用 `shard_version`、nonce 与密文，AAD 为 `shard:v<shard_version>:key<key_id>` + meta + `download_plan` 摘要（不绑下标）。全部不可变 CDN 对象（`pack/`、`manifest/`、`patch/`）统一内容寻址 `<32位小写hex>.bin`（BLAKE3 前 16 字节），`release/release_vNNNN.json` 是唯一带版本号的入口指针与 GC Root。默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact。`download_plan` 采用 LEB128 varint 编码，`ChunkRef` 线上 9 B/块 |
+| **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
+| **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
+| **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
+| **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁或认证失败的整片保活（只限该片，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
+| **无密钥分片 Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4：覆盖全部 `key_id` 的统一分片差量补丁，**构建、Roll-up 与客户端合并落盘均完全无需任何密钥**、零解密、零重加密、零明文墓碑（删除仅体现为新分片不再包含该条目）。以 16 B 内容身份 `ShardKey16` 索引复用未改动分片，合并时强制校验 `BLAKE3 == target_manifest_blake3`，产出与服务端全量 `CMNF` fmt 13 **逐字节一致**的清单。读/合并在 `patch.cpp`，构建在 `patch_build.cpp` |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 49 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist` 与 4 参无密钥 `casvfs_target_manifest`）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
+| **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
+| **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
+| **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
+
+## 库的分层
+
+| target | 内容 | 谁用 |
+| :--- | :--- | :--- |
+| `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
+| `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
+
+客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 49 个入口，零个离线符号。

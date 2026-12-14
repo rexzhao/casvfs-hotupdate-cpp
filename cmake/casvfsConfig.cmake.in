@@ -1,0 +1,26 @@
+@PACKAGE_INIT@
+
+# zstd is a hard link-time dependency, not an optional feature: the wire has exactly one
+# compressed form and no fallback. Propagate it so a consumer does not have to know.
+include(CMakeFindDependencyMacro)
+find_dependency(zstd)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/casvfsTargets.cmake")
+
+# The export names carry the target names (casvfs::casvfs_shared), because the namespace and the
+# target cannot both be dropped. An in-tree consumer writes casvfs::shared, so provide that spelling
+# here too - the same line then works whether the dependency came from add_subdirectory or from an
+# installed package. A project that produced only one of the two gets only that name.
+if(TARGET casvfs::casvfs_shared AND NOT TARGET casvfs::shared)
+    add_library(casvfs::shared INTERFACE IMPORTED)
+    set_target_properties(casvfs::shared PROPERTIES
+        INTERFACE_LINK_LIBRARIES casvfs::casvfs_shared)
+endif()
+if(TARGET casvfs::casvfs_static AND NOT TARGET casvfs::static)
+    add_library(casvfs::static INTERFACE IMPORTED)
+    set_target_properties(casvfs::static PROPERTIES
+        INTERFACE_LINK_LIBRARIES casvfs::casvfs_static)
+endif()
+
+check_required_components(casvfs)

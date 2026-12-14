@@ -263,18 +263,64 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     endif()
 endif()
 
+# Namespaced aliases: add_subdirectory()/FetchContent consumers link casvfs::shared or
+# casvfs::static without having to know which of the two the project actually built, and the same
+# names work after find_package() because the export set carries them.
+if(TARGET casvfs_shared AND NOT TARGET casvfs::shared)
+    add_library(casvfs::shared ALIAS casvfs_shared)
+endif()
+if(TARGET casvfs_static AND NOT TARGET casvfs::static)
+    add_library(casvfs::static ALIAS casvfs_static)
+endif()
+
 # Install rules
-install(DIRECTORY include/casvfs DESTINATION include)
+include(GNUInstallDirs)
+install(DIRECTORY include/casvfs DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+set(_casvfs_exported_targets)
 if(TARGET casvfs_shared)
     install(TARGETS casvfs_shared
-        RUNTIME DESTINATION bin
-        LIBRARY DESTINATION lib
-        ARCHIVE DESTINATION lib
+        EXPORT casvfsTargets
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
+    list(APPEND _casvfs_exported_targets casvfs_shared)
 endif()
 if(TARGET casvfs_static)
-    install(TARGETS casvfs_static ARCHIVE DESTINATION lib)
+    install(TARGETS casvfs_static
+        EXPORT casvfsTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+    list(APPEND _casvfs_exported_targets casvfs_static)
 endif()
 if(TARGET casvfs_cli)
-    install(TARGETS casvfs_cli RUNTIME DESTINATION bin)
+    install(TARGETS casvfs_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+# find_package(casvfs) support: export the targets and generate a config file that re-creates the
+# namespaced aliases for installed consumers (an ALIAS is not exported; the namespace is).
+if(_casvfs_exported_targets)
+    install(EXPORT casvfsTargets
+        FILE casvfsTargets.cmake
+        NAMESPACE casvfs::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/casvfs
+    )
+
+    include(CMakePackageConfigHelpers)
+    configure_package_config_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/casvfsConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/casvfsConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/casvfs
+    )
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/casvfsConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/casvfsConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/casvfsConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/casvfs
+    )
 endif()

@@ -4,38 +4,54 @@
 
 把一份游戏资源树切成内容寻址的块、加密、分发，客户端按需下载并当作只读文件系统读取。
 
-设计上的三个取舍，贯穿全部代码：
+## 它解决什么
 
-- **库管机制，宿主管策略。** 库负责格式、加密、原子写入和 GC 的机制；「何时下载、下载哪些、准备好没有」是宿主的判断。按 tag 分包进游戏（只下 `core` 2 GB，其余边玩边下）是核心场景，库不该替宿主决定。
-- **磁盘只有一个真值。** `current_manifest.bin`（`CMNF` fmt 13）是客户端唯一的版本持久化文件，与 CDN 发布的 `manifest/<32hex>.bin` 采用 **100% 相同的字节格式**。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 通过完全无密钥的分片合并把 `base + patches` 合成标准 `CMNF` fmt 13（强制校验 `BLAKE3 == target_manifest_blake3`，与服务端全量打包结果逐字节完全一致）并原子写回 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
-- **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
+一款游戏带着一棵很大的资源树，每周都要改。每次整包重下太多；按文件做差量又太细——bundle 里
+改一个字节整个文件就作废，改一个文件又会把它周围的文件一起拖下水。casvfs 的做法是把每个文件切成
+内容寻址的块：一次发版只发别人还没有的那些块，客户端把它们攒进一个只追加的 store，当只读文件系统读。
 
-## 核心架构
+```
+   打包机                          CDN                                  客户端
+   ──────                          ───                                  ──────
+   pack --in ./assets     →   pack/<32hex>.bin      ──── HTTP Range ───→  plan   （还缺什么）
+    （FastCDC + zstd +         manifest/<32hex>.bin                        sync   （拉取并落盘）
+      ChaCha20-Poly1305）      patch/<32hex>.bin                           activate（挂载只读）
+                              release/release_vNNNN.json
 
-| 模块 | 实现文件 | 设计要点 |
-| :--- | :--- | :--- |
-| **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、cut-point skipping、双掩码归一化（MaskS / MaskL）。只在打包侧使用，不进客户端库 |
-| **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；压缩后不小于原体积则回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖——没有它读不了任何当前 pack |
-| **分块加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖 BLAKE3（标准 + Keyed）与 RFC 8439 ChaCha20-Poly1305。`K = derive_content_key(envelope_key)`，`nonce = BLAKE3_Keyed(salt, payload)[0..11]`，合成 nonce 随块一起存，`ChunkID = BLAKE3(密文)`。确定性：相同输入打两次包，字节完全一致 |
-| **Sorted-CDC 分片信封清单** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | 全库仅保留 2 种线格式：`Manifest`（`CMNF` fmt 13，CDN `manifest/<32hex>.bin` 与客户端 `<store>/current_manifest.bin` 100% 逐字节统一）与 `PatchManifest`（`CPAT` fmt 4）。同一 `key_id` 下文件按 UTF-8 `virtual_path` 排序后使用固定参数（`min=128 / avg_mask=0x7F / max=512`）的 Sorted-CDC 确定性切分分片（`EnvelopeShard`）；未改动分片跨版本原样复用 `shard_version`、nonce 与密文，AAD 为 `shard:v<shard_version>:key<key_id>` + meta + `download_plan` 摘要（不绑下标）。全部不可变 CDN 对象（`pack/`、`manifest/`、`patch/`）统一内容寻址 `<32位小写hex>.bin`（BLAKE3 前 16 字节），`release/release_vNNNN.json` 是唯一带版本号的入口指针与 GC Root。默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact。`download_plan` 采用 LEB128 varint 编码，`ChunkRef` 线上 9 B/块 |
-| **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
-| **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
-| **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
-| **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁或认证失败的整片保活（只限该片，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
-| **无密钥分片 Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4：覆盖全部 `key_id` 的统一分片差量补丁，**构建、Roll-up 与客户端合并落盘均完全无需任何密钥**、零解密、零重加密、零明文墓碑（删除仅体现为新分片不再包含该条目）。以 16 B 内容身份 `ShardKey16` 索引复用未改动分片，合并时强制校验 `BLAKE3 == target_manifest_blake3`，产出与服务端全量 `CMNF` fmt 13 **逐字节一致**的清单。读/合并在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 49 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist` 与 4 参无密钥 `casvfs_target_manifest`）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
-| **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
-| **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
-| **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
+   每个对象的文件名就是它自己的哈希，所以已发布的文件永不变化，CDN 边缘缓存永远不需要刷新。
+   release_vNNNN.json 是唯一带版本号的指针，也是回收时唯一的根。
+```
 
-## 库的分层
+由此得到的四条性质，也是它相对于 zip 或按文件清单的意义：
 
-| target | 内容 | 谁用 |
-| :--- | :--- | :--- |
-| `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
-| `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
+- **块跨版本共享。** 40 GB 的树每周改 2%，发出去的是几 MB 而不是几个 GB——本仓库里的包实测复用率 98%。
+- **文件按需读取。** 只有客户端要的块会被下载，所以「先给核心资源，第 3 章边玩边下」是一个过滤条件，
+  不是打包器的另一个分支。
+- **补丁不需要密钥。** 构建、发布、应用热修都不碰密钥：差量只是把加密分片搬个位置，不打开它们，
+  所以打包机不必持有游戏的密钥。
+- **回收集是确定的。** 它走 `release/*.json`，不看 mtime 也不看时钟，同一个目录每次给出同样的答案。
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 49 个入口，零个离线符号。
+## 三十秒
+
+```bash
+make all
+
+CLI=./build/make/casvfs_cli
+SALT=$($CLI genkey "my-salt")            # 一条内容线一个，永不改变
+KEY=$($CLI genkey "my-envelope-key")     # 32 字节；客户端持有，打包机不必
+
+# 发布一个版本：写出 CDN 对象和版本入口，并为上一版生成补丁
+$CLI pack --in ./assets --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$KEY"
+
+# 客户端：规划、下载、挂载、读取
+$CLI plan     --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta
+$CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --key "0:$KEY"
+$CLI activate --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta --key "0:$KEY"
+$CLI ls       --store ./store --key "0:$KEY"
+```
+
+模块、格式与分层见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)；命令参考见
+[docs/casvfs_cli.zh-CN.md](docs/casvfs_cli.zh-CN.md)。
 
 ## 构建
 
@@ -233,6 +249,7 @@ casvfs_target_destroy(t);                                                /* 销�
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [`docs/architecture.zh-CN.md`](docs/architecture.zh-CN.md) | 模块构成、哪些进客户端运行时、两个库的区别 |
 | [`docs/casvfs_cli.md`](docs/casvfs_cli.md) | 命令参考：每个选项、配置文件的写法、典型流程、发布运维 |
 | [`docs/casvfs_patch_design.md`](docs/casvfs_patch_design.md) | Patch 与 Manifest 的线格式、AAD 绑定了什么以及为什么、库/宿主职责划分、GC 规则 |
 
