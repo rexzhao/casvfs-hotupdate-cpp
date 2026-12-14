@@ -91,6 +91,14 @@ struct SyncFilter {
 struct ReleaseTarget {
     // Base CMNF fmt 13 Manifest (version == 0 means empty).
     Manifest                   base;
+    // Digest of `base` as it was read off the wire, when the caller knows it.
+    //
+    // A re-pack of the same version produces a different base with the same version, the same
+    // shard count and the same patch count, so the cached keyless merge must compare content, not
+    // shape. Left zero by callers that only hold a Manifest (activate_manifest, hand-built
+    // targets); the cached-merge comparison then falls back to version and counts, which is why
+    // resolve_target_cached's cache slot must stay bound to one immutable target.
+    Hash32                     base_digest{};
     // Contiguous CPAT fmt 4 shard-delta patch chain starting at `base`.
     std::vector<PatchManifest> patches;
 

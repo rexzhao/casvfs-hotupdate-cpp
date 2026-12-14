@@ -277,7 +277,9 @@ AtomicReplaceStatus atomic_write_file_status(const std::string& path,
         return AtomicReplaceStatus::FailedBeforeRename;
     }
 #else
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    // O_CLOEXEC: a host that forks/execs while a write is in flight must not inherit this staging
+    // descriptor and keep the temp file alive past the rename.
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         return AtomicReplaceStatus::FailedBeforeRename;
     }

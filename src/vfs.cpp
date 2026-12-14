@@ -226,6 +226,12 @@ bool resolve_target_cached(const ReleaseTarget& target,
             r->patch_count != target.patches.size()) {
             return false;
         }
+        // Compare content when both sides know it. Version and counts alone would let a re-pack of
+        // the same version reuse a merge of the release it replaced.
+        if (r->base_digest != Hash32{} && target.base_digest != Hash32{} &&
+            r->base_digest != target.base_digest) {
+            return false;
+        }
         if (!target.patches.empty()) {
             if (!r->has_merged_bytes || r->merged_hash != target.patches.back().target_manifest_blake3) {
                 return false;
@@ -244,6 +250,7 @@ bool resolve_target_cached(const ReleaseTarget& target,
     }
 
     auto built = std::make_shared<ResolvedTargetCache>();
+    built->base_digest  = target.base_digest;
     built->base_version = target.base.version;
     built->tip_version  = tip_ver;
     built->shard_count  = target.base.shards.size();
@@ -1761,6 +1768,8 @@ ReleaseTarget CasVfs::current_target() const {
         if (!load_current_manifest_locked(t.base)) {
             return ReleaseTarget{};
         }
+        // Already recorded when the release was mounted: the canonical bytes of current_manifest.bin.
+        t.base_digest = current_manifest_image_hash_;
     }
     t.patches = applied_patches_;
     return t;

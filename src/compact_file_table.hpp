@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -712,6 +713,7 @@ struct OpenEntryBox {
 // single keyless patch-chain merge. Immutable once published; cleared on add_patch,
 // casvfs_target_release_cache, and target destruction.
 struct ResolvedTargetCache {
+    Hash32               base_digest{};
     uint32_t             base_version     = 0;
     uint32_t             tip_version      = 0;
     size_t               shard_count      = 0;

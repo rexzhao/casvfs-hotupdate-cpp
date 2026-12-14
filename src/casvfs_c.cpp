@@ -254,6 +254,9 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* mani
             delete t;
             return nullptr;
         }
+        // The bytes are right here, so record what they hash to: the cached merge compares this to
+        // tell a re-pack of the same version from the release it replaced.
+        t->value->base_digest = casvfs::blake3_hash(manifest_bytes, manifest_len);
         return t;
     } catch (...) {
         return nullptr;
