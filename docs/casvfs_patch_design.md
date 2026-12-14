@@ -1,54 +1,77 @@
-# CASVFS Patch 热修与 Sorted-CDC 分片信封架构设计
+# CASVFS patch design: Sorted-CDC sharded envelopes
 
-本文描述 **CMNF fmt 13 / CPAT fmt 4**（Sorted-CDC 分片信封 + 完全无密钥分片差量补丁）的线格式、密码学边界与运行时语义。若与代码冲突，以代码为准；改代码时请同步改本文。
+English | [简体中文](casvfs_patch_design.zh-CN.md)
 
----
-
-## 0. 定位：仅 2 种线格式、完全无密钥合并、逐字节同构
-
-本架构彻底消除多套容器格式与多层补丁叠加，全库只保留 **2 种线格式**：
-
-1. **`CMNF` fmt 13 (`Manifest`)**：CDN 发布的 `manifest/<32hex>.bin` 与客户端本地落盘的 `<store>/current_manifest.bin` **100% 字节统一**。
-2. **`CPAT` fmt 4 (`PatchManifest`)**：覆盖全部 `key_id` 的统一分片差量补丁 `patch/<32hex>.bin`，无明文墓碑（`deleted_paths`）。
-
-由此推出的四个硬性质贯穿全文：
-
-- **完全无密钥构建与合并**：构建单步 Patch、Roll-up Patch，以及客户端合并 `base + patches` 落盘 `current_manifest.bin` 均**不需要任何密钥**、零解密、零重加密。即使客户端未持有某个活动信封的密钥（如 `key_id = 20101`），也能无损完成其增、删、改合并，并让被删文件占用的旧密文块立即退出 `download_plan` 被 GC 回收。
-- **逐字节同构与防局部回滚**：客户端合并 `base_manifest + patch` 产出的 `CMNF` fmt 13 字节流与服务端全量打包的 `manifest/<32hex>.bin` **逐字节完全一致**，合并时强制校验 `BLAKE3(serialize(out)) == patch.target_manifest_blake3`。任何篡改分片顺序、或把单个分片替换为旧版本合法密文的局部回滚攻击都会被立即拦截。
-- **零明文墓碑**：删除文件仅体现为新分片不再包含该条目，线格式与密文内均彻底消除 `deleted_paths`。
-- **运行时单层模型**：`ReleaseTarget` 通过无密钥 `merge_patch()` 折叠为单一 `Manifest`，运行时建表、按需规划与 GC 全部面向单层 `Manifest`（多 `EnvelopeShard`），不再维护多层文件表覆盖逻辑。
+This document describes the wire formats, cryptographic boundary and runtime semantics of
+**CMNF fmt 13 / CPAT fmt 4** — Sorted-CDC sharded envelopes with fully keyless shard-delta patches.
+Where it disagrees with the code, the code wins; change both together.
 
 ---
 
-## 1. Sorted-CDC 分片算法与线格式
+## 0. Scope: two wire formats, keyless merging, byte-for-byte isomorphism
 
-### 1.1 Sorted-CDC 确定性分片（零配置）
+The design removes the multiple container formats and the layered patch overlays. The library keeps
+exactly **two wire formats**:
 
-在 `include/casvfs/manifest.hpp` 中固定三个常量：
+1. **`CMNF` fmt 13 (`Manifest`)** — the CDN's `manifest/<32hex>.bin` and the client's local
+   `<store>/current_manifest.bin` are **100% the same bytes**.
+2. **`CPAT` fmt 4 (`PatchManifest`)** — one shard-delta patch `patch/<32hex>.bin` covering every
+   `key_id`, with no plaintext tombstones (`deleted_paths`).
+
+Four hard properties follow, and the rest of this document is their consequences:
+
+- **Build and merge need no key at all.** Building a single-step patch or a roll-up, and merging
+  `base + patches` into `current_manifest.bin` on the client, are all **keyless**: no decryption, no
+  re-encryption. A client that does not hold the key for an event envelope (say `key_id = 20101`)
+  still merges its additions, edits and deletions losslessly, and the old ciphertext chunks of a
+  deleted file leave `download_plan` immediately so GC can reclaim them.
+- **Byte-for-byte isomorphism, and no partial rollback.** The `CMNF` fmt 13 bytes a client produces
+  by merging `base_manifest + patch` are **exactly** the server's full-pack
+  `manifest/<32hex>.bin`. The merge enforces `BLAKE3(serialize(out)) == patch.target_manifest_blake3`,
+  which also stops a tampered shard order or a single shard swapped for an older release's valid
+  ciphertext.
+- **No plaintext tombstones.** A deletion is simply a path no shard carries any more;
+  `deleted_paths` is gone from both the wire format and the ciphertext.
+- **One flat runtime model.** `ReleaseTarget` collapses through the keyless `merge_patch()` into a
+  single `Manifest`. Table building, on-demand planning and GC all work against that one layer
+  (many `EnvelopeShard`s), with no multi-layer overlay logic to keep in sync.
+
+---
+
+## 1. Sorted-CDC sharding and the wire formats
+
+### 1.1 Deterministic sharding, zero configuration
+
+Three fixed constants in `include/casvfs/manifest.hpp`:
 
 - `kShardMinFiles = 128u`
-- `kShardAvgMask  = 0x7Fu`（过 min 后 1/128 命中，期望 ~256 文件/片）
+- `kShardAvgMask  = 0x7Fu` (1-in-128 hit once past the minimum; ~256 files per shard expected)
 - `kShardMaxFiles = 512u`
 
-对同一 `key_id` 下的全部 `FileEntry` 按 `virtual_path`（UTF-8 字节序）严格升序排列后顺序扫描：
-- 将 `entries[i]` 加入当前分片 `cur`；
-- 计算 `h = BLAKE3(entries[i].virtual_path)`（**严禁将文件内容、chunk 或 tag 纳入切点哈希**）；
-- 满足以下任一条件即在 `i` 之后切分：
+Within one `key_id`, all `FileEntry`s sort by `virtual_path` (UTF-8 byte order) and are scanned in
+order:
+
+- append `entries[i]` to the current shard `cur`;
+- compute `h = BLAKE3(entries[i].virtual_path)` — **file content, chunks and tags must never enter
+  the cut-point hash**;
+- cut after `i` when any of:
   1. `i + 1 == entries.size()`
   2. `cur.size() >= kShardMaxFiles`
   3. `cur.size() >= kShardMinFiles && (h[0] & kShardAvgMask) == 0`
 
-小信封（文件数 `<= 128`）自然退化为 1 个分片，无额外开销；在数万文件头部插入/删除单个文件只会影响相邻 1~2 个分片，其余分片边界、明文与密文 100% 保持不变。
+A small envelope (≤ 128 files) naturally stays one shard with no extra cost. Inserting or deleting a
+single file at the front of tens of thousands of files moves at most the one or two neighbouring
+shards; every other shard keeps its boundaries, its plaintext and its ciphertext unchanged.
 
-### 1.2 `Manifest` 线格式（`CMNF` fmt 13）
+### 1.2 `Manifest` wire format (`CMNF` fmt 13)
 
 ```
-Manifest (CMNF fmt 13)  —— CDN manifest/<32hex>.bin 与客户端 <store>/current_manifest.bin 完全同构
+Manifest (CMNF fmt 13) — CDN manifest/<32hex>.bin and <store>/current_manifest.bin are the same bytes
 ├── magic "CMNF" (4B) + fmt_ver = 13 (4B) + version (4B) + salt_id (4B)
-├── pack_table[]                       按 pack_hash(16B) 严格升序唯一
+├── pack_table[]                       strictly ascending and unique by pack_hash(16B)
 │   └── { pack_hash(16B), LEB128(byte_size), flags(1B) }
-└── shards[]                           按 key_id 非递减排列；同 key_id 内保持 Sorted-CDC 顺序，ShardKey16 全局唯一
-    └── EnvelopeShard:
+└── shards[]                           non-decreasing key_id; Sorted-CDC order within a key_id;
+    └── EnvelopeShard:                 ShardKey16 globally unique
         ├── key_id (4B) + shard_version (4B)
         ├── download_plan[]            { chunk_id(32B), LEB128(remote_pack_idx, remote_offset, comp_len) }
         ├── plain_flags (1B) + plain_raw_len (4B)
@@ -56,139 +79,195 @@ Manifest (CMNF fmt 13)  —— CDN manifest/<32hex>.bin 与客户端 <store>/cur
                                        AAD = "shard:v<shard_version>:key<key_id>" + meta + plan_meta_hash
 ```
 
-### 1.3 分片内容身份 `ShardKey16`
+### 1.3 Shard content identity: `ShardKey16`
 
-`compute_shard_key(shard, pack_table)` 计算 16 字节内容身份（取 BLAKE3 前 16 字节），依次哈希：
-- 域分离前缀 `"casvfs:shard_key:v1"`
-- `key_id (LE32)`、`shard_version (LE32)`、`plain_flags (u8)`、`plain_raw_len (LE32)`
-- `cipher_blob.size() (LE32)` + `cipher_blob`
-- `download_plan.size() (LE32)`，以及每条 `dp` 的：`dp.chunk_id(32B)` + `pack_table[dp.remote_pack_idx].pack_hash(16B)` + `dp.remote_offset(LE64)` + `dp.comp_len(LE32)`
+`compute_shard_key(shard, pack_table)` derives a 16-byte content identity (first 16 bytes of BLAKE3)
+by hashing, in order:
 
-关键性质：
-- **纯追加发版**：`pack_table` 插入新卷导致 `remote_pack_idx` 变化，但未改动分片的 `pack_hash` 与 `remote_offset` 不变 → `ShardKey16` 不变 → Patch 零字节省略；
-- **Pack Compaction 搬迁**：老满卷整理导致某块的 `pack_hash` 或 `remote_offset` 变化 → `ShardKey16` 自动变化 → Patch 自动携带更新后的分片（打包端仍复用原 `cipher_blob` 与 `shard_version`，无需重加密）。
+- the domain-separation prefix `"casvfs:shard_key:v1"`
+- `key_id (LE32)`, `shard_version (LE32)`, `plain_flags (u8)`, `plain_raw_len (LE32)`
+- `cipher_blob.size() (LE32)` then `cipher_blob`
+- `download_plan.size() (LE32)` then, for each `dp`: `dp.chunk_id(32B)` +
+  `pack_table[dp.remote_pack_idx].pack_hash(16B)` + `dp.remote_offset(LE64)` + `dp.comp_len(LE32)`
 
-### 1.4 `PatchManifest` 线格式（`CPAT` fmt 4）
+Two consequences carry the design:
+
+- **Append-only releases**: a new volume shifts `remote_pack_idx` for later entries, but an untouched
+  shard keeps its `pack_hash` and `remote_offset`, so its `ShardKey16` is unchanged and the patch
+  carries zero bytes for it.
+- **Pack compaction**: relocating a chunk changes its `pack_hash` or `remote_offset`, which changes
+  the `ShardKey16`, so the patch automatically carries the updated shard — while the packer still
+  reuses the original `cipher_blob` and `shard_version`, with no re-encryption.
+
+### 1.4 `PatchManifest` wire format (`CPAT` fmt 4)
 
 ```
-PatchManifest (CPAT fmt 4)  —— CDN patch/<32hex>.bin（覆盖全部 key_id，零明文墓碑）
+PatchManifest (CPAT fmt 4) — CDN patch/<32hex>.bin (every key_id, zero plaintext tombstones)
 ├── magic "CPAT" (4B) + fmt_ver = 4 (4B)
 ├── base_version (4B) + target_version (4B) + patch_id (4B) + salt_id (4B)
-├── base_manifest_blake3 (32B)         严格绑定基准 CMNF fmt 13 完整字节摘要
-├── target_manifest_blake3 (32B)       严格绑定目标 CMNF fmt 13 完整字节摘要
-├── target_pack_table[]                目标版本规范排序的 pack_table
-├── target_shard_keys[]                目标版本全部分片的有序唯一 ShardKey16(16B) 列表
-└── new_shards[]                       仅含 base 中不存在的 ShardKey16 对应完整 EnvelopeShard
-                                       按 target_shard_keys 首次出现顺序存放，无未引用冗余分片
+├── base_manifest_blake3 (32B)         binds the exact base CMNF fmt 13 bytes
+├── target_manifest_blake3 (32B)       binds the exact target CMNF fmt 13 bytes
+├── target_pack_table[]                the target's canonically ordered pack_table
+├── target_shard_keys[]                the target's ordered, unique ShardKey16 list
+└── new_shards[]                       full EnvelopeShard for each key absent from base
+                                       stored in target_shard_keys first-appearance order,
+                                       with no unreferenced shards
 ```
 
-### 1.5 download_plan 与 ChunkRef
+### 1.5 `download_plan` and `ChunkRef`
 
-`download_plan` 每行采用规范 LEB128 varint 编码 `(remote_pack_idx, remote_offset, comp_len)`，其中 `remote_pack_idx` 索引 `Manifest::pack_table`（或 `PatchManifest::target_pack_table`）。非规范 varint、越界索引、超出 `byte_size` 的区间与未知保留位均在反序列化期直接拒收。
+Each `download_plan` row is canonical LEB128 varints `(remote_pack_idx, remote_offset, comp_len)`,
+where `remote_pack_idx` indexes `Manifest::pack_table` (or `PatchManifest::target_pack_table`).
+Non-canonical varints, out-of-range indices, ranges past `byte_size` and unknown reserved bits are
+all rejected during deserialization.
 
-`ChunkRef` 线上 9 字节：`plan_pos(4) + raw_len(4) + flags(1)`。打开分片时从该分片自己的 `download_plan[plan_pos]` 还原 `chunk_id` 与 `comp_len`，按序累加 `raw_offset` 并校验 `sum(raw_len) == raw_size`。
-
----
-
-## 2. 无密钥构建、合并与打包端复用
-
-### 2.1 无密钥构建（`src/patch_build.cpp`）
-
-`build_patch_in_memory()` / `build_patch_between()` 不接收任何密钥：
-1. 序列化 `from` 与 `to` 计算 `base_manifest_blake3` 与 `target_manifest_blake3`；
-2. 计算 `from.shards` 的 `ShardKey16` 集合；
-3. 遍历 `to.shards`：依次写入 `target_shard_keys`；若 `ShardKey16` 不在 `from` 集合中，则将其完整 `EnvelopeShard` 写入 `new_shards`；
-4. 若 `new_shards` 为空且 `target_shard_keys == base_shard_keys`、`pack_table` 与 `salt_id` 相同，视为零变更跳过写出；
-5. 在内存中序列化 `CPAT` fmt 4，先过 `max_patch_bytes` 内存红线门禁（超限不触盘），再原子发布 `patch/<32hex>.bin`。
-
-单步 Patch 与 Epoch Roll-up Patch 完全复用同一逻辑。
-
-### 2.2 无密钥合并（`src/patch.cpp`）
-
-`merge_patch(base, patch, out, why)` 不接收任何密钥：
-1. 校验 `base.version == patch.base_version`，序列化 `base` 并验证 `BLAKE3 == patch.base_manifest_blake3`；
-2. 为 `patch.target_pack_table` 建立 `pack_hash -> new_idx` 映射；
-3. 将 `base.shards`（携带其所属 `base.pack_table`）与 `patch.new_shards` 各自按 `ShardKey16` 建索引；
-4. 按 `patch.target_shard_keys` 顺序拼装 `out.shards`；来自 `base` 的复用分片原地按 `old_pack_hash -> new_idx` 重映射 `remote_pack_idx`（找不到对应 `pack_hash` 即失败）；
-5. 校验 `out.shards` 满足 `key_id` 非递减规范，设置 `out.version = patch.target_version`、`out.salt_id = patch.salt_id`、`out.pack_table = patch.target_pack_table`；
-6. 序列化 `out` 并强制校验 **`BLAKE3(bytes) == patch.target_manifest_blake3`**，不匹配立即拒绝。
-
-### 2.3 打包端分片复用（`src/ingest.cpp`）
-
-`run_ingest` 切出新版本各 `key_id` 的 Sorted-CDC 分片后，与上一版本同 `key_id`（同 `salt_id`）的已有分片比对 `(serialized_plaintext_bytes, plan_meta_hash)`（其中 `plan_meta_hash` 为该分片 `download_plan` 中 `(chunk_id, comp_len)` 的有序 BLAKE3）：
-- 若完全一致：**直接复用上一版该分片的 `shard_version`、`plain_flags`、`plain_raw_len` 与 `cipher_blob`（保持原 nonce 与密文不变）**，仅按新版本的 `pack_table` 填充 `download_plan` 的 `remote_pack_idx` 与 `remote_offset`；
-- 若发生变化：令 `shard_version = opts.version`，重新 AEAD 加密封装。
-
-对历史清单中存在但本次未提供密钥且无匹配输入文件的锁定 `key_id`，打包器会将其历史分片引用的 `chunk_id` 纳入 Stage 2 存活集，重映射 `remote_pack_idx` 后原样保留分片。
+`ChunkRef` is 9 bytes on the wire: `plan_pos(4) + raw_len(4) + flags(1)`. Opening a shard resolves
+`chunk_id` and `comp_len` from that shard's own `download_plan[plan_pos]`, accumulates `raw_offset`
+in order, and verifies `sum(raw_len) == raw_size`.
 
 ---
 
-## 3. 安全与校验清单
+## 2. Keyless building, merging, and packer-side reuse
 
-### 3.1 威胁模型与信任边界
+### 2.1 Keyless build (`src/patch_build.cpp`)
 
-本库使用对称加密（ChaCha20-Poly1305）与内容哈希（BLAKE3），**线格式内不含非对称发布者签名**：
-- **发布者认证由宿主负责**：`key_id = 0` 是公开基线密钥，宿主必须通过可信通道获取 `release_vNNNN.json`，在将 manifest / patch 交给引擎前用 `casvfs_blake3()` 校验 `manifest.blake3` 与 `patches[].blake3`（或外层非对称验签）。
-- **分片完整性与防局部回滚**：`CPAT` fmt 4 通过 `base_manifest_blake3` 与 `target_manifest_blake3` 锁定整份目标清单的准确分片序列与 `pack_table`，防止删减、换序或混入旧版本分片。
-- **防跨分片重名投毒**：无论是 `open_key_shards()` 还是 `CasVfs` 运行时建表/规划，打开同一 `Manifest` 的分片时都会强制校验**不存在跨分片重复的 `virtual_path`**，发现重名立即拒绝。
-- **密钥撤销立即生效**：`remove_key(key_id)` 清零密钥、清空明文 LRU 缓存并立即失效该 `key_id` 下已打开的文件句柄。
+`build_patch_in_memory()` / `build_patch_between()` take no keys at all:
 
-### 3.2 AAD 绑定
+1. serialize `from` and `to`, deriving `base_manifest_blake3` and `target_manifest_blake3`;
+2. collect the `ShardKey16` set of `from.shards`;
+3. walk `to.shards`: append each `ShardKey16` to `target_shard_keys`, and copy the full
+   `EnvelopeShard` into `new_shards` when that key is absent from `from`;
+4. if `new_shards` is empty and `target_shard_keys == base_shard_keys` with matching `pack_table`
+   and `salt_id`, treat it as a no-op and write nothing;
+5. serialize `CPAT` fmt 4 in memory, apply the `max_patch_bytes` gate (over the limit touches no
+   disk), then atomically publish `patch/<32hex>.bin`.
 
-每个 `EnvelopeShard` 的 AEAD AAD 由 `envelope_aad_with_meta()` 构造，覆盖：
+Single-step and epoch roll-up patches share this logic entirely.
 
-| 内容 | 为什么 |
+### 2.2 Keyless merge (`src/patch.cpp`)
+
+`merge_patch(base, patch, out, why)` takes no keys:
+
+1. require `base.version == patch.base_version`, serialize `base` and verify
+   `BLAKE3 == patch.base_manifest_blake3`;
+2. build a `pack_hash -> new_idx` map from `patch.target_pack_table`;
+3. index `base.shards` (with their `base.pack_table`) and `patch.new_shards` by `ShardKey16`;
+4. assemble `out.shards` in `patch.target_shard_keys` order; a shard reused from `base` gets its
+   `remote_pack_idx` remapped in place by `old_pack_hash -> new_idx` (a missing `pack_hash` fails
+   the merge);
+5. verify `out.shards` is non-decreasing by `key_id`, then set `out.version = patch.target_version`,
+   `out.salt_id = patch.salt_id`, `out.pack_table = patch.target_pack_table`;
+6. serialize `out` and enforce **`BLAKE3(bytes) == patch.target_manifest_blake3`**, refusing
+   otherwise.
+
+### 2.3 Packer-side shard reuse (`src/ingest.cpp`)
+
+After `run_ingest` cuts the new release's Sorted-CDC shards per `key_id`, each is compared with the
+previous release's shard for the same `key_id` (and `salt_id`) on
+`(serialized_plaintext_bytes, plan_meta_hash)`, where `plan_meta_hash` is the ordered BLAKE3 of the
+`(chunk_id, comp_len)` pairs in that shard's `download_plan`:
+
+- identical: **reuse the previous `shard_version`, `plain_flags`, `plain_raw_len` and `cipher_blob`
+  verbatim** (same nonce, same ciphertext), and only fill `remote_pack_idx` / `remote_offset` from
+  the new `pack_table`;
+- changed: set `shard_version = opts.version` and re-seal with AEAD.
+
+For a locked `key_id` that appears in history but has neither a key nor matching input files this
+run, the packer adds the `chunk_id`s its historical shards reference to the stage-2 live set, remaps
+`remote_pack_idx`, and keeps those shards as they were.
+
+---
+
+## 3. Security and validation
+
+### 3.1 Threat model and trust boundary
+
+The library uses symmetric encryption (ChaCha20-Poly1305) and content hashing (BLAKE3). **The wire
+format carries no asymmetric publisher signature.**
+
+- **Publisher authentication is the host's job.** `key_id = 0` is a public baseline key, so the host
+  must fetch `release_vNNNN.json` over a trusted channel and, before handing a manifest or patch to
+  the engine, verify `manifest.blake3` and `patches[].blake3` with `casvfs_blake3()` — or wrap the
+  files in its own asymmetric signature.
+- **Shard integrity and partial-rollback resistance.** `CPAT` fmt 4 pins the exact shard sequence
+  and `pack_table` of the whole target through `base_manifest_blake3` and
+  `target_manifest_blake3`, so shards cannot be dropped, reordered or swapped for an older
+  release's.
+- **Cross-shard duplicate poisoning.** Both `open_key_shards()` and the `CasVfs` table builder /
+  planner reject a `Manifest` whose shards repeat a `virtual_path`, on the spot.
+- **Key revocation takes effect immediately.** `remove_key(key_id)` zeroes the key, clears the
+  plaintext LRU, and invalidates already-open file handles under that `key_id`.
+
+### 3.2 What the AAD binds
+
+Each `EnvelopeShard`'s AEAD AAD is built by `envelope_aad_with_meta()` and covers:
+
+| Field | Why |
 |---|---|
-| `"shard:v<shard_version>:key<key_id>"` | 绑定最后变更版本与 `key_id`；**不绑分片数组下标**，允许前序增删导致分片移位而密文与 nonce 保持不变 |
-| `plain_flags`、`plain_raw_len` | 防止篡改压缩参数制造解压炸弹 |
-| `plan_meta_hash`（`download_plan` 每行 `(chunk_id, comp_len)` 的有序 BLAKE3） | 位置表为明文，防止篡改或换序 `plan_pos` 指向的块 |
+| `"shard:v<shard_version>:key<key_id>"` | binds the last-changed version and the `key_id`; **not** the shard's array index, so a shard may shift position when earlier ones are added or removed while its ciphertext and nonce stay put |
+| `plain_flags`, `plain_raw_len` | stops a tampered compression parameter from manufacturing a decompression bomb |
+| `plan_meta_hash` (ordered BLAKE3 of every `(chunk_id, comp_len)` in `download_plan`) | the position table is plaintext; this stops it being reordered or pointed at different chunks |
 
-刻意不绑定 `remote_pack_idx` / `remote_offset`：分卷重排或 Compaction 搬迁块时无需重加密，同时 `ShardKey16` 覆盖了 `(pack_hash, remote_offset)`，确保搬迁后的坐标变化自动被 Patch 传递。
+`remote_pack_idx` and `remote_offset` are deliberately *not* bound: a volume reshuffle or a
+compaction relocation must not force re-encryption. `ShardKey16` covers `(pack_hash,
+remote_offset)` instead, so a moved chunk's new coordinates are carried by the patch automatically.
 
 ---
 
-## 4. 运行时语义（`CasVfs`）与 C ABI
+## 4. Runtime semantics (`CasVfs`) and the C ABI
 
-### 4.1 磁盘布局
+### 4.1 Disk layout
 
 ```
-<store>/vol_XXXX.dat         块存储，每块 44 B 帧头(Magic+ChunkID+CompLen+CRC32) + 密文
+<store>/vol_XXXX.dat         chunk storage; each chunk is a 44 B header (Magic+ChunkID+CompLen+CRC32) + ciphertext
 <store>/local_index.bin      ChunkID -> (vol_id, offset, comp_len)
-<store>/current_manifest.bin 当前挂载的 CMNF fmt 13 清单（与 CDN 字节完全一致）
+<store>/current_manifest.bin the mounted CMNF fmt 13 manifest (byte-identical to the CDN's copy)
 ```
 
-### 4.2 激活与持久化生命周期
+### 4.2 Activate and persist
 
 ```
-casvfs_activate_target(eng, target)           内存覆盖层激活：
-     ↓                                        - 无密钥 merge_patch() 算出合并后的 CMNF fmt 13
-     ↓                                        - 仅内存挂载合并视图，current_version_ = tip_version()
-     ↓                                        - same_base 比较 current_base_version_，不覆写磁盘
-     ↓                                        - revert_patch() 回到 current_base_version_；重启后补丁消失
+casvfs_activate_target(eng, target)           mount as an in-memory overlay:
+     ↓                                        - keyless merge_patch() produces the CMNF fmt 13
+     ↓                                        - mounts the merged view in memory only; current_version_ = tip_version()
+     ↓                                        - same_base compares current_base_version_, so nothing on disk is rewritten
+     ↓                                        - revert_patch() returns to current_base_version_; a restart drops the patches
 
-casvfs_activate_target_persist(eng, target)   无密钥合并并原子落盘：
-     ↓                                        - 无密钥 merge_patch() 算出标准 CMNF fmt 13（含未解锁信封的增删改）
-     ↓                                        - 原子写回 <store>/current_manifest.bin（与 CDN 逐字节一致），清空 applied_patches_
-     ↓                                        - 重启直接处于 tip 版本、零补丁重放；未解锁信封中被删文件的旧块立即退出 download_plan 可被 GC 回收
+casvfs_activate_target_persist(eng, target)   keyless merge, then atomic persist:
+     ↓                                        - keyless merge_patch() produces a canonical CMNF fmt 13
+     ↓                                          (including edits inside envelopes whose key is not held)
+     ↓                                        - atomically rewrites <store>/current_manifest.bin (byte-identical to
+     ↓                                          the CDN's) and clears applied_patches_
+     ↓                                        - a restart is already at the tip with zero patch replay; chunks deleted
+     ↓                                          from a locked envelope leave download_plan and become GC-able
 ```
 
-`casvfs_target_manifest(target, buf, cap, &out_len)`（4 参数，无需 `engine` 或密钥）直接在内存中折叠并输出与 CDN `manifest/<hash>.bin` 逐字节一致的 `CMNF` fmt 13。
+`casvfs_target_manifest(target, buf, cap, &out_len)` (four parameters, no `engine`, no keys)
+performs the same fold in memory and returns bytes identical to the CDN's `manifest/<hash>.bin`.
 
-### 4.3 GC 标活规则
+### 4.3 GC liveness rules
 
-- **已解锁分片**：按 `keep_filter` 标活文件块。
-- **未解锁 / 认证失败分片**：保护该分片自己的 `download_plan`（只限该分片，不连累其他）。
-- **存在内存覆盖层（未持久化 `activate_target`）**：同时保护磁盘基准 `current_manifest.bin` 的对应块，确保重启回退不丢数据。
-- **持久化后（`activate_target_persist`）**：`applied_patches_` 为空，仅标活合并后的 `CMNF` fmt 13，旧版本与未解锁信封中被删文件的死块均可直接回收。
-- **活跃更新会话期间**：`run_gc()` 返回 `CASVFS_ERR_BUSY`，防止下载中的块被并发回收。
+- **Unlocked shard**: mark file chunks live per `keep_filter`.
+- **Unlocked-by-key-missing or failed-authentication shard**: protect that shard's own
+  `download_plan` — that shard only, nothing else follows it.
+- **While an in-memory overlay exists (unpersisted `activate_target`)**: also protect the chunks of
+  the on-disk `current_manifest.bin`, so a restart-rollback loses nothing.
+- **After `activate_target_persist`**: `applied_patches_` is empty and only the merged `CMNF` fmt 13
+  is marked, so old versions and the dead chunks of files deleted from locked envelopes are
+  reclaimable immediately.
+- **During an active update session**: `run_gc()` returns `CASVFS_ERR_BUSY`, so a chunk being
+  downloaded cannot be swept underneath it.
 
 ---
 
-## 5. Canonical Content Hash
+## 5. Canonical content hash
 
 ```
-compute_envelope_content_hash(key_id, entries)   // 单个 key_id 全部已解锁分片聚合后的文件集
-compute_view_content_hash(envelope_hashes)       // 已解锁视图
+compute_envelope_content_hash(key_id, entries)   // the file set of one key_id across its unlocked shards
+compute_view_content_hash(envelope_hashes)       // the unlocked view
 ```
 
-排除一切传输与分片边界细节（分片划分、分卷位置、`Manifest::version`、`shard_version`、`patch_id`、AAD），仅覆盖规范化后的 `(virtual_path, raw_size, sorted unique tags, chunks)`，确保同内容无论经全量包、增量包还是多步 Patch 链到达，摘要完全一致。
+Everything about transport and sharding is excluded — shard boundaries, volume positions,
+`Manifest::version`, `shard_version`, `patch_id`, AAD. What remains is the normalised
+`(virtual_path, raw_size, sorted unique tags, chunks)`, so identical content hashes identically
+whether it arrived through a full pack, an incremental pack, or a multi-step patch chain.

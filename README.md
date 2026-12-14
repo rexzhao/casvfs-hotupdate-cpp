@@ -1,163 +1,204 @@
-# casvfs — FastCDC + CAS 游戏热更新只读虚拟文件系统（跨平台 C++17）
+# casvfs — FastCDC + CAS read-only virtual filesystem for game hot updates (cross-platform C++17)
 
-把一份游戏资源树切成内容寻址的块、加密、分发，客户端按需下载并当作只读文件系统读取。
+English | [简体中文](README.zh-CN.md)
 
-设计上的三个取舍，贯穿全部代码：
+Cut a game's asset tree into content-addressed chunks, encrypt them, ship them, and let the client
+download on demand and read the result as a read-only filesystem.
 
-- **库管机制，宿主管策略。** 库负责格式、加密、原子写入和 GC 的机制；「何时下载、下载哪些、准备好没有」是宿主的判断。按 tag 分包进游戏（只下 `core` 2 GB，其余边玩边下）是核心场景，库不该替宿主决定。
-- **磁盘只有一个真值。** `current_manifest.bin`（`CMNF` fmt 13）是客户端唯一的版本持久化文件，与 CDN 发布的 `manifest/<32hex>.bin` 采用 **100% 相同的字节格式**。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 通过完全无密钥的分片合并把 `base + patches` 合成标准 `CMNF` fmt 13（强制校验 `BLAKE3 == target_manifest_blake3`，与服务端全量打包结果逐字节完全一致）并原子写回 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
-- **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
+Three trade-offs run through the whole codebase:
 
-## 核心架构
+- **The library owns the mechanism, the host owns the policy.** Formats, encryption, atomic writes
+  and GC belong here. "When to download, what to download, is it ready yet" belongs to the host.
+  Shipping a game in tag-scoped pieces — pull the 2 GB `core` set now, stream the rest while the
+  player is in a level — is the central use case, and the library has no business deciding it.
+- **The disk has exactly one source of truth.** `current_manifest.bin` (`CMNF` fmt 13) is the
+  client's only persisted version state, in **100% the same byte format** as the CDN's published
+  `manifest/<32hex>.bin`. `casvfs_activate_target()` mounts a patch chain as an in-memory overlay;
+  `casvfs_activate_target_persist()` merges `base + patches` **without any key**, enforces
+  `BLAKE3 == target_manifest_blake3` (byte-identical to a full server-side pack), and atomically
+  writes the result back to `current_manifest.bin` — there is no `current_patches.bin`. Keys are
+  memory-only; subscription state is the host's.
+- **One filter condition, one implementation.** `CompiledFilter` answers plan, activate and gc
+  alike; three copies of that logic means fixing one and leaving two wrong.
 
-| 模块 | 实现文件 | 设计要点 |
+## Architecture
+
+| Module | Files | Notes |
 | :--- | :--- | :--- |
-| **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、cut-point skipping、双掩码归一化（MaskS / MaskL）。只在打包侧使用，不进客户端库 |
-| **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；压缩后不小于原体积则回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖——没有它读不了任何当前 pack |
-| **分块加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖 BLAKE3（标准 + Keyed）与 RFC 8439 ChaCha20-Poly1305。`K = derive_content_key(envelope_key)`，`nonce = BLAKE3_Keyed(salt, payload)[0..11]`，合成 nonce 随块一起存，`ChunkID = BLAKE3(密文)`。确定性：相同输入打两次包，字节完全一致 |
-| **Sorted-CDC 分片信封清单** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | 全库仅保留 2 种线格式：`Manifest`（`CMNF` fmt 13，CDN `manifest/<32hex>.bin` 与客户端 `<store>/current_manifest.bin` 100% 逐字节统一）与 `PatchManifest`（`CPAT` fmt 4）。同一 `key_id` 下文件按 UTF-8 `virtual_path` 排序后使用固定参数（`min=128 / avg_mask=0x7F / max=512`）的 Sorted-CDC 确定性切分分片（`EnvelopeShard`）；未改动分片跨版本原样复用 `shard_version`、nonce 与密文，AAD 为 `shard:v<shard_version>:key<key_id>` + meta + `download_plan` 摘要（不绑下标）。全部不可变 CDN 对象（`pack/`、`manifest/`、`patch/`）统一内容寻址 `<32位小写hex>.bin`（BLAKE3 前 16 字节），`release/release_vNNNN.json` 是唯一带版本号的入口指针与 GC Root。默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact。`download_plan` 采用 LEB128 varint 编码，`ChunkRef` 线上 9 B/块 |
-| **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
-| **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
-| **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
-| **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁或认证失败的整片保活（只限该片，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
-| **无密钥分片 Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4：覆盖全部 `key_id` 的统一分片差量补丁，**构建、Roll-up 与客户端合并落盘均完全无需任何密钥**、零解密、零重加密、零明文墓碑（删除仅体现为新分片不再包含该条目）。以 16 B 内容身份 `ShardKey16` 索引复用未改动分片，合并时强制校验 `BLAKE3 == target_manifest_blake3`，产出与服务端全量 `CMNF` fmt 13 **逐字节一致**的清单。读/合并在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 49 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist` 与 4 参无密钥 `casvfs_target_manifest`）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
-| **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
-| **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
-| **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
+| **FastCDC chunking** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear rolling hash, cut-point skipping, normalised two-mask bounds (MaskS / MaskL). Packer-side only; not linked into the client runtime |
+| **Compression with fallback** | `include/casvfs/codec.hpp`, `src/codec.cpp` | Chunk first, then compress; a chunk that does not shrink is stored `Raw` (`flags` bit0=0). zstd is the only codec and a hard dependency — without it nothing current can be read |
+| **Per-chunk encryption** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | Zero-dependency BLAKE3 (plain + keyed) and RFC 8439 ChaCha20-Poly1305. `K = derive_content_key(envelope_key)`, `nonce = BLAKE3_Keyed(salt, payload)[0..11]`, the synthetic nonce travels with the chunk, `ChunkID = BLAKE3(ciphertext)`. Deterministic: packing the same input twice yields identical bytes |
+| **Sorted-CDC sharded manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | Two wire formats in the whole library: `Manifest` (`CMNF` fmt 13, CDN `manifest/<32hex>.bin` byte-identical to the client's `current_manifest.bin`) and `PatchManifest` (`CPAT` fmt 4). Within one `key_id`, files sort by UTF-8 `virtual_path` and are cut by fixed Sorted-CDC parameters (`min=128 / avg_mask=0x7F / max=512`) into `EnvelopeShard`s. An unchanged shard keeps its `shard_version`, nonce and ciphertext across releases; AAD is `shard:v<shard_version>:key<key_id>` plus meta plus a `download_plan` digest, deliberately not bound to an array index. Every immutable CDN object (`pack/`, `manifest/`, `patch/`) is content-addressed `<32 lowercase hex>.bin` (first 16 bytes of BLAKE3), and `release/release_vNNNN.json` is the only versioned entry point and the only GC root. Volumes seal at 256 MiB by default, the unsealed tail is Copy-on-Append, and older sealed volumes with a high dead ratio get compacted locally. `download_plan` uses LEB128 varints; a `ChunkRef` is 9 B on the wire |
+| **File tags and on-demand download** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | Packer-side `TagResolver` / `--file-list`; runtime `SyncFilter` (tag ∪ single file ∪ unlocked `key_id`). `is_file_ready`, `file_missing_bytes` and `list_files_by_tag` are pure in-memory queries. Subscription state belongs to the host; the library only receives the filter |
+| **Volume container and index** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | Append-only 256 MB volumes `vol_XXXX.dat` with a 44 B fixed frame header (`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`) plus an in-memory index. A torn trailing frame is truncated and rebuilt; commits are three-phase and crash-safe. Read handles hold their snapshot through `shared_ptr` and do I/O outside the lock |
+| **Streaming VFS and LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`, a thread-safe byte-budgeted plaintext LRU (32 MB default), HTTP-Range coalescing plans, graceful EOF truncation, and `extract_to_file` on demand |
+| **Volume garbage collection** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact, marked **per shard**: unlocked shards are judged by the filter, shards that cannot be authenticated stay live wholesale (that shard only — nothing else is implicated). `DeadRatio==100%` updates the index before deleting, `>35%` relocates live chunks with a per-run volume cap |
+| **Keyless shard patch** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4: one shard-delta patch covering every `key_id`. **Building, rolling up and client-side merge-to-disk need no key at all** — no decryption, no re-encryption, and no plaintext tombstones (a deleted file is simply absent from every shard). Unchanged shards are matched by a 16 B content identity `ShardKey16`; a merge enforces `BLAKE3 == target_manifest_blake3`, so the result is byte-identical to the server's full `CMNF` fmt 13 pack. Read/apply lives in `patch.cpp`, building in `patch_build.cpp` |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | Internal symbols hidden; exactly 49 `CASVFS_API` entry points (including `casvfs_activate_target_persist` and the keyless `casvfs_target_manifest`). Download plans are an opaque `casvfs_plan_t`: the host gets "which volume, which ranges" and hands bytes back; slicing and verification stay inside the library |
+| **CLI toolchain** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
+| **Read-only seed layer** | `VolumeStore`'s `seed_dir`; `casvfs_create_with_seed` | A store shipped inside the game package mounts read-only underneath the writable one. Existing chunks are read in place, never copied; a newer seed takes over the mount, and `gc` reclaims hot-update residue it superseded |
+| **Content transform plugin** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | Before packing, source files go to a shared library loaded at run time (`casvfs_transform.dll` / `libcasvfs_transform.so` next to the CLI) that decides what bytes are stored. Without it, files are packed verbatim. What to transform is project-specific and does not live in this repository |
 
-## 库的分层
+## Library layering
 
-| target | 内容 | 谁用 |
+| Target | Contents | Who links it |
 | :--- | :--- | :--- |
-| `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
-| `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
+| `casvfs_shared` | Runtime: `crypto` `codec` `manifest` `patch` (read + apply) `volume_store` `vfs` `casvfs_c` | The game client (Android `.so`, iOS, desktop DLL) |
+| `casvfs_static` | The above plus `fastcdc` `ingest` `patch_build` | CLI, tests, the packing machine |
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 49 个入口，零个离线符号。
+The client does not pack, so neither the chunker nor the ingest pipeline goes into the `.so`.
+Verified on the build output: the runtime `.so` exports the 49 declared `CASVFS_API` entry points and
+zero offline symbols.
 
-## 构建
+## Building
 
-项目提供 `Makefile`（免 CMake，只做本机构建）、`CMakeLists.txt`（全平台）和 `scripts/build_all.py`（统一入口）。
+`Makefile` (native builds only), `CMakeLists.txt` (all platforms) and `scripts/build_all.py` (one
+entry point).
 
-### 本机快速构建
+### Quick native build
 
 ```bash
-make all && make test                  # 产物：build/make/
-ZSTD_DIR=$HOME/zstd-dev/pfx make all   # zstd 装在非标准前缀时
+make all && make test                  # artifacts in build/make/
+ZSTD_DIR=$HOME/zstd-dev/pfx make all   # when zstd lives in a non-standard prefix
 ```
 
-### 各平台
+### Per platform
 
 ```bash
 ./scripts/build_linux.sh              # libcasvfs.so / libcasvfs.a / casvfs_cli
-scripts\build_windows.bat             # casvfs.dll / casvfs.lib / casvfs_cli.exe（MSVC）
+scripts\build_windows.bat             # casvfs.dll / casvfs.lib / casvfs_cli.exe (MSVC)
 ./scripts/build_android.sh            # jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libcasvfs.so
-./scripts/build_macos.sh              # Universal arm64 + x86_64 .dylib
+./scripts/build_macos.sh              # universal arm64 + x86_64 .dylib
 ./scripts/build_ios.sh                # casvfs.xcframework
 
-python3 scripts/build_all.py --target linux      # 或直接用它，--target 可为
+python3 scripts/build_all.py --target linux      # or drive it directly; --target is one of
                                                  # linux / android / windows / macos / ios
 ```
 
-Android 需要 NDK（`--ndk <path>` 或 `ANDROID_NDK_HOME`）。产物落在 `dist/`。
+Android needs an NDK (`--ndk <path>` or `ANDROID_NDK_HOME`). Artifacts land in `dist/`.
 
-### 依赖 zstd
+### zstd is required
 
-zstd 是硬依赖，不是选项：它是线上唯一的压缩格式，缺了它构建直接报错而不是静默降级。
+Not an option: it is the only compression format on the wire, so a build without it fails loudly
+rather than silently degrading.
 
 ```bash
-apt install libzstd-dev && ./scripts/build_linux.sh   # 或
+apt install libzstd-dev && ./scripts/build_linux.sh   # or
 pacman -S mingw-w64-ucrt-x86_64-zstd
 ```
 
-MSVC 用 `third_party/msvc-zstd` 里预编译的静态库，不必另装。
+MSVC uses the prebuilt static libraries in `third_party/msvc-zstd`.
 
-## 快速上手
+## Quick start
 
 ```bash
 CLI=./build/make/casvfs_cli
 
-# 1. 密钥。生产环境应使用 CSPRNG；genkey 是确定性的，方便测试与复现
+# 1. Keys. Use a CSPRNG in production; genkey is deterministic, for tests and reproduction.
 SALT=$($CLI genkey "ProdGlobalSalt_v1")
 PUB=$($CLI genkey "PublicEnvelopeKey_0")
 
-# 2. 打包首个版本（默认 256 MiB 整卷冻结，可选 --max-pack-size、--meta-dir 隔离 CI 元数据；纯追加零覆盖）
+# 2. Pack the first release (256 MiB sealed volumes by default; --max-pack-size and --meta-dir
+#    available; strictly append-only, nothing is overwritten)
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest/<32hex>.bin (CMNF fmt 13，含全部 key_id 的 Sorted-CDC 分片)
-#         + pack/<32hex>.bin（达阈值即冻结，未满作为尾卷）
-# ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 manifest 与 upload_files）
+# ./cdn:  manifest/<32hex>.bin (CMNF fmt 13, Sorted-CDC shards for every key_id)
+#         + pack/<32hex>.bin (sealed once a volume reaches the threshold; the rest is the tail)
+# ./meta: release/release_v0100.json (the only version entry point and GC root; names the
+#         manifest and carries upload_files)
 #         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
 
-# 2b. 增量发布：自动复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
+# 2b. Incremental release: sealed volumes are reused, the tail is Copy-on-Append, and old sealed
+#     volumes with a high dead ratio are compacted locally
 $CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
           --prev-manifest 100 --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest/<32hex>.bin + 新内容哈希 pack/<32hex>.bin + patch/<32hex>.bin（CPAT fmt 4 无密钥分片补丁）
-# ./meta: release/release_v0101.json（记录 manifest/patches/rollup_patches 的完整 blake3 与 upload_files）
-# 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
+# ./cdn:  manifest/<32hex>.bin + new content-addressed pack/<32hex>.bin
+#         + patch/<32hex>.bin (CPAT fmt 4 keyless shard patch)
+# ./meta: release/release_v0101.json (full blake3 for manifest/patches/rollup_patches,
+#         plus upload_files)
+# Pass --no-patch to skip patch generation; clients then download the whole manifest.
 
-# 3. 客户端：看缺什么 → 下载 → 检查 → 挂载（--manifest 可直接传版本号，通过 release_vNNNN.json 解析）
+# 3. Client: see what is missing, download it, check it, mount it (--manifest takes a bare version
+#    number, resolved through release_vNNNN.json)
 $CLI plan     --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta
 $CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --key "0:$PUB"
-# 只取部分内容：--tag 要什么，--exclude-tag 不要什么（各自可重复）
+# Narrow what is fetched: --tag for what you want, --exclude-tag for what you do not (both repeatable)
 $CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 \
               --tag main --exclude-tag starter --key "0:$PUB"
 $CLI plan     --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta      # missing_chunks == 0
 $CLI activate --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta --key "0:$PUB"
 
-# 3b. 商店包内置只读底包：从 --seed 目录直接读，不复制、不重下
+# 3b. A read-only base shipped inside the game package: read through it, copy and re-download nothing
 $CLI plan     --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
 $CLI sync     --store ./storage --seed ./seed_store --cdn ./cdn --meta-dir ./meta \
               --manifest 100 --key "0:$PUB"
 
-# 4. 读取。密钥每次都要给：它只在内存里，进程退出即消失
+# 4. Read. The key is required every time: it lives in memory only and dies with the process
 $CLI ls   --store ./store --key "0:$PUB"
 $CLI dump --store ./store --file ab/scene_01.ab --out ./scene_01.ab --key "0:$PUB"
 ```
 
-`sync` 只下载，`activate` 只挂载——两个动作刻意分开，因为「何时算准备好」是宿主的判断。
+`sync` only downloads and `activate` only mounts. They are separate because "is it ready yet" is the
+host's call, not the library's.
 
-**密钥不落盘**，所以每个需要读文件内容的命令都要重新传 `--key`。挂载记录的是「这个版本被选定了」，不是「这个进程以后都能读到明文」。宿主在自己的生命周期里持有密钥并每次下发——这也是为什么库不提供 `add-key` 命令：没有持久化，命令本身就没有意义。
+**Keys are never written to disk**, so every command that reads file contents must be given `--key`
+again. Mounting records "this version was chosen", not "this process may now read plaintext". The
+host holds its keys for its own lifetime and hands them down each time — which is also why the
+library has no `add-key` command: without persistence the command would be meaningless.
 
-> **安全边界（威胁模型）**：本库仅使用对称密钥（ChaCha20-Poly1305）与 BLAKE3，**不包含非对称发布者签名**。`key_id = 0` 是公开基线密钥，任何持有它的镜像/中间人都能构造 AEAD 与 `chunk_id` 校验均通过的伪造清单与块。生产环境必须由宿主通过可信通道（如受 TLS / 服务端签名保护的接口）获取 `release_vNNNN.json`，在将 manifest / patch 交给引擎前用 `casvfs_blake3()` 校验 `manifest.blake3` 与 `patches[].blake3`（或对文件做外层非对称验签）。另外，`activate_target` 刻意不强制版本号单调递增以支持线上紧急回滚，防降级（anti-rollback）由宿主自行判断。
+> **Security boundary (threat model).** The library uses symmetric keys only
+> (ChaCha20-Poly1305) plus BLAKE3, and **contains no asymmetric publisher signature**. `key_id = 0`
+> is a public baseline key: anyone holding it can construct a forged manifest and chunks that pass
+> both AEAD and `chunk_id` verification. In production the host must obtain
+> `release_vNNNN.json` over a trusted channel (TLS, or an interface signed by its own backend) and
+> verify `manifest.blake3` and `patches[].blake3` with `casvfs_blake3()` before handing anything to
+> the engine — or wrap the files in its own asymmetric signature. Separately,
+> `activate_target` deliberately does not force versions to increase, so that an emergency rollback
+> is possible; anti-rollback is the host's decision.
 >
-> **运维提醒**：生产打包时请通过 `--config` 搭配 `env:` / `file:` 传递 `--key` 与 `--salt`，避免明文密钥出现在命令行历史或进程列表中；打包器会跟随输入目录中的符号链接（方便构建流水线拼装资源树），因此 `--in` 目录应为受控输入。
+> **Operations note.** In production pass `--key` and `--salt` through `--config` with `env:` /
+> `file:`, so plaintext secrets never appear in shell history or a process listing. The packer
+> follows symlinks inside the input tree (so a build pipeline can assemble one), which means `--in`
+> must be a controlled directory.
 
-### 只装核心资源，其余边玩边下
+### Ship core assets, stream the rest
 
 ```bash
-$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/m.bin --tag core --key "0:$PUB"
-$CLI activate --store ./store --manifest ./cdn/m.bin --tag core --key "0:$PUB"
-# 之后按需补：
-$CLI sync     --store ./store --cdn ./cdn --manifest ./cdn/m.bin --tag chapter_2 --key "0:$PUB"
+$CLI sync     --store ./store --cdn ./cdn --manifest 100 --tag core --key "0:$PUB"
+$CLI activate --store ./store --manifest 100 --tag core --key "0:$PUB"
+# Later, on demand:
+$CLI sync     --store ./store --cdn ./cdn --manifest 100 --tag chapter_2 --key "0:$PUB"
 ```
 
-缺块的文件不会消失：能按名字打开，`read_at` 返回错误而不是零值，靠 `is_file_ready` / `file_missing_bytes` 驱动补下载。
+A file with missing chunks does not disappear: it opens by name, `read_at` returns an error rather
+than zeros, and `is_file_ready` / `file_missing_bytes` drive the top-up download.
 
-### 预下载一个还没开放的活动
+### Pre-download an event that is not live yet
 
 ```bash
-# 没有活动密钥也能下载——块本来就是密文
-$CLI plan --store ./store --manifest ./cdn/m.bin --locked-key-id 20101
-$CLI sync --store ./store --cdn ./cdn --manifest ./cdn/m.bin --locked-key-id 20101 --key "0:$PUB"
+# No event key needed — the chunks are ciphertext either way
+$CLI plan --store ./store --manifest 100 --locked-key-id 20101
+$CLI sync --store ./store --cdn ./cdn --manifest 100 --locked-key-id 20101 --key "0:$PUB"
 
-# 活动开始时下发 32 B 密钥，文件立刻可读，零下载
+# When the event opens, hand over the 32 B key: the files are readable immediately, zero download
 ```
 
-### 热修
+### Hotfix
 
 ```bash
+# No keys needed: both manifests already name every chunk the patch could reference
 $CLI make-patch --from ./cdn/manifest/<hash_v100>.bin --to ./cdn/manifest/<hash_v101>.bin \
                 --out ./cdn --patch 1
-# 无需任何密钥！产物：./cdn/patch/<32hex>.bin（内容寻址 CPAT fmt 4，覆盖全部 key_id）
+# Produces ./cdn/patch/<32hex>.bin (content-addressed CPAT fmt 4, covering every key_id)
 $CLI sync --store ./store --cdn ./cdn \
           --patch ./cdn/patch/<32hex>.bin --key "0:$PUB"
-# patch 是覆盖层，直接生效，不需要 activate；重启即消失（或使用 C ABI casvfs_activate_target_persist 持久化）
+# A patch is an overlay: it takes effect immediately without activate, and is gone after a restart
+# unless you persist it with the C ABI below.
 ```
 
 ## C ABI
 
-读取：
+Read:
 
 ```c
 casvfs_engine_t* e = casvfs_create(store_dir, max_volume_bytes, cache_bytes);
@@ -171,67 +212,81 @@ casvfs_read_at(e, h, offset, buf, len);
 casvfs_close(h);
 ```
 
-下载 —— 先组装一个 target，再对它做计划：
+Download — assemble a target first, then plan against it:
 
 ```c
-casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len); /* CMNF fmt 13（CDN 或本地同构） */
-casvfs_target_add_patch(t, p100_101, len1);                              /* 可选：串上全 key_id 无密钥热修（CPAT fmt 4） */
+casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len); /* CMNF fmt 13 (CDN or local, same bytes) */
+casvfs_target_add_patch(t, p100_101, len1);                              /* optional: keyless all-key_id hotfix (CPAT fmt 4) */
 casvfs_target_add_patch(t, p101_102, len2);                              /* v100 -> v101 -> v102 */
 
-casvfs_begin_update_session(e);                                          /* 进入更新会话（加载索引，支持嵌套） */
+casvfs_begin_update_session(e);                                          /* enter an update session (loads the index; nestable) */
 casvfs_plan_t* plan = casvfs_plan_create(e, t);
-casvfs_plan_add_tag(plan, "core");                                       /* 可选：按 tag 收窄 */
-casvfs_plan_build(plan, &n, NULL);                                       /* 复用 target 内的索引缓存，高频按需规划极快 */
+casvfs_plan_add_tag(plan, "core");                                       /* optional: narrow by tag */
+casvfs_plan_build(plan, &n, NULL);                                       /* reuses the target's cached merge */
 
 for (size_t i = 0; i < n; ++i) {
     const char* pack_hash; uint64_t start, end;
     casvfs_plan_get_range(plan, i, &pack_hash, &start, &end);
 
     uint8_t* buf; size_t len;
-    /* pack_hash: 32 位小写 hex，标识「内容哈希为它」的那个分卷。
-       引擎不返回路径：分卷放哪里是打包侧与宿主共享的目录约定，
-       按同一份模板拼即可（默认 `pack/<pack_hash>.bin`）。
-       指针只读，生命周期同 plan。 */
-    http_get_range(pack_url(pack_hash), start, end, &buf, &len);         /* 宿主的 HTTP */
+    /* pack_hash is 32 lowercase hex characters naming the volume whose content hashes to it.
+       The engine does not return a path: where volumes live is a directory convention shared
+       between the packer and the host. Render the same template (default `pack/<pack_hash>.bin`).
+       The pointer is read-only and lives as long as the plan. */
+    http_get_range(pack_url(pack_hash), start, end, &buf, &len);         /* the host's HTTP */
 
-    casvfs_plan_commit_range(e, plan, i, buf, len);                      /* 切片 + BLAKE3 + 落盘 */
+    casvfs_plan_commit_range(e, plan, i, buf, len);                      /* slice + BLAKE3 + write */
 }
-casvfs_plan_flush(e, plan);                                              /* 检查最后一批是否落盘成功 */
+casvfs_plan_flush(e, plan);                                              /* check the last batch landed */
 casvfs_plan_destroy(plan);
-casvfs_end_update_session(e);                                            /* 退出会话：同步绑定并卸载索引回低内存态 */
+casvfs_end_update_session(e);                                            /* leave the session: rebind and unload the index */
 
-/* 方式 A：内存覆盖层激活（casvfs_mounted_version() 返回 tip，重启后回到原持久化基线） */
+/* Option A: mount as an in-memory overlay (casvfs_mounted_version() reports the tip; a restart
+   returns to the persisted baseline). */
 casvfs_activate_target(e, t);
-/* 方式 B：无密钥合并补丁并原子落盘为标准 CMNF fmt 13（与 CDN manifest/<hash>.bin 逐字节一致、
-   BLAKE3 严格相等；即使未持有活动信封 key_id 也能无损完成其增删改并由 GC 回收旧块）。 */
+/* Option B: keylessly merge the chain and atomically persist it as a canonical CMNF fmt 13
+   manifest — byte-identical to the CDN's manifest/<hash>.bin, BLAKE3 strictly equal. Works even
+   without the key of an event envelope: its adds, edits and deletes land correctly and the old
+   chunks become GC-able. */
 casvfs_activate_target_persist(e, t);
-casvfs_target_destroy(t);                                                /* 销毁 target 同时释放其规划缓存 */
+casvfs_target_destroy(t);                                                /* also drops its plan cache */
 ```
 
-串一条链的价值在于**计划只覆盖链的末端**：patch1 改过、patch2 又改的文件只按 v102 的块下载；patch1 加了、patch2 删了的文件一块都不下。分两次下载会重复取这些中间版本。
+The value of chaining is that **the plan only covers the end of the chain**: a file that patch1
+changed and patch2 changed again is downloaded at its v102 chunks only, and a file patch1 added and
+patch2 deleted downloads nothing at all. Fetching each step separately would pull those
+intermediate versions twice.
 
-`commit_range` 要求缓冲区**正好**是 `end - start + 1` 字节（截断的响应会被拒绝，而不是切出错位的块），校验失败返回 `CASVFS_ERR_CRYPTO`，重下该 Range 即可。
+`commit_range` requires the buffer to be **exactly** `end - start + 1` bytes — a truncated response
+is rejected rather than turned into misaligned chunks. Verification failure returns
+`CASVFS_ERR_CRYPTO`; re-download that range.
 
-下载按 32 MiB 攒批落盘（`CASVFS_PLAN_FLUSH_BYTES`，可用 `-D` 覆盖）——实测比每 Range 提交省 11%，代价是崩溃时最多重下这么多。
+Commits batch at 32 MiB (`CASVFS_PLAN_FLUSH_BYTES`, overridable with `-D`) — measured 11% cheaper
+than committing per range, at the cost of re-downloading at most that much after a crash.
 
-`casvfs_begin_update_session` 与 `casvfs_end_update_session` **必须严格配对**（建议放在 `finally` 或 RAII 封装中；C++ 请使用 `CasVfs::UpdateSessionGuard`）。若漏调一次 `end`，本地索引会常驻内存，且后续 `casvfs_run_gc` 会持续返回 `CASVFS_ERR_BUSY`。
+`casvfs_begin_update_session` and `casvfs_end_update_session` **must be paired** (use `finally`, or
+`CasVfs::UpdateSessionGuard` in C++). A missing `end` keeps the local index resident and makes
+`casvfs_run_gc` return `CASVFS_ERR_BUSY` for as long as it is missing.
 
-完整入口见 [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h)。字符串参数是 UTF-8 `char*`；`.NET Standard 2.0` 没有 `UnmanagedType.LPUTF8Str`，绑定时按 `byte[]` 传。
+The full surface is in [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h). String parameters
+are UTF-8 `char*`; `.NET Standard 2.0` has no `UnmanagedType.LPUTF8Str`, so bindings pass `byte[]`.
 
-## 文档
+## Documentation
 
-| 文档 | 内容 |
+| Document | Contents |
 | :--- | :--- |
-| [`docs/casvfs_cli.md`](docs/casvfs_cli.md) | 命令参考：每个选项、配置文件的写法、典型流程、发布运维 |
-| [`docs/casvfs_patch_design.md`](docs/casvfs_patch_design.md) | Patch 与 Manifest 的线格式、AAD 绑定了什么以及为什么、库/宿主职责划分、GC 规则 |
+| [`docs/casvfs_cli.md`](docs/casvfs_cli.md) | Command reference: every option, the config file format, typical flows, release operations |
+| [`docs/casvfs_patch_design.md`](docs/casvfs_patch_design.md) | Wire formats for manifest and patch, what the AAD binds and why, library/host responsibilities, GC rules |
 
-## 测试
+Chinese translations: [`README.zh-CN.md`](README.zh-CN.md),
+[`docs/casvfs_cli.zh-CN.md`](docs/casvfs_cli.zh-CN.md),
+[`docs/casvfs_patch_design.zh-CN.md`](docs/casvfs_patch_design.zh-CN.md).
+
+## Tests
 
 ```bash
-make test                              # 46 个用例 + assert-test
-CASVFS_CLI_BIN=... make test           # 让 CLI 用例也跑起来
-cmake --build build/msvc-zstd          # MSVC 侧：44 个用例 + ab_bundle
-./build/make/casvfs_durability_tests   # POSIX 崩溃恢复（Linux/Android only）
+make test                              # 97 cases + assert-test
+CASVFS_CLI_BIN=... make test           # also runs the CLI cases
+cmake --build build/msvc-zstd          # MSVC: 95 cases (two need the CLI binary) + ctest 3/3
+./build/make/casvfs_durability_tests   # POSIX crash recovery (Linux/Android only)
 ```
-
-Android `.so` 目前没有 dotnet 集成测试；iOS 与 Android 只验证构建产物与符号表。
