@@ -50,6 +50,8 @@ LIB_OBJS     := $(RUNTIME_OBJS) $(OFFLINE_OBJS)
 SHARED_LIB := $(BUILD_DIR)/libcasvfs.so
 STATIC_LIB := $(BUILD_DIR)/libcasvfs.a
 CLI_BIN    := $(BUILD_DIR)/casvfs_cli
+# Diagnostic, not part of `all`: prints the resident cost of a mount. See tools/measure_memory.cpp.
+MEASURE_BIN := $(BUILD_DIR)/casvfs_measure_memory
 TEST_BIN   := $(BUILD_DIR)/casvfs_tests
 
 # CLI option-table / config-file tests: includes tools/cli_config.hpp, needs no library.
@@ -119,7 +121,7 @@ endif
 CXX_BINDIR := $(patsubst %/,%,$(dir $(shell command -v $(CXX) 2>/dev/null)))
 RUN_ENV = $(if $(CXX_BINDIR),PATH="$(CXX_BINDIR):$$PATH" ,)
 
-.PHONY: all test clean
+.PHONY: all test clean measure
 
 all: $(SHARED_LIB) $(STATIC_LIB) $(CLI_BIN) $(TEST_BINS)
 
@@ -170,6 +172,10 @@ TOOL_HEADERS := $(wildcard tools/*.hpp)
 $(CLI_BIN): tools/casvfs_cli.cpp tools/transform_plugin.cpp $(TOOL_HEADERS) $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools \
 		tools/casvfs_cli.cpp tools/transform_plugin.cpp $(STATIC_LIB) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
+
+$(MEASURE_BIN): tools/measure_memory.cpp $(STATIC_LIB)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
+		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
@@ -235,6 +241,12 @@ endif
 # roughly doubles a from-scratch test build.
 ASSERT_BIN := $(BUILD_DIR)/casvfs_tests_assertions
 ASSERT_FLAGS := -O1 -g -D_GLIBCXX_ASSERTIONS
+
+# Builds the memory diagnostic. Kept out of `all` and out of `test`: it prints numbers rather than
+# asserting them, so a regression has to be read by a person.
+measure: $(MEASURE_BIN)
+	@echo "built $(MEASURE_BIN)"
+	@echo "run: ./$(MEASURE_BIN) <store-dir> <manifest> <key-id:64hex>"
 
 assert-test:
 	@mkdir -p $(BUILD_DIR)/tmp

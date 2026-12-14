@@ -256,10 +256,14 @@ casvfs_target_destroy(t);                                                /* 销�
 ## 测试
 
 ```bash
-make test                              # 97 个用例 + assert-test
+make test                              # 98 个用例 + assert-test
 CASVFS_CLI_BIN=... make test           # 让 CLI 用例也跑起来
-cmake --build build/msvc-zstd          # MSVC 侧：95 个用例（2 个需要 CLI 二进制）+ ctest 3/3
+cmake --build build/msvc-zstd          # MSVC 侧：96 个用例（2 个需要 CLI 二进制）+ ctest 3/3
 ./build/make/casvfs_durability_tests   # POSIX 崩溃恢复（Linux/Android only）
 ```
+
+`make measure` 构建一个诊断工具，打印「挂载一个版本要多少内存」——块索引和文件表分开报，回退时
+能看出是哪一项。它只打印不断言：RSS 阈值在宿主的分配器上会误报。用法
+`./build/make/casvfs_measure_memory <store-dir> <manifest> <key-id:64hex>`。
 
 Android `.so` 目前没有 dotnet 集成测试；iOS 与 Android 只验证构建产物与符号表。

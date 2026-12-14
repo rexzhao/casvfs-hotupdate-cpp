@@ -309,8 +309,13 @@ Chinese translations: [`README.zh-CN.md`](README.zh-CN.md),
 ## Tests
 
 ```bash
-make test                              # 97 cases + assert-test
+make test                              # 98 cases + assert-test
 CASVFS_CLI_BIN=... make test           # also runs the CLI cases
-cmake --build build/msvc-zstd          # MSVC: 95 cases (two need the CLI binary) + ctest 3/3
+cmake --build build/msvc-zstd          # MSVC: 96 cases (two need the CLI binary) + ctest 3/3
 ./build/make/casvfs_durability_tests   # POSIX crash recovery (Linux/Android only)
 ```
+
+`make measure` builds a diagnostic that prints what mounting a release costs in memory — the chunk
+index and the file table separately, so a regression shows up as its own number. It prints rather
+than asserts: an RSS threshold would fail on whichever allocator the host uses. Run it as
+`./build/make/casvfs_measure_memory <store-dir> <manifest> <key-id:64hex>`.
