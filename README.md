@@ -268,6 +268,12 @@ than committing per range, at the cost of re-downloading at most that much after
 `CasVfs::UpdateSessionGuard` in C++). A missing `end` keeps the local index resident and makes
 `casvfs_run_gc` return `CASVFS_ERR_BUSY` for as long as it is missing.
 
+Every entry point that fails also records why: `casvfs_last_error()` returns a thread-local string
+describing the call just made, or `""` when it succeeded. The integer codes are deliberately coarse
+(`CASVFS_ERR_CORRUPT` covers a truncated volume, a broken patch chain and a duplicate path alike), so
+log that string when a call fails — it is the difference between a usable bug report and a bare `-5`.
+It is diagnostic only: switch on the return code, never parse the text.
+
 The full surface is in [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h). String parameters
 are UTF-8 `char*`; `.NET Standard 2.0` has no `UnmanagedType.LPUTF8Str`, so bindings pass `byte[]`.
 

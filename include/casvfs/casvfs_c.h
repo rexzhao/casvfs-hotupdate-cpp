@@ -534,6 +534,23 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(
 CASVFS_API int32_t CASVFS_CALL casvfs_current_envelope_content_hash(
     casvfs_engine_t* engine, uint32_t key_id, uint8_t out_hash32[32]);
 
+/* Why the last call on this thread failed, or "" when it did not.
+ *
+ * The integer codes are deliberately coarse: CASVFS_ERR_CORRUPT covers a truncated volume, a
+ * manifest that does not match its patch's base, a duplicate path across shards and an
+ * unrecognised format version alike. The library knows which one it was - this is how it says so.
+ *
+ * The string is valid until the thread's next casvfs_* call, which clears it, and it is never
+ * NULL. It is diagnostic only: switch on the return code, never parse this text.
+ *
+ *   casvfs_engine_t* e = casvfs_create(dir, vol_bytes, cache_bytes);
+ *   casvfs_target_t* t = casvfs_target_create(bytes, len);
+ *   if (casvfs_activate_target_persist(e, t) != CASVFS_OK) {
+ *       log("%s", casvfs_last_error());   // e.g. "patch p1 applies to v100 but the chain is at v101"
+ *   }
+ */
+CASVFS_API const char* CASVFS_CALL casvfs_last_error(void);
+
 #ifdef __cplusplus
 }
 #endif

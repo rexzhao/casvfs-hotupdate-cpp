@@ -218,6 +218,8 @@ casvfs_target_destroy(t);                                                /* 销�
 
 `casvfs_begin_update_session` 与 `casvfs_end_update_session` **必须严格配对**（建议放在 `finally` 或 RAII 封装中；C++ 请使用 `CasVfs::UpdateSessionGuard`）。若漏调一次 `end`，本地索引会常驻内存，且后续 `casvfs_run_gc` 会持续返回 `CASVFS_ERR_BUSY`。
 
+每个失败的入口都会记录原因：`casvfs_last_error()` 返回描述「刚这次调用」的线程局部字符串，成功时为空串。错误码刻意做得粗（`CASVFS_ERR_CORRUPT` 同时覆盖卷截断、补丁断链与跨分片重名），所以失败时请把这个字符串打进日志——它决定了一份报告是能查还是只有一个 `-5`。它只用于诊断：判断逻辑请switch错误码，不要解析文案。
+
 完整入口见 [`include/casvfs/casvfs_c.h`](include/casvfs/casvfs_c.h)。字符串参数是 UTF-8 `char*`；`.NET Standard 2.0` 没有 `UnmanagedType.LPUTF8Str`，绑定时按 `byte[]` 传。
 
 ## 文档

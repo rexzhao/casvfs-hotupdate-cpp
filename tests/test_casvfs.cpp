@@ -14207,6 +14207,118 @@ void test_activate_target_persist_restart_gc_and_chaining() {
 //     an UNPATCHED key_id is locked.
 //   - casvfs_activate_target_persist failure preservation (NULL, invalid target, disk I/O error
 //     leaves prior mounted state intact and leaves zero .tmp files).
+// casvfs_last_error() is the only way a C caller learns *why* a call failed: the integer codes
+// collapse a truncated volume, a broken patch chain and a duplicate path into the same -5.
+void test_last_error_reports_why_for_c_callers() {
+    const fs::path dir = test_temp_root() / "casvfs_last_error";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("LastErrSalt"), 11);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("LastErrKey0"), 11);
+    const fs::path src = dir / "src";
+    const fs::path cdn = dir / "cdn";
+    write_file(src / "ab/a.bin", std::vector<uint8_t>(8000, 0x41));
+
+    IngestOptions o{};
+    o.input_dir    = src.string();
+    o.output_dir   = cdn.string();
+    o.version      = 100;
+    o.salt_id      = 1;
+    o.global_salt  = salt;
+    o.envelope_keys[0] = key0;
+    o.auto_patch   = false;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("last_error fixture pack failed: " + err).c_str());
+
+    auto manifest_bytes = read_file(casvfs::fsutf8::path_from_utf8(rep.manifest_path));
+    check(!manifest_bytes.empty(), "last_error fixture manifest unreadable");
+
+    // A successful call leaves nothing to report beyond an empty string.
+    {
+        casvfs_engine_t* e = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+        check(e != nullptr, "engine create failed");
+        check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "add_key failed");
+        check(casvfs_last_error() != nullptr && casvfs_last_error()[0] == '\0',
+              "a successful call must leave an empty reason");
+        casvfs_destroy(e);
+    }
+
+    // A NULL argument names the argument, not just "invalid argument".
+    {
+        check(casvfs_open(nullptr, "ab/a.bin") == nullptr, "open with a NULL engine must fail");
+        const char* why = casvfs_last_error();
+        check(why != nullptr && why[0] != '\0', "a failed call must record why");
+        check(std::string(why).find("engine") != std::string::npos,
+              ("the reason must name the NULL argument: " + std::string(why)).c_str());
+    }
+
+    // A broken patch chain says which versions failed to meet - the single most useful thing to
+    // have in a client log, and exactly what a bare -1 cannot convey.
+    {
+        casvfs_target_t* t = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+        check(t != nullptr, "target create failed");
+        // A patch whose base is neither the mounted version nor anything this target knows.
+        casvfs::PatchManifest fake{};
+        fake.base_version   = 999;
+        fake.target_version = 1000;
+        fake.patch_id       = 1;
+        fake.salt_id        = 1;
+        const auto fake_bytes = casvfs::serialize_patch_manifest(fake);
+        check(!fake_bytes.empty(), "synthetic patch must serialize");
+        const int32_t rc = casvfs_target_add_patch(t, fake_bytes.data(), fake_bytes.size());
+        check(rc != CASVFS_OK, "a patch with a foreign base must be refused");
+        const char* why = casvfs_last_error();
+        check(why != nullptr && std::string(why).find("v999") != std::string::npos,
+              ("the reason must name the base version the patch expects: " + std::string(why)).c_str());
+        casvfs_target_destroy(t);
+    }
+
+    // An empty patch buffer says so rather than reporting a generic argument error.
+    {
+        casvfs_target_t* t = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+        check(t != nullptr, "target create failed");
+        check(casvfs_target_add_patch(t, nullptr, 0) == CASVFS_ERR_INVALID_ARG,
+              "a NULL patch must be refused");
+        const char* why = casvfs_last_error();
+        check(why != nullptr && std::string(why).find("patch") != std::string::npos,
+              ("the reason must mention the patch: " + std::string(why)).c_str());
+        casvfs_target_destroy(t);
+    }
+
+    // A range of the wrong length is the classic truncated-CDN-response mistake.
+    {
+        casvfs_engine_t* e = casvfs_create((dir / "store2").string().c_str(), 1u << 20, 4u << 20);
+        check(e != nullptr, "engine create failed");
+        check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "add_key failed");
+        casvfs_target_t* t = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+        check(t != nullptr, "target create failed");
+        check(casvfs_begin_update_session(e) == CASVFS_OK, "begin session failed");
+        casvfs_plan_t* plan = casvfs_plan_create(e, t);
+        check(plan != nullptr, "plan create failed");
+        check(casvfs_plan_build(plan, nullptr, nullptr) == CASVFS_OK, "plan build failed");
+        const size_t ranges = casvfs_plan_range_count(plan);
+        check(ranges > 0, "the fixture must need at least one range");
+        uint64_t s = 0, end = 0;
+        const char* phex = nullptr;
+        check(casvfs_plan_get_range(plan, 0, &phex, &s, &end) == CASVFS_OK, "get_range failed");
+        std::vector<uint8_t> short_buf(static_cast<size_t>(end - s));  // one byte short
+        const int32_t rc = casvfs_plan_commit_range(e, plan, 0, short_buf.data(), short_buf.size());
+        check(rc == CASVFS_ERR_INVALID_ARG, "a short range must be refused");
+        const char* why = casvfs_last_error();
+        check(why != nullptr && std::string(why).find("re-fetch") != std::string::npos,
+              ("the reason must tell the host to re-fetch: " + std::string(why)).c_str());
+        casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(e) == CASVFS_OK, "end session failed");
+        casvfs_target_destroy(t);
+        casvfs_destroy(e);
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_last_error_reports_why_for_c_callers\n";
+}
+
 void test_target_manifest_abi_contract_and_failure_preservation() {
     const fs::path root = test_temp_root() / "casvfs_target_manifest_abi";
     std::error_code ec;
@@ -15736,6 +15848,7 @@ int main() {
     test_repack_sealed_volumes_and_retain_reachability();
     test_mounted_version_after_patch_chain_and_same_base_no_rewrite();
     test_activate_target_persist_restart_gc_and_chaining();
+    test_last_error_reports_why_for_c_callers();
     test_target_manifest_abi_contract_and_failure_preservation();
     test_shard_locked_reuse_replace_retire_and_envelope_migration();
     test_two_tier_retain_manifest_gc();
