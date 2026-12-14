@@ -99,6 +99,39 @@ struct ErrorScope {
 // the reason still has to reach the host.
 void note_failure(std::string why) { tl_last_error = std::move(why); }
 
+// Every entry point needs the same three catches, and the three messages differ on purpose: "out of
+// memory" is the one failure a host may want to retry, and it must not arrive disguised as an
+// unknown exception.
+//
+// A macro rather than a template: wrapping these bodies in inlined lambdas pushed GCC past a
+// gigabyte of memory for this single translation unit and made it fail outright.
+#define CASVFS_GUARD_BEGIN try {
+#define CASVFS_GUARD_END                                                                     \
+    }                                                                                        \
+    catch (const std::bad_alloc&) {                                                          \
+        return fail(CASVFS_ERR_INTERNAL, "out of memory");                                    \
+    }                                                                                        \
+    catch (const std::exception& ex) {                                                       \
+        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());  \
+    }                                                                                        \
+    catch (...) {                                                                            \
+        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");                             \
+    }
+
+template <typename Fn>
+auto c_api_ptr_guard(Fn&& fn) -> decltype(fn()) {
+    try {
+        return fn();
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory");
+    } catch (const std::exception& ex) {
+        note_failure(std::string("unexpected exception: ") + ex.what());
+    } catch (...) {
+        note_failure("unexpected exception");
+    }
+    return nullptr;
+}
+
 } // namespace
 
 CASVFS_API const char* CASVFS_CALL casvfs_last_error(void) {
@@ -251,18 +284,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
     ErrorScope scope;
     if (!engine || !engine->impl || !key32)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or key is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         casvfs::Key32 k{};
         std::memcpy(k.data(), key32, 32);
         engine->impl->add_key(key_id, k);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
@@ -270,17 +297,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
     uint32_t key_id) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
-    try {
+    CASVFS_GUARD_BEGIN
         // Removing an unknown key is a no-op, which keeps cleanup code idempotent.
         engine->impl->remove_key(key_id);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 namespace {
@@ -373,7 +394,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
     // CORRUPT and the chain mismatch as INVALID_ARG.
     if (!patch_bytes || patch_len == 0)
         return fail(CASVFS_ERR_INVALID_ARG, "patch bytes are NULL or empty");
-    try {
+    CASVFS_GUARD_BEGIN
         casvfs::PatchManifest patch{};
         if (!casvfs::deserialize_patch_manifest(patch_bytes, patch_len, patch)) {
             return fail(CASVFS_ERR_CORRUPT, "stored chunk frame is inconsistent");
@@ -390,13 +411,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
         detach_target_for_mutation(target);
         target->value->patches.push_back(std::move(patch));
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API uint32_t CASVFS_CALL casvfs_target_base_version(const casvfs_target_t* target) {
@@ -426,34 +441,21 @@ CASVFS_API void CASVFS_CALL casvfs_target_release_cache(casvfs_target_t* target)
 }
 
 CASVFS_API void CASVFS_CALL casvfs_target_destroy(casvfs_target_t* target) { delete target; }
-    ErrorScope scope;
 
 CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
-    try {
+    CASVFS_GUARD_BEGIN
         return engine->impl->begin_update_session() ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
-    try {
+    CASVFS_GUARD_BEGIN
         return engine->impl->end_update_session(true) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
@@ -461,7 +463,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
     ErrorScope scope;
     if (!engine || !engine->impl || target == nullptr)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or target is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         if (target->cache_box) {
             return engine->impl->activate_target_cached(
                        *target->value, target->cache_box->resolved, target->cache_box->mu)
@@ -469,13 +471,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
                        : CASVFS_ERR_INVALID_ARG;
         }
         return engine->impl->activate_target(*target->value) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* engine,
@@ -483,7 +479,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
     ErrorScope scope;
     if (!engine || !engine->impl || target == nullptr)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or target is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         int32_t err_code = CASVFS_ERR_INTERNAL;
         const bool ok = target->cache_box
             ? engine->impl->activate_target_persist_cached(
@@ -494,13 +490,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
             return CASVFS_OK;
         }
         return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* target,
@@ -512,7 +502,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* tar
         return fail(CASVFS_ERR_INVALID_ARG, "target or out_len is NULL");
     if (!out_buf && cap > 0)
         return fail(CASVFS_ERR_INVALID_ARG, "out_buf is NULL but cap is not zero");
-    try {
+    CASVFS_GUARD_BEGIN
         if (target->cache_box) {
             std::shared_ptr<const casvfs::ResolvedTargetCache> resolved;
             int32_t err_code = CASVFS_ERR_INTERNAL;
@@ -540,13 +530,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* tar
             return fail(CASVFS_ERR_INVALID_ARG, "buffer too small for the merged manifest");
         if (!bytes.empty()) std::memcpy(out_buf, bytes.data(), bytes.size());
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine,
@@ -599,16 +583,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_exclude_tag(casvfs_plan_t* plan, cons
     }
     // The builder takes the bare name: the '-' is the CLI's shorthand for "the other list", and
     // accepting it here too would give two spellings for one thing.
-    try {
+    CASVFS_GUARD_BEGIN
         plan->filter.exclude_tags.emplace_back(tag);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const char* tag) {
@@ -621,16 +599,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const ch
     // These allocate, so they are wrapped like every other entry point: std::bad_alloc crossing
     // the C boundary terminates the process, and "the tag list grew too large" is a reportable
     // condition, not a crash.
-    try {
+    CASVFS_GUARD_BEGIN
         plan->filter.tags.emplace_back(tag);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
@@ -641,16 +613,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
                     !configure_allowed(plan) ? "the plan is already built; filters cannot change"
                                              : "virtual_path is NULL or empty");
     }
-    try {
+    CASVFS_GUARD_BEGIN
         plan->filter.virtual_paths.emplace_back(virtual_path);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan,
@@ -658,16 +624,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan
     ErrorScope scope;
     if (!configure_allowed(plan))
         return fail(CASVFS_ERR_INVALID_ARG, "the plan is already built; filters cannot change");
-    try {
+    CASVFS_GUARD_BEGIN
         plan->filter.locked_key_ids.push_back(key_id);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_range_limits(casvfs_plan_t* plan,
@@ -692,7 +652,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
     if (!impl || !impl->in_update_session())
         return fail(CASVFS_ERR_INVALID_ARG,
                     "no update session is active; call casvfs_begin_update_session first");
-    try {
+    CASVFS_GUARD_BEGIN
         // The merge happens here, once, against the whole chain, and this is where a chain that
         // cannot be planned is reported. Silently returning an empty range list for a target
         // whose envelope is damaged reads as "already up to date" - a host would mount a version
@@ -733,13 +693,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
             *out_total_bytes = total;
         }
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API size_t CASVFS_CALL casvfs_plan_range_count(const casvfs_plan_t* plan) {
@@ -824,7 +778,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
                     "range_len is " + std::to_string(range_len) + " but this range is " +
                         std::to_string(want) + " bytes; a truncated response must be re-fetched");
 
-    try {
+    CASVFS_GUARD_BEGIN
         std::vector<casvfs::VolumeStore::PendingChunk> batch;
         batch.reserve(r.chunks.size());
         size_t batch_bytes = 0;
@@ -865,13 +819,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
             return CASVFS_OK;
         }
         return flush_pending(*impl, *plan) ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan) {
@@ -885,20 +833,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
                     !impl ? "the engine behind this plan is gone"
                           : "the plan belongs to another engine or its session has ended");
     }
-    try {
+    CASVFS_GUARD_BEGIN
         std::lock_guard<std::mutex> guard(plan->commit_mu);
         // A failed write leaves the buffer intact, so the caller can retry or free the handle.
         if (!flush_pending(*impl, *plan))
             return fail(CASVFS_ERR_IO, "writing the buffered chunks failed; see the store error");
         impl->sync_runtime_bindings(false);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
@@ -958,20 +900,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_path(
     ErrorScope scope;
     if (!engine || !engine->impl || !virtual_path || !out_size)
         return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or out_size is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         uint64_t size = 0;
         if (!engine->impl->file_size(virtual_path, size))
             return fail(CASVFS_ERR_NOT_FOUND,
                         std::string("no readable file at path: ") + virtual_path);
         *out_size = size;
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
@@ -995,7 +931,7 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
         return fail(CASVFS_ERR_INVALID_ARG,
                     "the engine that opened this handle has been destroyed");
     }
-    try {
+    CASVFS_GUARD_BEGIN
         const int64_t n = engine->impl->read_at(*file->handle, pos, dst, len);
         if (n >= 0) return static_cast<int32_t>(n);
         return fail(CASVFS_ERR_IO,
@@ -1003,13 +939,7 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
                         std::to_string(len) +
                         " byte(s): the chunks behind this range are missing from the store or "
                         "could not be decrypted with the keys currently added");
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API void CASVFS_CALL casvfs_close(casvfs_file_t* file) {
@@ -1024,16 +954,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
     ErrorScope scope;
     if (!engine || !engine->impl || !virtual_path || !dest_path)
         return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or dest_path is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         return engine->impl->extract_to_file(virtual_path, dest_path)
             ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 // ---- Manifest patch ----
@@ -1045,15 +969,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
-    try {
+    CASVFS_GUARD_BEGIN
         return engine->impl->revert_patch() ? CASVFS_OK : CASVFS_ERR_INTERNAL;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
@@ -1072,7 +990,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
         return fail(CASVFS_ERR_INVALID_ARG,
                     "extra_manifest_count is non-zero but the array or length pointer is NULL");
     }
-    try {
+    CASVFS_GUARD_BEGIN
         double thr = (compaction_threshold > 0.0 && compaction_threshold <= 1.0)
             ? compaction_threshold : 0.35;
 
@@ -1120,13 +1038,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
             out_stats->bytes_relocated   = s.bytes_relocated;
         }
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
@@ -1135,15 +1047,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
     ErrorScope scope;
     if (!engine || !engine->impl || !virtual_path)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or virtual_path is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         return engine->impl->is_file_ready(virtual_path) ? 1 : 0;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
@@ -1153,16 +1059,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
     ErrorScope scope;
     if (!engine || !engine->impl || !virtual_path || !out_bytes)
         return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or out_bytes is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         *out_bytes = engine->impl->file_missing_bytes(virtual_path);
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
@@ -1174,16 +1074,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     ErrorScope scope;
     if (!engine || !engine->impl || !virtual_path)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or virtual_path is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         const auto tags = engine->impl->file_tags(virtual_path);
         return write_list(tags, buf, cap, out_len);
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
@@ -1191,29 +1085,17 @@ CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
     ErrorScope scope;
     if (!engine || !engine->impl || !tag)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or tag is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         return write_list(engine->impl->list_files_by_tag(tag), buf, cap, out_len);
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
-    try {
+    CASVFS_GUARD_BEGIN
         return engine->impl->rebuild_index() ? CASVFS_OK : CASVFS_ERR_IO;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_blake3(const uint8_t* data, size_t len,
@@ -1221,17 +1103,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_blake3(const uint8_t* data, size_t len,
     ErrorScope scope;
     if (!out_hash32) return fail(CASVFS_ERR_INVALID_ARG, "out_hash32 is NULL");
     if (!data && len > 0) return fail(CASVFS_ERR_INVALID_ARG, "data is NULL but len is not zero");
-    try {
+    CASVFS_GUARD_BEGIN
         const casvfs::Hash32 h = casvfs::blake3_hash(data, len);
         std::memcpy(out_hash32, h.data(), h.size());
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(casvfs_engine_t* engine,
@@ -1239,7 +1115,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(casvfs_engine_t* engi
     ErrorScope scope;
     if (!engine || !engine->impl || !out_hash32)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or out_hash32 is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         casvfs::Hash32 h{};
         // "Nothing mounted" and "mounted but nothing unlocked" both answer NOT_FOUND: in either
         // case there is no view to describe, and a caller must not treat the zero hash as one.
@@ -1247,13 +1123,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_content_hash(casvfs_engine_t* engi
             return fail(CASVFS_ERR_NOT_FOUND, "nothing is mounted");
         std::memcpy(out_hash32, h.data(), h.size());
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_current_envelope_content_hash(casvfs_engine_t* engine,
@@ -1262,7 +1132,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_envelope_content_hash(casvfs_engin
     ErrorScope scope;
     if (!engine || !engine->impl || !out_hash32)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or out_hash32 is NULL");
-    try {
+    CASVFS_GUARD_BEGIN
         casvfs::Hash32 h{};
         if (!engine->impl->current_envelope_content_hash(key_id, h))
             return fail(CASVFS_ERR_NOT_FOUND,
@@ -1270,13 +1140,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_current_envelope_content_hash(casvfs_engin
                             std::to_string(key_id));
         std::memcpy(out_hash32, h.data(), h.size());
         return CASVFS_OK;
-    } catch (const std::bad_alloc&) {
-        return fail(CASVFS_ERR_INTERNAL, "out of memory");
-    } catch (const std::exception& ex) {
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        return fail(CASVFS_ERR_INTERNAL, "unexpected exception");
-    }
+    CASVFS_GUARD_END
 }
 
 } // extern "C"
