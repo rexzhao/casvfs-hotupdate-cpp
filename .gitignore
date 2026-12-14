@@ -19,3 +19,7 @@ obj/
 # Plugin implementations are per-project and never published with the packer.
 # The ABI (include/casvfs/casvfs_transform.h) is public; what a plugin *does* is not.
 plugins/
+
+# Test scratch directories: test_temp_root() falls back to the working directory when the
+# system temp is unusable, which leaves these behind at the repository root.
+casvfs_*/

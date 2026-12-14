@@ -536,7 +536,7 @@ std::vector<uint8_t> slurp(const std::string& path) {
 // corrupted step clears everything before and including it so the surviving tail stays contiguous.
 void build_chain_from_release(const std::string& output_dir,
                               const PathLayout& layout,
-                              uint32_t prev_version,
+                              uint32_t expected_prev_to,
                               const std::vector<IngestReport::ReleasePatchEntry>& prev_chain,
                               const IngestReport::ReleasePatchEntry* new_step,
                               std::vector<IngestReport::ReleasePatchEntry>& out) {
@@ -546,9 +546,11 @@ void build_chain_from_release(const std::string& output_dir,
     // Validate inherited chain from prev_tip's release json.
     std::vector<IngestReport::ReleasePatchEntry> verified;
     verified.reserve(prev_chain.size() + 1);
-    if (!prev_chain.empty() && prev_chain.back().to == prev_version) {
+    if (!prev_chain.empty() && prev_chain.back().key_id == new_step->key_id &&
+        prev_chain.back().to == expected_prev_to) {
         for (const auto& step : prev_chain) {
-            if (step.from == 0 || step.from >= step.to || step.bytes == 0) {
+            if (step.key_id != new_step->key_id || step.from == 0 || step.from >= step.to ||
+                step.bytes == 0) {
                 verified.clear();
                 continue;
             }
@@ -568,8 +570,8 @@ void build_chain_from_release(const std::string& output_dir,
             }
             verified.push_back(step);
         }
-        // Only keep the inherited tail if it actually connects to prev_version.
-        if (!verified.empty() && verified.back().to != prev_version) {
+        // Only keep the inherited tail if it actually connects to expected_prev_to.
+        if (!verified.empty() && verified.back().to != expected_prev_to) {
             verified.clear();
         }
     }
@@ -710,40 +712,44 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     for (const Manifest* pm : prev_ordered) {
         const bool is_newest = (pm == newest_prev);
-        for (const auto& pv : pm->pack_table) {
-            hist_pack_info[pv.pack_hash] = pv;
+        for (const auto& sub : pm->submanifests) {
+            for (const auto& pv : sub.pack_table) {
+                hist_pack_info[pv.pack_hash] = pv;
+            }
+            for (const auto& dp : sub.envelope.download_plan) {
+                if (dp.remote_pack_idx >= sub.pack_table.size()) continue;
+                const auto& pv = sub.pack_table[dp.remote_pack_idx];
+                if (!is_newest && (pv.flags & kPackFlagSealed) == 0) continue;
+                known_chunks[dp.chunk_id] = KnownChunkLoc{pv.pack_hash, dp.remote_offset, dp.comp_len};
+            }
         }
-        pm->for_each_plan_entry([&](const DownloadPlanEntry& dp) {
-            if (dp.remote_pack_idx >= pm->pack_table.size()) return;
-            const auto& pv = pm->pack_table[dp.remote_pack_idx];
-            // An unsealed tail belonging to an *older* release is not a reuse source. Its bytes are
-            // rewritten by whichever release followed it, so pointing a new manifest at it would
-            // resurrect a retired tail - and, because only the newest tail is re-emitted, leave the
-            // manifest holding two unsealed volumes. A chunk that only an old tail ever published
-            // is genuinely new content again and has to be written fresh.
-            if (!is_newest && (pv.flags & kPackFlagSealed) == 0) return;
-            known_chunks[dp.chunk_id] = KnownChunkLoc{pv.pack_hash, dp.remote_offset, dp.comp_len};
-        });
     }
 
-    // Entries of the newest previous manifest, so an unchanged file can be carried over
-    // instead of re-read.
-    if (!opts.expected_md5.empty() && newest_prev != nullptr) {
+    // Entries and canonical envelope content hashes of the newest previous manifest (used both
+    // for MD5 carry-over and for verbatim SubManifest reuse when a key_id is completely untouched).
+    std::map<uint32_t, Hash32> prev_env_content_hashes;
+    if (newest_prev != nullptr) {
         prev_salt_id    = newest_prev->salt_id;
         prev_salt_known = true;
-        for (const auto& env : newest_prev->envelopes) {
-            const auto kit = opts.envelope_keys.find(env.key_id);
-            if (kit == opts.envelope_keys.end()) continue; // no key: entries unreadable
+        for (const auto& sub : newest_prev->submanifests) {
+            const auto kit = opts.envelope_keys.find(sub.key_id);
+            if (kit == opts.envelope_keys.end()) continue;
             std::vector<FileEntry> entries;
-            if (!open_envelope(env, kit->second,
-                               "v" + std::to_string(newest_prev->version) + ":key" +
-                                   std::to_string(env.key_id),
-                               entries)) {
-                continue; // a damaged envelope just means fewer candidates
+            if (!open_submanifest(sub, kit->second, entries)) {
+                continue;
             }
-            for (auto& fe : entries) {
-                const std::string path = fe.virtual_path;
-                prev_files.emplace(path, PrevFile{env.key_id, std::move(fe)});
+            {
+                std::vector<const FileEntry*> ptrs;
+                ptrs.reserve(entries.size());
+                for (const auto& fe : entries) ptrs.push_back(&fe);
+                prev_env_content_hashes[sub.key_id] =
+                    compute_envelope_content_hash(sub.key_id, ptrs);
+            }
+            if (!opts.expected_md5.empty()) {
+                for (auto& fe : entries) {
+                    const std::string path = fe.virtual_path;
+                    prev_files.emplace(path, PrevFile{sub.key_id, std::move(fe)});
+                }
             }
         }
     }
@@ -817,6 +823,36 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         if (tags.empty()) tags.push_back(opts.default_tag);
         reads.push_back(files[fi]);
         read_tags.push_back(std::move(tags));
+    }
+
+    // Pack non-zero key_id files (e.g. locked event SubManifests) BEFORE key_id=0 so they seal
+    // into frozen volumes first rather than sharing the mutable unsealed tail with frequent
+    // key_id=0 hotfixes. Within each key_id, virtual_path order stays strictly ascending.
+    if (!opts.rules.empty() && reads.size() > 1) {
+        std::vector<size_t> order(reads.size());
+        std::vector<uint32_t> kids(reads.size(), 0u);
+        for (size_t i = 0; i < reads.size(); ++i) {
+            order[i] = i;
+            const EnvelopeRule* r = match_rule(reads[i].vpath, opts.rules);
+            kids[i] = r ? r->key_id : 0u;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const bool a_pub = (kids[a] == 0u);
+            const bool b_pub = (kids[b] == 0u);
+            if (a_pub != b_pub) return !a_pub; // non-zero key_id first, key_id=0 last
+            if (kids[a] != kids[b]) return kids[a] < kids[b];
+            return reads[a].vpath < reads[b].vpath;
+        });
+        std::vector<detail::InputFile> sorted_reads;
+        std::vector<std::vector<std::string>> sorted_tags;
+        sorted_reads.reserve(reads.size());
+        sorted_tags.reserve(read_tags.size());
+        for (size_t idx : order) {
+            sorted_reads.push_back(std::move(reads[idx]));
+            sorted_tags.push_back(std::move(read_tags[idx]));
+        }
+        reads     = std::move(sorted_reads);
+        read_tags = std::move(sorted_tags);
     }
 
     // Carry-over pass, before any read starts: unchanged files with matching digest are copied
@@ -1044,11 +1080,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_set<PackHash16, PackHash16Hash> rewrite_set;
 
     if (newest_prev != nullptr) {
+        // Deduplicated union of all PackVolumeEntrys referenced by any SubManifest in newest_prev.
+        std::map<PackHash16, PackVolumeEntry> newest_prev_packs;
+        for (const auto& sub : newest_prev->submanifests) {
+            for (const auto& pv : sub.pack_table) {
+                newest_prev_packs[pv.pack_hash] = pv;
+            }
+        }
+
         // 1. Unsealed tail volumes from newest previous manifest.
-        // When max_pack_size == 0 (splitting disabled), all chunks live in a single unsealed
-        // volume; rewriting it on every release keeps everything in one pack instead of
-        // accumulating a new pack per version.
-        for (const auto& pv : newest_prev->pack_table) {
+        for (const auto& kv : newest_prev_packs) {
+            const auto& pv = kv.second;
             if ((pv.flags & kPackFlagSealed) == 0) {
                 if (rewrite_set.insert(pv.pack_hash).second) {
                     rewrite_vols.push_back(pv);
@@ -1056,9 +1098,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
         }
 
-        // Live bytes per pack, over the live set gathered in stage 1. Computed unconditionally
-        // because both the compaction choice and the "nothing changed, do not rewrite the tail"
-        // shortcut need it.
+        // Live bytes per pack, over the live set gathered in stage 1.
         std::unordered_map<PackHash16, uint64_t, PackHash16Hash> live_bytes_by_pack;
         for (const Hash32& cid : live_chunks) {
             const auto kit = known_chunks.find(cid);
@@ -1073,13 +1113,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 double          dead_ratio = 0.0;
             };
             std::vector<CompactCandidate> candidates;
-            for (const auto& pv : newest_prev->pack_table) {
+            for (const auto& kv : newest_prev_packs) {
+                const auto& pv = kv.second;
                 if ((pv.flags & kPackFlagSealed) == 0) continue;
                 const auto lit = live_bytes_by_pack.find(pv.pack_hash);
                 const uint64_t live_b = (lit == live_bytes_by_pack.end())
                                             ? 0ull
-                                            : std::min(lit->second, pv.byte_size);                // 0 live bytes means nothing references this volume anymore; retain will reclaim it
-                // without copying anything or consuming a max_compact_volumes slot.
+                                            : std::min(lit->second, pv.byte_size);
                 if (live_b == 0) continue;
                 const double dead_ratio =
                     (pv.byte_size == 0)
@@ -1292,8 +1332,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         final_chunk_loc[er.chunk_id] = KnownChunkLoc{v.pack_hash, er.new_offset, er.comp_len};
     }
 
-    // Build Manifest::pack_table: only volumes actually referenced by this release, deduplicated
-    // and sorted deterministically by pack_hash.
+    // Collect metadata for every live pack referenced by this release (for report counts and
+    // per-SubManifest pack_table construction).
     std::map<PackHash16, PackVolumeEntry> live_pack_map;
     for (const auto& kv : env_chunk_order) {
         for (const Hash32& cid : kv.second) {
@@ -1318,14 +1358,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
         }
     }
-
-    manifest.pack_table.reserve(live_pack_map.size());
-    std::unordered_map<PackHash16, uint32_t, PackHash16Hash> pack_hash_to_idx;
-    pack_hash_to_idx.reserve(live_pack_map.size());
     for (const auto& kv : live_pack_map) {
-        const uint32_t idx = static_cast<uint32_t>(manifest.pack_table.size());
-        manifest.pack_table.push_back(kv.second);
-        pack_hash_to_idx[kv.first] = idx;
         if ((kv.second.flags & kPackFlagSealed) != 0) {
             out_report.sealed_pack_count++;
         } else {
@@ -1333,21 +1366,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Build per-envelope download_plan using resolved remote_pack_idx.
-    std::map<uint32_t, std::vector<DownloadPlanEntry>> env_plans;
-    for (const auto& kv : env_chunk_order) {
-        auto& plan = env_plans[kv.first];
-        plan.reserve(kv.second.size());
-        for (const Hash32& cid : kv.second) {
-            const auto& loc = final_chunk_loc.at(cid);
-            DownloadPlanEntry dp{};
-            dp.chunk_id        = cid;
-            dp.remote_pack_idx = pack_hash_to_idx.at(loc.pack_hash);
-            dp.remote_offset   = loc.remote_offset;
-            dp.comp_len        = loc.comp_len;
-            plan.push_back(dp);
-        }
-    }
+    // SubManifests are not published as separate objects: they travel inside the manifest
+    // container (see serialize_manifest). A release is one CDN token plus its pack volumes, so a
+    // client needs exactly one manifest request to learn the whole file table.
 
     {
         for (auto& pf : pending_files) {
@@ -1375,25 +1396,121 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         out_report.content_hash = compute_view_content_hash(out_report.envelope_content_hashes);
 
+        auto same_pack_table = [](const std::vector<PackVolumeEntry>& a,
+                                  const std::vector<PackVolumeEntry>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].pack_hash != b[i].pack_hash || a[i].byte_size != b[i].byte_size ||
+                    a[i].flags != b[i].flags) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto same_plan = [](const std::vector<DownloadPlanEntry>& a,
+                            const std::vector<DownloadPlanEntry>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].chunk_id != b[i].chunk_id ||
+                    a[i].remote_pack_idx != b[i].remote_pack_idx ||
+                    a[i].remote_offset != b[i].remote_offset ||
+                    a[i].comp_len != b[i].comp_len) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+
         for (const auto& kv : env_groups) {
             const uint32_t kid = kv.first;
-            const std::string aad = "v" + std::to_string(opts.version) + ":key" + std::to_string(kid);
-            const Key32& env_key = opts.envelope_keys.at(kid);
+            const auto& chunk_ids = env_chunk_order[kid];
 
-            ManifestEnvelope sealed = seal_envelope(kid, aad, env_key, kv.second,
-                                                    env_plans[kid], opts.compression_level);
-            if (sealed.cipher_blob.empty()) {
-                out_error = "Manifest cannot describe the files of key_id=" +
-                            std::to_string(kid) +
-                            " (chunk missing from its download plan or payload too large)";
+            // Build this key_id's own deduplicated, sorted pack_table subset.
+            std::map<PackHash16, PackVolumeEntry> sub_pack_map;
+            for (const Hash32& cid : chunk_ids) {
+                const PackHash16& ph = final_chunk_loc.at(cid).pack_hash;
+                if (sub_pack_map.find(ph) == sub_pack_map.end()) {
+                    sub_pack_map[ph] = live_pack_map.at(ph);
+                }
+            }
+            std::vector<PackVolumeEntry> sub_pack_table;
+            sub_pack_table.reserve(sub_pack_map.size());
+            std::unordered_map<PackHash16, uint32_t, PackHash16Hash> sub_pack_idx;
+            sub_pack_idx.reserve(sub_pack_map.size());
+            for (const auto& pk : sub_pack_map) {
+                sub_pack_idx[pk.first] = static_cast<uint32_t>(sub_pack_table.size());
+                sub_pack_table.push_back(pk.second);
+            }
+
+            std::vector<DownloadPlanEntry> sub_plan;
+            sub_plan.reserve(chunk_ids.size());
+            for (const Hash32& cid : chunk_ids) {
+                const auto& loc = final_chunk_loc.at(cid);
+                DownloadPlanEntry dp{};
+                dp.chunk_id        = cid;
+                dp.remote_pack_idx = sub_pack_idx.at(loc.pack_hash);
+                dp.remote_offset   = loc.remote_offset;
+                dp.comp_len        = loc.comp_len;
+                sub_plan.push_back(dp);
+            }
+
+            // Check if newest_prev has an identical SubManifest for this key_id (same salt_id,
+            // same canonical content hash, same pack_table & download_plan). When untouched, we
+            // keep its sub_version and CSUB bytes verbatim: zero re-upload and zero client download.
+            SubManifest sub{};
+            bool can_reuse_prev = false;
+            if (newest_prev != nullptr) {
+                const SubManifest* prev_sub = newest_prev->find_submanifest(kid);
+                const auto prev_hit = prev_env_content_hashes.find(kid);
+                const auto cur_hit  = out_report.envelope_content_hashes.find(kid);
+                if (prev_sub != nullptr && prev_sub->salt_id == opts.salt_id &&
+                    prev_hit != prev_env_content_hashes.end() &&
+                    cur_hit != out_report.envelope_content_hashes.end() &&
+                    prev_hit->second == cur_hit->second &&
+                    same_pack_table(prev_sub->pack_table, sub_pack_table) &&
+                    same_plan(prev_sub->envelope.download_plan, sub_plan)) {
+                    sub = *prev_sub;
+                    sub.local_flags = 0;
+                    can_reuse_prev = true;
+                }
+            }
+
+            if (!can_reuse_prev) {
+                const Key32& env_key = opts.envelope_keys.at(kid);
+                sub = seal_submanifest(kid, opts.version, opts.salt_id, env_key, kv.second,
+                                       sub_pack_table, sub_plan, opts.compression_level);
+                if (sub.envelope.cipher_blob.empty()) {
+                    out_error = "SubManifest cannot describe the files of key_id=" +
+                                std::to_string(kid) +
+                                " (chunk missing from its download plan or payload too large)";
+                    return false;
+                }
+            }
+
+            const std::vector<uint8_t> sub_bytes = serialize_submanifest(sub);
+            if (sub_bytes.empty()) {
+                out_error = "Failed to serialize SubManifest for key_id=" + std::to_string(kid);
                 return false;
             }
-            manifest.envelopes.push_back(std::move(sealed));
+
+            IngestReport::SubManifestRecord rec{};
+            rec.key_id      = sub.key_id;
+            rec.sub_version = sub.sub_version;
+            rec.bytes       = sub_bytes.size();
+            rec.blake3      = blake3_hash(sub_bytes.data(), sub_bytes.size());
+            // Inlined into the manifest container, so there is no file of its own to name here.
+            // `bytes`/`blake3` still describe the CSUB image the container embeds.
+            rec.reused      = can_reuse_prev;
+            out_report.submanifests.push_back(std::move(rec));
+
+            manifest.submanifests.push_back(std::move(sub));
         }
 
         const std::vector<uint8_t> man_bytes = serialize_manifest(manifest);
         if (man_bytes.empty()) {
-            out_error = "Failed to serialize manifest for v" + std::to_string(opts.version);
+            out_error = "Failed to serialize the manifest container for v" +
+                        std::to_string(opts.version);
             return false;
         }
         const Hash32 man_hash = blake3_hash(man_bytes.data(), man_bytes.size());
@@ -1405,7 +1522,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         entry_artifact.stage_path = casvfs::VolumeStore::staging_path_for(man_path);
         if (!VolumeStore::atomic_write_file(entry_artifact.stage_path, man_bytes.data(),
                                             man_bytes.size())) {
-            out_error = "Failed to write manifest: " + man_path;
+            out_error = "Failed to write RootManifest: " + man_path;
             return false;
         }
         out_report.manifest_path  = man_path;
@@ -1414,13 +1531,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         pack_writer.populate_report(out_report);
     }
 
-    // Publish in dependency order: all pack volumes first, then the manifest that points into them.
-    // Pure append-only: pack NEVER deletes any published object (pack, manifest, or patch).
+    // Publish in dependency order: pack volumes first, then the manifest container that points
+    // into them. Pure append-only: pack NEVER deletes any published object.
     if (!pack_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
 
-    // Read-back verification of the manifest just published: confirms the bytes on disk match the
-    // exact size and BLAKE3 digest we serialized (catches torn writes or filesystem corruption).
+    // Read-back verification of the RootManifest just published.
     {
         const std::vector<uint8_t> published = slurp(out_report.manifest_path);
         if (published.empty()) {
@@ -1499,11 +1615,30 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
+    // Reference size for epoch roll-up thresholds: key_id=0 SubManifest bytes (the full payload a
+    // key_id=0 patch chain avoids re-downloading).
+    uint64_t main_sub_bytes = 0;
+    for (const auto& rec : out_report.submanifests) {
+        if (rec.key_id == 0) {
+            main_sub_bytes = rec.bytes;
+            break;
+        }
+    }
+    const uint64_t rollup_ref_bytes =
+        (main_sub_bytes > 0) ? main_sub_bytes : out_report.manifest_bytes;
+
     bool single_step_identical = false;
     bool has_single_step_patch = false;
     IngestReport::ReleasePatchEntry single_step_entry{};
 
-    if (opts.auto_patch && prev_tip != nullptr) {
+    // Auto-patch & epoch roll-up target the public main envelope (key_id = 0) by default.
+    // Non-public envelopes (key_id != 0) update via whole SubManifest replacement (or manual
+    // `make-patch --key-id <N>`).
+    const bool both_have_main_sub =
+        (prev_tip != nullptr && prev_tip->find_submanifest(0) != nullptr &&
+         manifest.find_submanifest(0) != nullptr);
+
+    if (opts.auto_patch && prev_tip != nullptr && both_have_main_sub) {
         if (!have_prev_tip_release) {
             std::fprintf(stderr,
                          "warning: no manifest patch produced (cannot resolve release index for v%u)\n",
@@ -1515,6 +1650,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             po.from_manifest     = prev_tip_manifest_path;
             po.to_manifest       = out_report.manifest_path;
             po.output_dir        = opts.output_dir;
+            po.key_id            = 0;
             po.patch_id          = pid;
             po.keys              = opts.envelope_keys;
             po.compression_level = opts.compression_level;
@@ -1527,8 +1663,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 out_report.patch_bytes = prep.patch_bytes;
                 out_report.patch_hash  = prep.patch_hash;
 
-                single_step_entry.from     = prev_tip->version;
-                single_step_entry.to       = opts.version;
+                single_step_entry.key_id   = 0;
+                single_step_entry.from     = prep.version_from;
+                single_step_entry.to       = prep.version_to;
                 single_step_entry.patch_id = pid;
                 single_step_entry.bytes    = prep.patch_bytes;
                 single_step_entry.blake3   = prep.patch_hash;
@@ -1560,17 +1697,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_report.base_version = base_version;
 
         if (prev_tip != nullptr && has_single_step_patch) {
-            build_chain_from_release(opts.output_dir, opts.path_layout, prev_tip->version,
+            build_chain_from_release(opts.output_dir, opts.path_layout, single_step_entry.from,
                                      prev_tip_idx.patches, &single_step_entry,
                                      out_report.release_patches);
         }
     }
 
-    // Epoch roll-up patch (dual-trigger anchor rolling: size ratio, step limit, or hard manifest
-    // size cap). Only runs alongside auto_patch; PatchManifest wire format and CasVfs runtime are
-    // untouched. Strictly pure append-only: oversized roll-ups are skipped before writing, and
-    // superseded unsealed roll-ups are left to retain.
-    if (prev_tip == nullptr || !opts.auto_patch) {
+    // Epoch roll-up patch for key_id = 0 (dual-trigger anchor rolling: size ratio, step limit, or
+    // hard key_id=0 SubManifest size cap). Strictly pure append-only.
+    if (prev_tip == nullptr || !opts.auto_patch || !both_have_main_sub) {
         out_report.patch_anchor = opts.version;
     } else {
         uint32_t anchor = have_prev_tip_release ? prev_tip_idx.patch_anchor : 0u;
@@ -1583,20 +1718,21 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
         bool has_new_rollup = false;
         IngestReport::ReleasePatchEntry new_rollup{};
+        const uint32_t step_from =
+            has_single_step_patch ? single_step_entry.from : prev_tip->version;
 
         if (single_step_identical) {
             out_report.patch_anchor = anchor;
-        } else if (prev_tip->version == anchor) {
+        } else if (step_from == anchor) {
             // Step 1 away from anchor: the single-step patch IS anchor -> opts.version.
-            // Never emit a duplicate second file; only decide whether anchor rolls forward.
             if (!opts.patch_rollup || out_report.patch_path.empty()) {
                 out_report.patch_anchor = opts.version;
             } else {
-                const bool hit_hard = (out_report.patch_bytes >= out_report.manifest_bytes);
+                const bool hit_hard = (out_report.patch_bytes >= rollup_ref_bytes);
                 const bool hit_ratio =
                     (opts.patch_rollup_size_ratio > 0.0 &&
                      out_report.patch_bytes >=
-                         static_cast<uint64_t>(static_cast<double>(out_report.manifest_bytes) *
+                         static_cast<uint64_t>(static_cast<double>(rollup_ref_bytes) *
                                                opts.patch_rollup_size_ratio));
                 const bool hit_steps = (opts.patch_rollup_max_steps == 1u);
                 out_report.patch_anchor =
@@ -1625,7 +1761,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 fs::is_regular_file(fsutf8::path_from_utf8(anchor_manifest), am_ec) && !am_ec;
 
             if (steps_since_anchor < 2 || !anchor_manifest_exists) {
-                out_report.patch_anchor = prev_tip->version;
+                out_report.patch_anchor = step_from;
             } else {
                 const uint32_t rollup_pid = 1u;
 
@@ -1633,10 +1769,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 rpo.from_manifest     = anchor_manifest;
                 rpo.to_manifest       = out_report.manifest_path;
                 rpo.output_dir        = opts.output_dir;
+                rpo.key_id            = 0;
                 rpo.patch_id          = rollup_pid;
                 rpo.keys              = opts.envelope_keys;
                 rpo.compression_level = opts.compression_level;
-                rpo.max_patch_bytes   = out_report.manifest_bytes;
+                rpo.max_patch_bytes   = rollup_ref_bytes;
                 rpo.path_layout       = opts.path_layout;
                 PatchBuildReport rprep{};
                 std::string rerr;
@@ -1645,11 +1782,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     std::fprintf(stderr, "warning: no roll-up patch produced (%s)\n", rerr.c_str());
                     out_report.patch_anchor = anchor;
                 } else if (rprep.patch_path.empty()) {
-                    if (rprep.patch_bytes >= out_report.manifest_bytes) {
-                        // Hard red line (>= manifest_bytes): skipped without writing to disk, roll anchor.
+                    if (rprep.patch_bytes >= rollup_ref_bytes) {
                         out_report.patch_anchor = opts.version;
                     } else {
-                        // File table reverted to match anchor; nothing to publish.
                         out_report.patch_anchor = anchor;
                     }
                 } else {
@@ -1657,7 +1792,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     const bool hit_ratio =
                         (opts.patch_rollup_size_ratio > 0.0 &&
                          rollup_bytes >= static_cast<uint64_t>(
-                                             static_cast<double>(out_report.manifest_bytes) *
+                                             static_cast<double>(rollup_ref_bytes) *
                                              opts.patch_rollup_size_ratio));
                     const bool hit_steps =
                         (opts.patch_rollup_max_steps > 0 &&
@@ -1667,8 +1802,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     out_report.rollup_patch_path  = rprep.patch_path;
                     out_report.rollup_patch_bytes = rollup_bytes;
                     out_report.rollup_patch_hash  = rprep.patch_hash;
-                    new_rollup.from               = anchor;
-                    new_rollup.to                 = opts.version;
+                    new_rollup.key_id             = 0;
+                    new_rollup.from               = rprep.version_from;
+                    new_rollup.to                 = rprep.version_to;
                     new_rollup.patch_id           = rollup_pid;
                     new_rollup.bytes              = rollup_bytes;
                     new_rollup.blake3             = rprep.patch_hash;
@@ -1682,16 +1818,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
         }
 
-        // Assemble rollup_patches:
-        //   - Inherit sealed segments from prev_tip's release json that still exist on disk and
-        //     whose total path cost to opts.version is strictly < manifest_bytes.
-        //   - Never inherit unsealed (sealed == false) tail rollups from prev_tip.
-        //   - Append this release's newly emitted rollup patch (sealed or unsealed), sorted by from.
         if (opts.patch_rollup) {
             std::map<uint32_t, uint64_t> cost_to_tip;
             cost_to_tip[opts.version] = 0;
             if (single_step_identical) {
-                cost_to_tip[prev_tip->version] = 0;
+                cost_to_tip[step_from] = 0;
             }
             auto relax_cost = [&](uint32_t ver, uint64_t cost) {
                 auto it = cost_to_tip.find(ver);
@@ -1717,7 +1848,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
             std::map<std::pair<uint32_t, uint32_t>, IngestReport::ReleasePatchEntry> sealed_map;
             for (const auto& r : prev_rollups) {
-                if (!r.sealed || r.from >= r.to || r.to > opts.version) continue;
+                if (r.key_id != 0 || !r.sealed || r.from >= r.to || r.to > opts.version) continue;
                 const std::string p = join_layout_path(
                     opts.output_dir,
                     patch_rel_path(opts.path_layout, hash32_to_pack_hash16(r.blake3)));
@@ -1748,8 +1879,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 const auto& seg = sealed_list[i - 1];
                 const auto it = cost_to_tip.find(seg.to);
                 if (it == cost_to_tip.end()) continue;
-                if (seg.bytes >= out_report.manifest_bytes) continue;
-                if (it->second >= out_report.manifest_bytes - seg.bytes) continue;
+                if (seg.bytes >= rollup_ref_bytes) continue;
+                if (it->second >= rollup_ref_bytes - seg.bytes) continue;
                 const uint64_t total_cost = seg.bytes + it->second;
                 kept_rollups.push_back(seg);
                 relax_cost(seg.from, total_cost);
@@ -1945,7 +2076,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     if (!fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
         if (already_loaded(path_or_dir)) return true;
         Manifest self{};
-        if (!load_manifest_file(path_or_dir, self)) {
+        if (!load_manifest_file(path_or_dir, layout, self)) {
             out_error = "Cannot read manifest " + path_or_dir;
             return false;
         }
@@ -1978,7 +2109,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 continue;
             }
             Manifest ancestor{};
-            if (!load_manifest_file(ancestor_path, ancestor)) continue;
+            if (!load_manifest_file(ancestor_path, layout, ancestor, dir)) continue;
             for (uint32_t v : anc_idx.retained_versions) pending.push_back(v);
             if (seen_paths != nullptr && !seen_paths->insert(ancestor_path).second) continue;
             out_chain.push_back(std::move(ancestor));

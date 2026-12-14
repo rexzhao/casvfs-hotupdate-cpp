@@ -4,19 +4,20 @@
 // Clients never read this layout from the wire: it is a project-level convention shared via
 // common.conf across pack, make-patch, retain, verify, sync, activate and plan.
 //
-// Built-in defaults place every artifact kind in its own directory, with all three immutable CDN
+// Built-in defaults place every artifact kind in its own directory, with all four immutable CDN
 // object kinds content-addressed by the first 16 bytes of their BLAKE3 digest (32 lowercase hex):
 //
-//   pack      pack/<hash>.bin                   (CDN object, immutable)
-//   manifest  manifest/<hash>.bin               (CDN object, immutable)
-//   patch     patch/<hash>.bin                  (CDN object, immutable)
-//   release   release/release_v<version>.json   (versioned entry pointer & sole GC root)
-//   build     build/build_v<version>.conf       (CI metadata, per version)
-//   md5       md5/manifest_v<version>.md5.zst   (CI digest sidecar, per version)
+//   pack        pack/<hash>.bin                   (CDN object, immutable)
+//   manifest    manifest/<hash>.bin               (CDN object, immutable RootManifest)
+//   submanifest submanifest/<hash>.bin            (CDN object, immutable per-key_id SubManifest)
+//   patch       patch/<hash>.bin                  (CDN object, immutable per-key_id SubPatch)
+//   release     release/release_v<version>.json   (versioned entry pointer & sole GC root)
+//   build       build/build_v<version>.conf       (CI metadata, per version)
+//   md5         md5/manifest_v<version>.md5.zst   (CI digest sidecar, per version)
 //
 // Placeholders:
 //   <hash>     content-addressed object hash (32 lowercase hex chars, no width specifier)
-//              required and sole placeholder for pack, manifest, patch
+//              required and sole placeholder for pack, manifest, submanifest, patch
 //   <version>  release version (default min width 4, e.g. 0100, 261029)
 //              required and sole placeholder for release, build, md5
 //
@@ -79,18 +80,20 @@ inline bool parse_pack_hash_hex(const std::string& hex, PackHash16& out_hash) {
     return true;
 }
 
-// Relative path templates under --out (pack/manifest/patch) and --meta-dir (release/build/md5).
+// Relative path templates under --out (pack/manifest/submanifest/patch) and --meta-dir
+// (release/build/md5).
 //
 // Each kind lands in its own directory because they are published and swept on different
-// schedules: pack, manifest and patch are immutable content-addressed CDN objects; release, build
-// and md5 are per-version CI records where release/ is the sole GC root.
+// schedules: pack, manifest, submanifest and patch are immutable content-addressed CDN objects;
+// release, build and md5 are per-version CI records where release/ is the sole GC root.
 struct PathLayout {
-    std::string pack     = "pack/<hash>.bin";
-    std::string manifest = "manifest/<hash>.bin";
-    std::string release  = "release/release_v<version>.json";
-    std::string build    = "build/build_v<version>.conf";
-    std::string patch    = "patch/<hash>.bin";
-    std::string md5      = "md5/manifest_v<version>.md5.zst";
+    std::string pack        = "pack/<hash>.bin";
+    std::string manifest    = "manifest/<hash>.bin";
+    std::string submanifest = "submanifest/<hash>.bin";
+    std::string release     = "release/release_v<version>.json";
+    std::string build       = "build/build_v<version>.conf";
+    std::string patch       = "patch/<hash>.bin";
+    std::string md5         = "md5/manifest_v<version>.md5.zst";
 };
 
 namespace detail {
@@ -401,6 +404,10 @@ inline std::string manifest_rel_path(const PathLayout& layout, const PackHash16&
     return detail::render_path_template(layout.manifest, {}, {{"hash", pack_hash_hex(hash)}});
 }
 
+inline std::string submanifest_rel_path(const PathLayout& layout, const PackHash16& hash) {
+    return detail::render_path_template(layout.submanifest, {}, {{"hash", pack_hash_hex(hash)}});
+}
+
 inline std::string patch_rel_path(const PathLayout& layout, const PackHash16& hash) {
     return detail::render_path_template(layout.patch, {}, {{"hash", pack_hash_hex(hash)}});
 }
@@ -442,6 +449,9 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
     if (!validate_hash_path_template(layout.manifest, "manifest-path", err)) {
         return false;
     }
+    if (!validate_hash_path_template(layout.submanifest, "submanifest-path", err)) {
+        return false;
+    }
     if (!validate_hash_path_template(layout.patch, "patch-path", err)) {
         return false;
     }
@@ -461,12 +471,13 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
     // Catch accidental copy-paste collisions between distinct artifact types.
     const PackHash16 sample_hash{};
     const std::vector<std::pair<const char*, std::string>> samples = {
-        {"pack-path",     pack_rel_path(layout, sample_hash)},
-        {"manifest-path", manifest_rel_path(layout, sample_hash)},
-        {"patch-path",    patch_rel_path(layout, sample_hash)},
-        {"release-path",  release_rel_path(layout, 100)},
-        {"build-path",    build_record_rel_path(layout, 100)},
-        {"md5-path",      md5_sidecar_rel_path(layout, 100)},
+        {"pack-path",        pack_rel_path(layout, sample_hash)},
+        {"manifest-path",    manifest_rel_path(layout, sample_hash)},
+        {"submanifest-path", submanifest_rel_path(layout, sample_hash)},
+        {"patch-path",       patch_rel_path(layout, sample_hash)},
+        {"release-path",     release_rel_path(layout, 100)},
+        {"build-path",       build_record_rel_path(layout, 100)},
+        {"md5-path",         md5_sidecar_rel_path(layout, 100)},
     };
     for (size_t i = 0; i < samples.size(); ++i) {
         for (size_t j = i + 1; j < samples.size(); ++j) {
@@ -488,6 +499,10 @@ inline std::string pack_rel_path(const PackHash16& hash) {
 inline std::string manifest_rel_path(const PackHash16& hash) {
     static const PathLayout layout{};
     return manifest_rel_path(layout, hash);
+}
+inline std::string submanifest_rel_path(const PackHash16& hash) {
+    static const PathLayout layout{};
+    return submanifest_rel_path(layout, hash);
 }
 inline std::string patch_rel_path(const PackHash16& hash) {
     static const PathLayout layout{};
@@ -591,6 +606,15 @@ inline bool parse_manifest_rel_path(const std::string& path, PackHash16& out_has
     return parse_manifest_rel_path(layout, path, out_hash);
 }
 
+inline bool parse_submanifest_rel_path(const PathLayout& layout, const std::string& raw_path,
+                                       PackHash16& out_hash) {
+    return detail::parse_single_hash_template(layout.submanifest, raw_path, out_hash);
+}
+inline bool parse_submanifest_rel_path(const std::string& path, PackHash16& out_hash) {
+    static const PathLayout layout{};
+    return parse_submanifest_rel_path(layout, path, out_hash);
+}
+
 inline bool parse_patch_rel_path(const PathLayout& layout, const std::string& raw_path,
                                  PackHash16& out_hash) {
     return detail::parse_single_hash_template(layout.patch, raw_path, out_hash);
@@ -639,6 +663,12 @@ inline std::string manifest_name_for(const PackHash16& hash) {
 }
 inline bool parse_manifest_name(const std::string& name, PackHash16& out_hash) {
     return parse_manifest_rel_path(name, out_hash);
+}
+inline std::string submanifest_name_for(const PackHash16& hash) {
+    return submanifest_rel_path(hash);
+}
+inline bool parse_submanifest_name(const std::string& name, PackHash16& out_hash) {
+    return parse_submanifest_rel_path(name, out_hash);
 }
 inline std::string patch_name_for(const PackHash16& hash) {
     return patch_rel_path(hash);

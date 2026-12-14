@@ -5,7 +5,7 @@
 设计上的三个取舍，贯穿全部代码：
 
 - **库管机制，宿主管策略。** 库负责格式、加密、原子写入和 GC 的机制；「何时下载、下载哪些、准备好没有」是宿主的判断。按 tag 分包进游戏（只下 `core` 2 GB，其余边玩边下）是核心场景，库不该替宿主决定。
-- **磁盘只有一个真值。** `current_manifest.bin` 描述当前挂载的版本。patch 是内存覆盖层，密钥只在内存，订阅状态是宿主的。没有第二套持久化状态可以和它分叉。
+- **磁盘只有一个真值。** `current_manifest.bin`（`CLOC` fmt 1 本地束）是客户端唯一的版本持久化文件，内嵌全部 `SubManifest`（含未解锁活动信封）。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 把已解锁且有补丁的 `SubManifest` 合并、未打补丁/未解锁的 `SubManifest` 原样保留，原子写回单份 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
 - **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
 
 ## 核心架构
@@ -15,13 +15,13 @@
 | **FastCDC 分块** | `include/casvfs/fastcdc.hpp`, `src/fastcdc.cpp` | Gear Hash 滚动哈希、cut-point skipping、双掩码归一化（MaskS / MaskL）。只在打包侧使用，不进客户端库 |
 | **智能压缩与回退** | `include/casvfs/codec.hpp`, `src/codec.cpp` | 先切块后压缩；压缩后不小于原体积则回退 `Raw`（`flags` bit0=0）。zstd 是唯一压缩格式，也是硬依赖——没有它读不了任何当前 pack |
 | **分块加密** | `include/casvfs/crypto.hpp`, `src/crypto.cpp` | 零依赖 BLAKE3（标准 + Keyed）与 RFC 8439 ChaCha20-Poly1305。`K = derive_content_key(envelope_key)`，`nonce = BLAKE3_Keyed(salt, payload)[0..11]`，合成 nonce 随块一起存，`ChunkID = BLAKE3(密文)`。确定性：相同输入打两次包，字节完全一致 |
-| **分级信封 Manifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | `fmt_ver=11`（旧版一律拒收）。全部不可变 CDN 对象（`pack/`、`manifest/`、`patch/`）统一采用内容寻址 `<32位小写hex>.bin`（BLAKE3 前 16 字节），`release/release_vNNNN.json` 是唯一带版本号的入口指针与 GC Root。顶层 `pack_table` 记录卷哈希、卷大小与 `kPackFlagSealed` 冻结标记（默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact）。位置表 `download_plan` 在**每个信封内部**，每条记录采用手写 LEB128 varint 编码 `(remote_pack_idx, remote_offset, comp_len)`。AAD 覆盖信封自带的 `(chunk_id, comp_len)` 摘要，位置表被改写或换序都会验证失败（位置坐标有意不绑定，镜像搬迁或 Compact 无需重签）。同一 `key_id` 重复出现直接拒收。`ChunkRef` 线上 9 B/块 |
+| **分级 SubManifest / RootManifest** | `include/casvfs/manifest.hpp`, `src/manifest.cpp` | 四种线格式：`RootManifest`（`CMNF` fmt 12，`manifest/<32hex>.bin`）作为轻量版本索引列出各 `key_id` 的 `(sub_version, sub_bytes, sub_blake3)`；`SubManifest`（`CSUB` fmt 1，`submanifest/<32hex>.bin`）按 `key_id` 独立自包含各自的 `pack_table`、`download_plan` 与 AEAD 信封（`sub:v<sub_version>:key<key_id>`），未改动的活动信封跨版本原样复用哈希；`LocalBundle`（`CLOC` fmt 1，`<store>/current_manifest.bin`）为客户端单文件本地状态。全部不可变 CDN 对象（`pack/`、`submanifest/`、`manifest/`、`patch/`）统一采用内容寻址 `<32位小写hex>.bin`（BLAKE3 前 16 字节），`release/release_vNNNN.json` 是唯一带版本号的入口指针与 GC Root。默认 256 MiB 整卷冻结、未满尾卷 Copy-on-Append、老满卷按死块率局部 Compact。`download_plan` 采用手写 LEB128 varint 编码 `(remote_pack_idx, remote_offset, comp_len)`，AAD 覆盖 `(chunk_id, comp_len)` 摘要。`ChunkRef` 线上 9 B/块 |
 | **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
 | **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封**判定：解开的按过滤条件，未解锁或认证失败的整封保活（只限该封，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
-| **Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | 两个版本之间文件表的差量：变了的文件带新块，删掉的文件进墓碑列表。内存覆盖层，重启即消失，因此绝不会与磁盘状态分叉。读/应用在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 37 个 `CASVFS_API` 入口。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
+| **SubPatch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 3：单 `key_id` 粒度差量补丁（默认 `key_id = 0`，`make-patch --key-id <N>` 支持任意 `key_id`），自带独立 `pack_table`、`download_plan` 并将 `deleted_paths` 墓碑与变更文件表一并放入 AEAD 密文（零明文路径泄露，AAD `subpatch:v<base>-v<target>:p<id>:key<key_id>`）。支持内存覆盖层（`activate_target`）或合并落盘为本地 `CLOC`（`activate_target_persist`）。读/应用在 `patch.cpp`，构建在 `patch_build.cpp` |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 51 个 `CASVFS_API` 入口（含 `casvfs_target_set_root` / `casvfs_target_add_submanifest` / `casvfs_activate_target_persist` / `casvfs_target_manifest`）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
 | **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
@@ -33,7 +33,7 @@
 | `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
 | `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 37 个入口，零个离线符号。
+客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 51 个入口，零个离线符号。
 
 ## 构建
 
@@ -84,15 +84,16 @@ PUB=$($CLI genkey "PublicEnvelopeKey_0")
 # 2. 打包首个版本（默认 256 MiB 整卷冻结，可选 --max-pack-size、--meta-dir 隔离 CI 元数据；纯追加零覆盖）
 $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest/<32hex>.bin + pack/<32hex>.bin（达阈值即冻结，未满作为尾卷）
-# ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 upload_files）
+# ./cdn:  manifest/<32hex>.bin (RootManifest) + submanifest/<32hex>.bin (按 key_id 独立)
+#         + pack/<32hex>.bin（达阈值即冻结，未满作为尾卷）
+# ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 submanifests 与 upload_files）
 #         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
 
 # 2b. 增量发布：自动复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
 $CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
           --prev-manifest 100 --salt "$SALT" --key "0:$PUB"
-# ./cdn:  manifest/<32hex>.bin + 新内容哈希 pack/<32hex>.bin + patch/<32hex>.bin
-# ./meta: release/release_v0101.json（记录 manifest/patches/rollup_patches 的完整 blake3 与 upload_files）
+# ./cdn:  manifest/<32hex>.bin + 变更的 submanifest/<32hex>.bin + 新内容哈希 pack/<32hex>.bin + patch/<32hex>.bin
+# ./meta: release/release_v0101.json（记录 manifest/submanifests/patches/rollup_patches 的完整 blake3 与 upload_files）
 # 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
 
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载（--manifest 可直接传版本号，通过 release_vNNNN.json 解析）
@@ -173,14 +174,16 @@ casvfs_close(h);
 下载 —— 先组装一个 target，再对它做计划：
 
 ```c
-casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len);
-casvfs_target_add_patch(t, p100_101, len1);       /* 可选：串上一步热修 */
-casvfs_target_add_patch(t, p101_102, len2);       /* v100 -> v101 -> v102 */
+casvfs_target_t* t = casvfs_target_create(root_bytes, root_len);       /* CMNF v12 RootManifest 或 CLOC v1 */
+casvfs_target_add_submanifest(t, sub0_bytes, sub0_len);                /* 挂载 CSUB v1（含 BLAKE3 校验，无需密钥） */
+casvfs_target_set_root(t, new_root_bytes, new_root_len);               /* 升级：切换目标 RootManifest，保留未变更 SubManifest */
+casvfs_target_add_patch(t, p100_101, len1);                            /* 可选：按 key_id 串上单步热修（CPAT v3） */
+casvfs_target_add_patch(t, p101_102, len2);                            /* v100 -> v101 -> v102 */
 
-casvfs_begin_update_session(e);                   /* 进入更新会话（加载索引，支持嵌套） */
+casvfs_begin_update_session(e);                                        /* 进入更新会话（加载索引，支持嵌套） */
 casvfs_plan_t* plan = casvfs_plan_create(e, t);
-casvfs_plan_add_tag(plan, "core");                /* 可选：按 tag 收窄 */
-casvfs_plan_build(plan, &n, NULL);                /* 复用 target 内的索引缓存，高频按需规划极快 */
+casvfs_plan_add_tag(plan, "core");                                     /* 可选：按 tag 收窄 */
+casvfs_plan_build(plan, &n, NULL);                                     /* 复用 target 内的索引缓存，高频按需规划极快 */
 
 for (size_t i = 0; i < n; ++i) {
     const char* pack_hash; uint64_t start, end;
@@ -191,16 +194,21 @@ for (size_t i = 0; i < n; ++i) {
        引擎不返回路径：分卷放哪里是打包侧与宿主共享的目录约定，
        按同一份模板拼即可（默认 `pack/<pack_hash>.bin`）。
        指针只读，生命周期同 plan。 */
-    http_get_range(pack_url(pack_hash), start, end, &buf, &len);   /* 宿主的 HTTP */
+    http_get_range(pack_url(pack_hash), start, end, &buf, &len);       /* 宿主的 HTTP */
 
-    casvfs_plan_commit_range(e, plan, i, buf, len); /* 切片 + BLAKE3 + 落盘 */
+    casvfs_plan_commit_range(e, plan, i, buf, len);                    /* 切片 + BLAKE3 + 落盘 */
 }
-casvfs_plan_flush(e, plan);                         /* 检查最后一批是否落盘成功 */
+casvfs_plan_flush(e, plan);                                            /* 检查最后一批是否落盘成功 */
 casvfs_plan_destroy(plan);
-casvfs_end_update_session(e);                       /* 退出会话：同步绑定并卸载索引回低内存态 */
+casvfs_end_update_session(e);                                          /* 退出会话：同步绑定并卸载索引回低内存态 */
 
-casvfs_activate_target(e, t);                       /* 切换是独立的一步（会话内外均可调用） */
-casvfs_target_destroy(t);                           /* 销毁 target 同时释放其规划缓存 */
+/* 方式 A：内存覆盖层激活（casvfs_mounted_version() 返回 tip，重启后回到原持久化基线） */
+casvfs_activate_target(e, t);
+/* 方式 B：合并补丁并原子落盘为本地 CLOC v1（重启后直接处于 tip 版本且无需重放补丁，
+   未打补丁的锁着活动 SubManifest 原样保留）。注意：本地合并产出的 CLOC / 合并 SubManifest
+   属于客户端本地状态，其字节与 BLAKE3 哈希与 CDN 发布对象不同。 */
+casvfs_activate_target_persist(e, t);
+casvfs_target_destroy(t);                                              /* 销毁 target 同时释放其规划缓存 */
 ```
 
 串一条链的价值在于**计划只覆盖链的末端**：patch1 改过、patch2 又改的文件只按 v102 的块下载；patch1 加了、patch2 删了的文件一块都不下。分两次下载会重复取这些中间版本。

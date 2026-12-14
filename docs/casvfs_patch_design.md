@@ -1,6 +1,6 @@
 # CASVFS Patch 热修机制设计
 
-本文描述 **fmt 10** 的 Manifest / Patch 结构与运行时语义。若与代码冲突，以代码为准；改代码时请同步改本文。
+本文描述 **CMNF fmt 12 / CSUB fmt 1 / CPAT fmt 3 / CLOC fmt 1** 的 SubManifest / RootManifest / SubPatch / LocalBundle 结构与运行时语义。若与代码冲突，以代码为准；改代码时请同步改本文。
 
 ---
 
@@ -12,9 +12,9 @@
 
 三个由此推出的结论，贯穿全文：
 
-1. **patch 是覆盖层，不是版本。** 它没有自己的版本号可切，所以 `sync` 拿到一个 patch 就直接 `apply_patch`，不需要 "activate" 这一步。
-2. **patch 只活在内存里。** 进程重启后消失，客户端回到 `current_manifest.bin` 描述的那个版本。这是刻意的：磁盘上只有一个真值。
-3. **可以不发新 release 就改行为。** 这正是热修的意义——改一个 Lua、换一张图，不必让全量用户重下几 GB。
+1. **patch 是单 `key_id` 维度的差量，不耦合其他信封。** 活动信封（`key_id != 0`）独立成 `SubManifest`，未改动时跨版本零重传、零重下；主包（`key_id = 0`）按 patch 链增量更新。
+2. **磁盘始终只有一份 `current_manifest.bin`（`CLOC` fmt 1）。** `activate_target()` 仅在内存叠加 patch 链（`casvfs_mounted_version()` 返回 tip 版本，但重启回退到落盘基线）；`activate_target_persist()` 把有补丁且已解锁的 `SubManifest` 合并、未打补丁/锁着的 `SubManifest` 原样保留，原子写回单份 `current_manifest.bin`，重启后无需重放补丁，且零 `current_patches.bin`。
+3. **本地合并结果属于客户端本地状态。** `activate_target_persist()` 或 `casvfs_target_manifest()` 产出的 `CLOC` / 合并后 `SubManifest`（标记 `kLocalSubFlagMerged`）其 `pack_table` 为并集且由客户端本地重新封装，字节与 BLAKE3 哈希**刻意不同于** CDN 上发布的 `manifest/` 与 `submanifest/` 对象。
 
 为什么不能对密文做二进制差量：每个 chunk 都用 `derive_content_key(envelope_key[key_id])` 派生出的密钥加密，改一个字节，整块密文和 `chunk_id` 全变。bsdiff 那类算法在这种输入上退化成「全量」。所以在**明文文件边界**上做差量是唯一有意义的位置，而「文件是否变了」用 chunk id 序列判定——移动了位置但内容没变的块，仍然算没变。
 
@@ -22,44 +22,48 @@
 
 ## 1. 线格式
 
-### 1.1 三层结构
+### 1.1 四种线格式
 
 ```
-Release manifest_vNNNN.bin
-├── version, salt_id
-└── envelopes[]                       一个 key_id 一个信封
-    ├── key_id, aad
-    ├── download_plan[]               位置表在信封内
-    │   └── { chunk_id, remote_pack_kind, remote_pack_id,
-    │         remote_vol_id, remote_offset, comp_len }   可变长（见 1.2）
-    ├── plain_flags, plain_raw_len
-    └── cipher_blob                   AEAD(文件表) ，密钥 = 该 key_id 的密钥
+1. RootManifest  manifest/<32hex>.bin  (CDN 轻量版本索引)
+├── magic "CMNF", fmt_ver = 12, version, salt_id
+└── submanifests[]                     按 key_id 严格升序唯一
+    └── { key_id, sub_version, sub_bytes, sub_blake3(32B) }
 
-Patch manifest_patch_v<from>_to_v<to>_p<id>.bin
-├── magic "CPAT", fmt_ver, base_version, target_version, patch_id
-├── deleted_paths[]                   墓碑：这些路径在本 patch 下不可见
-└── manifest                         内嵌一个 Manifest（结构同上），version == base_version
+2. SubManifest   submanifest/<32hex>.bin  (CDN 独立子清单，单 key_id 自包含)
+├── magic "CSUB", fmt_ver = 1, key_id, sub_version, salt_id
+├── pack_table[]                       该 key_id 自己引用的分卷子集 { pack_hash(16B), byte_size, flags }
+├── download_plan[]                    位置表 { chunk_id(32B), LEB128(remote_pack_idx, remote_offset, comp_len) }
+└── envelope                           plain_flags + plain_raw_len + AEAD(tag_table + FileEntry[])
+                                       AAD = "sub:v<sub_version>:key<key_id>" + meta + plan_hash
+
+3. SubPatch      patch/<32hex>.bin  (CDN 单 key_id 热修补丁)
+├── magic "CPAT", fmt_ver = 3, key_id, base_version, target_version, patch_id, salt_id
+├── pack_table[]                       补丁新块所在分卷子集
+├── download_plan[]                    补丁新块位置表
+└── envelope                           AEAD(delete_count + sorted deleted_paths[] + tag_table + FileEntry[])
+                                       AAD = "subpatch:v<base>-v<target>:p<id>:key<key_id>" + meta + plan_hash
+                                       （deleted_paths 在密文内，零明文路径泄露）
+
+4. LocalBundle   <store>/current_manifest.bin  (客户端本地单文件状态)
+├── magic "CLOC", fmt_ver = 1, version, salt_id
+└── entries[]                          按 key_id 严格升序唯一
+    └── { key_id, local_flags (bit0 = kLocalSubFlagMerged), sub_bytes, raw CSUB v1 bytes }
 ```
 
-`download_plan` 属于每个 `ManifestEnvelope` 自己。每个 `key_id` 有独立的内容密钥，chunk id
-在不同 `key_id` 之间本就互斥，所以顶层合并表不带来信息，只强制「全有或全无」——没有活动密钥
-的客户端无法只预下载那个活动。`FileEntry::plan_pos` 因此是**它自己所属信封**的下标，让「用别的
-信封的表解析本信封的块」成为不可表达的状态。
+每个 `key_id` 拥有独立的 `SubManifest`（含独立的 `pack_table` 子集与 `download_plan`）。当一次发版未触动某个活动信封（且其块在冻结卷中未搬迁）时，其 `sub_version` 与 `submanifest/<32hex>.bin` 逐字节不变：CDN 零重传、客户端零重下，并且客户端在没有该活动密钥的情况下仍可通过 `activate_target_persist()` 原样保留该加密 `SubManifest`。
+
+此外，跨信封文件迁移（如 `key_id = 20101 -> 0` 或 `0 -> 20101`）受 **按 `key_id` 隔离的墓碑作用域** 保护：`SubPatch` 的 `deleted_paths` 只删除同一 `key_id` 下原有条目，绝不误删已迁入另一 `key_id` 的同名文件。
 
 ### 1.2 download_plan 条目与 ChunkRef
 
-位置表条目是变长的：
+位置表条目采用手写规范 LEB128 varint：
 
 ```
-chunk_id(32) + remote_pack_kind(1) + LEB128{remote_pack_id, remote_vol_id,
-                                            remote_offset, comp_len}
+chunk_id(32) + LEB128{remote_pack_idx, remote_offset, comp_len}
 ```
 
-`remote_pack_kind` 显式写成 1 字节（0 = delta，1 = base），而不是编码进 `remote_pack_id`
-的高位：位编码省几个字节，却让每个读者多做一次解码加范围检查，并让语义依赖一个必须与命名
-代码永久同步的位布局。LEB128 让显式形式反而更小——典型 36–56 字节，固定宽度要 48 字节。
-
-`remote_pack_id` 仍是裸版本号，不带任何打包信息；`remote_vol_id` 在线格式上是 16 bit。
+`remote_pack_idx` 索引当前 `SubManifest` 或 `SubPatch` 自己的 `pack_table[]`（每项含 16B `pack_hash`、varint `byte_size` 与 1B `flags`）。非规范 varint、越界索引、超出 `byte_size` 的区间与未知保留位均在反序列化期直接拒收。
 
 ChunkRef 线上 9 字节：
 
@@ -104,13 +108,13 @@ Tag 用**索引**而非字符串：一个章节 tag 在两千个文件上重复�
 
 | 内容 | 为什么 |
 |---|---|
-| `v<version>:key<key_id>` | 防止把旧版本的信封挪进新版本（跨版本重放） |
+| `sub:v<sub_version>:key<key_id>` / `subpatch:v<base>-v<target>:p<id>:key<key_id>` | 防止跨版本、跨步、或 SubManifest 与 SubPatch 之间的信封重放与混装 |
 | `plain_flags`、`plain_raw_len` | 防止改压缩参数骗出超大解压缓冲 |
 | **`download_plan` 每行的 `(chunk_id, comp_len)` 有序摘要** | 位置表是明文，它决定 `plan_pos` 指向哪个块；被改写或换序必须验证失败 |
 
 **刻意不绑定** `remote_pack_id` / `remote_offset`：那是「这个块从哪台机器取」，换 CDN、加镜像不该需要重签清单。谎报它只会让下载失败，不会让一个已验证的块被重定向到错误内容。
 
-patch 的信封用 `patch_envelope_aad(base_version, patch_id, key_id)`，与 release 的 AAD 互不相同，所以两者不能互换。
+patch 的信封用 `patch_envelope_aad(base_version, target_version, patch_id, key_id)`，与 `SubManifest` 的 `submanifest_envelope_aad(sub_version, key_id)` 互不相同，两者绝不能互换。
 
 ### 2.2 反序列化校验清单
 
@@ -165,20 +169,22 @@ patch 的信封用 `patch_envelope_aad(base_version, patch_id, key_id)`，与 re
 
 之前 `sync` 会自动激活首装，为了容忍「只下一个 tag」又给 `activate_manifest` 加过滤参数，导致 mount 语义漂移。拆开之后两者都不再需要 filter 参数。
 
-### 3.4 Patch 的生命周期
+### 3.4 Patch 链激活与持久化生命周期
 
 ```
-apply_patch(patch)   合并进内存表：先墓碑，后新增条目
-     ↓               （原子：全部信封认证通过才换状态）
-current_patch()      查询当前生效的 patch
-revert_patch()       丢掉，回到 release 自己的文件表
-     ↓
-进程重启              patch 消失，重新读 current_manifest.bin
+casvfs_activate_target(eng, target)           内存覆盖层激活：
+     ↓                                        - current_version_ = target.tip_version()
+     ↓                                        - current_base_version_ 保持磁盘 CLOC 版本，same_base 不重写磁盘
+     ↓                                        - revert_patch() 回到 current_base_version_；重启后补丁消失
+
+casvfs_activate_target_persist(eng, target)   合并并原子落盘：
+     ↓                                        - 已解锁且有补丁的 key_id 合并为本地 SubManifest（kLocalSubFlagMerged）
+     ↓                                        - 未打补丁的 SubManifest（无论是否持有密钥）原样保留
+     ↓                                        - 单文件原子写回 <store>/current_manifest.bin（CLOC fmt 1），清空 applied_patches_
+     ↓                                        - 重启直接处于 tip 版本、零补丁重放、GC 安全保活新块并回收旧基线死块
 ```
 
-`apply_patch` 是**全有或全无**的：任一有密钥的信封认证失败就整体拒绝，install 状态原封不动。这保证了磁盘上的 patch 永远不是半应用的。
-
-文件表重建（`apply_opened_entries_locked`）则**逐信封**进行：能开的信封照常进表，开不了的记进 `applied_patch_unreadable_keys_` 后跳过。一处损坏不该让相邻信封一起消失。
+`casvfs_target_manifest(eng, target, buf, cap, &out_len)` 仅在内存序列化上述合并后的 `CLOC` fmt 1（支持 `cap == 0` 查询长度，缓冲区不足返回 `CASVFS_ERR_INVALID_ARG` 且零部分写入），便于宿主自行校验或离线导出；它与 `activate_target_persist()` 一样，产出的是**客户端本地状态**，其内容与哈希不同于 CDN 上的 `manifest/<32hex>.bin` 或 `submanifest/<32hex>.bin`。
 
 ### 3.5 GC 的逐信封判定
 
@@ -214,18 +220,16 @@ C ABI（`casvfs_c.h`）本来就只暴露运行时入口，没有 ingest 或 bui
 ### 4.2 Patch 的构建
 
 ```bash
-casvfs_cli make-patch --from ./cdn/manifest_v0100.bin \
-                      --to   ./cdn/manifest_v0101.bin \
-                      --out  ./cdn --patch 1 --key 0:<hex>
+casvfs_cli make-patch --from ./cdn/manifest/<hash_v100>.bin \
+                      --to   ./cdn/manifest/<hash_v101>.bin \
+                      --out  ./cdn --key-id 0 --patch 1 --key 0:<hex>
 ```
 
-构建时需要**两个版本所有信封的密钥**——半张表会让墓碑列表隐藏掉 release 仍然拥有的文件，或者漏掉删除。这正是构建方（服务端）该有的能力，客户端没有。
+构建时仅需要目标 `--key-id`（默认 `0`）的密钥，不依赖其他活动信封的密钥。产物内容寻址为 `patch/<32hex>.bin`。
 
-产物命名 `patch_v<base>_p<id>.bin`，一个 patch 一份文件。
+### 4.3 与 SubManifest 的关系
 
-### 4.3 与 release 的关系
-
-patch 的 `manifest.version` 必须等于 `base_version`，`apply_patch` 会校验。版本一旦切换，挂着的 patch 立即作废（它描述的是旧版本的文件表）。
+每个 `SubPatch` 的 `base_version` 必须等于目标 `key_id` 当前 `SubManifest` 的 `sub_version`（或前一步补丁的 `target_version`）。通过 `casvfs_target_set_root()` 切换目标 `RootManifest` 后，`ReleaseTarget::validate()` 会校验每个 `key_id` 最终版本都与新 `RootManifest` 对齐，且未标记 `kLocalSubFlagMerged` 的未打补丁 `SubManifest` 与 `RootManifest` 声明的 `sub_blake3` 一致。
 
 ---
 

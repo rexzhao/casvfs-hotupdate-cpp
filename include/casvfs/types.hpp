@@ -61,12 +61,23 @@ struct DownloadPlanEntry {
     uint32_t comp_len        = 0;
 };
 
-// Manifest wire format. Only this version is read; anything else is reported as a version
-// mismatch rather than parsed, so an old manifest cannot be half-understood.
+// RootManifest wire format ("CMNF"). Only this version is read; anything else is reported as a
+// version mismatch rather than parsed, so an old manifest cannot be half-understood.
 //
-// fmt 11: top-level content-addressed pack_table (PackHash16 + byte_size + flags); each envelope
-// carries its own download_plan with LEB128 varints for (remote_pack_idx, remote_offset, comp_len).
-constexpr uint32_t kManifestFmtVer = 11u;
+// fmt 12: RootManifest is a thin version index referencing content-addressed per-key_id
+// SubManifest objects ("CSUB" fmt 1). Clients persist their active state locally as a single
+// atomic LocalBundle ("CLOC" fmt 1) embedding each SubManifest.
+constexpr uint32_t kManifestMagic      = 0x464E4D43u; // "CMNF" little-endian
+constexpr uint32_t kManifestFmtVer     = 12u;
+constexpr uint32_t kSubManifestMagic   = 0x42555343u; // "CSUB" little-endian
+constexpr uint32_t kSubManifestFmtVer  = 1u;
+constexpr uint32_t kLocalBundleMagic   = 0x434F4C43u; // "CLOC" little-endian
+constexpr uint32_t kLocalBundleFmtVer  = 1u;
+
+// Per-SubManifest flags inside LocalBundle ("CLOC" v1). Reserved bits must be 0.
+// bit0 = 1 indicates the SubManifest was locally merged/re-sealed from patches rather than
+// copied verbatim from CDN (its bytes and BLAKE3 differ from CDN's submanifest/<hash>.bin).
+constexpr uint8_t kLocalSubFlagMerged = 0x01u;
 
 // Tag given to a file that the packager did not classify. A caller that filters by tag usually
 // wants to include it, since "no tag" must not silently mean "never downloaded".
@@ -150,31 +161,80 @@ struct FileEntry {
     std::vector<ChunkRef> chunks;
 };
 
-// Complete version manifest
+// Self-contained per-key_id sub-manifest ("CSUB" fmt 1, CDN file submanifest/<32hex>.bin).
 //
-// There is no top-level download_plan: every location lives in the envelope that references it.
-// Callers that need "all chunks of this release" - GC for a manifest whose keys are absent, a
-// retention scan, a plan over an unfiltered client - walk the envelopes instead; for_each_plan_entry()
-// exists so that walk is written once.
-struct Manifest {
-    uint32_t                      version = 0;
-    uint32_t                      salt_id = 0;
-    std::vector<PackVolumeEntry>  pack_table;
-    std::vector<ManifestEnvelope> envelopes;
+// Each key_id owns its own pack_table subset and download_plan. When a release leaves a key_id
+// untouched (same files and physical chunk locations), its sub_version and serialized CSUB bytes
+// stay byte-identical across releases: zero re-upload and zero client re-download.
+struct SubManifest {
+    uint32_t                     key_id      = 0;
+    uint32_t                     sub_version = 0; // release version where this key_id last changed
+    uint32_t                     salt_id     = 0;
+    // LocalBundle ("CLOC") metadata only (never serialized into CSUB): bit0 = kLocalSubFlagMerged.
+    uint8_t                      local_flags = 0;
+    std::vector<PackVolumeEntry> pack_table;
+    ManifestEnvelope             envelope;        // download_plan indexes into this pack_table
+};
 
-    // Number of location rows across every envelope.
+// Reference to one SubManifest inside a CDN RootManifest ("CMNF" fmt 12).
+struct SubManifestRef {
+    uint32_t key_id      = 0;
+    uint32_t sub_version = 0;
+    uint64_t sub_bytes   = 0;
+    Hash32   sub_blake3{}; // first 16 bytes name submanifest/<32hex>.bin
+};
+
+// Thin CDN release index ("CMNF" fmt 12, CDN file manifest/<32hex>.bin).
+struct RootManifest {
+    uint32_t                    version = 0;
+    uint32_t                    salt_id = 0;
+    std::vector<SubManifestRef> submanifests; // strictly ascending unique key_id
+
+    const SubManifestRef* find_submanifest(uint32_t key_id) const noexcept {
+        for (const auto& ref : submanifests) {
+            if (ref.key_id == key_id) return &ref;
+        }
+        return nullptr;
+    }
+};
+
+// In-memory complete release view (and LocalBundle "CLOC" v1 container on client disk).
+//
+// Holds the release version, salt_id, and one self-contained SubManifest per key_id (sorted
+// strictly ascending by key_id). Unopened/locked SubManifests remain intact as raw CSUB cipher
+// blobs with their plaintext download_plan still readable for GC and locked pre-download.
+struct Manifest {
+    uint32_t                 version = 0;
+    uint32_t                 salt_id = 0;
+    std::vector<SubManifest> submanifests;
+
+    // Number of location rows across every SubManifest.
     size_t total_plan_entries() const {
         size_t n = 0;
-        for (const auto& env : envelopes) n += env.download_plan.size();
+        for (const auto& sm : submanifests) n += sm.envelope.download_plan.size();
         return n;
     }
-    // Every location row, envelope by envelope. Used where the caller genuinely means the whole
-    // release and cannot (or need not) know which key owns which chunk.
+
+    // Every location row, SubManifest by SubManifest.
     template <typename Fn>
     void for_each_plan_entry(Fn&& fn) const {
-        for (const auto& env : envelopes) {
-            for (const auto& dp : env.download_plan) fn(dp);
+        for (const auto& sm : submanifests) {
+            for (const auto& dp : sm.envelope.download_plan) fn(dp);
         }
+    }
+
+    const SubManifest* find_submanifest(uint32_t key_id) const noexcept {
+        for (const auto& sm : submanifests) {
+            if (sm.key_id == key_id) return &sm;
+        }
+        return nullptr;
+    }
+
+    SubManifest* find_submanifest(uint32_t key_id) noexcept {
+        for (auto& sm : submanifests) {
+            if (sm.key_id == key_id) return &sm;
+        }
+        return nullptr;
     }
 };
 

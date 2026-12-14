@@ -91,6 +91,11 @@ public:
         pos_ += len;
         return true;
     }
+    bool skip(size_t n) {
+        if (n > remaining()) return false;
+        pos_ += n;
+        return true;
+    }
     bool at_end() const noexcept { return pos_ == n_; }
 
     // The unread tail. One format (CPAT) embeds a whole manifest image after its own header and

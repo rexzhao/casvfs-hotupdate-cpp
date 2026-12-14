@@ -94,9 +94,37 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
  * The handle copies what it needs, so it may be destroyed independently of any plan built from it. */
 typedef struct casvfs_target casvfs_target_t;
 
-/* A target whose base is `manifest_bytes`. Returns NULL when the bytes do not parse. */
+/* Creates a target from either a CDN RootManifest ("CMNF" v12) or a local persisted bundle
+ * ("CLOC" v1). Returns NULL when the bytes do not parse.
+ *
+ * When created from a CDN RootManifest, attach every required SubManifest ("CSUB" v1) with
+ * casvfs_target_add_submanifest() before planning or activating. */
 CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* manifest_bytes,
                                                              size_t manifest_len);
+
+/* Switches a target's desired CDN RootManifest ("CMNF" v12), typically on a target obtained from
+ * casvfs_target_from_mounted().
+ *
+ * Any mounted SubManifest (and patches) whose key_id is no longer listed in the new RootManifest
+ * is dropped automatically (retired event). Unchanged SubManifests whose digest already matches
+ * the new RootManifest are preserved with zero re-download. Changed or newly added key_ids are
+ * satisfied via casvfs_target_add_patch() or casvfs_target_add_submanifest().
+ *
+ * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG (NULL/empty), or CASVFS_ERR_CORRUPT (bad CMNF). */
+CASVFS_API int32_t CASVFS_CALL casvfs_target_set_root(casvfs_target_t* target,
+                                                      const uint8_t* root_bytes,
+                                                      size_t root_len);
+
+/* Attaches or replaces one per-key_id SubManifest ("CSUB" v1) on `target` (requires no key).
+ *
+ * When `target` carries a RootManifest (via casvfs_target_create(CMNF) or casvfs_target_set_root),
+ * this verifies key_id presence, sub_version, byte length, and exact BLAKE3 digest against the
+ * RootManifest (returning CASVFS_ERR_CRYPTO on digest mismatch, CASVFS_ERR_INVALID_ARG on
+ * key_id/version/size mismatch, or CASVFS_ERR_CORRUPT if `sub_bytes` is not a valid CSUB).
+ * Any previously attached patches for the same key_id are cleared. */
+CASVFS_API int32_t CASVFS_CALL casvfs_target_add_submanifest(casvfs_target_t* target,
+                                                             const uint8_t* sub_bytes,
+                                                             size_t sub_len);
 
 /* The version of the mounted release plus its applied patches, or 0 when nothing is mounted.
  *
@@ -112,10 +140,11 @@ CASVFS_API uint32_t CASVFS_CALL casvfs_mounted_version(casvfs_engine_t* engine);
  * casvfs_mounted_version() for that. */
 CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine_t* engine);
 
-/* Appends one step. `patch.base_version` must equal the current tip.
+/* Appends one per-key_id SubPatch ("CPAT" v3). `patch.base_version` must equal the current tip
+ * sub_version of `patch.key_id` in `target`.
  *
- * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG when the chain would break (the patch does not start
- * where the target ends), or CASVFS_ERR_CORRUPT when the bytes are not a valid patch. */
+ * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG when the chain would break or `patch.key_id` is absent
+ * from `target`, or CASVFS_ERR_CORRUPT when the bytes are not a valid CPAT v3 patch. */
 CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
                                                        const uint8_t* patch_bytes,
                                                        size_t patch_len);
@@ -162,7 +191,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engi
  * session is active. */
 CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine);
 
-/* Publishes a target: its base becomes the mounted release and its patches become the overlay.
+/* Publishes a target: its base becomes the mounted release and its patches become the runtime
+ * overlay (casvfs_mounted_version() returns target's tip version; restarts return to the persisted
+ * base unless casvfs_activate_target_persist() is used).
  *
  * Atomic from a reader's point of view - the file table is built from the merged chain and swapped
  * in once, so an open handle keeps the bytes it opened and only lookup changes.
@@ -173,6 +204,48 @@ CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine
  * exactly as it was. */
 CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
                                                       const casvfs_target_t* target);
+
+/* Merges any patched unlocked SubManifests into locally re-sealed SubManifests, carries unpatched
+ * (including locked) SubManifests verbatim without needing their keys, atomically writes a single
+ * LocalBundle ("CLOC" v1) to current_manifest.bin, and clears the runtime patch overlay.
+ *
+ * After a restart, the engine boots directly at tip_version() with zero patch replay and protects
+ * both merged and locked chunks during GC.
+ *
+ * IMPORTANT: The persisted LocalBundle ("CLOC" v1) and any locally merged SubManifest inside it
+ * (flagged with kLocalSubFlagMerged) are client-local state: their serialized bytes and BLAKE3
+ * digest intentionally differ from CDN's manifest/<hash>.bin and submanifest/<hash>.bin (e.g. a
+ * merged SubManifest's pack_table is the union of packs touched by its surviving files). Never
+ * compare their hash against CDN metadata or upload them back to CDN.
+ *
+ * On any failure (invalid/incomplete target, locked patched key_id, auth failure, or I/O error),
+ * the previously mounted version, file table, and on-disk current_manifest.bin are left untouched.
+ *
+ * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG, CASVFS_ERR_CRYPTO, CASVFS_ERR_CORRUPT, or
+ * CASVFS_ERR_IO. */
+CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* engine,
+                                                              const casvfs_target_t* target);
+
+/* Serializes the merged LocalBundle ("CLOC" v1) for `target` into `out_buf` without modifying the
+ * mounted engine or writing to disk.
+ *
+ * Unpatched locked SubManifests are embedded verbatim (requiring no keys). Returns
+ * CASVFS_ERR_CRYPTO only if a *patched* key_id is locked or fails authentication.
+ *
+ * IMPORTANT: The returned LocalBundle ("CLOC" v1) is client-local state whose bytes and BLAKE3
+ * digest intentionally differ from CDN's manifest/ and submanifest/ objects. It can be passed back
+ * to casvfs_target_create() or casvfs_run_gc() extra_manifests.
+ *
+ * Two-call sizing contract:
+ *   - *out_len always receives the required byte length on valid inputs.
+ *   - Pass out_buf == NULL, cap == 0 to query the required length (returns CASVFS_OK).
+ *   - If cap < required length (with out_buf != NULL), writes nothing to out_buf and returns
+ *     CASVFS_ERR_INVALID_ARG (-1). */
+CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(casvfs_engine_t* engine,
+                                                      const casvfs_target_t* target,
+                                                      uint8_t* out_buf,
+                                                      size_t cap,
+                                                      size_t* out_len);
 
 /* Download plan: an opaque handle over "what is still missing, as HTTP ranges".
  *

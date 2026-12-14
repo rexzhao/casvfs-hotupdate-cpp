@@ -1,5 +1,7 @@
 #include "casvfs/manifest.hpp"
 #include "compact_file_table.hpp"
+#include "manifest_internal.hpp"
+#include "pack_name.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
 #include "virtual_path.hpp"
@@ -11,6 +13,7 @@
 #include <map>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,25 +22,38 @@ namespace casvfs {
 
 namespace {
 
-// The two wire formats share one byte-order implementation (src/bin_io.hpp).
 using binio::BinReader;
 using binio::BinWriter;
 
-constexpr uint32_t kManifestMagic = 0x464E4D43u; // "CMNF"
+// pack_table entry = pack_hash(16) + LEB128 byte_size(>=1) + flags(1).
+constexpr size_t kMinPackVolumeEntryBytes   = 16 + 1 + 1;
+// download_plan entry = chunk_id(32) + 3 LEB128 varints (remote_pack_idx, remote_offset, comp_len; >=1B each).
+constexpr size_t kMinDownloadPlanEntryBytes = 32 + 3;
+// RootManifest SubManifestRef = key_id(4) + sub_version(4) + varint sub_bytes(>=1) + sub_blake3(32).
+constexpr size_t kMinSubManifestRefBytes    = 4 + 4 + 1 + 32;
+// LocalBundle per-sub header = key_id(4) + flags(1) + sub_len(4).
+constexpr size_t kMinLocalSubHeaderBytes    = 4 + 1 + 4;
+// Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
+// + file_tag_count(2) + chunk_count(4).
+constexpr size_t kEmptyFileEntryBytes       = 4 + 8 + 2 + 4;
+// Tags are addressed by a u16 index, so an envelope cannot carry more than this many.
+constexpr size_t kMaxTagsPerEnvelope        = 0xFFFFu;
 
-// The AEAD covers the envelope's own header fields, not only the payload. Without this a
-// manifest could be edited to claim plain_raw_len = 256 MB and the reader would allocate
-// that much before authentication ever ran; with it, any change to flags or length makes the
-// tag check fail. fmt_ver 4 is the version that introduced it.
-// fmt 9: the envelope's own download_plan is plaintext, and it is what turns a plan_pos into a
-// chunk_id, so it has to be authenticated alongside the ciphertext.
-//
-// What is covered: (chunk_id, comp_len) of every row, in order. chunk_id is the identity of the
-// blob and comp_len is its stored length, so a swapped or edited row fails the tag instead of
-// pointing a reader at somebody else's bytes. What is deliberately not covered:
-// remote_pack_id and remote_offset - where a blob is served from is a mirroring decision that must
-// stay free to change without re-sealing, and a lie about it only breaks the download, never
-// redirects a verified chunk to wrong content.
+bool read_whole_manifest_file(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxManifestFileBytes) return false;
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    return static_cast<bool>(
+        ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(sz)));
+}
+
+} // namespace
+
+namespace detail {
+
 std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
                                    uint32_t plain_raw_len,
                                    const std::vector<DownloadPlanEntry>& download_plan) {
@@ -47,8 +63,6 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     with_meta += "|l";
     with_meta += std::to_string(plain_raw_len);
 
-    // A fixed-size summary rather than the rows themselves: the AAD stays a short string whatever
-    // the plan size, and BLAKE3 over the rows binds them in order (a swap changes the sum).
     with_meta += "|p";
     with_meta += std::to_string(download_plan.size());
     if (!download_plan.empty()) {
@@ -72,18 +86,7 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     }
     return with_meta;
 }
-// fmt 11: pack_table entry = pack_hash(16) + LEB128 byte_size(>=1) + flags(1).
-constexpr size_t kMinPackVolumeEntryBytes   = 16 + 1 + 1;
-// fmt 11: chunk_id(32) + 3 LEB128 varints (remote_pack_idx, remote_offset, comp_len; >=1B each).
-constexpr size_t kMinDownloadPlanEntryBytes = 32 + 3;
-constexpr size_t kMinEnvelopeEntryBytes     = 4 + 4 + 1 + 4 + 4;
-// Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
-// + file_tag_count(2) + chunk_count(4).
-constexpr size_t kEmptyFileEntryBytes    = 4 + 8 + 2 + 4;
-// Tags are addressed by a u16 index, so an envelope cannot carry more than this many.
-constexpr size_t kMaxTagsPerEnvelope     = 0xFFFFu;
 
-// Hand-written unsigned LEB128 varint (fmt 10 download_plan integer fields).
 void write_varint_u64(BinWriter& w, uint64_t v) {
     while (v >= 0x80u) {
         w.write_u8(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
@@ -92,10 +95,6 @@ void write_varint_u64(BinWriter& w, uint64_t v) {
     w.write_u8(static_cast<uint8_t>(v));
 }
 
-// Strict canonical LEB128 decoder:
-//  - at most 10 bytes, and byte 9 must be <= 1 (prevents shift overflow / >64-bit values)
-//  - rejects truncated streams
-//  - rejects non-canonical trailing 0x00 bytes (i > 0 && b == 0)
 bool read_varint_u64(BinReader& r, uint64_t& out) {
     uint64_t result = 0;
     for (unsigned i = 0; i < 10; ++i) {
@@ -119,7 +118,172 @@ bool read_varint_u32(BinReader& r, uint32_t& out) {
     return true;
 }
 
-} // namespace
+bool validate_pack_table_and_plan(const std::vector<PackVolumeEntry>& pack_table,
+                                  const std::vector<DownloadPlanEntry>& download_plan) {
+    for (const auto& pv : pack_table) {
+        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) return false;
+    }
+    for (const auto& dp : download_plan) {
+        if (dp.remote_pack_idx >= pack_table.size()) return false;
+        const uint64_t vol_size = pack_table[dp.remote_pack_idx].byte_size;
+        if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) return false;
+    }
+    return true;
+}
+
+bool write_pack_table_and_envelope(BinWriter& w,
+                                   const std::vector<PackVolumeEntry>& pack_table,
+                                   const ManifestEnvelope& env,
+                                   uint32_t min_plain_bytes) {
+    if (!validate_pack_table_and_plan(pack_table, env.download_plan)) return false;
+    if (env.plain_raw_len < min_plain_bytes || env.plain_raw_len > kMaxEnvelopePlainBytes) {
+        return false;
+    }
+    if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
+
+    write_varint_u64(w, pack_table.size());
+    for (const auto& pv : pack_table) {
+        w.write_bytes(pv.pack_hash.data(), pv.pack_hash.size());
+        write_varint_u64(w, pv.byte_size);
+        w.write_u8(pv.flags);
+    }
+
+    w.write_u32(static_cast<uint32_t>(env.download_plan.size()));
+    for (const auto& dp : env.download_plan) {
+        w.write_bytes(dp.chunk_id.data(), 32);
+        write_varint_u64(w, dp.remote_pack_idx);
+        write_varint_u64(w, dp.remote_offset);
+        write_varint_u64(w, dp.comp_len);
+    }
+
+    w.write_u8(env.plain_flags);
+    w.write_u32(env.plain_raw_len);
+    w.write_u32(static_cast<uint32_t>(env.cipher_blob.size()));
+    w.write_bytes(env.cipher_blob.data(), env.cipher_blob.size());
+    return true;
+}
+
+bool read_pack_table_and_envelope(BinReader& r,
+                                  std::vector<PackVolumeEntry>& out_pack_table,
+                                  ManifestEnvelope& out_env,
+                                  uint32_t min_plain_bytes) {
+    uint64_t pack_count = 0;
+    if (!read_varint_u64(r, pack_count)) return false;
+    if (pack_count > r.remaining() / kMinPackVolumeEntryBytes) return false;
+    out_pack_table.resize(static_cast<size_t>(pack_count));
+    for (size_t i = 0; i < out_pack_table.size(); ++i) {
+        auto& pv = out_pack_table[i];
+        if (!r.read_bytes(pv.pack_hash.data(), pv.pack_hash.size()) ||
+            !read_varint_u64(r, pv.byte_size) ||
+            !r.read_u8(pv.flags)) {
+            return false;
+        }
+        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) return false;
+    }
+
+    uint32_t dp_count = 0;
+    if (!r.read_u32(dp_count)) return false;
+    if (static_cast<size_t>(dp_count) > r.remaining() / kMinDownloadPlanEntryBytes) return false;
+    out_env.download_plan.resize(dp_count);
+    for (uint32_t j = 0; j < dp_count; ++j) {
+        auto& dp = out_env.download_plan[j];
+        if (!r.read_bytes(dp.chunk_id.data(), 32) ||
+            !read_varint_u32(r, dp.remote_pack_idx) ||
+            !read_varint_u64(r, dp.remote_offset) ||
+            !read_varint_u32(r, dp.comp_len)) {
+            return false;
+        }
+        if (dp.remote_pack_idx >= out_pack_table.size()) return false;
+        const uint64_t vol_size = out_pack_table[dp.remote_pack_idx].byte_size;
+        if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) return false;
+    }
+
+    uint32_t blob_len = 0;
+    if (!r.read_u8(out_env.plain_flags) ||
+        !r.read_u32(out_env.plain_raw_len) ||
+        !r.read_u32(blob_len)) {
+        return false;
+    }
+    if (out_env.plain_raw_len < min_plain_bytes ||
+        out_env.plain_raw_len > kMaxEnvelopePlainBytes) {
+        return false;
+    }
+    if (blob_len < kAeadNonceSize + kAeadTagSize) return false;
+    if (static_cast<size_t>(blob_len) > r.remaining()) return false;
+    out_env.cipher_blob.resize(blob_len);
+    if (!r.read_bytes(out_env.cipher_blob.data(), blob_len)) return false;
+    return true;
+}
+
+bool seal_raw_envelope_payload(const std::vector<uint8_t>& plain,
+                               const Key32& key,
+                               int compression_level,
+                               ManifestEnvelope& env) {
+    if (plain.size() > kMaxEnvelopePlainBytes) return false;
+    const CompressResult cr = smart_compress(plain.data(), plain.size(), compression_level);
+    env.plain_flags   = cr.flags;
+    env.plain_raw_len = static_cast<uint32_t>(plain.size());
+
+    const std::string meta_aad =
+        envelope_aad_with_meta(env.aad, env.plain_flags, env.plain_raw_len, env.download_plan);
+
+    Blake3Hasher nh(key);
+    nh.update(reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size());
+    if (!cr.payload.empty()) nh.update(cr.payload.data(), cr.payload.size());
+    const Hash32 nonce_hash = nh.finalize();
+    uint8_t nonce[kAeadNonceSize];
+    std::memcpy(nonce, nonce_hash.data(), kAeadNonceSize);
+
+    std::vector<uint8_t> ct = chacha20_poly1305_encrypt(
+        key, nonce,
+        reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
+        cr.payload.data(), cr.payload.size());
+
+    env.cipher_blob.clear();
+    env.cipher_blob.reserve(kAeadNonceSize + ct.size());
+    env.cipher_blob.insert(env.cipher_blob.end(), nonce, nonce + kAeadNonceSize);
+    env.cipher_blob.insert(env.cipher_blob.end(), ct.begin(), ct.end());
+    return true;
+}
+
+bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
+                                  const Key32& key,
+                                  const std::string& expected_aad,
+                                  uint32_t min_plain_bytes,
+                                  std::vector<uint8_t>& out_plain) {
+    if (env.aad != expected_aad) return false;
+    if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
+    if (env.plain_raw_len < min_plain_bytes || env.plain_raw_len > kMaxEnvelopePlainBytes) {
+        return false;
+    }
+
+    const uint8_t* nonce  = env.cipher_blob.data();
+    const uint8_t* ct     = env.cipher_blob.data() + kAeadNonceSize;
+    const size_t   ct_len = env.cipher_blob.size() - kAeadNonceSize;
+
+    const std::string meta_aad =
+        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len,
+                               env.download_plan);
+
+    std::vector<uint8_t> payload;
+    if (!chacha20_poly1305_decrypt(
+            key, nonce,
+            reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
+            ct, ct_len, payload)) {
+        return false;
+    }
+
+    std::vector<uint8_t> plain;
+    if (!smart_decompress(payload.data(), payload.size(), env.plain_flags,
+                          env.plain_raw_len, plain, kMaxEnvelopePlainBytes)) {
+        return false;
+    }
+    if (plain.size() != env.plain_raw_len) return false;
+    out_plain = std::move(plain);
+    return true;
+}
+
+} // namespace detail
 
 
 // ============================================================================
@@ -441,8 +605,6 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
                                const std::vector<FileEntry>& entries,
                                const std::vector<DownloadPlanEntry>& download_plan,
                                int compression_level) {
-    // The plan is copied into the envelope before sealing: from here on it is part of the same
-    // authenticated document as the entries, so plan_pos resolves against exactly this vector.
     ManifestEnvelope env{};
     env.key_id        = key_id;
     env.aad           = aad;
@@ -450,36 +612,9 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
 
     std::vector<uint8_t> plain;
     if (!serialize_file_entries(entries, env.download_plan, plain)) return env;
-    if (plain.size() > kMaxEnvelopePlainBytes) return env;
-
-    // Compress inside the AEAD boundary and record the codec next to the ciphertext
-    // so open_envelope() can reproduce it; raw fallback is flags == 0.
-    const CompressResult cr = smart_compress(plain.data(), plain.size(), compression_level);
-    env.plain_flags   = cr.flags;
-    env.plain_raw_len = static_cast<uint32_t>(plain.size());
-
-    // The header fields and the plan are authenticated as part of the AAD (see
-    // envelope_aad_with_meta).
-    const std::string meta_aad =
-        envelope_aad_with_meta(aad, env.plain_flags, env.plain_raw_len, env.download_plan);
-
-    // Deterministic synthetic 12-byte nonce derived from (key, aad, stored payload) so
-    // offline builds are 100% deterministic.
-    Blake3Hasher nh(key);
-    nh.update(reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size());
-    if (!cr.payload.empty()) nh.update(cr.payload.data(), cr.payload.size());
-    const Hash32 nonce_hash = nh.finalize();
-    uint8_t nonce[kAeadNonceSize];
-    std::memcpy(nonce, nonce_hash.data(), kAeadNonceSize);
-
-    std::vector<uint8_t> ct = chacha20_poly1305_encrypt(
-        key, nonce,
-        reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
-        cr.payload.data(), cr.payload.size());
-
-    env.cipher_blob.reserve(kAeadNonceSize + ct.size());
-    env.cipher_blob.insert(env.cipher_blob.end(), nonce, nonce + kAeadNonceSize);
-    env.cipher_blob.insert(env.cipher_blob.end(), ct.begin(), ct.end());
+    if (!detail::seal_raw_envelope_payload(plain, key, compression_level, env)) {
+        env.cipher_blob.clear();
+    }
     return env;
 }
 
@@ -487,55 +622,20 @@ bool open_envelope(const ManifestEnvelope& env,
                    const Key32& key,
                    const std::string& expected_aad,
                    std::vector<FileEntry>& out_entries) {
-    // Version-bound (or shard-bound) AAD is checked before any crypto so a spliced
-    // envelope is rejected as a mismatch rather than as a generic decrypt failure.
-    if (env.aad != expected_aad) return false;
-    if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
-    if (env.plain_raw_len < kMinEnvelopePlainBytes ||
-        env.plain_raw_len > kMaxEnvelopePlainBytes) {
-        return false;
-    }
-
-    const uint8_t* nonce = env.cipher_blob.data();
-    const uint8_t* ct    = env.cipher_blob.data() + kAeadNonceSize;
-    const size_t   ct_len = env.cipher_blob.size() - kAeadNonceSize;
-
-    // Rebuilding the meta AAD from the file's own fields is what makes tampering fail: a
-    // changed plain_flags or plain_raw_len produces a different AAD, so the tag no longer
-    // verifies and nothing is decompressed with an attacker-chosen bound.
-    const std::string meta_aad =
-        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len,
-                               env.download_plan);
-
-    std::vector<uint8_t> payload;
-    if (!chacha20_poly1305_decrypt(
-            key, nonce,
-            reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
-            ct, ct_len, payload)) {
-        return false;
-    }
-
     std::vector<uint8_t> plain;
-    // smart_decompress() enforces the recorded plain size, which is what makes the
-    // declared bound above an actual bound and not just a header check. The ceiling is the
-    // envelope's own kMaxEnvelopePlainBytes, not the per-chunk one: a file table is a different
-    // order of magnitude from a chunk (the shipped line is already ~31 MB compressed).
-    if (!smart_decompress(payload.data(), payload.size(), env.plain_flags,
-                          env.plain_raw_len, plain, kMaxEnvelopePlainBytes)) {
+    if (!detail::decrypt_raw_envelope_payload(env, key, expected_aad,
+                                              kMinEnvelopePlainBytes, plain)) {
         return false;
     }
-    if (plain.size() != env.plain_raw_len) return false;
     if (!deserialize_file_entries(plain.data(), plain.size(), env.download_plan, out_entries)) {
         return false;
     }
-    // The chunk key is not in the manifest: it is derived from the key that just opened this
-    // envelope, which is exactly the authority a reader already holds.
     const Key32 content_key = derive_content_key(key);
     for (auto& fe : out_entries) fe.content_key = content_key;
     return true;
 }
 
-namespace {
+namespace detail {
 
 bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
                                       const std::vector<DownloadPlanEntry>& download_plan,
@@ -668,45 +768,19 @@ bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
     return true;
 }
 
-} // namespace
+} // namespace detail
 
 bool open_envelope_compact(const ManifestEnvelope& env,
                            const Key32& key,
                            const std::string& expected_aad,
                            CompactEnvelopeData& out) {
-    if (env.aad != expected_aad) return false;
-    if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
-    if (env.plain_raw_len < kMinEnvelopePlainBytes ||
-        env.plain_raw_len > kMaxEnvelopePlainBytes) {
-        return false;
-    }
-
-    const uint8_t* nonce  = env.cipher_blob.data();
-    const uint8_t* ct     = env.cipher_blob.data() + kAeadNonceSize;
-    const size_t   ct_len = env.cipher_blob.size() - kAeadNonceSize;
-
-    const std::string meta_aad =
-        envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len,
-                               env.download_plan);
-
-    std::vector<uint8_t> payload;
-    if (!chacha20_poly1305_decrypt(
-            key, nonce,
-            reinterpret_cast<const uint8_t*>(meta_aad.data()), meta_aad.size(),
-            ct, ct_len, payload)) {
-        return false;
-    }
-
     std::vector<uint8_t> plain;
-    if (!smart_decompress(payload.data(), payload.size(), env.plain_flags,
-                          env.plain_raw_len, plain, kMaxEnvelopePlainBytes)) {
+    if (!detail::decrypt_raw_envelope_payload(env, key, expected_aad,
+                                              kMinEnvelopePlainBytes, plain)) {
         return false;
     }
-    if (plain.size() != env.plain_raw_len) return false;
-    // Release ciphertext buffer early to reduce peak memory during decode.
-    std::vector<uint8_t>().swap(payload);
-
-    if (!deserialize_file_entries_compact(plain.data(), plain.size(), env.download_plan, out)) {
+    if (!detail::deserialize_file_entries_compact(plain.data(), plain.size(),
+                                                  env.download_plan, out)) {
         return false;
     }
     out.key_id        = env.key_id;
@@ -716,157 +790,181 @@ bool open_envelope_compact(const ManifestEnvelope& env,
 }
 
 // ============================================================================
-// Full Manifest Serialization
+// SubManifest ("CSUB" fmt 1)
 // ============================================================================
-std::vector<uint8_t> serialize_manifest(const Manifest& m) {
-    BinWriter w;
-    w.write_u32(kManifestMagic);
-    w.write_u32(kManifestFmtVer);
-    w.write_u32(m.version);
-    w.write_u32(m.salt_id);
+std::string submanifest_envelope_aad(uint32_t sub_version, uint32_t key_id) {
+    return "sub:v" + std::to_string(sub_version) + ":key" + std::to_string(key_id);
+}
 
-    // fmt 11: top-level content-addressed pack_table.
-    write_varint_u64(w, m.pack_table.size());
-    for (const auto& pv : m.pack_table) {
-        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) {
-            return {};
-        }
-        w.write_bytes(pv.pack_hash.data(), pv.pack_hash.size());
-        write_varint_u64(w, pv.byte_size);
-        w.write_u8(pv.flags);
+SubManifest seal_submanifest(uint32_t key_id,
+                             uint32_t sub_version,
+                             uint32_t salt_id,
+                             const Key32& key,
+                             const std::vector<FileEntry>& entries,
+                             const std::vector<PackVolumeEntry>& pack_table,
+                             const std::vector<DownloadPlanEntry>& download_plan,
+                             int compression_level) {
+    SubManifest sub{};
+    sub.key_id      = key_id;
+    sub.sub_version = sub_version;
+    sub.salt_id     = salt_id;
+    sub.pack_table  = pack_table;
+    if (!detail::validate_pack_table_and_plan(sub.pack_table, download_plan)) return sub;
+    sub.envelope = seal_envelope(key_id, submanifest_envelope_aad(sub_version, key_id),
+                                 key, entries, download_plan, compression_level);
+    return sub;
+}
+
+bool open_submanifest(const SubManifest& sub,
+                      const Key32& key,
+                      std::vector<FileEntry>& out_entries) {
+    if (sub.envelope.key_id != sub.key_id) return false;
+    return open_envelope(sub.envelope, key,
+                         submanifest_envelope_aad(sub.sub_version, sub.key_id), out_entries);
+}
+
+bool open_submanifest_compact(const SubManifest& sub,
+                              const Key32& key,
+                              CompactEnvelopeData& out) {
+    if (sub.envelope.key_id != sub.key_id) return false;
+    if (!open_envelope_compact(sub.envelope, key,
+                               submanifest_envelope_aad(sub.sub_version, sub.key_id), out)) {
+        return false;
     }
+    out.pack_table = &sub.pack_table;
+    return true;
+}
 
-    w.write_u32(static_cast<uint32_t>(m.envelopes.size()));
-    for (const auto& env : m.envelopes) {
-        w.write_u32(env.key_id);
-        w.write_string(env.aad);
-        // fmt 11: the envelope's own location table, indexing into Manifest::pack_table.
-        w.write_u32(static_cast<uint32_t>(env.download_plan.size()));
-        for (const auto& dp : env.download_plan) {
-            if (dp.remote_pack_idx >= m.pack_table.size()) {
-                return {};
-            }
-            const uint64_t vol_size = m.pack_table[dp.remote_pack_idx].byte_size;
-            if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) {
-                return {};
-            }
-            w.write_bytes(dp.chunk_id.data(), 32);
-            write_varint_u64(w, dp.remote_pack_idx);
-            write_varint_u64(w, dp.remote_offset);
-            write_varint_u64(w, dp.comp_len);
-        }
-        w.write_u8(env.plain_flags);
-        w.write_u32(env.plain_raw_len);
-        w.write_u32(static_cast<uint32_t>(env.cipher_blob.size()));
-        w.write_bytes(env.cipher_blob.data(), env.cipher_blob.size());
+std::vector<uint8_t> serialize_submanifest(const SubManifest& sub) {
+    if (sub.envelope.key_id != sub.key_id) return {};
+    const std::string expected_aad = submanifest_envelope_aad(sub.sub_version, sub.key_id);
+    if (!sub.envelope.aad.empty() && sub.envelope.aad != expected_aad) return {};
+
+    BinWriter w;
+    w.write_u32(kSubManifestMagic);
+    w.write_u32(kSubManifestFmtVer);
+    w.write_u32(sub.key_id);
+    w.write_u32(sub.sub_version);
+    w.write_u32(sub.salt_id);
+    if (!detail::write_pack_table_and_envelope(w, sub.pack_table, sub.envelope,
+                                               kMinEnvelopePlainBytes)) {
+        return {};
     }
     return w.take();
 }
 
-bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
+bool deserialize_submanifest(const uint8_t* data, size_t len, SubManifest& out) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t magic = 0, fmt = 0;
-    // fmt_ver 1 is rejected on purpose: the v1 layout (81-byte ChunkRef, uncompressed
-    // envelope) has no reader left, and reporting it as "corrupt" would hide upgrades
-    // that ship an old manifest. Callers surface this as a version mismatch.
+    if (!r.read_u32(magic) || magic != kSubManifestMagic ||
+        !r.read_u32(fmt) || fmt != kSubManifestFmtVer) {
+        return false;
+    }
+
+    SubManifest sub{};
+    if (!r.read_u32(sub.key_id) || !r.read_u32(sub.sub_version) || !r.read_u32(sub.salt_id)) {
+        return false;
+    }
+    if (!detail::read_pack_table_and_envelope(r, sub.pack_table, sub.envelope,
+                                              kMinEnvelopePlainBytes)) {
+        return false;
+    }
+    if (!r.at_end()) return false;
+    sub.envelope.key_id = sub.key_id;
+    sub.envelope.aad    = submanifest_envelope_aad(sub.sub_version, sub.key_id);
+    out = std::move(sub);
+    return true;
+}
+
+bool peek_submanifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
+    if (!data || len < 8) return false;
+    BinReader r(data, len);
+    uint32_t magic = 0, fmt = 0;
+    if (!r.read_u32(magic) || magic != kSubManifestMagic) return false;
+    if (!r.read_u32(fmt)) return false;
+    out_fmt_ver = fmt;
+    return true;
+}
+
+bool save_submanifest_file(const std::string& path, const SubManifest& sub) {
+    const auto bytes = serialize_submanifest(sub);
+    if (bytes.empty()) return false;
+    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
+}
+
+bool load_submanifest_file(const std::string& path, SubManifest& out) {
+    std::vector<uint8_t> buf;
+    if (!read_whole_manifest_file(path, buf)) return false;
+    return deserialize_submanifest(buf.data(), buf.size(), out);
+}
+
+// ============================================================================
+// RootManifest ("CMNF" fmt 12)
+// ============================================================================
+std::vector<uint8_t> serialize_root_manifest(const RootManifest& root) {
+    std::vector<size_t> order(root.submanifests.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return root.submanifests[a].key_id < root.submanifests[b].key_id;
+    });
+    for (size_t i = 1; i < order.size(); ++i) {
+        if (root.submanifests[order[i - 1]].key_id == root.submanifests[order[i]].key_id) {
+            return {};
+        }
+    }
+
+    BinWriter w;
+    w.write_u32(kManifestMagic);
+    w.write_u32(kManifestFmtVer);
+    w.write_u32(root.version);
+    w.write_u32(root.salt_id);
+    w.write_u32(static_cast<uint32_t>(order.size()));
+    for (size_t idx : order) {
+        const auto& ref = root.submanifests[idx];
+        w.write_u32(ref.key_id);
+        w.write_u32(ref.sub_version);
+        detail::write_varint_u64(w, ref.sub_bytes);
+        w.write_bytes(ref.sub_blake3.data(), ref.sub_blake3.size());
+    }
+    return w.take();
+}
+
+bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& out) {
+    if (!data && len > 0) return false;
+    BinReader r(data, len);
+    uint32_t magic = 0, fmt = 0;
     if (!r.read_u32(magic) || magic != kManifestMagic ||
         !r.read_u32(fmt) || fmt != kManifestFmtVer) {
         return false;
     }
 
-    Manifest m{};
-    uint32_t env_count = 0;
-    if (!r.read_u32(m.version) || !r.read_u32(m.salt_id)) {
+    RootManifest root{};
+    uint32_t sub_count = 0;
+    if (!r.read_u32(root.version) || !r.read_u32(root.salt_id) || !r.read_u32(sub_count)) {
         return false;
     }
-
-    uint64_t pack_count = 0;
-    if (!read_varint_u64(r, pack_count)) return false;
-    if (pack_count > r.remaining() / kMinPackVolumeEntryBytes) return false;
-    m.pack_table.resize(static_cast<size_t>(pack_count));
-    for (size_t i = 0; i < m.pack_table.size(); ++i) {
-        auto& pv = m.pack_table[i];
-        if (!r.read_bytes(pv.pack_hash.data(), pv.pack_hash.size()) ||
-            !read_varint_u64(r, pv.byte_size) ||
-            !r.read_u8(pv.flags)) {
-            return false;
-        }
-        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) {
-            return false;
-        }
-    }
-
-    if (!r.read_u32(env_count)) return false;
-    if (static_cast<size_t>(env_count) > r.remaining() / kMinEnvelopeEntryBytes) {
+    if (static_cast<size_t>(sub_count) > r.remaining() / kMinSubManifestRefBytes) {
         return false;
     }
-    m.envelopes.resize(env_count);
-    // A repeated key_id is refused rather than merged: since fmt 9 each envelope owns the
-    // location table for its own chunks, so two envelopes under one key would be two competing
-    // plans for the same content key, and which one a reader trusts would depend on order.
-    std::unordered_set<uint32_t> seen_key_ids;
-    seen_key_ids.reserve(env_count);
-    for (uint32_t i = 0; i < env_count; ++i) {
-        auto& env = m.envelopes[i];
-        uint32_t blob_len = 0, dp_count = 0;
-        if (!r.read_u32(env.key_id) || !r.read_string(env.aad)) return false;
-        if (!seen_key_ids.insert(env.key_id).second) return false;
-        if (!r.read_u32(dp_count)) return false;
-        if (static_cast<size_t>(dp_count) > r.remaining() / kMinDownloadPlanEntryBytes) {
+    root.submanifests.resize(sub_count);
+    for (uint32_t i = 0; i < sub_count; ++i) {
+        auto& ref = root.submanifests[i];
+        if (!r.read_u32(ref.key_id) ||
+            !r.read_u32(ref.sub_version) ||
+            !detail::read_varint_u64(r, ref.sub_bytes) ||
+            !r.read_bytes(ref.sub_blake3.data(), ref.sub_blake3.size())) {
             return false;
         }
-        env.download_plan.resize(dp_count);
-        for (uint32_t j = 0; j < dp_count; ++j) {
-            auto& dp = env.download_plan[j];
-            if (!r.read_bytes(dp.chunk_id.data(), 32) ||
-                !read_varint_u32(r, dp.remote_pack_idx) ||
-                !read_varint_u64(r, dp.remote_offset) ||
-                !read_varint_u32(r, dp.comp_len)) {
-                return false;
-            }
-            if (dp.remote_pack_idx >= m.pack_table.size()) return false;
-            const uint64_t vol_size = m.pack_table[dp.remote_pack_idx].byte_size;
-            if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) {
-                return false;
-            }
-        }
-        if (!r.read_u8(env.plain_flags) || !r.read_u32(env.plain_raw_len) ||
-            !r.read_u32(blob_len)) {
-            return false;
-        }
-        // Rejected here rather than at open time: a manifest carrying an impossible
-        // plain size is malformed, not merely locked.
-        if (env.plain_raw_len < kMinEnvelopePlainBytes ||
-            env.plain_raw_len > kMaxEnvelopePlainBytes) {
-            return false;
-        }
-        // Same reasoning for the ciphertext: a blob that cannot even hold a nonce and
-        // a tag was never sealed or was truncated, so it must not pass as "locked".
-        if (blob_len < kAeadNonceSize + kAeadTagSize) return false;
-        if (static_cast<size_t>(blob_len) > r.remaining()) return false;
-        env.cipher_blob.resize(blob_len);
-        if (!r.read_bytes(env.cipher_blob.data(), blob_len)) return false;
+        if (ref.sub_bytes == 0 || ref.sub_bytes > kMaxManifestFileBytes) return false;
+        if (i > 0 && ref.key_id <= root.submanifests[i - 1].key_id) return false;
     }
-
     if (!r.at_end()) return false;
-    out = std::move(m);
+    out = std::move(root);
     return true;
 }
 
-bool save_manifest_file(const std::string& path, const Manifest& manifest) {
-    const auto bytes = serialize_manifest(manifest);
-    // An empty result means serialization refused (counts a u16 cannot hold): writing it
-    // would publish a 0-byte manifest instead of failing.
-    if (bytes.empty()) return false;
-    // Through the store's atomic write, like a patch image: a manifest is what a reader uses to
-    // locate every chunk, so a truncated one (crash mid-write, full disk) is worse than none -
-    // and a plain ofstream truncates the destination before it knows whether the write will fit.
-    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
-}
-
 bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
-    // magic (4) + fmt_ver (4) is the whole prefix this needs.
     if (!data || len < 8) return false;
     uint32_t magic = 0, fmt = 0;
     BinReader r(data, len);
@@ -876,15 +974,149 @@ bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ve
     return true;
 }
 
+bool save_root_manifest_file(const std::string& path, const RootManifest& root) {
+    const auto bytes = serialize_root_manifest(root);
+    if (bytes.empty()) return false;
+    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
+}
+
+bool load_root_manifest_file(const std::string& path, RootManifest& out) {
+    std::vector<uint8_t> buf;
+    if (!read_whole_manifest_file(path, buf)) return false;
+    return deserialize_root_manifest(buf.data(), buf.size(), out);
+}
+
+// ============================================================================
+// LocalBundle ("CLOC" fmt 1) & Complete Manifest I/O
+// ============================================================================
+std::vector<uint8_t> serialize_manifest(const Manifest& m) {
+    std::vector<size_t> order(m.submanifests.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return m.submanifests[a].key_id < m.submanifests[b].key_id;
+    });
+    for (size_t i = 1; i < order.size(); ++i) {
+        if (m.submanifests[order[i - 1]].key_id == m.submanifests[order[i]].key_id) {
+            return {};
+        }
+    }
+
+    BinWriter w;
+    w.write_u32(kLocalBundleMagic);
+    w.write_u32(kLocalBundleFmtVer);
+    w.write_u32(m.version);
+    w.write_u32(m.salt_id);
+    w.write_u32(static_cast<uint32_t>(order.size()));
+    for (size_t idx : order) {
+        const auto& sm = m.submanifests[idx];
+        if ((sm.local_flags & static_cast<uint8_t>(~kLocalSubFlagMerged)) != 0) return {};
+        const std::vector<uint8_t> sub_bytes = serialize_submanifest(sm);
+        if (sub_bytes.empty()) return {};
+        if (sub_bytes.size() > std::numeric_limits<uint32_t>::max()) return {};
+        w.write_u32(sm.key_id);
+        w.write_u8(sm.local_flags);
+        w.write_u32(static_cast<uint32_t>(sub_bytes.size()));
+        w.write_bytes(sub_bytes.data(), sub_bytes.size());
+    }
+    return w.take();
+}
+
+bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
+    if (!data && len > 0) return false;
+    BinReader r(data, len);
+    uint32_t magic = 0, fmt = 0;
+    if (!r.read_u32(magic) || magic != kLocalBundleMagic ||
+        !r.read_u32(fmt) || fmt != kLocalBundleFmtVer) {
+        return false;
+    }
+
+    Manifest m{};
+    uint32_t sub_count = 0;
+    if (!r.read_u32(m.version) || !r.read_u32(m.salt_id) || !r.read_u32(sub_count)) {
+        return false;
+    }
+    if (static_cast<size_t>(sub_count) > r.remaining() / kMinLocalSubHeaderBytes) {
+        return false;
+    }
+    m.submanifests.resize(sub_count);
+    for (uint32_t i = 0; i < sub_count; ++i) {
+        uint32_t key_id = 0, sub_len = 0;
+        uint8_t flags = 0;
+        if (!r.read_u32(key_id) || !r.read_u8(flags) || !r.read_u32(sub_len)) return false;
+        if ((flags & static_cast<uint8_t>(~kLocalSubFlagMerged)) != 0) return false;
+        if (i > 0 && key_id <= m.submanifests[i - 1].key_id) return false;
+        if (sub_len == 0 || static_cast<size_t>(sub_len) > r.remaining()) return false;
+        const uint8_t* sub_ptr = r.current();
+        SubManifest sub{};
+        if (!deserialize_submanifest(sub_ptr, sub_len, sub)) return false;
+        if (sub.key_id != key_id) return false;
+        sub.local_flags = flags;
+        if (!r.skip(sub_len)) return false;
+        m.submanifests[i] = std::move(sub);
+    }
+    if (!r.at_end()) return false;
+    out = std::move(m);
+    return true;
+}
+
+bool peek_local_bundle_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
+    if (!data || len < 8) return false;
+    uint32_t magic = 0, fmt = 0;
+    BinReader r(data, len);
+    if (!r.read_u32(magic) || magic != kLocalBundleMagic) return false;
+    if (!r.read_u32(fmt)) return false;
+    out_fmt_ver = fmt;
+    return true;
+}
+
+bool save_manifest_file(const std::string& path, const Manifest& manifest) {
+    const auto bytes = serialize_manifest(manifest);
+    if (bytes.empty()) return false;
+    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
+}
+
+bool load_manifest_file(const std::string& path, const PathLayout& layout, Manifest& out,
+                        const std::string& cdn_dir) {
+    std::vector<uint8_t> buf;
+    if (!read_whole_manifest_file(path, buf)) return false;
+    if (buf.size() < 8) return false;
+
+    uint32_t fmt = 0;
+    if (peek_local_bundle_fmt_ver(buf.data(), buf.size(), fmt)) {
+        return deserialize_manifest(buf.data(), buf.size(), out);
+    }
+    if (peek_manifest_fmt_ver(buf.data(), buf.size(), fmt)) {
+        RootManifest root{};
+        if (!deserialize_root_manifest(buf.data(), buf.size(), root)) return false;
+        const std::string root_dir =
+            cdn_dir.empty() ? infer_root_from_manifest_path(layout, path) : cdn_dir;
+
+        Manifest m{};
+        m.version = root.version;
+        m.salt_id = root.salt_id;
+        m.submanifests.reserve(root.submanifests.size());
+        for (const auto& ref : root.submanifests) {
+            const std::string sub_path = join_layout_path(
+                root_dir, submanifest_rel_path(layout, hash32_to_pack_hash16(ref.sub_blake3)));
+            std::vector<uint8_t> sub_buf;
+            if (!read_whole_manifest_file(sub_path, sub_buf)) return false;
+            if (sub_buf.size() != ref.sub_bytes) return false;
+            if (blake3_hash(sub_buf.data(), sub_buf.size()) != ref.sub_blake3) return false;
+            SubManifest sub{};
+            if (!deserialize_submanifest(sub_buf.data(), sub_buf.size(), sub)) return false;
+            if (sub.key_id != ref.key_id || sub.sub_version != ref.sub_version) return false;
+            sub.local_flags = 0;
+            m.submanifests.push_back(std::move(sub));
+        }
+        out = std::move(m);
+        return true;
+    }
+    return false;
+}
+
 bool load_manifest_file(const std::string& path, Manifest& out) {
-    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
-    const std::streamoff sz = ifs.tellg();
-    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxManifestFileBytes) return false;
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) return false;
-    return deserialize_manifest(buf.data(), buf.size(), out);
+    static const PathLayout kDefaultLayout{};
+    return load_manifest_file(path, kDefaultLayout, out, {});
 }
 
 // ---------------------------------------------------------------------------------------------

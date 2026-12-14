@@ -1,6 +1,6 @@
 # casvfs_cli 使用手册
 
-面向 **fmt 11**（全对象内容寻址 CAS + `release_vNNNN.json` 引用指针模型）。若与 `casvfs_cli --help` 输出不一致，以程序为准。
+面向 **CMNF fmt 12 / CSUB fmt 1 / CPAT fmt 3 / CLOC fmt 1**（按 `key_id` 拆分自包含 `SubManifest` + 全对象内容寻址 CAS + `release_vNNNN.json` 引用指针模型）。若与 `casvfs_cli --help` 输出不一致，以程序为准。
 
 ---
 
@@ -109,35 +109,37 @@ casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex
 所有需要上传 CDN 的不可变对象统一采用内容寻址（文件序列化后的 BLAKE3 摘要前 16 字节 -> 32 位小写十六进制），`pack` 严格**纯追加、零覆盖、不删任何历史文件**；按版本号命名的文件全部集中在元数据侧，其中 `release/release_vNNNN.json` 是唯一带版本号的发布入口和唯一 GC Root：
 
 - CDN 目录（`--out`，全部不可变对象，可设 `Cache-Control: immutable`）：
-  - 数据分卷：`pack/<32位小写hex>.bin`（默认 256 MiB 整卷冻结；未满尾卷下次发版自动 Copy-on-Append，不覆写旧分卷）
-  - 完整版本清单：`manifest/<32位小写hex>.bin`
-  - 增量补丁：`patch/<32位小写hex>.bin`（含单步补丁与 epoch roll-up 补丁）
+  - 数据分卷：`pack/<32位小写hex>.bin`（默认 256 MiB 整卷冻结；未满尾卷下次发版自动 Copy-on-Append，不覆写旧分卷；非零 `key_id` 优先装入早期冻结卷以减少尾卷滚动对活动信封的影响）
+  - 独立子清单：`submanifest/<32位小写hex>.bin`（`CSUB` fmt 1，按 `key_id` 自包含 `pack_table`、`download_plan` 与信封；未改动时跨版本直接复用哈希，零重传）
+  - 版本根索引：`manifest/<32位小写hex>.bin`（`CMNF` fmt 12，轻量索引列出各 `key_id` 的 `sub_version`、`sub_bytes`、`sub_blake3`）
+  - 增量补丁：`patch/<32位小写hex>.bin`（`CPAT` fmt 3，单 `key_id` 补丁，默认针对 `key_id = 0`；含单步补丁与 epoch roll-up 补丁，`deleted_paths` 加密存储在 AEAD 密文内）
 - CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`）：
-  - 发布入口 / GC Root：`release/release_v0100.json`（唯一带版本号的入口指针，记录 `manifest` / `patches` / `rollup_patches` 的 `blake3` 与本次新增的 `upload_files`）
+  - 发布入口 / GC Root：`release/release_v0100.json`（唯一带版本号的入口指针，记录 `manifest` / `submanifests` / `patches` / `rollup_patches` 的 `blake3` 与本次新增的 `upload_files`）
   - 构建记录：`build/build_v0100.conf`（每个版本都写，脱敏后的生效配置）
   - 增量加速侧车：`md5/manifest_v0100.md5.zst`（按版本号独立命名，zstd 压缩存储，便于 `retain` 按存量版本同步回收）
 
 **自定义输出路径布局（`common.conf`）**
 
-以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可在 `common.conf` 顶层（全局段）配置以下 6 个相对路径模板（同时支持同名 CLI 参数 `--pack-path` 等临时覆盖）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` 共享同一套配置：
+以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可在 `common.conf` 顶层（全局段）配置以下 7 个相对路径模板（同时支持同名 CLI 参数 `--pack-path` / `--submanifest-path` 等临时覆盖）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` / `gc` / `inspect` 共享同一套配置：
 
 ```ini
 # common.conf（顶层全局段，模板相对于 --out / --meta-dir / --cdn，不会按 .conf 目录重定位）
-pack-path     = pack/<hash>.bin
-manifest-path = manifest/<hash>.bin
-patch-path    = patch/<hash>.bin
-release-path  = release/release_v<version>.json
-build-path    = build/build_v<version>.conf
-md5-path      = md5/manifest_v<version>.md5.zst
+pack-path        = pack/<hash>.bin
+submanifest-path = submanifest/<hash>.bin
+manifest-path    = manifest/<hash>.bin
+patch-path       = patch/<hash>.bin
+release-path     = release/release_v<version>.json
+build-path       = build/build_v<version>.conf
+md5-path         = md5/manifest_v<version>.md5.zst
 ```
 
 上面的值是默认布局，只为了说明写法；不改配置就是这些。
 
 - **可用占位符与默认最小补零宽度**：
-  - `<hash>`：内容寻址哈希（32 位小写十六进制，BLAKE3 前 16 字节）。**`pack-path`、`manifest-path`、`patch-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定。
+  - `<hash>`：内容寻址哈希（32 位小写十六进制，BLAKE3 前 16 字节）。**`pack-path`、`submanifest-path`、`manifest-path`、`patch-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定。
   - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），用于 `release-path`、`build-path`、`md5-path`。
 - **自定义补零宽度**：支持 `<version:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零。
-- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），六个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
+- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），七个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
 
 `--max-pack-size <bytes>` 控制单卷冻结阈值，默认 `CASVFS_CDN_SEAL_VOLUME_BYTES`（`256 MiB`），设为 `0` 关闭分卷（全部写入单个未封卷，每次发版重写该唯一尾卷）。单个大于阈值的块允许独占一冻结卷。
 
@@ -155,7 +157,11 @@ md5-path      = md5/manifest_v<version>.md5.zst
   "mode": "delta",
   "salt_id": 1,
   "published_at": "2026-12-04T09:15:30Z",
-  "manifest": { "bytes": 28412900, "blake3": "a1b2..." },
+  "manifest": { "bytes": 116, "blake3": "a1b2..." },
+  "submanifests": [
+    { "key_id": 0, "sub_version": 103, "bytes": 28412900, "blake3": "1234..." },
+    { "key_id": 20101, "sub_version": 100, "bytes": 410200, "blake3": "5678..." }
+  ],
   "content_hash": "d4e5...",
   "packs": {
     "kind": "delta",
@@ -165,17 +171,18 @@ md5-path      = md5/manifest_v<version>.md5.zst
   },
   "envelope_content_hashes": { "0": "112233...", "9": "445566..." },
   "patches": [
-    { "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
-    { "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
-    { "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
+    { "key_id": 0, "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
+    { "key_id": 0, "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
+    { "key_id": 0, "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
   ],
   "patch_anchor": 100,
   "rollup_patches": [
-    { "from": 100, "to": 103, "patch_id": 1, "bytes": 62400,  "blake3": "1122aa...", "sealed": false }
+    { "key_id": 0, "from": 100, "to": 103, "patch_id": 1, "bytes": 62400,  "blake3": "1122aa...", "sealed": false }
   ],
   "retained_versions": [100, 101, 102],
   "upload_files": [
     "pack/0123456789abcdef0123456789abcdef.bin",
+    "submanifest/1234....bin",
     "manifest/a1b2....bin",
     "patch/ddeeff....bin",
     "patch/1122aa....bin"
@@ -450,12 +457,10 @@ casvfs_cli activate --store <dir> --manifest <path> [--tag T...] [--file P...] [
 
 ```bash
 casvfs_cli make-patch --from <manifestA.bin> --to <manifestB.bin> \
-                      --out <dir> [--patch <id>] --key id:hex... [--max-files N] [--level N]
+                      --out <dir> [--key-id <N>] [--patch <id>] --key <N>:<hex> [--max-files N] [--level N]
 ```
 
-需要**两个版本所有信封的密钥**。产物为内容寻址的 `patch/<32hex>.bin`（`--patch` 缺省为 `1`）。
-
-patch 只描述「文件表从 A 到 B 的差量」：变了的文件带新块，删掉的文件进墓碑列表。构造算法在 `docs/casvfs_patch_design.md`。
+只对单个 `key_id`（`--key-id`，缺省 `0`）计算两版本间的文件表差量，因此**只需要该 `key_id` 的密钥**（无需其他活动信封密钥）。产物为内容寻址的 `CPAT` fmt 3 `patch/<32hex>.bin`（`--patch` 缺省为 `1`），自带独立 `pack_table` 并将 `deleted_paths` 加密存于 AEAD 密文内。构造算法在 `docs/casvfs_patch_design.md`。
 
 ### 3.6 `dump` — 导出明文
 
@@ -503,12 +508,13 @@ casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--js
 
 以 `--meta-dir`（缺省 `--cdn`）下所有现存 `release/release_vNNNN.json` 为**唯一 GC Root**，执行严格三段式 **Mark → Verify → Sweep**，**完全不依赖文件 mtime 或系统时钟**（同一磁盘状态多次运行结果 100% 一致）：
 
-1. **Mark（标活）**：解析全部 `release/release_vNNNN.json`（任一 JSON 损坏、版本号冲突、或目录为空无任何 release 时立即失败中止）：
-   - 保活该版本的 `manifest/<hash>.bin`、`build/build_vNNNN.conf`、`md5/manifest_vNNNN.md5.zst`；
-   - 保活该版本声明的全部 `patches[]` 与 `rollup_patches[]` 对应的 `patch/<hash>.bin`；
-   - 反序列化上述 `manifest` 与 `patch`，保活其中 `pack_table` 引用的全部 `pack/<hash>.bin`。
-2. **Verify（验活）**：对全部保活对象校验磁盘文件存在且大小完全匹配（`pack` 匹配 `pack_size`、`manifest`/`patch` 匹配 release JSON 中的 `bytes`）；传入 `--verify-hash` 时额外流式复算所有保活 `manifest`、`patch`、`pack` 的 BLAKE3（`manifest`/`patch` 校验完整 32 字节，`pack` 校验前 16 字节与文件名一致）。**只要任一在役版本或任一被引用对象缺失、截断或哈希不符，立即返回非零并中止，绝不删除任何文件。**
-3. **Sweep（清除）**：仅扫描 `pack/`、`manifest/`、`patch/`、`build/`、`md5/` 中符合对应路径模板的未被标活文件（绝不触碰 `release/` 或非模板文件）。默认 dry-run 只报告待删清单与字节数；传入 `--apply` 后才真正执行删除。
+1. **Mark（三层标活）**：解析全部 `release/release_vNNNN.json`（任一 JSON 损坏、版本号冲突、或目录为空无任何 release 时立即失败中止）：
+   - 保活该版本的 `manifest/<hash>.bin`（`RootManifest`）、`build/build_vNNNN.conf`、`md5/manifest_vNNNN.md5.zst`；
+   - 反序列化 `RootManifest` 并核对与 `release_vNNNN.json` 中 `submanifests[]` 一致，保活全部 `submanifest/<hash>.bin`（`SubManifest`）；
+   - 保活该版本声明的全部 `patches[]` 与 `rollup_patches[]` 对应的 `patch/<hash>.bin`（`SubPatch`）；
+   - 反序列化上述 `SubManifest` 与 `SubPatch`，保活各自 `pack_table` 引用的全部 `pack/<hash>.bin`。
+2. **Verify（验活）**：对全部保活对象校验磁盘文件存在且大小完全匹配（`pack` 匹配 `pack_size`、`manifest`/`submanifest`/`patch` 匹配对应声明字节数）；传入 `--verify-hash` 时额外流式复算所有保活 `manifest`、`submanifest`、`patch`、`pack` 的 BLAKE3（前三种校验完整 32 字节，`pack` 校验前 16 字节与文件名一致）。**只要任一在役版本或任一被引用对象缺失、截断或哈希不符，立即返回非零并中止，绝不删除任何文件。**
+3. **Sweep（清除）**：仅扫描 `pack/`、`submanifest/`、`manifest/`、`patch/`、`build/`、`md5/` 中符合对应路径模板的未被标活文件（绝不触碰 `release/` 或非模板文件）。默认 dry-run 只报告待删清单与字节数；传入 `--apply` 后才真正执行删除。
 
 **下线历史版本的运维流程**：
 
@@ -528,7 +534,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 
 | `scope` | 位置 | 能否直接删对象存储 |
 |---|---|---|
-| `cdn` | `--cdn` 下的 `pack/`、`manifest/`、`patch/` | 可以 |
+| `cdn` | `--cdn` 下的 `pack/`、`submanifest/`、`manifest/`、`patch/` | 可以 |
 | `meta` | `--meta-dir` 下的 `build/`、`md5/` | 通常不能，这些是构建机本地元数据 |
 
 `--meta-dir` 和 `--cdn` 分开放时（元数据留本地、只有 `--cdn` 同步到 OSS/S3），CI 脚本要按 `scope == "cdn"` 过滤，否则会把 `build/build_vNNNN.conf` 这类路径也发给对象存储。
@@ -675,10 +681,10 @@ casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn
 **CDN 全对象不可变，以 `release_vNNNN.json` 为唯一发布与回收入口。**
 
 每次 `pack` 纯追加产出新的 `<32hex>.bin` 对象并在 `release_vNNNN.json` 中输出 `upload_files` 清单：
-- **上传顺序是有意的**：`upload_files` 只列出本次写入的不可变对象（`pack/`、`manifest/`、`patch/`），**不含** `release_vNNNN.json` 自己。先按清单上传全部对象，最后才上传 `release_vNNNN.json`——反过来会让客户端在对象就位之前就发现新版本入口，读到悬空引用。
+- **上传顺序是有意的**：`upload_files` 只列出本次写入的不可变对象（`pack/`、`submanifest/`、`manifest/`、`patch/`），**不含** `release_vNNNN.json` 自己。先按清单上传全部对象，最后才上传 `release_vNNNN.json`——反过来会让客户端在对象就位之前就发现新版本入口，读到悬空引用。
 - 不会覆盖任何旧对象，不存在新旧版本并发读冲突。
-- 客户端总是从 `release_v<latest>.json` 读取 `manifest.blake3` / `patches[].blake3` / `rollup_patches[].blake3` 并用 `casvfs_blake3()` 校验。
-- 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`manifest/`、`patch/`、`build/`、`md5/`。
+- 客户端总是从 `release_v<latest>.json` 读取 `manifest.blake3` / `submanifests[].blake3` / `patches[].blake3` / `rollup_patches[].blake3` 并用 `casvfs_blake3()` 校验。
+- 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`submanifest/`、`manifest/`、`patch/`、`build/`、`md5/`。
 
 **`verify` 把「pack 缺失」提前到发版时。** `verify --manifest <version|path> --cdn <dir> [--meta-dir <dir>]` 逐分卷检查存在性与字节区间覆盖，返回非零就是客户端会遇到的 404。
 

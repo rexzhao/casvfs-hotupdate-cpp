@@ -54,6 +54,21 @@ bool open_envelope_compact(const ManifestEnvelope& env,
                            const std::string& expected_aad,
                            CompactEnvelopeData& out);
 
+// Opens a SubManifest ("CSUB" v1) directly into CompactEnvelopeData, setting download_plan and
+// pack_table pointers to point into `sub`. Implemented in src/manifest.cpp.
+bool open_submanifest_compact(const SubManifest& sub,
+                              const Key32& key,
+                              CompactEnvelopeData& out);
+
+struct PatchManifest;
+
+// Opens a CPAT v3 SubPatch directly into sorted deleted_paths + CompactEnvelopeData, setting
+// download_plan and pack_table pointers to point into `patch`. Implemented in src/patch.cpp.
+bool open_patch_envelope_compact(const PatchManifest& patch,
+                                 const Key32& key,
+                                 std::vector<std::string>& out_deleted_paths,
+                                 CompactEnvelopeData& out);
+
 // Streams canonical envelope content hash directly from CompactEnvelopeData slices without
 // materializing FileEntry vectors or a giant contiguous byte buffer. Implemented in src/manifest.cpp.
 struct CompactFileRef {
@@ -710,6 +725,8 @@ struct TargetPlanCache {
     };
 
     uint32_t                         base_version = 0;
+    uint32_t                         tip_version  = 0;
+    size_t                           sub_count    = 0;
     size_t                           patch_count  = 0;
     Hash32                           keyring_digest{};
     std::vector<CompactEnvelopeData> envelopes;

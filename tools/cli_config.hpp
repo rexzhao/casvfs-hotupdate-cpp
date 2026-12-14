@@ -46,9 +46,10 @@ inline const std::vector<OptionSpec>& all_options() {
         {"max-pack-size", true},   {"meta-dir", true},
         {"prev-pack-dir", true},   {"compact-dead-ratio", true},
         {"max-compact-volumes", true}, {"force-compact-all", false},
-        {"pack-path", true},       {"manifest-path", true},   {"release-path", true},
-        {"build-path", true},      {"patch-path", true},      {"md5-path", true},
-        {"key", true},
+        {"pack-path", true},       {"manifest-path", true},   {"submanifest-path", true},
+        {"release-path", true},    {"build-path", true},      {"patch-path", true},
+        {"md5-path", true},
+        {"key", true},             {"key-id", true},
         {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
         {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
@@ -87,28 +88,29 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "assume-transform-unchanged", "no-patch", "patch-id", "reuse-same-version",
         "no-patch-rollup", "patch-rollup-max-steps", "patch-rollup-size-ratio",
         "transform-options", "transform-dll", "no-transform",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
-    // make-patch reads two published releases and writes the delta. It packs nothing, so none
-    // of pack's input options apply - only the three paths, the identity and the keys.
-    // No --cdn: a patch is derived from two manifest files, and every chunk it names already
-    // lives in the packs those manifests describe.
+    // make-patch reads two published releases and writes a per-key_id SubPatch (default key_id=0).
     static const std::vector<std::string> make_patch = {
-        "from", "to", "out", "patch", "max-files", "level", "key",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
+        "from", "to", "out", "patch", "key-id", "max-files", "level", "key",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "exclude-tag",
         "file", "key", "locked-key-id", "seed",
         // --cdn / --meta-dir resolve bare version numbers in --manifest via release json.
         "cdn", "meta-dir", "patch",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
     static const std::vector<std::string> sync = {
         "store", "cdn", "meta-dir", "manifest", "key",
         "max-gap", "max-range", "max-vol", "delay", "tag", "exclude-tag", "file", "patch",
         "locked-key-id", "seed", "activate", "progress",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "exclude-tag", "status",
@@ -116,21 +118,30 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     // activate takes the manifest by path (or bare version via --cdn/--meta-dir) and the filter.
     static const std::vector<std::string> activate = {"store", "manifest", "cdn", "out", "meta-dir",
                                                       "tag", "exclude-tag", "file", "key", "seed",
-                                                      "pack-path", "manifest-path", "release-path",
+                                                      "pack-path", "manifest-path",
+                                                      "submanifest-path", "release-path",
                                                       "build-path", "patch-path", "md5-path"};
     static const std::vector<std::string> gc = {
         "store", "threshold", "max-volumes", "tag", "exclude-tag", "file", "keep-manifest",
         "key", "seed",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
     static const std::vector<std::string> rebuild = {"store"};
-    static const std::vector<std::string> inspect = {"manifest", "key"};
+    static const std::vector<std::string> inspect = {
+        "manifest", "key",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
+    };
     static const std::vector<std::string> retain = {
         "cdn", "out", "meta-dir", "verbose", "apply", "json", "verify-hash",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
     static const std::vector<std::string> verify = {
         "manifest", "cdn", "out", "meta-dir",
-        "pack-path", "manifest-path", "release-path", "build-path", "patch-path", "md5-path",
+        "pack-path", "manifest-path", "submanifest-path", "release-path", "build-path",
+        "patch-path", "md5-path",
     };
     static const std::vector<std::string> diff = {"old", "new", "min", "avg", "max"};
 

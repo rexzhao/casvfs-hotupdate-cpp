@@ -89,26 +89,40 @@ struct SyncFilter {
 // it is not serving, plan what that version still needs, download it, and only then switch. The
 // file table is materialised once, at activation.
 struct ReleaseTarget {
-    // version == 0 means "nothing": an unmounted store, or a handle that was never given a base.
-    Manifest                  base;
+    // Base LocalBundle/Manifest holding the mounted or attached SubManifests (version == 0 means empty).
+    Manifest                   base;
+    // Optional CDN RootManifest ("CMNF" v12) driving target version, required SubManifestRefs,
+    // unchanged-SubManifest reuse, and retired key_id removal.
+    RootManifest               target_root;
+    bool                       has_target_root = false;
+    // Per-key_id contiguous SubPatch chains (each patch edits a single key_id).
     std::vector<PatchManifest> patches;
 
-    uint32_t tip_version() const {
-        return patches.empty() ? base.version : patches.back().target_version;
+    // Current tip sub_version for a single key_id (0 if key_id is absent from base).
+    uint32_t tip_sub_version(uint32_t key_id) const {
+        const SubManifest* sub = base.find_submanifest(key_id);
+        if (!sub) return 0;
+        uint32_t cur = sub->sub_version;
+        for (const auto& p : patches) {
+            if (p.key_id == key_id) cur = p.target_version;
+        }
+        return cur;
     }
 
-    // True when each patch starts where the previous one ended, and the first starts at `base`.
-    // Checked before merging or activating: a gap means the chain describes a release that was
-    // never produced, and merging it would silently apply a step to the wrong content.
-    bool is_contiguous() const {
-        uint32_t expected = base.version;
+    // Overall release version represented by this target.
+    uint32_t tip_version() const {
+        uint32_t tip = has_target_root ? target_root.version : base.version;
+        if (base.version > tip) tip = base.version;
         for (const auto& p : patches) {
-            if (p.base_version != expected) return false;
-            if (p.target_version == p.base_version) return false;
-            expected = p.target_version;
+            if (p.target_version > tip) tip = p.target_version;
         }
-        return true;
+        return tip;
     }
+
+    // True when every key_id's patches form a contiguous chain starting at its base SubManifest's
+    // sub_version, and (if has_target_root) every SubManifestRef in target_root is satisfied.
+    bool is_contiguous() const;
+    bool validate(std::string* why = nullptr) const;
 };
 
 struct FileTableSnapshot;
@@ -280,6 +294,26 @@ public:
     // contiguous, or an envelope that had a key and still would not open, is refused.
     bool activate_target(const ReleaseTarget& target, std::string* why = nullptr);
 
+    // Persistently activates a target: merges patched unlocked SubManifests into locally re-sealed
+    // SubManifests (kLocalSubFlagMerged), preserves unpatched/locked SubManifests verbatim without
+    // requiring their keys, atomically writes a single LocalBundle ("CLOC" v1) to
+    // current_manifest.bin, and clears applied_patches_.
+    // On any failure, the previously mounted state and on-disk current_manifest.bin are untouched.
+    // `out_err_code`, when provided, receives CASVFS_OK / CASVFS_ERR_INVALID_ARG / CASVFS_ERR_CRYPTO / CASVFS_ERR_IO.
+    bool activate_target_persist(const ReleaseTarget& target,
+                                 std::string* why = nullptr,
+                                 int32_t* out_err_code = nullptr);
+
+    // Serializes the merged LocalBundle ("CLOC" v1) for `target` without modifying the mounted
+    // engine or touching disk. Unpatched locked SubManifests are carried verbatim without keys;
+    // returns false with CASVFS_ERR_CRYPTO only if a patched key_id is locked or fails auth.
+    // Note: the returned CLOC bytes (and any merged SubManifest inside) are client-local state
+    // whose bytes and BLAKE3 digest intentionally differ from CDN manifest/submanifest objects.
+    bool serialize_target_manifest(const ReleaseTarget& target,
+                                   std::vector<uint8_t>& out_bytes,
+                                   std::string* why = nullptr,
+                                   int32_t* out_err_code = nullptr) const;
+
     // The mounted release plus its applied patches, as a target.
     ReleaseTarget current_target() const;
 
@@ -395,14 +429,20 @@ private:
     // consumed by publish_compact_layers_locked(), which does no crypto at all.
     struct CompactOpenedLayer {
         std::vector<CompactEnvelopeData> envelopes;
-        // A patch's tombstones; null for the base release, which has none.
-        const std::vector<std::string>*  tombstones = nullptr;
+        // Decrypted tombstones for a single-key_id SubPatch layer (empty for base layer).
+        std::vector<std::string>         tombstones;
+        uint32_t                         patch_key_id = 0;
+        bool                             is_patch     = false;
         // key_ids whose envelope had a key and still would not authenticate.
         std::unordered_set<uint32_t>     unreadable_keys;
         // key_ids whose envelope had no key (locked).
         std::unordered_set<uint32_t>     locked_keys;
     };
     void publish_compact_layers_locked(std::vector<CompactOpenedLayer> layers) const;
+    bool merge_target_to_local_bundle_locked(const ReleaseTarget& target,
+                                             Manifest& out_bundle,
+                                             std::string* why,
+                                             int32_t* out_err_code) const;
     // Builds a FileTableSnapshot from already-opened compact layers without requiring state_mu_.
     // When `out_env_hashes` is non-null, streams canonical envelope content hashes at the same time.
     std::shared_ptr<FileTableSnapshot> build_snapshot_from_layers(
@@ -481,10 +521,12 @@ private:
     // when add_key() replaces an existing key with different bytes so open handles from a revoked
     // key stay invalid even if the same key_id is added again later.
     std::unordered_map<uint32_t, uint64_t> key_epochs_;
-    // Lightweight metadata for the mounted base release (current_manifest.bin is NOT kept in RAM;
-    // reloaded transiently from current_manifest_source_path_ only on key change, patch, or GC
-    // with locked/unreadable envelopes or applied patches).
-    uint32_t    current_version_ = 0;
+    // Lightweight metadata for the mounted release:
+    // - current_version_ is the logical tip version (mounted release + applied patches).
+    // - current_base_version_ is the version of the on-disk LocalBundle (current_manifest.bin),
+    //   kept separate so same_base checks and rebind hints never break when patches are applied.
+    uint32_t    current_version_      = 0;
+    uint32_t    current_base_version_ = 0;
     Hash32      current_manifest_image_hash_{};
     std::string current_manifest_source_path_;
     bool        has_current_release_ = false;

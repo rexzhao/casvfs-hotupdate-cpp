@@ -1,5 +1,6 @@
 #pragma once
 
+#include "casvfs/path_layout.hpp"
 #include "casvfs/types.hpp"
 #include <map>
 #include <string>
@@ -79,21 +80,56 @@ bool open_envelope(const ManifestEnvelope& env,
                    const std::string& expected_aad,
                    std::vector<FileEntry>& out_entries);
 
-// Serialize / deserialize a full Manifest image. The reader accepts exactly kManifestFmtVer and
-// reports anything else as unreadable; use peek_manifest_fmt_ver() to tell "another version" apart
-// from "corrupt" before blaming the file.
+// Canonical AAD for a SubManifest ("CSUB" v1): "sub:v<sub_version>:key<key_id>".
+std::string submanifest_envelope_aad(uint32_t sub_version, uint32_t key_id);
+
+// Seal a self-contained per-key_id SubManifest ("CSUB" v1).
+// Returns an empty-cipher SubManifest if serialization fails (e.g. chunk missing from plan or
+// invalid pack_table/download_plan bounds).
+SubManifest seal_submanifest(uint32_t key_id,
+                             uint32_t sub_version,
+                             uint32_t salt_id,
+                             const Key32& key,
+                             const std::vector<FileEntry>& entries,
+                             const std::vector<PackVolumeEntry>& pack_table,
+                             const std::vector<DownloadPlanEntry>& download_plan,
+                             int compression_level = 3);
+
+// Open a SubManifest using its canonical submanifest_envelope_aad(sub.sub_version, sub.key_id).
+bool open_submanifest(const SubManifest& sub,
+                      const Key32& key,
+                      std::vector<FileEntry>& out_entries);
+
+// ---- SubManifest ("CSUB" fmt 1, CDN file submanifest/<32hex>.bin) ----
+std::vector<uint8_t> serialize_submanifest(const SubManifest& sub);
+bool deserialize_submanifest(const uint8_t* data, size_t len, SubManifest& out);
+bool peek_submanifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
+bool save_submanifest_file(const std::string& path, const SubManifest& sub);
+bool load_submanifest_file(const std::string& path, SubManifest& out);
+
+// ---- RootManifest ("CMNF" fmt 12, CDN file manifest/<32hex>.bin) ----
+std::vector<uint8_t> serialize_root_manifest(const RootManifest& root);
+bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& out);
+// Reads just the format version out of a RootManifest ("CMNF") image.
+bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
+bool save_root_manifest_file(const std::string& path, const RootManifest& root);
+bool load_root_manifest_file(const std::string& path, RootManifest& out);
+
+// ---- LocalBundle / complete in-memory Manifest ("CLOC" fmt 1, local current_manifest.bin) ----
+// Serialize / deserialize a LocalBundle ("CLOC" v1) image embedding all SubManifests.
 std::vector<uint8_t> serialize_manifest(const Manifest& manifest);
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out);
+bool peek_local_bundle_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
 
-// Reads just the format version out of a manifest image. Use it to tell "this file is a
-// manifest from an older/other format version" apart from "this file is corrupt or
-// not a manifest at all": deserialize_manifest() only reports a plain bool, so callers
-// that want to explain a refusal need this cheap probe. Returns false when the image
-// is too short or does not start with the CMNF magic (so out_fmt_ver is meaningless).
-bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
-
+// Writes a LocalBundle ("CLOC" v1) atomically.
 bool save_manifest_file(const std::string& path, const Manifest& manifest);
+
+// Loads either a LocalBundle ("CLOC" v1) directly OR a CDN RootManifest ("CMNF" v12),
+// automatically loading and BLAKE3-verifying every referenced submanifest/<32hex>.bin.
+// When `cdn_dir` is empty for a CMNF file, the CDN root is inferred from `path` via `layout`.
 bool load_manifest_file(const std::string& path, Manifest& out);
+bool load_manifest_file(const std::string& path, const PathLayout& layout, Manifest& out,
+                        const std::string& cdn_dir = {});
 
 // ---------------------------------------------------------------------------------------------
 // Canonical content hash
