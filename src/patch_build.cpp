@@ -1,4 +1,5 @@
-// Building a single-key_id SubPatch (CPAT fmt 3) from two published releases - offline only.
+// Building a keyless Sorted-CDC shard-delta PatchManifest (CPAT fmt 4) from two CMNF fmt 13
+// releases — offline only, zero keys required.
 #include "casvfs/patch.hpp"
 
 #include "casvfs/crypto.hpp"
@@ -7,11 +8,7 @@
 #include "fs_utf8.hpp"
 #include "pack_name.hpp"
 
-#include <algorithm>
-#include <filesystem>
 #include <fstream>
-#include <map>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -19,15 +16,14 @@ namespace casvfs {
 
 namespace {
 
-bool same_file(const FileEntry& a, const FileEntry& b) {
-    if (a.raw_size != b.raw_size) return false;
-    if (a.tags != b.tags) return false;
-    if (a.chunks.size() != b.chunks.size()) return false;
-    for (size_t i = 0; i < a.chunks.size(); ++i) {
-        if (a.chunks[i].chunk_id != b.chunks[i].chunk_id) return false;
-        if (a.chunks[i].raw_offset != b.chunks[i].raw_offset) return false;
-        if (a.chunks[i].raw_len != b.chunks[i].raw_len) return false;
-        if (a.chunks[i].flags != b.chunks[i].flags) return false;
+bool pack_tables_equal(const std::vector<PackVolumeEntry>& a,
+                       const std::vector<PackVolumeEntry>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].pack_hash != b[i].pack_hash || a[i].byte_size != b[i].byte_size ||
+            a[i].flags != b[i].flags) {
+            return false;
+        }
     }
     return true;
 }
@@ -65,9 +61,115 @@ bool read_back_and_verify(const std::string& path, size_t expected_size, const H
 
 } // namespace
 
-bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, std::string& err) {
+bool build_patch_in_memory(const Manifest& from,
+                           const Manifest& to,
+                           uint32_t patch_id,
+                           uint32_t max_shards,
+                           PatchManifest& out_patch,
+                           PatchBuildReport& out_report,
+                           std::string& out_error) {
+    out_patch  = PatchManifest{};
+    out_report = PatchBuildReport{};
+    out_error.clear();
+
+    if (from.version == to.version) {
+        out_error = "the two releases are the same version (v" + std::to_string(from.version) + ")";
+        return false;
+    }
+
+    const std::vector<uint8_t> from_bytes = serialize_manifest(from);
+    if (from_bytes.empty()) {
+        out_error = "from release: cannot serialize CMNF v13 manifest";
+        return false;
+    }
+    const std::vector<uint8_t> to_bytes = serialize_manifest(to);
+    if (to_bytes.empty()) {
+        out_error = "to release: cannot serialize CMNF v13 manifest";
+        return false;
+    }
+
+    const Hash32 base_hash   = blake3_hash(from_bytes.data(), from_bytes.size());
+    const Hash32 target_hash = blake3_hash(to_bytes.data(), to_bytes.size());
+
+    std::vector<ShardKey16> base_keys;
+    base_keys.reserve(from.shards.size());
+    std::unordered_set<ShardKey16, ShardKey16Hash> base_key_set;
+    base_key_set.reserve(from.shards.size());
+    for (const auto& sh : from.shards) {
+        const ShardKey16 sk = compute_shard_key(sh, from.pack_table);
+        if (!base_key_set.insert(sk).second) {
+            out_error = "from release: duplicate ShardKey16";
+            return false;
+        }
+        base_keys.push_back(sk);
+    }
+
+    std::vector<ShardKey16> target_keys;
+    target_keys.reserve(to.shards.size());
+    std::unordered_set<ShardKey16, ShardKey16Hash> target_key_set;
+    target_key_set.reserve(to.shards.size());
+    std::vector<EnvelopeShard> new_shards;
+
+    uint64_t reused_count = 0;
+    for (const auto& sh : to.shards) {
+        const ShardKey16 sk = compute_shard_key(sh, to.pack_table);
+        if (!target_key_set.insert(sk).second) {
+            out_error = "to release: duplicate ShardKey16";
+            return false;
+        }
+        target_keys.push_back(sk);
+        if (base_key_set.find(sk) != base_key_set.end()) {
+            ++reused_count;
+        } else {
+            new_shards.push_back(sh);
+        }
+    }
+
+    const uint32_t effective_pid = (patch_id != 0) ? patch_id : 1u;
+    out_report.base_version   = from.version;
+    out_report.target_version = to.version;
+    out_report.patch_id       = effective_pid;
+    out_report.shards_total   = to.shards.size();
+    out_report.shards_reused  = reused_count;
+    out_report.shards_changed = new_shards.size();
+
+    if (new_shards.empty() && target_keys == base_keys &&
+        pack_tables_equal(from.pack_table, to.pack_table) && from.salt_id == to.salt_id) {
+        out_report.identical      = true;
+        out_report.skipped_reason = "the two releases have identical shards and pack table";
+        return true;
+    }
+
+    const uint64_t removed_shards =
+        (from.shards.size() >= reused_count) ? (from.shards.size() - reused_count) : 0u;
+    if (max_shards > 0 && new_shards.size() + removed_shards > max_shards) {
+        out_report.skipped_reason =
+            std::to_string(new_shards.size() + removed_shards) +
+            " shard(s) differ, over the --max-shards limit of " +
+            std::to_string(max_shards) + "; this is a release, not a hotfix";
+        return true;
+    }
+
+    PatchManifest patch{};
+    patch.base_version           = from.version;
+    patch.target_version         = to.version;
+    patch.patch_id               = effective_pid;
+    patch.salt_id                = to.salt_id;
+    patch.base_manifest_blake3   = base_hash;
+    patch.target_manifest_blake3 = target_hash;
+    patch.target_pack_table      = to.pack_table;
+    patch.target_shard_keys      = std::move(target_keys);
+    patch.new_shards             = std::move(new_shards);
+
+    out_patch = std::move(patch);
+    return true;
+}
+
+bool build_patch_between(const PatchBuildOptions& opts,
+                         PatchBuildReport& out,
+                         std::string& err) {
     out = PatchBuildReport{};
-    out.key_id = opts.key_id;
+    err.clear();
     if (!validate_layout(opts.path_layout, err)) return false;
 
     Manifest from_m{};
@@ -80,143 +182,13 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
         err = "to release: cannot read manifest " + opts.to_manifest;
         return false;
     }
-    if (from_m.version == to_m.version) {
-        err = "the two releases are the same version (v" + std::to_string(from_m.version) + ")";
+
+    PatchManifest patch{};
+    if (!build_patch_in_memory(from_m, to_m, opts.patch_id, opts.max_shards, patch, out, err)) {
         return false;
     }
-
-    const SubManifest* from_sub = from_m.find_submanifest(opts.key_id);
-    const SubManifest* to_sub   = to_m.find_submanifest(opts.key_id);
-    if (from_sub == nullptr) {
-        err = "from release has no submanifest for key_id=" + std::to_string(opts.key_id);
-        return false;
-    }
-    if (to_sub == nullptr) {
-        err = "to release has no submanifest for key_id=" + std::to_string(opts.key_id);
-        return false;
-    }
-
-    out.version_from = from_sub->sub_version;
-    out.version_to   = to_sub->sub_version;
-
-    const auto kit = opts.keys.find(opts.key_id);
-    if (kit == opts.keys.end()) {
-        err = "no --key provided for key_id=" + std::to_string(opts.key_id);
-        return false;
-    }
-
-    std::vector<FileEntry> from_entries;
-    std::vector<FileEntry> to_entries;
-    if (!open_submanifest(*from_sub, kit->second, from_entries)) {
-        err = "from release: key_id=" + std::to_string(opts.key_id) +
-              " does not open its submanifest";
-        return false;
-    }
-    if (!open_submanifest(*to_sub, kit->second, to_entries)) {
-        err = "to release: key_id=" + std::to_string(opts.key_id) +
-              " does not open its submanifest";
-        return false;
-    }
-
-    std::map<std::string, const FileEntry*> from_map;
-    for (const auto& fe : from_entries) from_map[fe.virtual_path] = &fe;
-    std::map<std::string, const FileEntry*> to_map;
-    for (const auto& fe : to_entries) to_map[fe.virtual_path] = &fe;
-
-    std::vector<FileEntry> changed;
-    std::vector<std::string> deleted;
-    for (const auto& kv : to_map) {
-        const auto it = from_map.find(kv.first);
-        if (it == from_map.end()) {
-            ++out.files_added;
-            changed.push_back(*kv.second);
-            continue;
-        }
-        if (!same_file(*it->second, *kv.second)) {
-            ++out.files_changed;
-            changed.push_back(*kv.second);
-        } else {
-            ++out.files_unchanged;
-        }
-    }
-    for (const auto& kv : from_map) {
-        if (to_map.find(kv.first) == to_map.end()) {
-            ++out.files_deleted;
-            deleted.push_back(kv.first);
-        }
-    }
-    std::sort(deleted.begin(), deleted.end());
-
-    if (changed.empty() && deleted.empty()) {
-        out.skipped_reason = "the two releases have identical file tables for key_id=" +
-                             std::to_string(opts.key_id);
+    if (!out.skipped_reason.empty()) {
         return true;
-    }
-    if (from_sub->sub_version == to_sub->sub_version) {
-        err = "key_id=" + std::to_string(opts.key_id) +
-              " differs between releases but both declare sub_version=" +
-              std::to_string(from_sub->sub_version);
-        return false;
-    }
-    if (opts.max_files > 0 && changed.size() + deleted.size() > opts.max_files) {
-        out.skipped_reason = std::to_string(changed.size() + deleted.size()) +
-                             " file(s) differ, over the --max-files limit of " +
-                             std::to_string(opts.max_files) +
-                             "; this is a release, not a hotfix";
-        return true;
-    }
-
-    const uint32_t patch_id = opts.patch_id != 0 ? opts.patch_id : 1u;
-
-    std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> to_locations;
-    to_locations.reserve(to_sub->envelope.download_plan.size());
-    for (const auto& dp : to_sub->envelope.download_plan) to_locations[dp.chunk_id] = dp;
-
-    std::unordered_set<Hash32, Hash32Hash> from_chunks;
-    from_chunks.reserve(from_sub->envelope.download_plan.size());
-    for (const auto& dp : from_sub->envelope.download_plan) from_chunks.insert(dp.chunk_id);
-
-    std::vector<PackVolumeEntry> patch_pack_table;
-    std::unordered_map<PackHash16, uint32_t, PackHash16Hash> patch_pack_idx;
-    std::vector<DownloadPlanEntry> patch_plan;
-    std::unordered_set<Hash32, Hash32Hash> patch_plan_seen;
-
-    auto locate = [&](const Hash32& id) -> bool {
-        if (!patch_plan_seen.insert(id).second) return true;
-        const auto it = to_locations.find(id);
-        if (it == to_locations.end()) return false;
-        DownloadPlanEntry dp = it->second;
-        if (dp.remote_pack_idx >= to_sub->pack_table.size()) return false;
-        const PackVolumeEntry& pv = to_sub->pack_table[dp.remote_pack_idx];
-        auto pit = patch_pack_idx.find(pv.pack_hash);
-        if (pit == patch_pack_idx.end()) {
-            const uint32_t new_idx = static_cast<uint32_t>(patch_pack_table.size());
-            patch_pack_table.push_back(pv);
-            pit = patch_pack_idx.emplace(pv.pack_hash, new_idx).first;
-        }
-        dp.remote_pack_idx = pit->second;
-        patch_plan.push_back(dp);
-        if (from_chunks.find(id) == from_chunks.end()) out.new_bytes += dp.comp_len;
-        return true;
-    };
-
-    for (const auto& fe : changed) {
-        for (const auto& c : fe.chunks) {
-            if (!locate(c.chunk_id)) {
-                err = "chunk of " + fe.virtual_path +
-                      " is not described by the target submanifest's plan";
-                return false;
-            }
-        }
-    }
-    out.chunk_count = patch_plan.size();
-
-    const PatchManifest patch = seal_patch_manifest(
-        opts.key_id, from_sub->sub_version, to_sub->sub_version, patch_id, to_sub->salt_id,
-        kit->second, deleted, changed, patch_pack_table, patch_plan, opts.compression_level);
-    if (patch.envelope.cipher_blob.empty()) {
-        err = "failed to seal patch envelope for key_id=" + std::to_string(opts.key_id);
-        return false;
     }
 
     const std::vector<uint8_t> serialized = serialize_patch_manifest(patch);
@@ -228,6 +200,7 @@ bool build_patch_between(const PatchBuildOptions& opts, PatchBuildReport& out, s
     out.patch_hash  = blake3_hash(serialized.data(), serialized.size());
 
     if (opts.max_patch_bytes > 0 && serialized.size() >= opts.max_patch_bytes) {
+        out.exceeded_max_bytes = true;
         out.skipped_reason = "patch size (" + std::to_string(serialized.size()) +
                              " bytes) reached max_patch_bytes (" +
                              std::to_string(opts.max_patch_bytes) + ")";

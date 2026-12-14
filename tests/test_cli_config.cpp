@@ -608,13 +608,12 @@ int main() {
     {
         const fs::path dir = root / "deploy_layout";
         write_file(dir / "common.conf",
-                   "pack-path        = packs/p_<hash>.bin\n"
-                   "manifest-path    = manifests/m_<hash>.bin\n"
-                   "submanifest-path = subs/s_<hash>.bin\n"
-                   "patch-path       = patches/pt_<hash>.bin\n"
-                   "release-path     = v<version:0>/release.json\n"
-                   "build-path       = v<version:0>/build.conf\n"
-                   "md5-path         = digests/v<version:0>.md5.zst\n");
+                   "pack-path     = packs/p_<hash>.bin\n"
+                   "manifest-path = manifests/m_<hash>.bin\n"
+                   "patch-path    = patches/pt_<hash>.bin\n"
+                   "release-path  = v<version:0>/release.json\n"
+                   "build-path    = v<version:0>/build.conf\n"
+                   "md5-path      = digests/v<version:0>.md5.zst\n");
         const fs::path conf = dir / "v100.conf";
         write_file(conf, "include = common.conf\n[pack]\nout = ../cdn\nversion = 100\n");
 
@@ -627,8 +626,6 @@ int main() {
                   "pack-path must not be rebased against the config file");
             check(last_token_value(out, "--manifest-path") == "manifests/m_<hash>.bin",
                   "manifest-path must not be rebased against the config file");
-            check(last_token_value(out, "--submanifest-path") == "subs/s_<hash>.bin",
-                  "submanifest-path must not be rebased against the config file");
             check(last_token_value(out, "--patch-path") == "patches/pt_<hash>.bin",
                   "patch-path must not be rebased against the config file");
             check(last_token_value(out, "--release-path") == "v<version:0>/release.json",
@@ -639,17 +636,17 @@ int main() {
                   "md5-path must not be rebased against the config file");
         }
 
-        // make-patch accepts --key-id from config; pack skips it cleanly.
+        // make-patch accepts --max-shards from config (keyless CPAT v4); pack skips it cleanly.
         {
             const fs::path mp_conf = dir / "mp.conf";
-            write_file(mp_conf, "[make-patch]\nkey-id = 20101\n");
+            write_file(mp_conf, "[make-patch]\nmax-shards = 16\n");
             std::vector<std::string> out, trace;
             std::string err;
             check(expand_args({"casvfs_cli", "make-patch", "--config", mp_conf.string()},
                               out, trace, err),
-                  "make-patch key-id expansion failed");
-            check(last_token_value(out, "--key-id") == "20101",
-                  "make-patch must accept key-id");
+                  "make-patch max-shards expansion failed");
+            check(last_token_value(out, "--max-shards") == "16",
+                  "make-patch must accept max-shards");
         }
 
         // Unrelated commands (ls, client gc --store) skip the layout entries cleanly.

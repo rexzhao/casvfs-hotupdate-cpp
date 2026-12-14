@@ -29,10 +29,9 @@ using binio::BinWriter;
 constexpr size_t kMinPackVolumeEntryBytes   = 16 + 1 + 1;
 // download_plan entry = chunk_id(32) + 3 LEB128 varints (remote_pack_idx, remote_offset, comp_len; >=1B each).
 constexpr size_t kMinDownloadPlanEntryBytes = 32 + 3;
-// RootManifest SubManifestRef = key_id(4) + sub_version(4) + varint sub_bytes(>=1) + sub_blake3(32).
-constexpr size_t kMinSubManifestRefBytes    = 4 + 4 + 1 + 32;
-// LocalBundle per-sub header = key_id(4) + flags(1) + sub_len(4).
-constexpr size_t kMinLocalSubHeaderBytes    = 4 + 1 + 4;
+// Minimum serialized EnvelopeShard = key_id(4) + shard_version(4) + dp_count(4) + plain_flags(1) +
+// plain_raw_len(4) + blob_len(4) + nonce(12) + tag(16).
+constexpr size_t kMinEnvelopeShardBytes     = 4 + 4 + 4 + 1 + 4 + 4 + 12 + 16;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
 // + file_tag_count(2) + chunk_count(4).
 constexpr size_t kEmptyFileEntryBytes       = 4 + 8 + 2 + 4;
@@ -66,18 +65,7 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     with_meta += "|p";
     with_meta += std::to_string(download_plan.size());
     if (!download_plan.empty()) {
-        Blake3Hasher h;
-        for (const auto& dp : download_plan) {
-            h.update(dp.chunk_id.data(), dp.chunk_id.size());
-            const uint8_t le[4] = {
-                static_cast<uint8_t>(dp.comp_len & 0xFFu),
-                static_cast<uint8_t>((dp.comp_len >> 8) & 0xFFu),
-                static_cast<uint8_t>((dp.comp_len >> 16) & 0xFFu),
-                static_cast<uint8_t>((dp.comp_len >> 24) & 0xFFu),
-            };
-            h.update(le, sizeof(le));
-        }
-        const Hash32 sum = h.finalize();
+        const Hash32 sum = compute_plan_meta_hash(download_plan);
         static const char* kHex = "0123456789abcdef";
         for (uint8_t b : sum) {
             with_meta += kHex[b >> 4];
@@ -118,11 +106,16 @@ bool read_varint_u32(BinReader& r, uint32_t& out) {
     return true;
 }
 
-bool validate_pack_table_and_plan(const std::vector<PackVolumeEntry>& pack_table,
-                                  const std::vector<DownloadPlanEntry>& download_plan) {
-    for (const auto& pv : pack_table) {
-        if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) return false;
+bool validate_pack_table(const std::vector<PackVolumeEntry>& pack_table) {
+    for (size_t i = 0; i < pack_table.size(); ++i) {
+        if ((pack_table[i].flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) return false;
+        if (i > 0 && !(pack_table[i - 1].pack_hash < pack_table[i].pack_hash)) return false;
     }
+    return true;
+}
+
+bool validate_plan_against_pack_table(const std::vector<PackVolumeEntry>& pack_table,
+                                      const std::vector<DownloadPlanEntry>& download_plan) {
     for (const auto& dp : download_plan) {
         if (dp.remote_pack_idx >= pack_table.size()) return false;
         const uint64_t vol_size = pack_table[dp.remote_pack_idx].byte_size;
@@ -131,42 +124,18 @@ bool validate_pack_table_and_plan(const std::vector<PackVolumeEntry>& pack_table
     return true;
 }
 
-bool write_pack_table_and_envelope(BinWriter& w,
-                                   const std::vector<PackVolumeEntry>& pack_table,
-                                   const ManifestEnvelope& env,
-                                   uint32_t min_plain_bytes) {
-    if (!validate_pack_table_and_plan(pack_table, env.download_plan)) return false;
-    if (env.plain_raw_len < min_plain_bytes || env.plain_raw_len > kMaxEnvelopePlainBytes) {
-        return false;
-    }
-    if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
-
+bool write_pack_table(BinWriter& w, const std::vector<PackVolumeEntry>& pack_table) {
+    if (!validate_pack_table(pack_table)) return false;
     write_varint_u64(w, pack_table.size());
     for (const auto& pv : pack_table) {
         w.write_bytes(pv.pack_hash.data(), pv.pack_hash.size());
         write_varint_u64(w, pv.byte_size);
         w.write_u8(pv.flags);
     }
-
-    w.write_u32(static_cast<uint32_t>(env.download_plan.size()));
-    for (const auto& dp : env.download_plan) {
-        w.write_bytes(dp.chunk_id.data(), 32);
-        write_varint_u64(w, dp.remote_pack_idx);
-        write_varint_u64(w, dp.remote_offset);
-        write_varint_u64(w, dp.comp_len);
-    }
-
-    w.write_u8(env.plain_flags);
-    w.write_u32(env.plain_raw_len);
-    w.write_u32(static_cast<uint32_t>(env.cipher_blob.size()));
-    w.write_bytes(env.cipher_blob.data(), env.cipher_blob.size());
     return true;
 }
 
-bool read_pack_table_and_envelope(BinReader& r,
-                                  std::vector<PackVolumeEntry>& out_pack_table,
-                                  ManifestEnvelope& out_env,
-                                  uint32_t min_plain_bytes) {
+bool read_pack_table(BinReader& r, std::vector<PackVolumeEntry>& out_pack_table) {
     uint64_t pack_count = 0;
     if (!read_varint_u64(r, pack_count)) return false;
     if (pack_count > r.remaining() / kMinPackVolumeEntryBytes) return false;
@@ -179,39 +148,80 @@ bool read_pack_table_and_envelope(BinReader& r,
             return false;
         }
         if ((pv.flags & static_cast<uint8_t>(~kPackFlagSealed)) != 0) return false;
+        if (i > 0 && !(out_pack_table[i - 1].pack_hash < pv.pack_hash)) return false;
     }
+    return true;
+}
 
+bool write_envelope_shard(BinWriter& w,
+                          const EnvelopeShard& shard,
+                          const std::vector<PackVolumeEntry>& pack_table) {
+    const std::string expected_aad = shard_envelope_aad(shard.shard_version, shard.key_id);
+    if (!shard.aad.empty() && shard.aad != expected_aad) return false;
+    if (!validate_plan_against_pack_table(pack_table, shard.download_plan)) return false;
+    if (shard.plain_raw_len < kMinEnvelopePlainBytes ||
+        shard.plain_raw_len > kMaxEnvelopePlainBytes) {
+        return false;
+    }
+    if (shard.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
+
+    w.write_u32(shard.key_id);
+    w.write_u32(shard.shard_version);
+    w.write_u32(static_cast<uint32_t>(shard.download_plan.size()));
+    for (const auto& dp : shard.download_plan) {
+        w.write_bytes(dp.chunk_id.data(), 32);
+        write_varint_u64(w, dp.remote_pack_idx);
+        write_varint_u64(w, dp.remote_offset);
+        write_varint_u64(w, dp.comp_len);
+    }
+    w.write_u8(shard.plain_flags);
+    w.write_u32(shard.plain_raw_len);
+    w.write_u32(static_cast<uint32_t>(shard.cipher_blob.size()));
+    w.write_bytes(shard.cipher_blob.data(), shard.cipher_blob.size());
+    return true;
+}
+
+bool read_envelope_shard(BinReader& r,
+                         const std::vector<PackVolumeEntry>& pack_table,
+                         EnvelopeShard& out_shard) {
+    EnvelopeShard sh{};
     uint32_t dp_count = 0;
-    if (!r.read_u32(dp_count)) return false;
+    if (!r.read_u32(sh.key_id) ||
+        !r.read_u32(sh.shard_version) ||
+        !r.read_u32(dp_count)) {
+        return false;
+    }
     if (static_cast<size_t>(dp_count) > r.remaining() / kMinDownloadPlanEntryBytes) return false;
-    out_env.download_plan.resize(dp_count);
+    sh.download_plan.resize(dp_count);
     for (uint32_t j = 0; j < dp_count; ++j) {
-        auto& dp = out_env.download_plan[j];
+        auto& dp = sh.download_plan[j];
         if (!r.read_bytes(dp.chunk_id.data(), 32) ||
             !read_varint_u32(r, dp.remote_pack_idx) ||
             !read_varint_u64(r, dp.remote_offset) ||
             !read_varint_u32(r, dp.comp_len)) {
             return false;
         }
-        if (dp.remote_pack_idx >= out_pack_table.size()) return false;
-        const uint64_t vol_size = out_pack_table[dp.remote_pack_idx].byte_size;
+        if (dp.remote_pack_idx >= pack_table.size()) return false;
+        const uint64_t vol_size = pack_table[dp.remote_pack_idx].byte_size;
         if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) return false;
     }
 
     uint32_t blob_len = 0;
-    if (!r.read_u8(out_env.plain_flags) ||
-        !r.read_u32(out_env.plain_raw_len) ||
+    if (!r.read_u8(sh.plain_flags) ||
+        !r.read_u32(sh.plain_raw_len) ||
         !r.read_u32(blob_len)) {
         return false;
     }
-    if (out_env.plain_raw_len < min_plain_bytes ||
-        out_env.plain_raw_len > kMaxEnvelopePlainBytes) {
+    if (sh.plain_raw_len < kMinEnvelopePlainBytes ||
+        sh.plain_raw_len > kMaxEnvelopePlainBytes) {
         return false;
     }
     if (blob_len < kAeadNonceSize + kAeadTagSize) return false;
     if (static_cast<size_t>(blob_len) > r.remaining()) return false;
-    out_env.cipher_blob.resize(blob_len);
-    if (!r.read_bytes(out_env.cipher_blob.data(), blob_len)) return false;
+    sh.cipher_blob.resize(blob_len);
+    if (!r.read_bytes(sh.cipher_blob.data(), blob_len)) return false;
+    sh.aad = shard_envelope_aad(sh.shard_version, sh.key_id);
+    out_shard = std::move(sh);
     return true;
 }
 
@@ -790,147 +800,189 @@ bool open_envelope_compact(const ManifestEnvelope& env,
 }
 
 // ============================================================================
-// SubManifest ("CSUB" fmt 1)
+// Sorted-CDC Sharding & CMNF fmt 13 Manifest
 // ============================================================================
-std::string submanifest_envelope_aad(uint32_t sub_version, uint32_t key_id) {
-    return "sub:v" + std::to_string(sub_version) + ":key" + std::to_string(key_id);
+std::string shard_envelope_aad(uint32_t shard_version, uint32_t key_id) {
+    return "shard:v" + std::to_string(shard_version) + ":key" + std::to_string(key_id);
 }
 
-SubManifest seal_submanifest(uint32_t key_id,
-                             uint32_t sub_version,
-                             uint32_t salt_id,
-                             const Key32& key,
-                             const std::vector<FileEntry>& entries,
-                             const std::vector<PackVolumeEntry>& pack_table,
-                             const std::vector<DownloadPlanEntry>& download_plan,
-                             int compression_level) {
-    SubManifest sub{};
-    sub.key_id      = key_id;
-    sub.sub_version = sub_version;
-    sub.salt_id     = salt_id;
-    sub.pack_table  = pack_table;
-    if (!detail::validate_pack_table_and_plan(sub.pack_table, download_plan)) return sub;
-    sub.envelope = seal_envelope(key_id, submanifest_envelope_aad(sub_version, key_id),
-                                 key, entries, download_plan, compression_level);
-    return sub;
-}
+std::vector<std::vector<FileEntry>> split_entries_sorted_cdc(std::vector<FileEntry> entries) {
+    std::vector<std::vector<FileEntry>> shards;
+    if (entries.empty()) return shards;
 
-bool open_submanifest(const SubManifest& sub,
-                      const Key32& key,
-                      std::vector<FileEntry>& out_entries) {
-    if (sub.envelope.key_id != sub.key_id) return false;
-    return open_envelope(sub.envelope, key,
-                         submanifest_envelope_aad(sub.sub_version, sub.key_id), out_entries);
-}
-
-bool open_submanifest_compact(const SubManifest& sub,
-                              const Key32& key,
-                              CompactEnvelopeData& out) {
-    if (sub.envelope.key_id != sub.key_id) return false;
-    if (!open_envelope_compact(sub.envelope, key,
-                               submanifest_envelope_aad(sub.sub_version, sub.key_id), out)) {
-        return false;
-    }
-    out.pack_table = &sub.pack_table;
-    return true;
-}
-
-std::vector<uint8_t> serialize_submanifest(const SubManifest& sub) {
-    if (sub.envelope.key_id != sub.key_id) return {};
-    const std::string expected_aad = submanifest_envelope_aad(sub.sub_version, sub.key_id);
-    if (!sub.envelope.aad.empty() && sub.envelope.aad != expected_aad) return {};
-
-    BinWriter w;
-    w.write_u32(kSubManifestMagic);
-    w.write_u32(kSubManifestFmtVer);
-    w.write_u32(sub.key_id);
-    w.write_u32(sub.sub_version);
-    w.write_u32(sub.salt_id);
-    if (!detail::write_pack_table_and_envelope(w, sub.pack_table, sub.envelope,
-                                               kMinEnvelopePlainBytes)) {
-        return {};
-    }
-    return w.take();
-}
-
-bool deserialize_submanifest(const uint8_t* data, size_t len, SubManifest& out) {
-    if (!data && len > 0) return false;
-    BinReader r(data, len);
-    uint32_t magic = 0, fmt = 0;
-    if (!r.read_u32(magic) || magic != kSubManifestMagic ||
-        !r.read_u32(fmt) || fmt != kSubManifestFmtVer) {
-        return false;
-    }
-
-    SubManifest sub{};
-    if (!r.read_u32(sub.key_id) || !r.read_u32(sub.sub_version) || !r.read_u32(sub.salt_id)) {
-        return false;
-    }
-    if (!detail::read_pack_table_and_envelope(r, sub.pack_table, sub.envelope,
-                                              kMinEnvelopePlainBytes)) {
-        return false;
-    }
-    if (!r.at_end()) return false;
-    sub.envelope.key_id = sub.key_id;
-    sub.envelope.aad    = submanifest_envelope_aad(sub.sub_version, sub.key_id);
-    out = std::move(sub);
-    return true;
-}
-
-bool peek_submanifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
-    if (!data || len < 8) return false;
-    BinReader r(data, len);
-    uint32_t magic = 0, fmt = 0;
-    if (!r.read_u32(magic) || magic != kSubManifestMagic) return false;
-    if (!r.read_u32(fmt)) return false;
-    out_fmt_ver = fmt;
-    return true;
-}
-
-bool save_submanifest_file(const std::string& path, const SubManifest& sub) {
-    const auto bytes = serialize_submanifest(sub);
-    if (bytes.empty()) return false;
-    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
-}
-
-bool load_submanifest_file(const std::string& path, SubManifest& out) {
-    std::vector<uint8_t> buf;
-    if (!read_whole_manifest_file(path, buf)) return false;
-    return deserialize_submanifest(buf.data(), buf.size(), out);
-}
-
-// ============================================================================
-// RootManifest ("CMNF" fmt 12)
-// ============================================================================
-std::vector<uint8_t> serialize_root_manifest(const RootManifest& root) {
-    std::vector<size_t> order(root.submanifests.size());
-    std::iota(order.begin(), order.end(), 0u);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return root.submanifests[a].key_id < root.submanifests[b].key_id;
+    std::sort(entries.begin(), entries.end(), [](const FileEntry& a, const FileEntry& b) {
+        return a.virtual_path < b.virtual_path;
     });
-    for (size_t i = 1; i < order.size(); ++i) {
-        if (root.submanifests[order[i - 1]].key_id == root.submanifests[order[i]].key_id) {
+
+    std::vector<FileEntry> cur;
+    cur.reserve(kShardMaxFiles);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const std::string& vp = entries[i].virtual_path;
+        const Hash32 h = blake3_hash(reinterpret_cast<const uint8_t*>(vp.data()), vp.size());
+        cur.push_back(std::move(entries[i]));
+        const bool is_last = (i + 1u == entries.size());
+        const bool hit_max = (cur.size() >= kShardMaxFiles);
+        const bool hit_cdc = (cur.size() >= kShardMinFiles && (h[0] & kShardAvgMask) == 0u);
+        if (is_last || hit_max || hit_cdc) {
+            shards.push_back(std::move(cur));
+            cur.clear();
+            cur.reserve(kShardMaxFiles);
+        }
+    }
+    return shards;
+}
+
+Hash32 compute_plan_meta_hash(const std::vector<DownloadPlanEntry>& download_plan) {
+    Blake3Hasher h;
+    for (const auto& dp : download_plan) {
+        h.update(dp.chunk_id.data(), dp.chunk_id.size());
+        const uint8_t le[4] = {
+            static_cast<uint8_t>(dp.comp_len & 0xFFu),
+            static_cast<uint8_t>((dp.comp_len >> 8) & 0xFFu),
+            static_cast<uint8_t>((dp.comp_len >> 16) & 0xFFu),
+            static_cast<uint8_t>((dp.comp_len >> 24) & 0xFFu),
+        };
+        h.update(le, sizeof(le));
+    }
+    return h.finalize();
+}
+
+ShardKey16 compute_shard_key(const EnvelopeShard& shard,
+                             const std::vector<PackVolumeEntry>& pack_table) {
+    static constexpr char kDomain[] = "casvfs:shard_key:v1";
+    Blake3Hasher h;
+    auto update_u8 = [&](uint8_t v) { h.update(&v, 1); };
+    auto update_u32 = [&](uint32_t v) {
+        const uint8_t b[4] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8) & 0xFFu),
+            static_cast<uint8_t>((v >> 16) & 0xFFu),
+            static_cast<uint8_t>((v >> 24) & 0xFFu),
+        };
+        h.update(b, sizeof(b));
+    };
+    auto update_u64 = [&](uint64_t v) {
+        const uint8_t b[8] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8) & 0xFFu),
+            static_cast<uint8_t>((v >> 16) & 0xFFu),
+            static_cast<uint8_t>((v >> 24) & 0xFFu),
+            static_cast<uint8_t>((v >> 32) & 0xFFu),
+            static_cast<uint8_t>((v >> 40) & 0xFFu),
+            static_cast<uint8_t>((v >> 48) & 0xFFu),
+            static_cast<uint8_t>((v >> 56) & 0xFFu),
+        };
+        h.update(b, sizeof(b));
+    };
+
+    h.update(reinterpret_cast<const uint8_t*>(kDomain), sizeof(kDomain) - 1);
+    update_u32(shard.key_id);
+    update_u32(shard.shard_version);
+    update_u8(shard.plain_flags);
+    update_u32(shard.plain_raw_len);
+    update_u32(static_cast<uint32_t>(shard.cipher_blob.size()));
+    if (!shard.cipher_blob.empty()) {
+        h.update(shard.cipher_blob.data(), shard.cipher_blob.size());
+    }
+    update_u32(static_cast<uint32_t>(shard.download_plan.size()));
+    for (const auto& dp : shard.download_plan) {
+        if (dp.remote_pack_idx >= pack_table.size()) return ShardKey16{};
+        h.update(dp.chunk_id.data(), dp.chunk_id.size());
+        const auto& ph = pack_table[dp.remote_pack_idx].pack_hash;
+        h.update(ph.data(), ph.size());
+        update_u64(dp.remote_offset);
+        update_u32(dp.comp_len);
+    }
+
+    const Hash32 digest = h.finalize();
+    ShardKey16 out{};
+    std::memcpy(out.data(), digest.data(), out.size());
+    return out;
+}
+
+EnvelopeShard seal_shard(uint32_t key_id,
+                         uint32_t shard_version,
+                         const Key32& key,
+                         const std::vector<FileEntry>& entries,
+                         const std::vector<DownloadPlanEntry>& download_plan,
+                         int compression_level) {
+    EnvelopeShard sh = seal_envelope(key_id, shard_envelope_aad(shard_version, key_id),
+                                     key, entries, download_plan, compression_level);
+    sh.shard_version = shard_version;
+    return sh;
+}
+
+bool open_shard(const EnvelopeShard& shard,
+                const Key32& key,
+                std::vector<FileEntry>& out_entries) {
+    return open_envelope(shard, key, shard_envelope_aad(shard.shard_version, shard.key_id),
+                         out_entries);
+}
+
+bool open_shard_compact(const EnvelopeShard& shard,
+                        const std::vector<PackVolumeEntry>& pack_table,
+                        const Key32& key,
+                        CompactEnvelopeData& out) {
+    if (!open_envelope_compact(shard, key, shard_envelope_aad(shard.shard_version, shard.key_id),
+                               out)) {
+        return false;
+    }
+    out.pack_table = &pack_table;
+    return true;
+}
+
+bool open_key_shards(const Manifest& manifest,
+                     uint32_t key_id,
+                     const Key32& key,
+                     std::vector<FileEntry>& out_entries) {
+    out_entries.clear();
+    std::unordered_set<std::string> seen_paths;
+    std::vector<FileEntry> all;
+    for (const auto& sh : manifest.shards) {
+        if (sh.key_id != key_id) continue;
+        std::vector<FileEntry> shard_entries;
+        if (!open_shard(sh, key, shard_entries)) return false;
+        all.reserve(all.size() + shard_entries.size());
+        for (auto& fe : shard_entries) {
+            if (!seen_paths.insert(fe.virtual_path).second) {
+                return false; // duplicate virtual_path across shards of the same key_id
+            }
+            all.push_back(std::move(fe));
+        }
+    }
+    out_entries = std::move(all);
+    return true;
+}
+
+std::vector<uint8_t> serialize_manifest(const Manifest& m) {
+    if (m.shards.size() > kMaxManifestShards) return {};
+    if (!detail::validate_pack_table(m.pack_table)) return {};
+
+    std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
+    seen_keys.reserve(m.shards.size());
+    for (size_t i = 0; i < m.shards.size(); ++i) {
+        if (i > 0 && m.shards[i].key_id < m.shards[i - 1].key_id) return {};
+        if (!detail::validate_plan_against_pack_table(m.pack_table, m.shards[i].download_plan)) {
             return {};
         }
+        const ShardKey16 sk = compute_shard_key(m.shards[i], m.pack_table);
+        if (!seen_keys.insert(sk).second) return {};
     }
 
     BinWriter w;
     w.write_u32(kManifestMagic);
     w.write_u32(kManifestFmtVer);
-    w.write_u32(root.version);
-    w.write_u32(root.salt_id);
-    w.write_u32(static_cast<uint32_t>(order.size()));
-    for (size_t idx : order) {
-        const auto& ref = root.submanifests[idx];
-        w.write_u32(ref.key_id);
-        w.write_u32(ref.sub_version);
-        detail::write_varint_u64(w, ref.sub_bytes);
-        w.write_bytes(ref.sub_blake3.data(), ref.sub_blake3.size());
+    w.write_u32(m.version);
+    w.write_u32(m.salt_id);
+    if (!detail::write_pack_table(w, m.pack_table)) return {};
+    w.write_u32(static_cast<uint32_t>(m.shards.size()));
+    for (const auto& sh : m.shards) {
+        if (!detail::write_envelope_shard(w, sh, m.pack_table)) return {};
     }
     return w.take();
 }
 
-bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& out) {
+bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
     uint32_t magic = 0, fmt = 0;
@@ -939,28 +991,28 @@ bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& ou
         return false;
     }
 
-    RootManifest root{};
-    uint32_t sub_count = 0;
-    if (!r.read_u32(root.version) || !r.read_u32(root.salt_id) || !r.read_u32(sub_count)) {
+    Manifest m{};
+    if (!r.read_u32(m.version) || !r.read_u32(m.salt_id)) return false;
+    if (!detail::read_pack_table(r, m.pack_table)) return false;
+
+    uint32_t shard_count = 0;
+    if (!r.read_u32(shard_count)) return false;
+    if (shard_count > kMaxManifestShards ||
+        static_cast<size_t>(shard_count) > r.remaining() / kMinEnvelopeShardBytes) {
         return false;
     }
-    if (static_cast<size_t>(sub_count) > r.remaining() / kMinSubManifestRefBytes) {
-        return false;
-    }
-    root.submanifests.resize(sub_count);
-    for (uint32_t i = 0; i < sub_count; ++i) {
-        auto& ref = root.submanifests[i];
-        if (!r.read_u32(ref.key_id) ||
-            !r.read_u32(ref.sub_version) ||
-            !detail::read_varint_u64(r, ref.sub_bytes) ||
-            !r.read_bytes(ref.sub_blake3.data(), ref.sub_blake3.size())) {
-            return false;
-        }
-        if (ref.sub_bytes == 0 || ref.sub_bytes > kMaxManifestFileBytes) return false;
-        if (i > 0 && ref.key_id <= root.submanifests[i - 1].key_id) return false;
+
+    m.shards.resize(shard_count);
+    std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
+    seen_keys.reserve(shard_count);
+    for (uint32_t i = 0; i < shard_count; ++i) {
+        if (!detail::read_envelope_shard(r, m.pack_table, m.shards[i])) return false;
+        if (i > 0 && m.shards[i].key_id < m.shards[i - 1].key_id) return false;
+        const ShardKey16 sk = compute_shard_key(m.shards[i], m.pack_table);
+        if (!seen_keys.insert(sk).second) return false;
     }
     if (!r.at_end()) return false;
-    out = std::move(root);
+    out = std::move(m);
     return true;
 }
 
@@ -974,149 +1026,23 @@ bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ve
     return true;
 }
 
-bool save_root_manifest_file(const std::string& path, const RootManifest& root) {
-    const auto bytes = serialize_root_manifest(root);
-    if (bytes.empty()) return false;
-    return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
-}
-
-bool load_root_manifest_file(const std::string& path, RootManifest& out) {
-    std::vector<uint8_t> buf;
-    if (!read_whole_manifest_file(path, buf)) return false;
-    return deserialize_root_manifest(buf.data(), buf.size(), out);
-}
-
-// ============================================================================
-// LocalBundle ("CLOC" fmt 1) & Complete Manifest I/O
-// ============================================================================
-std::vector<uint8_t> serialize_manifest(const Manifest& m) {
-    std::vector<size_t> order(m.submanifests.size());
-    std::iota(order.begin(), order.end(), 0u);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return m.submanifests[a].key_id < m.submanifests[b].key_id;
-    });
-    for (size_t i = 1; i < order.size(); ++i) {
-        if (m.submanifests[order[i - 1]].key_id == m.submanifests[order[i]].key_id) {
-            return {};
-        }
-    }
-
-    BinWriter w;
-    w.write_u32(kLocalBundleMagic);
-    w.write_u32(kLocalBundleFmtVer);
-    w.write_u32(m.version);
-    w.write_u32(m.salt_id);
-    w.write_u32(static_cast<uint32_t>(order.size()));
-    for (size_t idx : order) {
-        const auto& sm = m.submanifests[idx];
-        if ((sm.local_flags & static_cast<uint8_t>(~kLocalSubFlagMerged)) != 0) return {};
-        const std::vector<uint8_t> sub_bytes = serialize_submanifest(sm);
-        if (sub_bytes.empty()) return {};
-        if (sub_bytes.size() > std::numeric_limits<uint32_t>::max()) return {};
-        w.write_u32(sm.key_id);
-        w.write_u8(sm.local_flags);
-        w.write_u32(static_cast<uint32_t>(sub_bytes.size()));
-        w.write_bytes(sub_bytes.data(), sub_bytes.size());
-    }
-    return w.take();
-}
-
-bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
-    if (!data && len > 0) return false;
-    BinReader r(data, len);
-    uint32_t magic = 0, fmt = 0;
-    if (!r.read_u32(magic) || magic != kLocalBundleMagic ||
-        !r.read_u32(fmt) || fmt != kLocalBundleFmtVer) {
-        return false;
-    }
-
-    Manifest m{};
-    uint32_t sub_count = 0;
-    if (!r.read_u32(m.version) || !r.read_u32(m.salt_id) || !r.read_u32(sub_count)) {
-        return false;
-    }
-    if (static_cast<size_t>(sub_count) > r.remaining() / kMinLocalSubHeaderBytes) {
-        return false;
-    }
-    m.submanifests.resize(sub_count);
-    for (uint32_t i = 0; i < sub_count; ++i) {
-        uint32_t key_id = 0, sub_len = 0;
-        uint8_t flags = 0;
-        if (!r.read_u32(key_id) || !r.read_u8(flags) || !r.read_u32(sub_len)) return false;
-        if ((flags & static_cast<uint8_t>(~kLocalSubFlagMerged)) != 0) return false;
-        if (i > 0 && key_id <= m.submanifests[i - 1].key_id) return false;
-        if (sub_len == 0 || static_cast<size_t>(sub_len) > r.remaining()) return false;
-        const uint8_t* sub_ptr = r.current();
-        SubManifest sub{};
-        if (!deserialize_submanifest(sub_ptr, sub_len, sub)) return false;
-        if (sub.key_id != key_id) return false;
-        sub.local_flags = flags;
-        if (!r.skip(sub_len)) return false;
-        m.submanifests[i] = std::move(sub);
-    }
-    if (!r.at_end()) return false;
-    out = std::move(m);
-    return true;
-}
-
-bool peek_local_bundle_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) {
-    if (!data || len < 8) return false;
-    uint32_t magic = 0, fmt = 0;
-    BinReader r(data, len);
-    if (!r.read_u32(magic) || magic != kLocalBundleMagic) return false;
-    if (!r.read_u32(fmt)) return false;
-    out_fmt_ver = fmt;
-    return true;
-}
-
 bool save_manifest_file(const std::string& path, const Manifest& manifest) {
     const auto bytes = serialize_manifest(manifest);
     if (bytes.empty()) return false;
     return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
 }
 
-bool load_manifest_file(const std::string& path, const PathLayout& layout, Manifest& out,
-                        const std::string& cdn_dir) {
+bool load_manifest_file(const std::string& path, const PathLayout&, Manifest& out,
+                        const std::string&) {
     std::vector<uint8_t> buf;
     if (!read_whole_manifest_file(path, buf)) return false;
-    if (buf.size() < 8) return false;
-
-    uint32_t fmt = 0;
-    if (peek_local_bundle_fmt_ver(buf.data(), buf.size(), fmt)) {
-        return deserialize_manifest(buf.data(), buf.size(), out);
-    }
-    if (peek_manifest_fmt_ver(buf.data(), buf.size(), fmt)) {
-        RootManifest root{};
-        if (!deserialize_root_manifest(buf.data(), buf.size(), root)) return false;
-        const std::string root_dir =
-            cdn_dir.empty() ? infer_root_from_manifest_path(layout, path) : cdn_dir;
-
-        Manifest m{};
-        m.version = root.version;
-        m.salt_id = root.salt_id;
-        m.submanifests.reserve(root.submanifests.size());
-        for (const auto& ref : root.submanifests) {
-            const std::string sub_path = join_layout_path(
-                root_dir, submanifest_rel_path(layout, hash32_to_pack_hash16(ref.sub_blake3)));
-            std::vector<uint8_t> sub_buf;
-            if (!read_whole_manifest_file(sub_path, sub_buf)) return false;
-            if (sub_buf.size() != ref.sub_bytes) return false;
-            if (blake3_hash(sub_buf.data(), sub_buf.size()) != ref.sub_blake3) return false;
-            SubManifest sub{};
-            if (!deserialize_submanifest(sub_buf.data(), sub_buf.size(), sub)) return false;
-            if (sub.key_id != ref.key_id || sub.sub_version != ref.sub_version) return false;
-            sub.local_flags = 0;
-            m.submanifests.push_back(std::move(sub));
-        }
-        out = std::move(m);
-        return true;
-    }
-    return false;
+    return deserialize_manifest(buf.data(), buf.size(), out);
 }
 
 bool load_manifest_file(const std::string& path, Manifest& out) {
-    static const PathLayout kDefaultLayout{};
-    return load_manifest_file(path, kDefaultLayout, out, {});
+    std::vector<uint8_t> buf;
+    if (!read_whole_manifest_file(path, buf)) return false;
+    return deserialize_manifest(buf.data(), buf.size(), out);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -54,20 +54,12 @@ bool open_envelope_compact(const ManifestEnvelope& env,
                            const std::string& expected_aad,
                            CompactEnvelopeData& out);
 
-// Opens a SubManifest ("CSUB" v1) directly into CompactEnvelopeData, setting download_plan and
-// pack_table pointers to point into `sub`. Implemented in src/manifest.cpp.
-bool open_submanifest_compact(const SubManifest& sub,
-                              const Key32& key,
-                              CompactEnvelopeData& out);
-
-struct PatchManifest;
-
-// Opens a CPAT v3 SubPatch directly into sorted deleted_paths + CompactEnvelopeData, setting
-// download_plan and pack_table pointers to point into `patch`. Implemented in src/patch.cpp.
-bool open_patch_envelope_compact(const PatchManifest& patch,
-                                 const Key32& key,
-                                 std::vector<std::string>& out_deleted_paths,
-                                 CompactEnvelopeData& out);
+// Opens a CMNF fmt 13 EnvelopeShard directly into CompactEnvelopeData, setting download_plan and
+// pack_table pointers to point into `shard` / `pack_table`. Implemented in src/manifest.cpp.
+bool open_shard_compact(const EnvelopeShard& shard,
+                        const std::vector<PackVolumeEntry>& pack_table,
+                        const Key32& key,
+                        CompactEnvelopeData& out);
 
 // Streams canonical envelope content hash directly from CompactEnvelopeData slices without
 // materializing FileEntry vectors or a giant contiguous byte buffer. Implemented in src/manifest.cpp.
@@ -726,18 +718,15 @@ struct TargetPlanCache {
 
     uint32_t                         base_version = 0;
     uint32_t                         tip_version  = 0;
-    size_t                           sub_count    = 0;
+    size_t                           shard_count  = 0;
     size_t                           patch_count  = 0;
     Hash32                           keyring_digest{};
+    // Owns the keyless-merged CMNF fmt 13 Manifest so `envelopes[*].download_plan` and
+    // `envelopes[*].pack_table` pointers remain valid for the lifetime of this cache.
+    Manifest                         merged_manifest;
     std::vector<CompactEnvelopeData> envelopes;
-    // Surviving files after applying patch tombstones & overrides, sorted ascending by path.
+    // All unlocked files in `merged_manifest`, sorted strictly ascending by virtual_path.
     std::vector<MergedEntry>         sorted_files;
-    struct LocatedPlanEntry {
-        DownloadPlanEntry dp;
-        PackHash16        pack_hash{};
-    };
-    // Populated only when patch_count > 0; maps chunk_id -> newest layer's (DownloadPlanEntry, PackHash16).
-    std::unordered_map<Hash32, LocatedPlanEntry, Hash32Hash> patch_locations;
 
     std::string_view entry_path(const MergedEntry& me) const noexcept {
         const auto& env = envelopes[me.env_idx];

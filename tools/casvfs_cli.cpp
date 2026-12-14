@@ -68,21 +68,11 @@ bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out,
             return false;
         }
         std::cerr << "Failed to load manifest: " << path
-                  << " (fmt_ver=" << fmt
-                  << " RootManifest is corrupt or a referenced submanifest is missing/invalid)\n";
-        return false;
-    }
-    if (casvfs::peek_local_bundle_fmt_ver(hdr, got, fmt)) {
-        if (fmt != casvfs::kLocalBundleFmtVer) {
-            std::cerr << "Incompatible local bundle format v" << fmt << " in " << path
-                      << " (requires fmt_ver=" << casvfs::kLocalBundleFmtVer << ")\n";
-            return false;
-        }
-        std::cerr << "Failed to load local bundle: " << path << " (corrupt or truncated)\n";
+                  << " (fmt_ver=" << fmt << " CMNF manifest is corrupt or truncated)\n";
         return false;
     }
     std::cerr << "Failed to load manifest: " << path
-              << " (not a CMNF/CLOC manifest, or truncated)\n";
+              << " (not a CMNF manifest, or truncated)\n";
     return false;
 }
 
@@ -167,7 +157,6 @@ ArgOutcome consume_layout_option(int argc, char** argv, int& i, casvfs::PathLayo
     std::string* dst = nullptr;
     if (a == "--pack-path")             dst = &layout.pack;
     else if (a == "--manifest-path")    dst = &layout.manifest;
-    else if (a == "--submanifest-path") dst = &layout.submanifest;
     else if (a == "--release-path")     dst = &layout.release;
     else if (a == "--build-path")       dst = &layout.build;
     else if (a == "--patch-path")       dst = &layout.patch;
@@ -243,8 +232,8 @@ void print_usage(const char* prog) {
         << "                   Command line overrides the file. --dump-config shows the result.\n"
         << "                   Prefer --config with env:/file: in production so secrets do not appear\n"
         << "                   in shell history or the process list.\n"
-        << "                   The path templates (pack-path, manifest-path, submanifest-path,\n"
-        << "                   patch-path, release-path, build-path, md5-path) live in the same\n"
+        << "                   The path templates (pack-path, manifest-path, patch-path,\n"
+        << "                   release-path, build-path, md5-path) live in the same\n"
         << "                   file: pass it to plan/sync/verify/retain/make-patch too.\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex>\n"
@@ -265,7 +254,7 @@ void print_usage(const char* prog) {
         << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
         << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
         << "  " << prog << " verify  --cdn ./cdn --manifest 100\n"
-        << "  " << prog << " make-patch --from ./cdn/manifest/<h100>.bin --to ./cdn/manifest/<h101>.bin --key 0:<hex>\n"
+        << "  " << prog << " make-patch --from ./cdn/manifest/<h100>.bin --to ./cdn/manifest/<h101>.bin\n"
         << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch/<hpatch>.bin\n"
         << "  " << prog << " activate --store ./s --cdn ./cdn --manifest 100 --key 0:<hex>\n"
         << "  " << prog << " retain  --cdn ./cdn [--meta-dir ./meta] [--verify-hash] [--apply] [--json] [--verbose]\n"
@@ -921,17 +910,10 @@ int cmd_pack(int argc, char** argv) {
 }
 
 // ---------------------------------------------------------------------------
-// make-patch: derive a hotfix layer from two published releases
+// make-patch: derive a keyless Sorted-CDC shard delta (CPAT fmt 4) from two CMNF fmt 13 releases
 // ---------------------------------------------------------------------------
-//
-// This is the one patch command that does not pack anything: a patch is the file-table delta
-// between two releases, and the bytes it references are already on the CDN. It reads two
-// manifests (either form), diffs their file tables and seals the difference.
 int cmd_make_patch(int argc, char** argv) {
     casvfs::PatchBuildOptions opts{};
-    casvfs::Keyring kr;
-    bool have_keys = false;
-    std::vector<std::pair<uint32_t, casvfs::Key32>> key_list;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto need = [&](const char* name) -> const char* {
@@ -959,37 +941,14 @@ int cmd_make_patch(int argc, char** argv) {
                 std::cerr << "Invalid --patch\n";
                 return 1;
             }
-        } else if (a == "--key-id") {
-            const char* v = need("--key-id");
-            if (!v || !parse_u32(v, opts.key_id)) {
-                std::cerr << "Invalid --key-id\n";
-                return 1;
-            }
-        } else if (a == "--max-files") {
-            const char* v = need("--max-files");
+        } else if (a == "--max-shards") {
+            const char* v = need("--max-shards");
             uint32_t n = 0;
             if (!v || !parse_u32(v, n)) {
-                std::cerr << "Invalid --max-files\n";
+                std::cerr << "Invalid --max-shards\n";
                 return 1;
             }
-            opts.max_files = n;
-        } else if (a == "--level") {
-            const char* v = need("--level");
-            if (!v || !parse_int(v, opts.compression_level)) {
-                std::cerr << "Invalid --level\n";
-                return 1;
-            }
-        } else if (a == "--key") {
-            const char* v = need("--key");
-            if (!v) return 1;
-            uint32_t kid = 0;
-            casvfs::Key32 k{};
-            if (!parse_key_arg(v, kid, k)) {
-                std::cerr << "Invalid --key (expect id:64hex)\n";
-                return 1;
-            }
-            key_list.emplace_back(kid, k);
-            have_keys = true;
+            opts.max_shards = n;
         } else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, opts.path_layout);
                    lo != ArgOutcome::not_mine) {
             if (lo == ArgOutcome::bad_value) return 1;
@@ -1001,21 +960,14 @@ int cmd_make_patch(int argc, char** argv) {
 
     if (opts.from_manifest.empty() || opts.to_manifest.empty()) {
         std::cerr
-            << "Usage: casvfs_cli make-patch --from <manifest|root> --to <manifest|root> "
-               "[--out <dir>] [--patch <id>] "
-               "--key id:64hex... [--max-files <n>] [--level <n>]\n"
-               "  Diffs the two releases' file tables and writes patch/<32hex>.bin\n"
-               "  into --out (default: the root holding --to).\n"
-               "  No pack is written: every chunk the patch references already lives in the\n"
-               "  packs the two manifests describe.\n";
+            << "Usage: casvfs_cli make-patch --from <manifest> --to <manifest> "
+               "[--out <dir>] [--patch <id>] [--max-shards <n>]\n"
+               "  Keylessly diffs two CMNF fmt 13 manifests across all key_ids and writes\n"
+               "  patch/<32hex>.bin (CPAT fmt 4) into --out (default: the root holding --to).\n"
+               "  No keys and no packs are written: every chunk already lives in the packs\n"
+               "  described by the two manifests.\n";
         return 2;
     }
-    if (!have_keys) {
-        std::cerr << "make-patch needs at least one --key: both releases' envelopes must be\n"
-                     "  opened to diff their file tables\n";
-        return 1;
-    }
-    for (const auto& kv : key_list) opts.keys[kv.first] = kv.second;
 
     casvfs::PatchBuildReport rep{};
     std::string err;
@@ -1028,18 +980,16 @@ int cmd_make_patch(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Patch key_id=" << rep.key_id << " v" << rep.version_from << " -> v"
-              << rep.version_to << "\n"
-              << "  added:           " << rep.files_added << "\n"
-              << "  changed:         " << rep.files_changed << "\n"
-              << "  deleted:         " << rep.files_deleted << "\n"
-              << "  unchanged:       " << rep.files_unchanged << "\n";
+    std::cout << "Patch v" << rep.base_version << " -> v" << rep.target_version
+              << " (p" << rep.patch_id << ", keyless CPAT fmt 4)\n"
+              << "  shards total:    " << rep.shards_total << "\n"
+              << "  shards reused:   " << rep.shards_reused << "\n"
+              << "  shards changed:  " << rep.shards_changed << "\n";
     if (!rep.skipped_reason.empty()) {
         std::cout << "  skipped:         " << rep.skipped_reason << "\n";
         return 0;
     }
-    std::cout << "  chunks:          " << rep.chunk_count << "\n"
-              << "  data to fetch:   " << rep.new_bytes << " B\n"
+    std::cout << "  patch bytes:     " << rep.patch_bytes << " B\n"
               << "  Patch:           " << rep.patch_path << "\n";
     return 0;
 }
@@ -1322,11 +1272,10 @@ int cmd_plan(int argc, char** argv) {
                 std::cerr << "Cannot read patch " << path << "\n";
                 return 1;
             }
-            const uint32_t expected_sub = target.tip_sub_version(patch.key_id);
-            if (expected_sub == 0 || patch.base_version != expected_sub) {
-                std::cerr << "Broken chain: " << path << " (key_id=" << patch.key_id
-                          << ") applies to v" << patch.base_version
-                          << " but the chain is at v" << expected_sub << "\n";
+            const uint32_t expected_base = target.tip_version();
+            if (expected_base == 0 || patch.base_version != expected_base) {
+                std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
+                          << " but the chain is at v" << expected_base << "\n";
                 return 1;
             }
             target.patches.push_back(std::move(patch));
@@ -1343,9 +1292,10 @@ int cmd_plan(int argc, char** argv) {
         std::cout << "Patch chain v" << target.base.version << " -> v" << target.tip_version()
                   << " (" << target.patches.size() << " patch(es))\n";
         for (const auto& p : target.patches) {
-            std::cout << "  p" << p.patch_id << " [key_id=" << p.key_id << "]: v"
+            std::cout << "  p" << p.patch_id << ": v"
                       << p.base_version << " -> v" << p.target_version << ", "
-                      << p.envelope.download_plan.size() << " plan chunk(s)\n";
+                      << p.new_shards.size() << "/" << p.target_shard_keys.size()
+                      << " changed shard(s)\n";
         }
         std::cout << "  missing chunks:  " << patch_missing.size() << "\n"
                   << "  data payload:    " << cli_progress::human_bytes(payload) << "\n"
@@ -1369,8 +1319,8 @@ int cmd_plan(int argc, char** argv) {
     if (filtered && missing.empty()) {
         const auto key_ids = vfs.key_ids();
         bool target_openable = false;
-        for (const auto& sub : target.submanifests) {
-            if (std::find(key_ids.begin(), key_ids.end(), sub.key_id) != key_ids.end()) {
+        for (const auto& sh : target.shards) {
+            if (std::find(key_ids.begin(), key_ids.end(), sh.key_id) != key_ids.end()) {
                 target_openable = true;
                 break;
             }
@@ -1476,11 +1426,10 @@ int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
             std::cerr << "Cannot read patch " << path << char(10);
             return 1;
         }
-        const uint32_t expected_sub = target.tip_sub_version(patch.key_id);
-        if (expected_sub == 0 || patch.base_version != expected_sub) {
-            std::cerr << "Broken chain: " << path << " (key_id=" << patch.key_id
-                      << ") applies to v" << patch.base_version
-                      << " but the chain is at v" << expected_sub << char(10);
+        const uint32_t expected_base = target.tip_version();
+        if (expected_base == 0 || patch.base_version != expected_base) {
+            std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
+                      << " but the chain is at v" << expected_base << char(10);
             return 1;
         }
         target.patches.push_back(std::move(patch));
@@ -2215,62 +2164,36 @@ int cmd_inspect(int argc, char** argv) {
                     std::cerr << "Failed to load patch: " << mpath << "\n";
                     return 1;
                 }
-                std::cout << "SubPatch key_id=" << pm.key_id << " v" << pm.base_version
-                          << " -> v" << pm.target_version << " p" << pm.patch_id
+                std::cout << "Patch v" << pm.base_version << " -> v" << pm.target_version
+                          << " p" << pm.patch_id
                           << " (fmt_ver=" << fmt << ", salt_id=" << pm.salt_id << ")\n"
-                          << "  pack_table:       " << pm.pack_table.size() << "\n"
-                          << "  download_plan:    " << pm.envelope.download_plan.size() << "\n";
-                casvfs::Key32 k{};
-                if (!kr.get_key(pm.key_id, k)) {
-                    std::cout << "  Envelope key_id=" << pm.key_id
-                              << " [LOCKED: no key for id " << pm.key_id << "]\n";
-                } else {
-                    std::vector<std::string> deletes;
-                    std::vector<casvfs::FileEntry> entries;
-                    if (casvfs::open_patch_envelope(pm, k, deletes, entries)) {
-                        std::cout << "  Envelope key_id=" << pm.key_id << " [UNLOCKED] "
-                                  << deletes.size() << " deleted, " << entries.size()
-                                  << " file(s)\n";
-                        for (const auto& del : deletes) {
-                            std::cout << "    - " << del << "\n";
-                        }
-                        for (const auto& fe : entries) {
-                            std::cout << "    + " << fe.virtual_path << " (" << fe.raw_size
-                                      << " B, " << fe.chunks.size() << " chunks)\n";
-                        }
+                          << "  base_manifest_blake3:   " << casvfs::to_hex(pm.base_manifest_blake3) << "\n"
+                          << "  target_manifest_blake3: " << casvfs::to_hex(pm.target_manifest_blake3) << "\n"
+                          << "  target_pack_table:      " << pm.target_pack_table.size() << "\n"
+                          << "  target_shard_keys:      " << pm.target_shard_keys.size() << "\n"
+                          << "  new_shards:             " << pm.new_shards.size() << "\n";
+                for (size_t si = 0; si < pm.new_shards.size(); ++si) {
+                    const auto& sh = pm.new_shards[si];
+                    std::cout << "  NewShard[" << si << "] key_id=" << sh.key_id
+                              << " shard_version=" << sh.shard_version
+                              << " chunks=" << sh.download_plan.size()
+                              << " plain_bytes=" << sh.plain_raw_len
+                              << " cipher_bytes=" << sh.cipher_blob.size();
+                    casvfs::Key32 k{};
+                    if (!kr.get_key(sh.key_id, k)) {
+                        std::cout << " [LOCKED]\n";
                     } else {
-                        std::cout << "  Envelope key_id=" << pm.key_id
-                                  << " [LOCKED: key present but envelope does not open]\n";
-                    }
-                }
-                return 0;
-            }
-            if (casvfs::peek_submanifest_fmt_ver(head, sizeof(head), fmt)) {
-                casvfs::SubManifest sub{};
-                if (!casvfs::load_submanifest_file(mpath, sub)) {
-                    std::cerr << "Failed to load submanifest: " << mpath << "\n";
-                    return 1;
-                }
-                std::cout << "SubManifest key_id=" << sub.key_id
-                          << " sub_version=" << sub.sub_version
-                          << " (salt_id=" << sub.salt_id << ", fmt_ver=" << fmt << ")\n"
-                          << "  pack_table:            " << sub.pack_table.size() << "\n"
-                          << "  download_plan entries: " << sub.envelope.download_plan.size() << "\n";
-                casvfs::Key32 k{};
-                if (kr.get_key(sub.key_id, k)) {
-                    std::vector<casvfs::FileEntry> entries;
-                    if (casvfs::open_submanifest(sub, k, entries)) {
-                        std::cout << "  [UNLOCKED: " << entries.size() << " files]\n";
-                        for (const auto& fe : entries) {
-                            std::cout << "    - " << fe.virtual_path
-                                      << " (" << fe.raw_size << " B, "
-                                      << fe.chunks.size() << " chunks)\n";
+                        std::vector<casvfs::FileEntry> entries;
+                        if (casvfs::open_shard(sh, k, entries)) {
+                            std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
+                            for (const auto& fe : entries) {
+                                std::cout << "    - " << fe.virtual_path << " (" << fe.raw_size
+                                          << " B, " << fe.chunks.size() << " chunks)\n";
+                            }
+                        } else {
+                            std::cout << " [DECRYPT FAILED]\n";
                         }
-                    } else {
-                        std::cout << "  [DECRYPT FAILED]\n";
                     }
-                } else {
-                    std::cout << "  [LOCKED]\n";
                 }
                 return 0;
             }
@@ -2282,22 +2205,20 @@ int cmd_inspect(int argc, char** argv) {
     }
     std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id
               << ", fmt_ver=" << casvfs::kManifestFmtVer << ")\n"
-              << "  download_plan entries: " << m.total_plan_entries() << "\n"
-              << "  submanifests:          " << m.submanifests.size() << "\n";
-    for (const auto& sub : m.submanifests) {
-        std::cout << "  SubManifest key_id=" << sub.key_id
-                  << " sub_version=" << sub.sub_version
-                  << " packs=" << sub.pack_table.size()
-                  << " chunks=" << sub.envelope.download_plan.size()
-                  << " plain_bytes=" << sub.envelope.plain_raw_len
-                  << " cipher_bytes=" << sub.envelope.cipher_blob.size();
-        if ((sub.local_flags & casvfs::kLocalSubFlagMerged) != 0) {
-            std::cout << " [LOCAL_MERGED]";
-        }
+              << "  pack_table:            " << m.pack_table.size() << "\n"
+              << "  shards:                " << m.shards.size() << "\n"
+              << "  download_plan entries: " << m.total_plan_entries() << "\n";
+    for (size_t si = 0; si < m.shards.size(); ++si) {
+        const auto& sh = m.shards[si];
+        std::cout << "  Shard[" << si << "] key_id=" << sh.key_id
+                  << " shard_version=" << sh.shard_version
+                  << " chunks=" << sh.download_plan.size()
+                  << " plain_bytes=" << sh.plain_raw_len
+                  << " cipher_bytes=" << sh.cipher_blob.size();
         casvfs::Key32 k{};
-        if (kr.get_key(sub.key_id, k)) {
+        if (kr.get_key(sh.key_id, k)) {
             std::vector<casvfs::FileEntry> entries;
-            if (casvfs::open_submanifest(sub, k, entries)) {
+            if (casvfs::open_shard(sh, k, entries)) {
                 std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
                 for (const auto& fe : entries) {
                     std::cout << "    - " << fe.virtual_path
@@ -2358,14 +2279,14 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
     (void)check_hash;
     casvfs::Manifest manifest{};
     if (!load_manifest_or_explain(manifest_path, manifest, layout, cdn_dir)) {
-        err = "cannot load " + manifest_path + " (or a referenced submanifest is missing/corrupt)";
+        err = "cannot load " + manifest_path;
         return false;
     }
     out.version = manifest.version;
-    for (const auto& sub : manifest.submanifests) {
-        for (const auto& dp : sub.envelope.download_plan) {
-            if (dp.remote_pack_idx >= sub.pack_table.size()) continue;
-            const casvfs::PackHash16& key = sub.pack_table[dp.remote_pack_idx].pack_hash;
+    for (const auto& sh : manifest.shards) {
+        for (const auto& dp : sh.download_plan) {
+            if (dp.remote_pack_idx >= manifest.pack_table.size()) continue;
+            const casvfs::PackHash16& key = manifest.pack_table[dp.remote_pack_idx].pack_hash;
             auto& need = out.packs[key];
             ++need.chunks;
             need.first = std::min<uint64_t>(need.first, dp.remote_offset);
@@ -2511,10 +2432,8 @@ int cmd_retain(int argc, char** argv) {
 
     std::set<uint32_t> live_versions;
     std::map<casvfs::PackHash16, MarkedObject> marked_manifests;
-    std::map<casvfs::PackHash16, MarkedObject> marked_submanifests;
     std::map<casvfs::PackHash16, MarkedObject> marked_patches;
     std::map<casvfs::PackHash16, MarkedObject> marked_packs;
-    std::map<uint32_t, std::vector<casvfs::SubManifestRef>> release_declared_subs;
 
     auto mark_with_hash32 = [](std::map<casvfs::PackHash16, MarkedObject>& table,
                                const char* kind,
@@ -2587,20 +2506,6 @@ int cmd_retain(int argc, char** argv) {
             std::cerr << "ERROR [v" << rf.version << "] " << mark_err << "\n"
                       << "retain ABORTED: refusing to delete any files\n";
             return 1;
-        }
-        release_declared_subs[rf.version] = idx.submanifests;
-        // A container release inlines its SubManifests, so the entries above describe embedded
-        // images and there is no submanifest/<hash>.bin to mark. Marking them anyway would report
-        // every one of them missing and abort the sweep on a perfectly healthy release.
-        if (!idx.manifest_container) {
-            for (const auto& sref : idx.submanifests) {
-                if (!mark_with_hash32(marked_submanifests, "submanifest", rf.version,
-                                      sref.sub_bytes, sref.sub_blake3, mark_err)) {
-                    std::cerr << "ERROR [v" << rf.version << "] " << mark_err << "\n"
-                              << "retain ABORTED: refusing to delete any files\n";
-                    return 1;
-                }
-            }
         }
         for (const auto& p : idx.patches) {
             if (!mark_with_hash32(marked_patches, "patch", rf.version,
@@ -2683,94 +2588,19 @@ int cmd_retain(int argc, char** argv) {
         return true;
     };
 
-    // 2a. Verify the manifest object and expand it to pack references.
-    //
-    // A release publishes one of two shapes, and both are read here:
-    //   * a container ("CLOC") with every SubManifest inlined - what the packer writes now, and
-    //     what a client fetches in a single request;
-    //   * a root ("CMNF") pointing at separate submanifest/ objects - the older shape, still
-    //     accepted so a CDN packed before the container change can be verified and collected.
-    // Only the second shape has submanifest files that must be marked live.
-    auto manifest_is_container = [](const std::string& full) -> bool {
-        std::ifstream probe(casvfs::fsutf8::path_from_utf8(full), std::ios::binary);
-        uint32_t magic = 0;
-        if (!probe.read(reinterpret_cast<char*>(&magic), 4)) return false;
-        return magic == casvfs::kLocalBundleMagic;
-    };
-
+    // 2a. Verify Manifests ("CMNF" fmt 13) and expand Manifest -> Pack references.
     for (const auto& kv : marked_manifests) {
         const std::string rel = casvfs::manifest_rel_path(layout, kv.first);
         const std::string full = casvfs::join_layout_path(cdn_dir, rel);
         if (!verify_object_file("manifest", full, kv.first, kv.second)) continue;
 
-        if (manifest_is_container(full)) {
-            casvfs::Manifest bundled{};
-            if (!casvfs::load_manifest_file(full, bundled)) {
-                verify_errors.push_back("CORRUPT manifest container [" +
-                                        format_version_set(kv.second.versions) + "]: " + full);
-                continue;
-            }
-            for (const auto& sub : bundled.submanifests) {
-                for (const auto& pv : sub.pack_table) {
-                    std::string pack_err;
-                    if (!mark_pack(pv, kv.second.versions, pack_err)) {
-                        verify_errors.push_back("ERROR [" + format_version_set(kv.second.versions) +
-                                                "]: " + pack_err);
-                    }
-                }
-            }
-            continue;
-        }
-
-        casvfs::RootManifest root{};
-        if (!casvfs::load_root_manifest_file(full, root)) {
+        casvfs::Manifest m{};
+        if (!casvfs::load_manifest_file(full, m)) {
             verify_errors.push_back("CORRUPT manifest [" +
                                     format_version_set(kv.second.versions) + "]: " + full);
             continue;
         }
-        for (uint32_t ver : kv.second.versions) {
-            const auto dit = release_declared_subs.find(ver);
-            if (dit == release_declared_subs.end()) continue;
-            const auto& decl = dit->second;
-            bool match = (decl.size() == root.submanifests.size());
-            for (size_t i = 0; match && i < decl.size(); ++i) {
-                if (decl[i].key_id != root.submanifests[i].key_id ||
-                    decl[i].sub_version != root.submanifests[i].sub_version ||
-                    decl[i].sub_bytes != root.submanifests[i].sub_bytes ||
-                    decl[i].sub_blake3 != root.submanifests[i].sub_blake3) {
-                    match = false;
-                }
-            }
-            if (!match) {
-                verify_errors.push_back("MISMATCH [v" + std::to_string(ver) +
-                                        "]: release json submanifests disagree with RootManifest " +
-                                        full);
-            }
-        }
-        for (const auto& sref : root.submanifests) {
-            for (uint32_t ver : kv.second.versions) {
-                std::string sm_err;
-                if (!mark_with_hash32(marked_submanifests, "submanifest", ver,
-                                      sref.sub_bytes, sref.sub_blake3, sm_err)) {
-                    verify_errors.push_back("ERROR [" + format_version_set(kv.second.versions) +
-                                            "]: " + sm_err);
-                }
-            }
-        }
-    }
-
-    // 2b. Verify SubManifests ("CSUB" v1) and expand SubManifest -> Pack references.
-    for (const auto& kv : marked_submanifests) {
-        const std::string rel = casvfs::submanifest_rel_path(layout, kv.first);
-        const std::string full = casvfs::join_layout_path(cdn_dir, rel);
-        if (!verify_object_file("submanifest", full, kv.first, kv.second)) continue;
-        casvfs::SubManifest sub{};
-        if (!casvfs::load_submanifest_file(full, sub)) {
-            verify_errors.push_back("CORRUPT submanifest [" +
-                                    format_version_set(kv.second.versions) + "]: " + full);
-            continue;
-        }
-        for (const auto& pv : sub.pack_table) {
+        for (const auto& pv : m.pack_table) {
             std::string pack_err;
             if (!mark_pack(pv, kv.second.versions, pack_err)) {
                 verify_errors.push_back("ERROR [" + format_version_set(kv.second.versions) +
@@ -2779,7 +2609,7 @@ int cmd_retain(int argc, char** argv) {
         }
     }
 
-    // 2c. Verify SubPatches ("CPAT" v3) and expand SubPatch -> Pack references.
+    // 2b. Verify Patches ("CPAT" fmt 4) and expand Patch -> Pack references.
     for (const auto& kv : marked_patches) {
         const std::string rel = casvfs::patch_rel_path(layout, kv.first);
         const std::string full = casvfs::join_layout_path(cdn_dir, rel);
@@ -2790,7 +2620,7 @@ int cmd_retain(int argc, char** argv) {
                                     format_version_set(kv.second.versions) + "]: " + full);
             continue;
         }
-        for (const auto& pv : pm.pack_table) {
+        for (const auto& pv : pm.target_pack_table) {
             std::string pack_err;
             if (!mark_pack(pv, kv.second.versions, pack_err)) {
                 verify_errors.push_back("ERROR [" + format_version_set(kv.second.versions) +
@@ -2799,7 +2629,7 @@ int cmd_retain(int argc, char** argv) {
         }
     }
 
-    // 2d. Verify Pack volumes.
+    // 2c. Verify Pack volumes.
     for (const auto& kv : marked_packs) {
         const std::string rel = casvfs::pack_rel_path(layout, kv.first);
         const std::string full = casvfs::join_layout_path(cdn_dir, rel);
@@ -2816,8 +2646,7 @@ int cmd_retain(int argc, char** argv) {
     }
 
     const size_t verified_objects =
-        marked_manifests.size() + marked_submanifests.size() +
-        marked_patches.size() + marked_packs.size();
+        marked_manifests.size() + marked_patches.size() + marked_packs.size();
 
     // -------------------------------------------------------------------------
     // Phase 3: SWEEP - classify strictly matching files not in the live set.
@@ -2841,7 +2670,6 @@ int cmd_retain(int argc, char** argv) {
         uint32_t v = 0;
         return casvfs::parse_pack_rel_path(layout, rel, h) ||
                casvfs::parse_manifest_rel_path(layout, rel, h) ||
-               casvfs::parse_submanifest_rel_path(layout, rel, h) ||
                casvfs::parse_patch_rel_path(layout, rel, h) ||
                casvfs::parse_release_rel_path(layout, rel, v) ||
                casvfs::parse_build_record_rel_path(layout, rel, v) ||
@@ -2857,7 +2685,7 @@ int cmd_retain(int argc, char** argv) {
         return sec ? 0ull : sz;
     };
 
-    // 3a. Orphaned RootManifests under cdn_dir.
+    // 3a. Orphaned Manifests under cdn_dir.
     {
         std::vector<std::pair<std::string, std::string>> entries;
         std::string scan_err;
@@ -2875,51 +2703,16 @@ int cmd_retain(int argc, char** argv) {
             if (!seen_deletable_full.insert(kv.second).second) continue;
             std::string reason = "unreferenced manifest";
             if (verbose) {
-                casvfs::RootManifest oroot{};
-                if (casvfs::load_root_manifest_file(kv.second, oroot)) {
-                    if (live_versions.count(oroot.version) == 0) {
-                        reason = casvfs::release_rel_path(layout, oroot.version) +
-                                 " absent (v" + std::to_string(oroot.version) + " manifest)";
-                    } else {
-                        reason = "superseded v" + std::to_string(oroot.version) + " manifest";
+                casvfs::Manifest om{};
+                if (casvfs::load_manifest_file(kv.second, om)) {
+                    for (const auto& pv : om.pack_table) {
+                        orphan_pack_versions[pv.pack_hash].insert(om.version);
                     }
-                }
-            }
-            deletable.push_back(SweepEntry{kv.first, kv.second, stat_bytes(kv.second),
-                                           std::move(reason)});
-        }
-    }
-
-    // 3a-2. Orphaned SubManifests under cdn_dir.
-    {
-        std::vector<std::pair<std::string, std::string>> entries;
-        std::string scan_err;
-        if (!casvfs::scan_layout_files(cdn_dir, layout.submanifest, entries, scan_err)) {
-            std::cerr << scan_err << "; refusing to delete anything\n";
-            return 1;
-        }
-        for (const auto& kv : entries) {
-            casvfs::PackHash16 h{};
-            if (!casvfs::parse_submanifest_rel_path(layout, kv.first, h)) {
-                if (!is_any_known_layout_rel(kv.first)) ignored_strays.insert(kv.first);
-                continue;
-            }
-            if (marked_submanifests.find(h) != marked_submanifests.end()) continue;
-            if (!seen_deletable_full.insert(kv.second).second) continue;
-            std::string reason = "unreferenced submanifest";
-            if (verbose) {
-                casvfs::SubManifest osub{};
-                if (casvfs::load_submanifest_file(kv.second, osub)) {
-                    for (const auto& pv : osub.pack_table) {
-                        orphan_pack_versions[pv.pack_hash].insert(osub.sub_version);
-                    }
-                    if (live_versions.count(osub.sub_version) == 0) {
-                        reason = casvfs::release_rel_path(layout, osub.sub_version) +
-                                 " absent (v" + std::to_string(osub.sub_version) +
-                                 " key_id=" + std::to_string(osub.key_id) + " submanifest)";
+                    if (live_versions.count(om.version) == 0) {
+                        reason = casvfs::release_rel_path(layout, om.version) +
+                                 " absent (v" + std::to_string(om.version) + " manifest)";
                     } else {
-                        reason = "superseded v" + std::to_string(osub.sub_version) +
-                                 " key_id=" + std::to_string(osub.key_id) + " submanifest";
+                        reason = "superseded v" + std::to_string(om.version) + " manifest";
                     }
                 }
             }
@@ -3090,7 +2883,6 @@ int cmd_retain(int argc, char** argv) {
               << "  (" << format_version_set(live_versions) << ")\n"
               << "Verified objects: " << verified_objects
               << "  (manifests=" << marked_manifests.size()
-              << ", submanifests=" << marked_submanifests.size()
               << ", patches=" << marked_patches.size()
               << ", packs=" << marked_packs.size()
               << (verify_hash ? ", blake3=OK" : "") << ")\n\n";
@@ -3099,11 +2891,6 @@ int cmd_retain(int argc, char** argv) {
         std::cout << "Live objects:\n";
         for (const auto& kv : marked_manifests) {
             std::cout << "  " << casvfs::manifest_rel_path(layout, kv.first)
-                      << "   used by " << format_version_set(kv.second.versions)
-                      << "  " << cli_progress::human_bytes(kv.second.expected_bytes) << "\n";
-        }
-        for (const auto& kv : marked_submanifests) {
-            std::cout << "  " << casvfs::submanifest_rel_path(layout, kv.first)
                       << "   used by " << format_version_set(kv.second.versions)
                       << "  " << cli_progress::human_bytes(kv.second.expected_bytes) << "\n";
         }

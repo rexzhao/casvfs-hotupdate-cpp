@@ -546,11 +546,9 @@ void build_chain_from_release(const std::string& output_dir,
     // Validate inherited chain from prev_tip's release json.
     std::vector<IngestReport::ReleasePatchEntry> verified;
     verified.reserve(prev_chain.size() + 1);
-    if (!prev_chain.empty() && prev_chain.back().key_id == new_step->key_id &&
-        prev_chain.back().to == expected_prev_to) {
+    if (!prev_chain.empty() && prev_chain.back().to == expected_prev_to) {
         for (const auto& step : prev_chain) {
-            if (step.key_id != new_step->key_id || step.from == 0 || step.from >= step.to ||
-                step.bytes == 0) {
+            if (step.from == 0 || step.from >= step.to || step.bytes == 0) {
                 verified.clear();
                 continue;
             }
@@ -712,43 +710,60 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     for (const Manifest* pm : prev_ordered) {
         const bool is_newest = (pm == newest_prev);
-        for (const auto& sub : pm->submanifests) {
-            for (const auto& pv : sub.pack_table) {
-                hist_pack_info[pv.pack_hash] = pv;
-            }
-            for (const auto& dp : sub.envelope.download_plan) {
-                if (dp.remote_pack_idx >= sub.pack_table.size()) continue;
-                const auto& pv = sub.pack_table[dp.remote_pack_idx];
+        for (const auto& pv : pm->pack_table) {
+            hist_pack_info[pv.pack_hash] = pv;
+        }
+        for (const auto& sh : pm->shards) {
+            for (const auto& dp : sh.download_plan) {
+                if (dp.remote_pack_idx >= pm->pack_table.size()) continue;
+                const auto& pv = pm->pack_table[dp.remote_pack_idx];
                 if (!is_newest && (pv.flags & kPackFlagSealed) == 0) continue;
                 known_chunks[dp.chunk_id] = KnownChunkLoc{pv.pack_hash, dp.remote_offset, dp.comp_len};
             }
         }
     }
 
-    // Entries and canonical envelope content hashes of the newest previous manifest (used both
-    // for MD5 carry-over and for verbatim SubManifest reuse when a key_id is completely untouched).
-    std::map<uint32_t, Hash32> prev_env_content_hashes;
+    // Previous-release shard reuse cache: (BLAKE3(plaintext_bytes), plaintext_size, plan_meta_hash)
+    // -> pointer into newest_prev->shards. When a newly partitioned Sorted-CDC shard matches an
+    // existing shard of the same key_id and salt_id, we reuse shard_version + cipher_blob verbatim
+    // (zero re-encryption, stable nonce, identical ShardKey16 when pack locations are unchanged).
+    struct PrevShardReuseKey {
+        Hash32   plain_hash{};
+        uint64_t plain_size = 0;
+        Hash32   plan_meta_hash{};
+
+        bool operator<(const PrevShardReuseKey& o) const {
+            if (plain_hash != o.plain_hash) return plain_hash < o.plain_hash;
+            if (plain_size != o.plain_size) return plain_size < o.plain_size;
+            return plan_meta_hash < o.plan_meta_hash;
+        }
+    };
+    std::unordered_map<uint32_t, std::map<PrevShardReuseKey, const EnvelopeShard*>> prev_shard_cache;
     if (newest_prev != nullptr) {
         prev_salt_id    = newest_prev->salt_id;
         prev_salt_known = true;
-        for (const auto& sub : newest_prev->submanifests) {
-            const auto kit = opts.envelope_keys.find(sub.key_id);
+        const bool can_reuse_shards = (newest_prev->salt_id == opts.salt_id);
+        for (const auto& sh : newest_prev->shards) {
+            const auto kit = opts.envelope_keys.find(sh.key_id);
             if (kit == opts.envelope_keys.end()) continue;
             std::vector<FileEntry> entries;
-            if (!open_submanifest(sub, kit->second, entries)) {
+            if (!open_shard(sh, kit->second, entries)) {
                 continue;
             }
-            {
-                std::vector<const FileEntry*> ptrs;
-                ptrs.reserve(entries.size());
-                for (const auto& fe : entries) ptrs.push_back(&fe);
-                prev_env_content_hashes[sub.key_id] =
-                    compute_envelope_content_hash(sub.key_id, ptrs);
+            if (can_reuse_shards) {
+                std::vector<uint8_t> plain_bytes;
+                if (serialize_file_entries(entries, sh.download_plan, plain_bytes)) {
+                    PrevShardReuseKey rkey{};
+                    rkey.plain_hash     = blake3_hash(plain_bytes.data(), plain_bytes.size());
+                    rkey.plain_size     = plain_bytes.size();
+                    rkey.plan_meta_hash = compute_plan_meta_hash(sh.download_plan);
+                    prev_shard_cache[sh.key_id].emplace(rkey, &sh);
+                }
             }
             if (!opts.expected_md5.empty()) {
                 for (auto& fe : entries) {
                     const std::string path = fe.virtual_path;
-                    prev_files.emplace(path, PrevFile{sub.key_id, std::move(fe)});
+                    prev_files.emplace(path, PrevFile{sh.key_id, std::move(fe)});
                 }
             }
         }
@@ -781,12 +796,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     manifest.version = opts.version;
     manifest.salt_id = opts.salt_id;
 
-    // Group FileEntries by envelope key_id (ordered map for deterministic envelope ordering).
+    // Group FileEntries by envelope key_id (ordered map for deterministic key_id ordering).
     std::map<uint32_t, std::vector<FileEntry>> env_groups;
-    // Per-envelope deduplicated chunk order, used to build download_plan in Stage 2.
-    std::map<uint32_t, std::vector<Hash32>> env_chunk_order;
-    std::unordered_map<uint32_t, std::unordered_set<Hash32, Hash32Hash>> env_chunk_seen;
-    // Complete set of live chunks referenced by this release (carried-over + scanned).
+    // Complete set of live chunks referenced by this release (carried-over + scanned + locked carry-over).
     std::unordered_set<Hash32, Hash32Hash> live_chunks;
 
     // Stage 1 temporary staging stream for brand-new chunks not present in known_chunks.
@@ -903,11 +915,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
 
             publish_md5[vpath] = want->second;
-            auto& order = env_chunk_order[carried_key_id];
-            auto& seen  = env_chunk_seen[carried_key_id];
             for (const auto& c : carried.chunks) {
                 live_chunks.insert(c.chunk_id);
-                if (seen.insert(c.chunk_id).second) order.push_back(c.chunk_id);
             }
             out_report.files_skipped++;
             out_report.bytes_skipped += bytes;
@@ -983,9 +992,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 fe.chunks.push_back(cref);
 
                 live_chunks.insert(mle.chunk_id);
-                if (env_chunk_seen[key_id].insert(mle.chunk_id).second) {
-                    env_chunk_order[key_id].push_back(mle.chunk_id);
-                }
 
                 if (known_chunks.find(mle.chunk_id) != known_chunks.end() ||
                     staged_new_ids.find(mle.chunk_id) != staged_new_ids.end()) {
@@ -1069,6 +1075,26 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
+    // Group Stage 1 files by key_id, and detect any locked historical key_id (present in
+    // newest_prev but absent from opts.envelope_keys and having no matched input files) so its
+    // shards are carried over verbatim and its chunks stay live through Stage 2 pack rewriting.
+    for (auto& pf : pending_files) {
+        env_groups[pf.key_id].push_back(std::move(pf.entry));
+    }
+    pending_files.clear();
+
+    std::map<uint32_t, std::vector<const EnvelopeShard*>> carried_locked_shards;
+    if (newest_prev != nullptr) {
+        for (const auto& sh : newest_prev->shards) {
+            if (opts.envelope_keys.find(sh.key_id) != opts.envelope_keys.end()) continue;
+            if (env_groups.find(sh.key_id) != env_groups.end()) continue;
+            carried_locked_shards[sh.key_id].push_back(&sh);
+            for (const auto& dp : sh.download_plan) {
+                live_chunks.insert(dp.chunk_id);
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
     // Stage 2: Identify rewrite volumes (unsealed tails + dead sealed volumes), copy live
     // ciphertext sequentially, append staged new chunks, and seal with streaming BLAKE3.
@@ -1080,12 +1106,10 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_set<PackHash16, PackHash16Hash> rewrite_set;
 
     if (newest_prev != nullptr) {
-        // Deduplicated union of all PackVolumeEntrys referenced by any SubManifest in newest_prev.
+        // Deduplicated set of all PackVolumeEntrys referenced by newest_prev.
         std::map<PackHash16, PackVolumeEntry> newest_prev_packs;
-        for (const auto& sub : newest_prev->submanifests) {
-            for (const auto& pv : sub.pack_table) {
-                newest_prev_packs[pv.pack_hash] = pv;
-            }
+        for (const auto& pv : newest_prev->pack_table) {
+            newest_prev_packs[pv.pack_hash] = pv;
         }
 
         // 1. Unsealed tail volumes from newest previous manifest.
@@ -1332,33 +1356,36 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         final_chunk_loc[er.chunk_id] = KnownChunkLoc{v.pack_hash, er.new_offset, er.comp_len};
     }
 
-    // Collect metadata for every live pack referenced by this release (for report counts and
-    // per-SubManifest pack_table construction).
+    // Build unified canonical Manifest::pack_table (strictly ascending by pack_hash) over all
+    // live chunks referenced by this release (including any carried-over locked shards).
     std::map<PackHash16, PackVolumeEntry> live_pack_map;
-    for (const auto& kv : env_chunk_order) {
-        for (const Hash32& cid : kv.second) {
-            const auto fit = final_chunk_loc.find(cid);
-            if (fit == final_chunk_loc.end()) {
-                out_error = "Internal error: live chunk missing final pack location";
-                return false;
-            }
-            const PackHash16& ph = fit->second.pack_hash;
-            if (live_pack_map.find(ph) == live_pack_map.end()) {
-                auto eit = emitted_pack_info.find(ph);
-                if (eit != emitted_pack_info.end()) {
-                    live_pack_map[ph] = eit->second;
-                } else {
-                    auto hit = hist_pack_info.find(ph);
-                    if (hit == hist_pack_info.end()) {
-                        out_error = "Internal error: referenced historical pack missing metadata";
-                        return false;
-                    }
-                    live_pack_map[ph] = hit->second;
+    for (const Hash32& cid : live_chunks) {
+        const auto fit = final_chunk_loc.find(cid);
+        if (fit == final_chunk_loc.end()) {
+            out_error = "Internal error: live chunk missing final pack location";
+            return false;
+        }
+        const PackHash16& ph = fit->second.pack_hash;
+        if (live_pack_map.find(ph) == live_pack_map.end()) {
+            auto eit = emitted_pack_info.find(ph);
+            if (eit != emitted_pack_info.end()) {
+                live_pack_map[ph] = eit->second;
+            } else {
+                auto hit = hist_pack_info.find(ph);
+                if (hit == hist_pack_info.end()) {
+                    out_error = "Internal error: referenced historical pack missing metadata";
+                    return false;
                 }
+                live_pack_map[ph] = hit->second;
             }
         }
     }
+    manifest.pack_table.reserve(live_pack_map.size());
+    std::unordered_map<PackHash16, uint32_t, PackHash16Hash> pack_idx_by_hash;
+    pack_idx_by_hash.reserve(live_pack_map.size());
     for (const auto& kv : live_pack_map) {
+        pack_idx_by_hash[kv.first] = static_cast<uint32_t>(manifest.pack_table.size());
+        manifest.pack_table.push_back(kv.second);
         if ((kv.second.flags & kPackFlagSealed) != 0) {
             out_report.sealed_pack_count++;
         } else {
@@ -1366,15 +1393,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // SubManifests are not published as separate objects: they travel inside the manifest
-    // container (see serialize_manifest). A release is one CDN token plus its pack volumes, so a
-    // client needs exactly one manifest request to learn the whole file table.
-
+    // Seal Sorted-CDC shards (CMNF fmt 13), reusing unchanged shards' cipher_blob & shard_version
+    // verbatim from newest_prev so keyless CPAT fmt 4 patches stay minimal.
     {
-        for (auto& pf : pending_files) {
-            env_groups[pf.key_id].push_back(std::move(pf.entry));
-        }
-
         if (opts.on_progress) {
             files_done  = files.size();
             bytes_done  = bytes_total;
@@ -1396,120 +1417,98 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
         out_report.content_hash = compute_view_content_hash(out_report.envelope_content_hashes);
 
-        auto same_pack_table = [](const std::vector<PackVolumeEntry>& a,
-                                  const std::vector<PackVolumeEntry>& b) {
-            if (a.size() != b.size()) return false;
-            for (size_t i = 0; i < a.size(); ++i) {
-                if (a[i].pack_hash != b[i].pack_hash || a[i].byte_size != b[i].byte_size ||
-                    a[i].flags != b[i].flags) {
-                    return false;
+        // Emit shards in strictly non-decreasing key_id order across unlocked & carried-locked keys.
+        std::set<uint32_t> all_key_ids;
+        for (const auto& kv : env_groups) all_key_ids.insert(kv.first);
+        for (const auto& kv : carried_locked_shards) all_key_ids.insert(kv.first);
+
+        for (uint32_t kid : all_key_ids) {
+            auto lit = carried_locked_shards.find(kid);
+            if (lit != carried_locked_shards.end()) {
+                for (const EnvelopeShard* prev_sh : lit->second) {
+                    EnvelopeShard sh = *prev_sh;
+                    for (auto& dp : sh.download_plan) {
+                        const auto fit = final_chunk_loc.find(dp.chunk_id);
+                        if (fit == final_chunk_loc.end()) {
+                            out_error = "Internal error: carried locked shard chunk missing location";
+                            return false;
+                        }
+                        dp.remote_pack_idx = pack_idx_by_hash.at(fit->second.pack_hash);
+                        dp.remote_offset   = fit->second.remote_offset;
+                    }
+                    manifest.shards.push_back(std::move(sh));
                 }
+                continue;
             }
-            return true;
-        };
-        auto same_plan = [](const std::vector<DownloadPlanEntry>& a,
-                            const std::vector<DownloadPlanEntry>& b) {
-            if (a.size() != b.size()) return false;
-            for (size_t i = 0; i < a.size(); ++i) {
-                if (a[i].chunk_id != b[i].chunk_id ||
-                    a[i].remote_pack_idx != b[i].remote_pack_idx ||
-                    a[i].remote_offset != b[i].remote_offset ||
-                    a[i].comp_len != b[i].comp_len) {
-                    return false;
+
+            auto git = env_groups.find(kid);
+            if (git == env_groups.end() || git->second.empty()) continue;
+
+            const auto prev_cache_it = prev_shard_cache.find(kid);
+            const Key32& env_key = opts.envelope_keys.at(kid);
+
+            std::vector<std::vector<FileEntry>> shard_groups =
+                split_entries_sorted_cdc(std::move(git->second));
+            for (const auto& shard_entries : shard_groups) {
+                std::vector<DownloadPlanEntry> shard_plan;
+                std::unordered_set<Hash32, Hash32Hash> shard_chunk_seen;
+                for (const auto& fe : shard_entries) {
+                    for (const auto& c : fe.chunks) {
+                        if (!shard_chunk_seen.insert(c.chunk_id).second) continue;
+                        const auto& loc = final_chunk_loc.at(c.chunk_id);
+                        DownloadPlanEntry dp{};
+                        dp.chunk_id        = c.chunk_id;
+                        dp.remote_pack_idx = pack_idx_by_hash.at(loc.pack_hash);
+                        dp.remote_offset   = loc.remote_offset;
+                        dp.comp_len        = loc.comp_len;
+                        shard_plan.push_back(dp);
+                    }
                 }
-            }
-            return true;
-        };
 
-
-        for (const auto& kv : env_groups) {
-            const uint32_t kid = kv.first;
-            const auto& chunk_ids = env_chunk_order[kid];
-
-            // Build this key_id's own deduplicated, sorted pack_table subset.
-            std::map<PackHash16, PackVolumeEntry> sub_pack_map;
-            for (const Hash32& cid : chunk_ids) {
-                const PackHash16& ph = final_chunk_loc.at(cid).pack_hash;
-                if (sub_pack_map.find(ph) == sub_pack_map.end()) {
-                    sub_pack_map[ph] = live_pack_map.at(ph);
+                // Compare (plaintext_bytes, plan_meta_hash) against newest_prev's shards of the
+                // same key_id. When identical, keep shard_version + cipher_blob verbatim (same
+                // nonce & ciphertext) and attach the new download_plan coordinates.
+                bool reused = false;
+                EnvelopeShard sh{};
+                if (prev_cache_it != prev_shard_cache.end() && !prev_cache_it->second.empty()) {
+                    std::vector<uint8_t> plain_bytes;
+                    if (serialize_file_entries(shard_entries, shard_plan, plain_bytes)) {
+                        PrevShardReuseKey rkey{};
+                        rkey.plain_hash     = blake3_hash(plain_bytes.data(), plain_bytes.size());
+                        rkey.plain_size     = plain_bytes.size();
+                        rkey.plan_meta_hash = compute_plan_meta_hash(shard_plan);
+                        const auto hit = prev_cache_it->second.find(rkey);
+                        if (hit != prev_cache_it->second.end()) {
+                            const EnvelopeShard* prev_sh = hit->second;
+                            sh.key_id        = prev_sh->key_id;
+                            sh.shard_version = prev_sh->shard_version;
+                            sh.aad           = shard_envelope_aad(sh.shard_version, sh.key_id);
+                            sh.plain_flags   = prev_sh->plain_flags;
+                            sh.plain_raw_len = prev_sh->plain_raw_len;
+                            sh.download_plan = std::move(shard_plan);
+                            sh.cipher_blob   = prev_sh->cipher_blob;
+                            reused           = true;
+                        }
+                    }
                 }
-            }
-            std::vector<PackVolumeEntry> sub_pack_table;
-            sub_pack_table.reserve(sub_pack_map.size());
-            std::unordered_map<PackHash16, uint32_t, PackHash16Hash> sub_pack_idx;
-            sub_pack_idx.reserve(sub_pack_map.size());
-            for (const auto& pk : sub_pack_map) {
-                sub_pack_idx[pk.first] = static_cast<uint32_t>(sub_pack_table.size());
-                sub_pack_table.push_back(pk.second);
-            }
 
-            std::vector<DownloadPlanEntry> sub_plan;
-            sub_plan.reserve(chunk_ids.size());
-            for (const Hash32& cid : chunk_ids) {
-                const auto& loc = final_chunk_loc.at(cid);
-                DownloadPlanEntry dp{};
-                dp.chunk_id        = cid;
-                dp.remote_pack_idx = sub_pack_idx.at(loc.pack_hash);
-                dp.remote_offset   = loc.remote_offset;
-                dp.comp_len        = loc.comp_len;
-                sub_plan.push_back(dp);
-            }
-
-            // Check if newest_prev has an identical SubManifest for this key_id (same salt_id,
-            // same canonical content hash, same pack_table & download_plan). When untouched, we
-            // keep its sub_version and CSUB bytes verbatim: zero re-upload and zero client download.
-            SubManifest sub{};
-            bool can_reuse_prev = false;
-            if (newest_prev != nullptr) {
-                const SubManifest* prev_sub = newest_prev->find_submanifest(kid);
-                const auto prev_hit = prev_env_content_hashes.find(kid);
-                const auto cur_hit  = out_report.envelope_content_hashes.find(kid);
-                if (prev_sub != nullptr && prev_sub->salt_id == opts.salt_id &&
-                    prev_hit != prev_env_content_hashes.end() &&
-                    cur_hit != out_report.envelope_content_hashes.end() &&
-                    prev_hit->second == cur_hit->second &&
-                    same_pack_table(prev_sub->pack_table, sub_pack_table) &&
-                    same_plan(prev_sub->envelope.download_plan, sub_plan)) {
-                    sub = *prev_sub;
-                    sub.local_flags = 0;
-                    can_reuse_prev = true;
+                if (!reused) {
+                    sh = seal_shard(kid, opts.version, env_key, shard_entries, shard_plan,
+                                    opts.compression_level);
+                    if (sh.cipher_blob.empty()) {
+                        out_error = "EnvelopeShard cannot describe files of key_id=" +
+                                    std::to_string(kid) +
+                                    " (chunk missing from shard plan or payload too large)";
+                        return false;
+                    }
                 }
+                manifest.shards.push_back(std::move(sh));
             }
-
-            if (!can_reuse_prev) {
-                const Key32& env_key = opts.envelope_keys.at(kid);
-                sub = seal_submanifest(kid, opts.version, opts.salt_id, env_key, kv.second,
-                                       sub_pack_table, sub_plan, opts.compression_level);
-                if (sub.envelope.cipher_blob.empty()) {
-                    out_error = "SubManifest cannot describe the files of key_id=" +
-                                std::to_string(kid) +
-                                " (chunk missing from its download plan or payload too large)";
-                    return false;
-                }
-            }
-
-            const std::vector<uint8_t> sub_bytes = serialize_submanifest(sub);
-            if (sub_bytes.empty()) {
-                out_error = "Failed to serialize SubManifest for key_id=" + std::to_string(kid);
-                return false;
-            }
-
-            IngestReport::SubManifestRecord rec{};
-            rec.key_id      = sub.key_id;
-            rec.sub_version = sub.sub_version;
-            rec.bytes       = sub_bytes.size();
-            rec.blake3      = blake3_hash(sub_bytes.data(), sub_bytes.size());
-            // Inlined into the manifest container, so there is no file of its own to name here.
-            // `bytes`/`blake3` still describe the CSUB image the container embeds.
-            rec.reused      = can_reuse_prev;
-            out_report.submanifests.push_back(std::move(rec));
-
-            manifest.submanifests.push_back(std::move(sub));
         }
 
         const std::vector<uint8_t> man_bytes = serialize_manifest(manifest);
         if (man_bytes.empty()) {
-            out_error = "Failed to serialize the manifest container for v" +
+            out_error = "Failed to serialize Manifest (CMNF fmt 13) for v" +
                         std::to_string(opts.version);
             return false;
         }
@@ -1522,7 +1521,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         entry_artifact.stage_path = casvfs::VolumeStore::staging_path_for(man_path);
         if (!VolumeStore::atomic_write_file(entry_artifact.stage_path, man_bytes.data(),
                                             man_bytes.size())) {
-            out_error = "Failed to write RootManifest: " + man_path;
+            out_error = "Failed to write Manifest: " + man_path;
             return false;
         }
         out_report.manifest_path  = man_path;
@@ -1615,30 +1614,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Reference size for epoch roll-up thresholds: key_id=0 SubManifest bytes (the full payload a
-    // key_id=0 patch chain avoids re-downloading).
-    uint64_t main_sub_bytes = 0;
-    for (const auto& rec : out_report.submanifests) {
-        if (rec.key_id == 0) {
-            main_sub_bytes = rec.bytes;
-            break;
-        }
-    }
-    const uint64_t rollup_ref_bytes =
-        (main_sub_bytes > 0) ? main_sub_bytes : out_report.manifest_bytes;
+    // Reference size for epoch roll-up thresholds: full CMNF fmt 13 manifest bytes.
+    const uint64_t rollup_ref_bytes = out_report.manifest_bytes;
 
     bool single_step_identical = false;
     bool has_single_step_patch = false;
     IngestReport::ReleasePatchEntry single_step_entry{};
 
-    // Auto-patch & epoch roll-up target the public main envelope (key_id = 0) by default.
-    // Non-public envelopes (key_id != 0) update via whole SubManifest replacement (or manual
-    // `make-patch --key-id <N>`).
-    const bool both_have_main_sub =
-        (prev_tip != nullptr && prev_tip->find_submanifest(0) != nullptr &&
-         manifest.find_submanifest(0) != nullptr);
-
-    if (opts.auto_patch && prev_tip != nullptr && both_have_main_sub) {
+    // Auto-patch & epoch roll-up cover ALL key_ids via keyless CPAT fmt 4 shard deltas.
+    if (opts.auto_patch && prev_tip != nullptr) {
         if (!have_prev_tip_release) {
             std::fprintf(stderr,
                          "warning: no manifest patch produced (cannot resolve release index for v%u)\n",
@@ -1647,14 +1631,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             const uint32_t pid = (opts.patch_id != 0) ? opts.patch_id : 1u;
 
             PatchBuildOptions po{};
-            po.from_manifest     = prev_tip_manifest_path;
-            po.to_manifest       = out_report.manifest_path;
-            po.output_dir        = opts.output_dir;
-            po.key_id            = 0;
-            po.patch_id          = pid;
-            po.keys              = opts.envelope_keys;
-            po.compression_level = opts.compression_level;
-            po.path_layout       = opts.path_layout;
+            po.from_manifest = prev_tip_manifest_path;
+            po.to_manifest   = out_report.manifest_path;
+            po.output_dir    = opts.output_dir;
+            po.patch_id      = pid;
+            po.path_layout   = opts.path_layout;
             PatchBuildReport prep{};
             std::string patch_err;
             const bool built = build_patch_between(po, prep, patch_err);
@@ -1663,9 +1644,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 out_report.patch_bytes = prep.patch_bytes;
                 out_report.patch_hash  = prep.patch_hash;
 
-                single_step_entry.key_id   = 0;
-                single_step_entry.from     = prep.version_from;
-                single_step_entry.to       = prep.version_to;
+                single_step_entry.from     = prep.base_version;
+                single_step_entry.to       = prep.target_version;
                 single_step_entry.patch_id = pid;
                 single_step_entry.bytes    = prep.patch_bytes;
                 single_step_entry.blake3   = prep.patch_hash;
@@ -1674,8 +1654,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 record_upload_file(
                     patch_rel_path(opts.path_layout, hash32_to_pack_hash16(prep.patch_hash)));
             } else if (built) {
-                single_step_identical =
-                    (prep.files_added == 0 && prep.files_changed == 0 && prep.files_deleted == 0);
+                single_step_identical = prep.identical;
             } else {
                 out_error.clear();
                 std::fprintf(stderr, "warning: no manifest patch produced (%s)\n",
@@ -1703,9 +1682,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Epoch roll-up patch for key_id = 0 (dual-trigger anchor rolling: size ratio, step limit, or
-    // hard key_id=0 SubManifest size cap). Strictly pure append-only.
-    if (prev_tip == nullptr || !opts.auto_patch || !both_have_main_sub) {
+    // Epoch roll-up patch (dual-trigger anchor rolling: size ratio, step limit, or hard manifest
+    // size cap). Strictly pure append-only and keyless.
+    if (prev_tip == nullptr || !opts.auto_patch) {
         out_report.patch_anchor = opts.version;
     } else {
         uint32_t anchor = have_prev_tip_release ? prev_tip_idx.patch_anchor : 0u;
@@ -1766,15 +1745,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 const uint32_t rollup_pid = 1u;
 
                 PatchBuildOptions rpo{};
-                rpo.from_manifest     = anchor_manifest;
-                rpo.to_manifest       = out_report.manifest_path;
-                rpo.output_dir        = opts.output_dir;
-                rpo.key_id            = 0;
-                rpo.patch_id          = rollup_pid;
-                rpo.keys              = opts.envelope_keys;
-                rpo.compression_level = opts.compression_level;
-                rpo.max_patch_bytes   = rollup_ref_bytes;
-                rpo.path_layout       = opts.path_layout;
+                rpo.from_manifest   = anchor_manifest;
+                rpo.to_manifest     = out_report.manifest_path;
+                rpo.output_dir      = opts.output_dir;
+                rpo.patch_id        = rollup_pid;
+                rpo.max_patch_bytes = rollup_ref_bytes;
+                rpo.path_layout     = opts.path_layout;
                 PatchBuildReport rprep{};
                 std::string rerr;
                 const bool built = build_patch_between(rpo, rprep, rerr);
@@ -1782,7 +1758,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     std::fprintf(stderr, "warning: no roll-up patch produced (%s)\n", rerr.c_str());
                     out_report.patch_anchor = anchor;
                 } else if (rprep.patch_path.empty()) {
-                    if (rprep.patch_bytes >= rollup_ref_bytes) {
+                    if (rprep.exceeded_max_bytes || rprep.patch_bytes >= rollup_ref_bytes) {
                         out_report.patch_anchor = opts.version;
                     } else {
                         out_report.patch_anchor = anchor;
@@ -1802,9 +1778,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     out_report.rollup_patch_path  = rprep.patch_path;
                     out_report.rollup_patch_bytes = rollup_bytes;
                     out_report.rollup_patch_hash  = rprep.patch_hash;
-                    new_rollup.key_id             = 0;
-                    new_rollup.from               = rprep.version_from;
-                    new_rollup.to                 = rprep.version_to;
+                    new_rollup.from               = rprep.base_version;
+                    new_rollup.to                 = rprep.target_version;
                     new_rollup.patch_id           = rollup_pid;
                     new_rollup.bytes              = rollup_bytes;
                     new_rollup.blake3             = rprep.patch_hash;
@@ -1848,7 +1823,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
             std::map<std::pair<uint32_t, uint32_t>, IngestReport::ReleasePatchEntry> sealed_map;
             for (const auto& r : prev_rollups) {
-                if (r.key_id != 0 || !r.sealed || r.from >= r.to || r.to > opts.version) continue;
+                if (!r.sealed || r.from >= r.to || r.to > opts.version) continue;
                 const std::string p = join_layout_path(
                     opts.output_dir,
                     patch_rel_path(opts.path_layout, hash32_to_pack_hash16(r.blake3)));

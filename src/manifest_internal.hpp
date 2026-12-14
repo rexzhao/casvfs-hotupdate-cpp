@@ -21,21 +21,26 @@ void write_varint_u64(binio::BinWriter& w, uint64_t v);
 bool read_varint_u64(binio::BinReader& r, uint64_t& out);
 bool read_varint_u32(binio::BinReader& r, uint32_t& out);
 
-// Validates pack_table flags and download_plan bounds against pack_table.
-bool validate_pack_table_and_plan(const std::vector<PackVolumeEntry>& pack_table,
-                                  const std::vector<DownloadPlanEntry>& download_plan);
+// Validates pack_table (strictly ascending unique pack_hash, valid flags).
+bool validate_pack_table(const std::vector<PackVolumeEntry>& pack_table);
 
-// Shared wire tail for CSUB v1 and CPAT v3:
-//   pack_table + download_plan + plain_flags + plain_raw_len + cipher_len + cipher_blob.
-bool write_pack_table_and_envelope(binio::BinWriter& w,
-                                   const std::vector<PackVolumeEntry>& pack_table,
-                                   const ManifestEnvelope& env,
-                                   uint32_t min_plain_bytes);
+// Validates download_plan bounds against pack_table.
+bool validate_plan_against_pack_table(const std::vector<PackVolumeEntry>& pack_table,
+                                      const std::vector<DownloadPlanEntry>& download_plan);
 
-bool read_pack_table_and_envelope(binio::BinReader& r,
-                                  std::vector<PackVolumeEntry>& out_pack_table,
-                                  ManifestEnvelope& out_env,
-                                  uint32_t min_plain_bytes);
+bool write_pack_table(binio::BinWriter& w, const std::vector<PackVolumeEntry>& pack_table);
+bool read_pack_table(binio::BinReader& r, std::vector<PackVolumeEntry>& out_pack_table);
+
+// Writes/reads one CMNF v13 / CPAT v4 EnvelopeShard:
+//   key_id(4B) + shard_version(4B) + download_plan[] + plain_flags(1B) + plain_raw_len(4B) +
+//   cipher_len(4B) + cipher_blob.
+bool write_envelope_shard(binio::BinWriter& w,
+                          const EnvelopeShard& shard,
+                          const std::vector<PackVolumeEntry>& pack_table);
+
+bool read_envelope_shard(binio::BinReader& r,
+                         const std::vector<PackVolumeEntry>& pack_table,
+                         EnvelopeShard& out_shard);
 
 // Compresses and AEAD-seals an arbitrary plaintext buffer into `env` (updating plain_flags,
 // plain_raw_len, cipher_blob). Caller populates env.key_id, env.aad, env.download_plan first.
@@ -51,7 +56,7 @@ bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
                                   uint32_t min_plain_bytes,
                                   std::vector<uint8_t>& out_plain);
 
-// Compact file-entry decoder used by both open_submanifest_compact and open_patch_envelope_compact.
+// Compact file-entry decoder used by open_shard_compact.
 bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
                                       const std::vector<DownloadPlanEntry>& download_plan,
                                       CompactEnvelopeData& out);

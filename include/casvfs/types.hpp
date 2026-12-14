@@ -9,9 +9,10 @@
 
 namespace casvfs {
 
-using Hash32 = std::array<uint8_t, 32>;
-using Key32 = std::array<uint8_t, 32>;
+using Hash32     = std::array<uint8_t, 32>;
+using Key32      = std::array<uint8_t, 32>;
 using PackHash16 = std::array<uint8_t, 16>; // BLAKE3(pack_bytes)[0..15]
+using ShardKey16 = std::array<uint8_t, 16>; // BLAKE3(canonical shard identity)[0..15]
 
 struct Hash32Hash {
     size_t operator()(const Hash32& h) const noexcept {
@@ -28,6 +29,8 @@ struct PackHash16Hash {
         return static_cast<size_t>(v);
     }
 };
+
+using ShardKey16Hash = PackHash16Hash;
 
 // Chunk flags bit definitions. These bits are also written into ManifestEnvelope::plain_flags,
 // so a reader that lacks a codec loses more than a chunk: it cannot decrypt a single envelope.
@@ -61,23 +64,13 @@ struct DownloadPlanEntry {
     uint32_t comp_len        = 0;
 };
 
-// RootManifest wire format ("CMNF"). Only this version is read; anything else is reported as a
+// Manifest wire format ("CMNF"). Only this version is read; anything else is reported as a
 // version mismatch rather than parsed, so an old manifest cannot be half-understood.
 //
-// fmt 12: RootManifest is a thin version index referencing content-addressed per-key_id
-// SubManifest objects ("CSUB" fmt 1). Clients persist their active state locally as a single
-// atomic LocalBundle ("CLOC" fmt 1) embedding each SubManifest.
-constexpr uint32_t kManifestMagic      = 0x464E4D43u; // "CMNF" little-endian
-constexpr uint32_t kManifestFmtVer     = 12u;
-constexpr uint32_t kSubManifestMagic   = 0x42555343u; // "CSUB" little-endian
-constexpr uint32_t kSubManifestFmtVer  = 1u;
-constexpr uint32_t kLocalBundleMagic   = 0x434F4C43u; // "CLOC" little-endian
-constexpr uint32_t kLocalBundleFmtVer  = 1u;
-
-// Per-SubManifest flags inside LocalBundle ("CLOC" v1). Reserved bits must be 0.
-// bit0 = 1 indicates the SubManifest was locally merged/re-sealed from patches rather than
-// copied verbatim from CDN (its bytes and BLAKE3 differ from CDN's submanifest/<hash>.bin).
-constexpr uint8_t kLocalSubFlagMerged = 0x01u;
+// fmt 13: Sorted-CDC sharded envelopes. CDN manifest/<32hex>.bin and client current_manifest.bin
+// share the exact same CMNF v13 wire format (100% byte-identical after keyless patch merge).
+constexpr uint32_t kManifestMagic  = 0x464E4D43u; // "CMNF" little-endian
+constexpr uint32_t kManifestFmtVer = 13u;
 
 // Tag given to a file that the packager did not classify. A caller that filters by tag usually
 // wants to include it, since "no tag" must not silently mean "never downloaded".
@@ -111,18 +104,13 @@ constexpr uint64_t kMaxManifestFileBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxPatchFileBytes    = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxIndexFileBytes    = 512ULL * 1024ULL * 1024ULL;
 
-// Encrypted envelope holding a group of FileEntries, and the location table for exactly their
-// chunks.
-//
-// The plan lives here rather than on the Manifest because the two are one unit: FileEntry::plan_pos
-// is an index into this vector, so an envelope opened against some other envelope's plan would
-// resolve chunk ids that were never its own. Keeping them adjacent makes that unrepresentable,
-// and lets a client that holds only some keys download the locked envelopes it names without
-// pulling anything it did not ask for (see SyncFilter::locked_key_ids).
+// Encrypted envelope shard holding a deterministic Sorted-CDC slice of FileEntries for one key_id,
+// plus the download_plan rows for exactly their chunks (indexing Manifest::pack_table).
 struct ManifestEnvelope {
-    uint32_t             key_id = 0; // 0 = public base key; others = pre-release/event key
-    std::string          aad;        // e.g., "v201:key20101"
-    // Locations for the chunks this envelope's entries reference, in plan_pos order. Plaintext,
+    uint32_t             key_id        = 0; // 0 = public base key; others = pre-release/event key
+    uint32_t             shard_version = 0; // release version where this shard last changed
+    std::string          aad;               // canonical "shard:v<shard_version>:key<key_id>"
+    // Locations for the chunks this shard's entries reference, in plan_pos order. Plaintext,
     // but authenticated: envelope_aad_with_meta() hashes (chunk_id, comp_len) of every entry, so
     // editing a row in place invalidates the seal. remote_pack_idx/remote_offset are deliberately
     // not covered - mirroring or compacting blobs to another pack must stay possible.
@@ -134,6 +122,8 @@ struct ManifestEnvelope {
     uint32_t             plain_raw_len = 0; // decompressed plaintext size (bomb guard)
     std::vector<uint8_t> cipher_blob; // 12B nonce + AEAD(serialized FileEntries, aad) + 16B tag
 };
+
+using EnvelopeShard = ManifestEnvelope;
 
 // Single chunk reference inside a FileEntry (in-memory form). Only raw_len and flags are
 // persisted; chunk_id, raw_offset and comp_len are restored from the owning manifest's
@@ -161,80 +151,39 @@ struct FileEntry {
     std::vector<ChunkRef> chunks;
 };
 
-// Self-contained per-key_id sub-manifest ("CSUB" fmt 1, CDN file submanifest/<32hex>.bin).
+// Complete release manifest ("CMNF" fmt 13) -- shared verbatim by CDN manifest/<32hex>.bin
+// and client <store>/current_manifest.bin.
 //
-// Each key_id owns its own pack_table subset and download_plan. When a release leaves a key_id
-// untouched (same files and physical chunk locations), its sub_version and serialized CSUB bytes
-// stay byte-identical across releases: zero re-upload and zero client re-download.
-struct SubManifest {
-    uint32_t                     key_id      = 0;
-    uint32_t                     sub_version = 0; // release version where this key_id last changed
-    uint32_t                     salt_id     = 0;
-    // LocalBundle ("CLOC") metadata only (never serialized into CSUB): bit0 = kLocalSubFlagMerged.
-    uint8_t                      local_flags = 0;
-    std::vector<PackVolumeEntry> pack_table;
-    ManifestEnvelope             envelope;        // download_plan indexes into this pack_table
-};
-
-// Reference to one SubManifest inside a CDN RootManifest ("CMNF" fmt 12).
-struct SubManifestRef {
-    uint32_t key_id      = 0;
-    uint32_t sub_version = 0;
-    uint64_t sub_bytes   = 0;
-    Hash32   sub_blake3{}; // first 16 bytes name submanifest/<32hex>.bin
-};
-
-// Thin CDN release index ("CMNF" fmt 12, CDN file manifest/<32hex>.bin).
-struct RootManifest {
-    uint32_t                    version = 0;
-    uint32_t                    salt_id = 0;
-    std::vector<SubManifestRef> submanifests; // strictly ascending unique key_id
-
-    const SubManifestRef* find_submanifest(uint32_t key_id) const noexcept {
-        for (const auto& ref : submanifests) {
-            if (ref.key_id == key_id) return &ref;
-        }
-        return nullptr;
-    }
-};
-
-// In-memory complete release view (and LocalBundle "CLOC" v1 container on client disk).
-//
-// Holds the release version, salt_id, and one self-contained SubManifest per key_id (sorted
-// strictly ascending by key_id). Unopened/locked SubManifests remain intact as raw CSUB cipher
-// blobs with their plaintext download_plan still readable for GC and locked pre-download.
+// pack_table is sorted strictly ascending by unique pack_hash(16B).
+// shards is ordered with non-decreasing key_id; within each key_id, shards follow deterministic
+// Sorted-CDC order by virtual_path. Locked shards stay intact as opaque AEAD cipher_blobs with
+// plaintext download_plan readable for GC, locked pre-download, and keyless patch merging.
 struct Manifest {
-    uint32_t                 version = 0;
-    uint32_t                 salt_id = 0;
-    std::vector<SubManifest> submanifests;
+    uint32_t                     version = 0;
+    uint32_t                     salt_id = 0;
+    std::vector<PackVolumeEntry> pack_table;
+    std::vector<EnvelopeShard>   shards;
 
-    // Number of location rows across every SubManifest.
+    // Number of location rows across every shard.
     size_t total_plan_entries() const {
         size_t n = 0;
-        for (const auto& sm : submanifests) n += sm.envelope.download_plan.size();
+        for (const auto& sh : shards) n += sh.download_plan.size();
         return n;
     }
 
-    // Every location row, SubManifest by SubManifest.
+    // Every location row, shard by shard.
     template <typename Fn>
     void for_each_plan_entry(Fn&& fn) const {
-        for (const auto& sm : submanifests) {
-            for (const auto& dp : sm.envelope.download_plan) fn(dp);
+        for (const auto& sh : shards) {
+            for (const auto& dp : sh.download_plan) fn(dp);
         }
     }
 
-    const SubManifest* find_submanifest(uint32_t key_id) const noexcept {
-        for (const auto& sm : submanifests) {
-            if (sm.key_id == key_id) return &sm;
+    bool has_key_id(uint32_t key_id) const noexcept {
+        for (const auto& sh : shards) {
+            if (sh.key_id == key_id) return true;
         }
-        return nullptr;
-    }
-
-    SubManifest* find_submanifest(uint32_t key_id) noexcept {
-        for (auto& sm : submanifests) {
-            if (sm.key_id == key_id) return &sm;
-        }
-        return nullptr;
+        return false;
     }
 };
 

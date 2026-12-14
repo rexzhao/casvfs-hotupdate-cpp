@@ -25,28 +25,19 @@ std::string current_manifest_path(const std::string& storage_dir) {
     return storage_dir + "/current_manifest.bin";
 }
 
-bool patches_contiguous_on_base(const Manifest& base, const std::vector<PatchManifest>& patches,
+bool patches_version_contiguous(const Manifest& base, const std::vector<PatchManifest>& patches,
                                 std::string* why = nullptr) {
-    std::unordered_map<uint32_t, uint32_t> expected;
-    expected.reserve(base.submanifests.size());
-    for (const auto& sm : base.submanifests) {
-        expected[sm.key_id] = sm.sub_version;
+    if (base.version == 0) {
+        if (why) *why = "the target has no base release";
+        return false;
     }
+    uint32_t cur_ver = base.version;
     for (const auto& p : patches) {
-        const auto it = expected.find(p.key_id);
-        if (it == expected.end()) {
+        if (p.base_version != cur_ver) {
             if (why) {
-                *why = "patch p" + std::to_string(p.patch_id) + " targets key_id=" +
-                       std::to_string(p.key_id) + " which is absent from the base release";
-            }
-            return false;
-        }
-        if (p.base_version != it->second) {
-            if (why) {
-                *why = "patch p" + std::to_string(p.patch_id) + " for key_id=" +
-                       std::to_string(p.key_id) + " applies to v" +
+                *why = "patch p" + std::to_string(p.patch_id) + " applies to v" +
                        std::to_string(p.base_version) + " but the chain is at v" +
-                       std::to_string(it->second);
+                       std::to_string(cur_ver);
             }
             return false;
         }
@@ -54,7 +45,7 @@ bool patches_contiguous_on_base(const Manifest& base, const std::vector<PatchMan
             if (why) *why = "patch target_version must differ from base_version";
             return false;
         }
-        it->second = p.target_version;
+        cur_ver = p.target_version;
     }
     return true;
 }
@@ -109,9 +100,14 @@ BindingState read_seed_binding(const std::string& storage_dir, const Hash32& exp
 
 std::string describe_key_ids(const Manifest& manifest) {
     std::string out;
-    for (size_t i = 0; i < manifest.submanifests.size(); ++i) {
-        if (i != 0) out += ", ";
-        out += std::to_string(manifest.submanifests[i].key_id);
+    bool first = true;
+    uint32_t prev = 0;
+    for (const auto& sh : manifest.shards) {
+        if (!first && sh.key_id == prev) continue;
+        if (!first) out += ", ";
+        first = false;
+        prev  = sh.key_id;
+        out += std::to_string(sh.key_id);
     }
     return out;
 }
@@ -153,68 +149,63 @@ bool get_file_chunk_slot(const FileTableSnapshot& snap, uint32_t file_idx, uint3
 
 } // namespace
 
-bool ReleaseTarget::validate(std::string* why) const {
-    auto fail = [&](std::string msg) {
-        if (why) *why = std::move(msg);
-        return false;
-    };
-    if (base.version == 0 && (!has_target_root || target_root.version == 0)) {
-        return fail("the target has no base release");
-    }
-    if (!patches_contiguous_on_base(base, patches, why)) {
-        return false;
-    }
-    if (has_target_root) {
-        std::unordered_set<uint32_t> patched_keys;
-        for (const auto& p : patches) patched_keys.insert(p.key_id);
+bool ReleaseTarget::is_contiguous() const {
+    return patches_version_contiguous(base, patches, nullptr);
+}
 
-        if (base.submanifests.size() != target_root.submanifests.size()) {
-            // Find the specific missing or unexpected key_id for a clear error message.
-            for (const auto& ref : target_root.submanifests) {
-                if (base.find_submanifest(ref.key_id) == nullptr) {
-                    return fail("missing submanifest for key_id=" + std::to_string(ref.key_id) +
-                                " required by root manifest");
-                }
-            }
-            return fail("target contains extra submanifest not listed in root manifest");
-        }
-        for (const auto& ref : target_root.submanifests) {
-            const SubManifest* sub = base.find_submanifest(ref.key_id);
-            if (sub == nullptr) {
-                return fail("missing submanifest for key_id=" + std::to_string(ref.key_id) +
-                            " required by root manifest");
-            }
-            if (patched_keys.find(ref.key_id) != patched_keys.end()) {
-                const uint32_t tip_sub = tip_sub_version(ref.key_id);
-                if (tip_sub != ref.sub_version) {
-                    return fail("patch chain for key_id=" + std::to_string(ref.key_id) +
-                                " ends at sub_version=" + std::to_string(tip_sub) +
-                                " but root manifest requires sub_version=" +
-                                std::to_string(ref.sub_version));
-                }
-            } else {
-                if (sub->sub_version != ref.sub_version) {
-                    return fail("submanifest for key_id=" + std::to_string(ref.key_id) +
-                                " has sub_version=" + std::to_string(sub->sub_version) +
-                                " but root manifest requires sub_version=" +
-                                std::to_string(ref.sub_version));
-                }
-                if ((sub->local_flags & kLocalSubFlagMerged) == 0) {
-                    const std::vector<uint8_t> raw = serialize_submanifest(*sub);
-                    if (raw.size() != ref.sub_bytes ||
-                        blake3_hash(raw.data(), raw.size()) != ref.sub_blake3) {
-                        return fail("submanifest for key_id=" + std::to_string(ref.key_id) +
-                                    " does not match root manifest digest");
-                    }
-                }
-            }
-        }
+bool ReleaseTarget::resolve_merged(Manifest& out, std::string* why) const {
+    out = Manifest{};
+    if (!patches_version_contiguous(base, patches, why)) {
+        return false;
     }
+    if (patches.empty()) {
+        out = base;
+        return true;
+    }
+    Manifest cur = base;
+    for (const auto& p : patches) {
+        Manifest next{};
+        if (!merge_patch(cur, p, next, why)) {
+            return false;
+        }
+        cur = std::move(next);
+    }
+    out = std::move(cur);
     return true;
 }
 
-bool ReleaseTarget::is_contiguous() const {
-    return validate(nullptr);
+bool ReleaseTarget::validate(std::string* why) const {
+    Manifest tmp{};
+    return resolve_merged(tmp, why);
+}
+
+bool serialize_release_target_manifest(const ReleaseTarget& target,
+                                       std::vector<uint8_t>& out_bytes,
+                                       std::string* why,
+                                       int32_t* out_err_code) {
+    out_bytes.clear();
+    auto fail = [&](int32_t code, std::string msg) {
+        if (out_err_code) *out_err_code = code;
+        if (why) *why = std::move(msg);
+        return false;
+    };
+    if (!target.is_contiguous()) {
+        std::string cwhy;
+        patches_version_contiguous(target.base, target.patches, &cwhy);
+        return fail(CASVFS_ERR_INVALID_ARG, std::move(cwhy));
+    }
+    Manifest merged{};
+    std::string mwhy;
+    if (!target.resolve_merged(merged, &mwhy)) {
+        return fail(CASVFS_ERR_CORRUPT, std::move(mwhy));
+    }
+    std::vector<uint8_t> bytes = serialize_manifest(merged);
+    if (bytes.empty()) {
+        return fail(CASVFS_ERR_INTERNAL, "failed to serialize merged CMNF fmt 13 manifest");
+    }
+    out_bytes = std::move(bytes);
+    if (out_err_code) *out_err_code = CASVFS_OK;
+    return true;
 }
 
 CasVfs::CasVfs(const VfsConfig& cfg)
@@ -316,11 +307,10 @@ bool CasVfs::init() {
         current_manifest_source_path_ = std::move(next_source_path);
         has_current_release_          = has_next_release;
         applied_patches_.clear();
-        applied_patch_unreadable_keys_.clear();
         if (has_current_release_) {
             rebuild_file_table_from_manifest_locked(next_release);
         } else {
-            publish_compact_layers_locked({});
+            publish_compact_manifest_locked(CompactOpenedManifest{});
         }
     }
     init_failed_ = false;
@@ -363,7 +353,7 @@ std::vector<uint32_t> CasVfs::key_ids() const {
 
 bool CasVfs::rebuild_file_table_locked() const {
     if (!has_current_release_) {
-        publish_compact_layers_locked({});
+        publish_compact_manifest_locked(CompactOpenedManifest{});
         return true;
     }
     Manifest base_manifest{};
@@ -377,50 +367,38 @@ bool CasVfs::rebuild_file_table_locked() const {
 }
 
 void CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const {
-    std::vector<CompactOpenedLayer> layers;
+    CompactOpenedManifest opened{};
+    // Must outlive publish_compact_manifest_locked() because CompactEnvelopeData holds raw
+    // pointers into active->pack_table and active->shards[i].download_plan.
+    Manifest active_storage{};
     current_unreadable_keys_.clear();
     current_locked_keys_.clear();
 
     if (has_current_release_) {
-        CompactOpenedLayer base;
-        for (const auto& sub : base_manifest.submanifests) {
+        const Manifest* active = &base_manifest;
+        if (!applied_patches_.empty()) {
+            ReleaseTarget t{};
+            t.base    = base_manifest;
+            t.patches = applied_patches_;
+            if (t.resolve_merged(active_storage, nullptr)) {
+                active = &active_storage;
+            }
+        }
+        for (const auto& sh : active->shards) {
             Key32 k{};
-            if (!keyring_.get_key(sub.key_id, k)) {
-                base.locked_keys.insert(sub.key_id);
+            if (!keyring_.get_key(sh.key_id, k)) {
+                opened.locked_keys.insert(sh.key_id);
                 continue;
             }
             CompactEnvelopeData data;
-            if (!open_submanifest_compact(sub, k, data)) {
-                current_unreadable_keys_.insert(sub.key_id);
-                base.unreadable_keys.insert(sub.key_id);
+            if (!open_shard_compact(sh, active->pack_table, k, data)) {
+                opened.unreadable_keys.insert(sh.key_id);
                 continue;
             }
-            base.envelopes.push_back(std::move(data));
-        }
-        layers.push_back(std::move(base));
-
-        if (!applied_patches_.empty() &&
-            patches_contiguous_on_base(base_manifest, applied_patches_)) {
-            for (const auto& patch : applied_patches_) {
-                CompactOpenedLayer layer;
-                layer.is_patch     = true;
-                layer.patch_key_id = patch.key_id;
-                Key32 key{};
-                if (!keyring_.get_key(patch.key_id, key)) {
-                    layer.locked_keys.insert(patch.key_id);
-                } else {
-                    CompactEnvelopeData data;
-                    if (!open_patch_envelope_compact(patch, key, layer.tombstones, data)) {
-                        layer.unreadable_keys.insert(patch.key_id);
-                    } else {
-                        layer.envelopes.push_back(std::move(data));
-                    }
-                }
-                layers.push_back(std::move(layer));
-            }
+            opened.shards.push_back(std::move(data));
         }
     }
-    publish_compact_layers_locked(std::move(layers));
+    publish_compact_manifest_locked(std::move(opened));
 }
 
 void CasVfs::clear_rebind_hints() const {
@@ -429,50 +407,28 @@ void CasVfs::clear_rebind_hints() const {
     rebind_hints_gen_ = 0;
 }
 
-std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
-    const std::vector<CompactOpenedLayer>& layers,
-    std::map<uint32_t, Hash32>* out_env_hashes) const {
+std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
+    const std::vector<CompactEnvelopeData>& shards,
+    std::map<uint32_t, Hash32>* out_env_hashes,
+    std::string* out_dup_path) const {
     auto snap = std::make_shared<FileTableSnapshot>();
     snap->bound_commit_epoch = store_.commit_epoch();
 
-    if (layers.empty()) return snap;
+    if (shards.empty()) return snap;
 
-    // Collect final surviving files as CompactFileRef sorted by virtual_path.
+    // Collect all files across all unlocked shards and sort ascending by virtual_path.
+    size_t total_files = 0;
+    size_t est_total_plan = 0;
+    for (const auto& env : shards) {
+        total_files += env.files.size();
+        if (env.download_plan) est_total_plan += env.download_plan->size();
+    }
     std::vector<CompactFileRef> final_files;
-    if (layers.size() == 1 && layers[0].envelopes.size() == 1) {
-        const auto& env = layers[0].envelopes[0];
+    final_files.reserve(total_files);
+    for (const auto& env : shards) {
         const uint32_t n = static_cast<uint32_t>(env.files.size());
-        final_files.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
-            final_files[i] = CompactFileRef{&env, i};
-        }
-    } else {
-        size_t est = 0;
-        for (const auto& layer : layers) {
-            for (const auto& env : layer.envelopes) est += env.files.size();
-        }
-        std::unordered_map<std::string_view, CompactFileRef> merged;
-        merged.reserve(est);
-        for (const auto& layer : layers) {
-            if (layer.is_patch) {
-                for (const auto& del : layer.tombstones) {
-                    const auto it = merged.find(std::string_view(del));
-                    if (it != merged.end() && it->second.env->key_id == layer.patch_key_id) {
-                        merged.erase(it);
-                    }
-                }
-            }
-            for (const auto& env : layer.envelopes) {
-                const uint32_t n = static_cast<uint32_t>(env.files.size());
-                for (uint32_t i = 0; i < n; ++i) {
-                    const std::string_view p = env.file_path(env.files[i]);
-                    merged[p] = CompactFileRef{&env, i};
-                }
-            }
-        }
-        final_files.reserve(merged.size());
-        for (const auto& kv : merged) {
-            final_files.push_back(kv.second);
+            final_files.push_back(CompactFileRef{&env, i});
         }
     }
 
@@ -484,11 +440,31 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
                          b.env->file_path(b.env->files[b.file_idx]);
               });
 
+    // Enforce zero duplicate virtual_path across shards (and within any shard).
+    for (size_t i = 1; i < final_files.size(); ++i) {
+        const std::string_view prev =
+            final_files[i - 1].env->file_path(final_files[i - 1].env->files[final_files[i - 1].file_idx]);
+        const std::string_view cur =
+            final_files[i].env->file_path(final_files[i].env->files[final_files[i].file_idx]);
+        if (prev == cur) {
+            if (out_dup_path) out_dup_path->assign(cur.data(), cur.size());
+            return nullptr;
+        }
+    }
+
     // 1. Canonical content hashes (only when requested, skipped on pure chunk-location rebinds).
     if (out_env_hashes != nullptr) {
-        if (layers.size() == 1 && layers[0].envelopes.size() == 1) {
-            const uint32_t kid = layers[0].envelopes[0].key_id;
-            (*out_env_hashes)[kid] = compute_compact_envelope_content_hash(kid, final_files);
+        bool single_key = true;
+        const uint32_t first_kid = shards[0].key_id;
+        for (size_t i = 1; i < shards.size(); ++i) {
+            if (shards[i].key_id != first_kid) {
+                single_key = false;
+                break;
+            }
+        }
+        if (single_key) {
+            (*out_env_hashes)[first_kid] =
+                compute_compact_envelope_content_hash(first_kid, final_files);
         } else {
             std::map<uint32_t, std::vector<CompactFileRef>> by_key;
             for (const auto& ref : final_files) {
@@ -512,48 +488,43 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
         snap->paths.build(path_views);
     }
 
-    // 3. Map each unique envelope key_id -> content_key slot, and pre-remap each envelope's
+    // 3. Map each unique envelope key_id -> content_key slot, and pre-remap each shard's
     //    local tag IDs into the global CompactTagStore (zero per-file string hashing).
     std::unordered_map<uint32_t, uint32_t> key_id_to_slot;
     std::unordered_map<const CompactEnvelopeData*, uint32_t> env_to_key_slot;
     std::unordered_map<const CompactEnvelopeData*, std::vector<uint16_t>> env_tag_remaps;
     CompactTagStore::Builder tag_builder(snap->tags);
 
-    for (const auto& layer : layers) {
-        for (const auto& env : layer.envelopes) {
-            auto kit = key_id_to_slot.find(env.key_id);
-            uint32_t slot = 0;
-            if (kit == key_id_to_slot.end()) {
-                slot = static_cast<uint32_t>(snap->envelope_content_keys.size());
-                snap->envelope_content_keys.push_back(env.content_key);
-                snap->envelope_key_ids.push_back(env.key_id);
-                key_id_to_slot.emplace(env.key_id, slot);
-            } else {
-                slot = kit->second;
-            }
-            env_to_key_slot.emplace(&env, slot);
-
-            std::vector<uint16_t> remap;
-            remap.reserve(env.tag_names.size());
-            for (const auto& t : env.tag_names) {
-                remap.push_back(snap->tags.intern_tag(t));
-            }
-            env_tag_remaps.emplace(&env, std::move(remap));
+    for (const auto& env : shards) {
+        auto kit = key_id_to_slot.find(env.key_id);
+        uint32_t slot = 0;
+        if (kit == key_id_to_slot.end()) {
+            slot = static_cast<uint32_t>(snap->envelope_content_keys.size());
+            snap->envelope_content_keys.push_back(env.content_key);
+            snap->envelope_key_ids.push_back(env.key_id);
+            key_id_to_slot.emplace(env.key_id, slot);
+        } else {
+            slot = kit->second;
         }
+        env_to_key_slot.emplace(&env, slot);
+
+        std::vector<uint16_t> remap;
+        remap.reserve(env.tag_names.size());
+        for (const auto& t : env.tag_names) {
+            remap.push_back(snap->tags.intern_tag(t));
+        }
+        env_tag_remaps.emplace(&env, std::move(remap));
     }
 
     // 4. Bind chunks directly to VolumeStore locations (or missing_comp_lens) and pack files.
+    // Ensure the volume index is loaded before looking up chunk locations (callers unload it
+    // after publishing the snapshot when no update session is active).
+    (void)store_.ensure_index_loaded();
     const uint32_t nfiles = static_cast<uint32_t>(final_files.size());
     snap->files.resize(nfiles);
 
     size_t est_multi_files = 0;
     size_t est_multi_chunks = 0;
-    size_t est_total_plan = 0;
-    for (const auto& layer : layers) {
-        for (const auto& env : layer.envelopes) {
-            if (env.download_plan) est_total_plan += env.download_plan->size();
-        }
-    }
     for (const auto& ref : final_files) {
         const uint32_t cc = ref.env->files[ref.file_idx].chunk_count;
         if (cc > 1) {
@@ -667,11 +638,10 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_layers(
     return snap;
 }
 
-void CasVfs::publish_compact_layers_locked(std::vector<CompactOpenedLayer> layers) const {
+void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened) const {
     current_envelope_content_hashes_.clear();
     current_content_hash_     = Hash32{};
     has_current_content_hash_ = false;
-    applied_patch_unreadable_keys_.clear();
     current_locked_keys_.clear();
     current_unreadable_keys_.clear();
     clear_rebind_hints();
@@ -683,7 +653,7 @@ void CasVfs::publish_compact_layers_locked(std::vector<CompactOpenedLayer> layer
         open_pins_.erase(expired, open_pins_.end());
     }
 
-    if (layers.empty() || !has_current_release_) {
+    if (!has_current_release_) {
         auto empty_snap = std::make_shared<FileTableSnapshot>();
         empty_snap->table_generation   = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
         empty_snap->bound_commit_epoch = store_.commit_epoch();
@@ -691,14 +661,22 @@ void CasVfs::publish_compact_layers_locked(std::vector<CompactOpenedLayer> layer
         return;
     }
 
-    current_locked_keys_     = layers[0].locked_keys;
-    current_unreadable_keys_ = layers[0].unreadable_keys;
-    for (size_t i = 1; i < layers.size(); ++i) {
-        applied_patch_unreadable_keys_.push_back(std::move(layers[i].unreadable_keys));
-    }
+    current_locked_keys_     = std::move(opened.locked_keys);
+    current_unreadable_keys_ = std::move(opened.unreadable_keys);
 
-    auto snap = build_snapshot_from_layers(layers, &current_envelope_content_hashes_);
-    if (!current_envelope_content_hashes_.empty()) {
+    std::string dup_path;
+    auto snap = build_snapshot_from_shards(opened.shards, &current_envelope_content_hashes_,
+                                           &dup_path);
+    if (!snap) {
+        // Cross-shard duplicate virtual_path detected during reload: refuse to serve partial/ambiguous
+        // files and mark every opened key_id unreadable so GC conservatively preserves their chunks.
+        current_envelope_content_hashes_.clear();
+        for (const auto& env : opened.shards) {
+            current_unreadable_keys_.insert(env.key_id);
+        }
+        snap = std::make_shared<FileTableSnapshot>();
+        snap->bound_commit_epoch = store_.commit_epoch();
+    } else if (!current_envelope_content_hashes_.empty()) {
         current_content_hash_     = compute_view_content_hash(current_envelope_content_hashes_);
         has_current_content_hash_ = true;
     }
@@ -738,47 +716,29 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     Manifest base_manifest{};
     if (!load_manifest_file(snap_source, base_manifest)) return false;
 
-    std::vector<CompactOpenedLayer> layers;
-    {
-        CompactOpenedLayer base;
-        for (const auto& sub : base_manifest.submanifests) {
-            Key32 k{};
-            if (!snap_keyring.get_key(sub.key_id, k)) {
-                base.locked_keys.insert(sub.key_id);
-                continue;
-            }
-            CompactEnvelopeData data;
-            if (!open_submanifest_compact(sub, k, data)) {
-                base.unreadable_keys.insert(sub.key_id);
-                continue;
-            }
-            base.envelopes.push_back(std::move(data));
-        }
-        layers.push_back(std::move(base));
+    Manifest active_storage{};
+    const Manifest* active = &base_manifest;
+    if (!snap_patches.empty()) {
+        ReleaseTarget t{};
+        t.base    = std::move(base_manifest);
+        t.patches = std::move(snap_patches);
+        if (!t.resolve_merged(active_storage, nullptr)) return false;
+        active = &active_storage;
+    }
 
-        if (!snap_patches.empty() && patches_contiguous_on_base(base_manifest, snap_patches)) {
-            for (const auto& patch : snap_patches) {
-                CompactOpenedLayer layer;
-                layer.is_patch     = true;
-                layer.patch_key_id = patch.key_id;
-                Key32 key{};
-                if (!snap_keyring.get_key(patch.key_id, key)) {
-                    layer.locked_keys.insert(patch.key_id);
-                } else {
-                    CompactEnvelopeData data;
-                    if (!open_patch_envelope_compact(patch, key, layer.tombstones, data)) {
-                        layer.unreadable_keys.insert(patch.key_id);
-                    } else {
-                        layer.envelopes.push_back(std::move(data));
-                    }
-                }
-                layers.push_back(std::move(layer));
-            }
-        }
+    std::vector<CompactEnvelopeData> shards;
+    shards.reserve(active->shards.size());
+    for (const auto& sh : active->shards) {
+        Key32 k{};
+        if (!snap_keyring.get_key(sh.key_id, k)) continue;
+        CompactEnvelopeData data;
+        if (!open_shard_compact(sh, active->pack_table, k, data)) continue;
+        shards.push_back(std::move(data));
     }
 
     // Pure chunk-location rebind: manifest content did not change, so skip recomputing content hashes.
-    auto new_snap = build_snapshot_from_layers(layers, nullptr);
+    auto new_snap = build_snapshot_from_shards(shards, nullptr, nullptr);
+    if (!new_snap) return false;
 
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
@@ -887,71 +847,54 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
         if (why) *why = std::move(message);
         return false;
     };
-    if (!target.validate(why)) return false;
+
+    Manifest merged{};
+    if (!target.resolve_merged(merged, why)) return false;
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
-    std::vector<CompactOpenedLayer> layers;
-    size_t envelopes_seen   = 0;
-    size_t envelopes_opened = 0;
+    CompactOpenedManifest opened{};
+    size_t shards_seen   = 0;
+    size_t shards_opened = 0;
 
-    CompactOpenedLayer base;
-    for (const auto& sub : target.base.submanifests) {
-        ++envelopes_seen;
+    for (const auto& sh : merged.shards) {
+        ++shards_seen;
         Key32 key{};
-        if (!keyring_.get_key(sub.key_id, key)) {
-            base.locked_keys.insert(sub.key_id);
+        if (!keyring_.get_key(sh.key_id, key)) {
+            opened.locked_keys.insert(sh.key_id);
             continue;
         }
         CompactEnvelopeData data;
-        if (!open_submanifest_compact(sub, key, data)) {
-            return fail("the base release has a submanifest for key " + std::to_string(sub.key_id) +
-                        " that failed to authenticate");
+        if (!open_shard_compact(sh, merged.pack_table, key, data)) {
+            return fail("shard for key_id=" + std::to_string(sh.key_id) +
+                        " failed to authenticate");
         }
-        ++envelopes_opened;
-        base.envelopes.push_back(std::move(data));
-    }
-    layers.push_back(std::move(base));
-
-    for (const auto& p : target.patches) {
-        CompactOpenedLayer layer;
-        layer.is_patch     = true;
-        layer.patch_key_id = p.key_id;
-        ++envelopes_seen;
-        Key32 key{};
-        if (!keyring_.get_key(p.key_id, key)) {
-            layer.locked_keys.insert(p.key_id);
-        } else {
-            CompactEnvelopeData data;
-            if (!open_patch_envelope_compact(p, key, layer.tombstones, data)) {
-                return fail("patch p" + std::to_string(p.patch_id) + " for key " +
-                            std::to_string(p.key_id) + " failed to authenticate");
-            }
-            ++envelopes_opened;
-            layer.envelopes.push_back(std::move(data));
-        }
-        layers.push_back(std::move(layer));
+        ++shards_opened;
+        opened.shards.push_back(std::move(data));
     }
 
-    if (envelopes_seen > 0 && envelopes_opened == 0) {
+    if (shards_seen > 0 && shards_opened == 0) {
         return fail("no usable envelope key: none of the target's key ids (" +
-                    describe_key_ids(target.base) + ") is in the keyring");
+                    describe_key_ids(merged) + ") is in the keyring");
     }
 
-    Manifest disk_base = target.base;
-    if (target.has_target_root && target.patches.empty()) {
-        disk_base.version = target.target_root.version;
-        disk_base.salt_id = target.target_root.salt_id;
+    // Build and validate snapshot (including cross-shard duplicate virtual_path check) BEFORE
+    // touching disk or mutating mounted state.
+    std::map<uint32_t, Hash32> env_hashes;
+    std::string dup_path;
+    auto snap = build_snapshot_from_shards(opened.shards, &env_hashes, &dup_path);
+    if (!snap) {
+        return fail("manifest contains duplicate virtual_path across shards: " + dup_path);
     }
 
-    const std::vector<uint8_t> target_base_bytes = serialize_manifest(disk_base);
+    const std::vector<uint8_t> target_base_bytes = serialize_manifest(target.base);
     if (target_base_bytes.empty()) {
         return fail("target base manifest could not be serialized");
     }
     const Hash32 target_base_hash = blake3_hash(target_base_bytes.data(), target_base_bytes.size());
 
     const bool same_base =
-        has_current_release_ && current_base_version_ == disk_base.version &&
+        has_current_release_ && current_base_version_ == target.base.version &&
         current_manifest_image_hash_ == target_base_hash;
     if (!same_base) {
         if (store_.has_seed()) {
@@ -967,163 +910,39 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
             manifest_persistence_uncertain_ = true;
             return fail("current_manifest.bin could not be written");
         }
-        current_base_version_         = disk_base.version;
+        current_base_version_         = target.base.version;
         current_manifest_image_hash_  = target_base_hash;
         current_manifest_source_path_ = dst;
         has_current_release_          = true;
     }
 
-    current_version_ = target.tip_version();
+    current_version_ = merged.version;
     ++view_epoch_;
     applied_patches_ = target.patches;
-    publish_compact_layers_locked(std::move(layers));
-    return true;
-}
 
-bool CasVfs::merge_target_to_local_bundle_locked(const ReleaseTarget& target,
-                                                 Manifest& out_bundle,
-                                                 std::string* why,
-                                                 int32_t* out_err_code) const {
-    auto fail = [&](int32_t code, std::string msg) {
-        if (out_err_code) *out_err_code = code;
-        if (why) *why = std::move(msg);
-        return false;
-    };
-    std::string val_why;
-    if (!target.validate(&val_why)) {
-        return fail(CASVFS_ERR_INVALID_ARG, std::move(val_why));
+    current_envelope_content_hashes_ = std::move(env_hashes);
+    if (!current_envelope_content_hashes_.empty()) {
+        current_content_hash_     = compute_view_content_hash(current_envelope_content_hashes_);
+        has_current_content_hash_ = true;
+    } else {
+        current_content_hash_     = Hash32{};
+        has_current_content_hash_ = false;
     }
-
-    std::map<uint32_t, std::vector<const PatchManifest*>> patches_by_key;
-    for (const auto& p : target.patches) {
-        patches_by_key[p.key_id].push_back(&p);
+    current_locked_keys_     = std::move(opened.locked_keys);
+    current_unreadable_keys_.clear();
+    clear_rebind_hints();
+    {
+        std::lock_guard<std::mutex> guard(open_pins_mu_);
+        auto expired = std::remove_if(open_pins_.begin(), open_pins_.end(),
+            [](const std::weak_ptr<OpenEntryBox>& w) { return w.expired(); });
+        open_pins_.erase(expired, open_pins_.end());
     }
-
-    Manifest bundle{};
-    bundle.version = target.tip_version();
-    bundle.salt_id = target.has_target_root ? target.target_root.salt_id : target.base.salt_id;
-    bundle.submanifests.reserve(target.base.submanifests.size());
-
-    for (const auto& base_sub : target.base.submanifests) {
-        const auto pit = patches_by_key.find(base_sub.key_id);
-        if (pit == patches_by_key.end() || pit->second.empty()) {
-            // Unpatched SubManifest (including locked event envelopes): carry verbatim with zero
-            // key requirement.
-            bundle.submanifests.push_back(base_sub);
-            continue;
-        }
-
-        // Patched SubManifest: requires this key_id's key to decrypt, fold tombstones/overrides,
-        // and re-seal into a single local SubManifest (kLocalSubFlagMerged).
-        Key32 key{};
-        if (!keyring_.get_key(base_sub.key_id, key)) {
-            return fail(CASVFS_ERR_CRYPTO,
-                        "key_id=" + std::to_string(base_sub.key_id) +
-                            " is locked; cannot merge its patch chain");
-        }
-
-        std::vector<FileEntry> base_entries;
-        if (!open_submanifest(base_sub, key, base_entries)) {
-            return fail(CASVFS_ERR_CRYPTO,
-                        "base submanifest for key_id=" + std::to_string(base_sub.key_id) +
-                            " failed to authenticate");
-        }
-
-        std::map<std::string, FileEntry> merged_files;
-        for (auto& fe : base_entries) {
-            std::string path = fe.virtual_path;
-            merged_files[std::move(path)] = std::move(fe);
-        }
-
-        struct ChunkLocWithPack {
-            DownloadPlanEntry dp;
-            PackVolumeEntry   pv;
-        };
-        std::unordered_map<Hash32, ChunkLocWithPack, Hash32Hash> chunk_locs;
-        chunk_locs.reserve(base_sub.envelope.download_plan.size());
-        for (const auto& dp : base_sub.envelope.download_plan) {
-            if (dp.remote_pack_idx < base_sub.pack_table.size()) {
-                chunk_locs[dp.chunk_id] = ChunkLocWithPack{dp, base_sub.pack_table[dp.remote_pack_idx]};
-            }
-        }
-
-        uint32_t final_sub_version = base_sub.sub_version;
-        uint32_t final_salt_id     = base_sub.salt_id;
-        for (const PatchManifest* p : pit->second) {
-            std::vector<std::string> deletes;
-            std::vector<FileEntry> patch_entries;
-            if (!open_patch_envelope(*p, key, deletes, patch_entries)) {
-                return fail(CASVFS_ERR_CRYPTO,
-                            "patch p" + std::to_string(p->patch_id) + " for key_id=" +
-                                std::to_string(p->key_id) + " failed to authenticate");
-            }
-            for (const auto& dp : p->envelope.download_plan) {
-                if (dp.remote_pack_idx < p->pack_table.size()) {
-                    chunk_locs[dp.chunk_id] = ChunkLocWithPack{dp, p->pack_table[dp.remote_pack_idx]};
-                }
-            }
-            for (const auto& del : deletes) merged_files.erase(del);
-            for (auto& fe : patch_entries) {
-                std::string path = fe.virtual_path;
-                merged_files[std::move(path)] = std::move(fe);
-            }
-            final_sub_version = p->target_version;
-            if (p->salt_id != 0) final_salt_id = p->salt_id;
-        }
-
-        std::vector<FileEntry> final_entries;
-        final_entries.reserve(merged_files.size());
-        std::map<PackHash16, PackVolumeEntry> used_packs;
-        std::vector<Hash32> chunk_order;
-        std::unordered_set<Hash32, Hash32Hash> chunk_seen;
-        for (auto& kv : merged_files) {
-            for (const auto& c : kv.second.chunks) {
-                if (chunk_seen.insert(c.chunk_id).second) {
-                    const auto lit = chunk_locs.find(c.chunk_id);
-                    if (lit == chunk_locs.end()) {
-                        return fail(CASVFS_ERR_CORRUPT,
-                                    "merged file " + kv.second.virtual_path +
-                                        " references chunk missing from download_plan");
-                    }
-                    used_packs[lit->second.pv.pack_hash] = lit->second.pv;
-                    chunk_order.push_back(c.chunk_id);
-                }
-            }
-            final_entries.push_back(std::move(kv.second));
-        }
-
-        std::vector<PackVolumeEntry> merged_pack_table;
-        merged_pack_table.reserve(used_packs.size());
-        std::unordered_map<PackHash16, uint32_t, PackHash16Hash> pack_idx;
-        pack_idx.reserve(used_packs.size());
-        for (const auto& kv : used_packs) {
-            pack_idx[kv.first] = static_cast<uint32_t>(merged_pack_table.size());
-            merged_pack_table.push_back(kv.second);
-        }
-
-        std::vector<DownloadPlanEntry> merged_plan;
-        merged_plan.reserve(chunk_order.size());
-        for (const Hash32& cid : chunk_order) {
-            const auto& loc = chunk_locs.at(cid);
-            DownloadPlanEntry dp = loc.dp;
-            dp.remote_pack_idx   = pack_idx.at(loc.pv.pack_hash);
-            merged_plan.push_back(dp);
-        }
-
-        SubManifest merged_sub = seal_submanifest(
-            base_sub.key_id, final_sub_version, final_salt_id, key,
-            final_entries, merged_pack_table, merged_plan, 3);
-        if (merged_sub.envelope.cipher_blob.empty()) {
-            return fail(CASVFS_ERR_INTERNAL,
-                        "failed to re-seal merged submanifest for key_id=" +
-                            std::to_string(base_sub.key_id));
-        }
-        merged_sub.local_flags = kLocalSubFlagMerged;
-        bundle.submanifests.push_back(std::move(merged_sub));
+    snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const bool has_files = !snap->files.empty();
+    table_ = std::move(snap);
+    if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        store_.unload_index();
     }
-
-    out_bundle = std::move(bundle);
-    if (out_err_code) *out_err_code = CASVFS_OK;
     return true;
 }
 
@@ -1131,21 +950,7 @@ bool CasVfs::serialize_target_manifest(const ReleaseTarget& target,
                                        std::vector<uint8_t>& out_bytes,
                                        std::string* why,
                                        int32_t* out_err_code) const {
-    out_bytes.clear();
-    std::shared_lock<std::shared_mutex> lock(state_mu_);
-    Manifest merged_bundle{};
-    if (!merge_target_to_local_bundle_locked(target, merged_bundle, why, out_err_code)) {
-        return false;
-    }
-    std::vector<uint8_t> bytes = serialize_manifest(merged_bundle);
-    if (bytes.empty()) {
-        if (out_err_code) *out_err_code = CASVFS_ERR_INTERNAL;
-        if (why) *why = "failed to serialize merged local bundle";
-        return false;
-    }
-    out_bytes = std::move(bytes);
-    if (out_err_code) *out_err_code = CASVFS_OK;
-    return true;
+    return serialize_release_target_manifest(target, out_bytes, why, out_err_code);
 }
 
 bool CasVfs::activate_target_persist(const ReleaseTarget& target,
@@ -1159,51 +964,64 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
         return false;
     };
 
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-
-    Manifest merged_bundle{};
-    if (!merge_target_to_local_bundle_locked(target, merged_bundle, why, out_err_code)) {
-        return false;
+    if (!target.is_contiguous()) {
+        std::string cwhy;
+        patches_version_contiguous(target.base, target.patches, &cwhy);
+        return fail(CASVFS_ERR_INVALID_ARG, std::move(cwhy));
     }
 
-    std::vector<CompactOpenedLayer> layers;
-    size_t envelopes_seen   = 0;
-    size_t envelopes_opened = 0;
+    Manifest merged{};
+    std::string merge_why;
+    if (!target.resolve_merged(merged, &merge_why)) {
+        return fail(CASVFS_ERR_CORRUPT, std::move(merge_why));
+    }
 
-    CompactOpenedLayer base;
-    for (const auto& sub : merged_bundle.submanifests) {
-        ++envelopes_seen;
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+
+    CompactOpenedManifest opened{};
+    size_t shards_seen   = 0;
+    size_t shards_opened = 0;
+
+    for (const auto& sh : merged.shards) {
+        ++shards_seen;
         Key32 key{};
-        if (!keyring_.get_key(sub.key_id, key)) {
-            base.locked_keys.insert(sub.key_id);
+        if (!keyring_.get_key(sh.key_id, key)) {
+            opened.locked_keys.insert(sh.key_id);
             continue;
         }
         CompactEnvelopeData data;
-        if (!open_submanifest_compact(sub, key, data)) {
+        if (!open_shard_compact(sh, merged.pack_table, key, data)) {
             return fail(CASVFS_ERR_CRYPTO,
-                        "submanifest for key_id=" + std::to_string(sub.key_id) +
+                        "shard for key_id=" + std::to_string(sh.key_id) +
                             " failed to authenticate");
         }
-        ++envelopes_opened;
-        base.envelopes.push_back(std::move(data));
+        ++shards_opened;
+        opened.shards.push_back(std::move(data));
     }
-    layers.push_back(std::move(base));
 
-    if (envelopes_seen > 0 && envelopes_opened == 0) {
+    if (shards_seen > 0 && shards_opened == 0) {
         return fail(CASVFS_ERR_CRYPTO,
                     "no usable envelope key: none of the target's key ids (" +
-                        describe_key_ids(merged_bundle) + ") is in the keyring");
+                        describe_key_ids(merged) + ") is in the keyring");
     }
 
-    const std::vector<uint8_t> bundle_bytes = serialize_manifest(merged_bundle);
-    if (bundle_bytes.empty()) {
-        return fail(CASVFS_ERR_INTERNAL, "merged local bundle could not be serialized");
+    std::map<uint32_t, Hash32> env_hashes;
+    std::string dup_path;
+    auto snap = build_snapshot_from_shards(opened.shards, &env_hashes, &dup_path);
+    if (!snap) {
+        return fail(CASVFS_ERR_CORRUPT,
+                    "manifest contains duplicate virtual_path across shards: " + dup_path);
     }
-    const Hash32 bundle_hash = blake3_hash(bundle_bytes.data(), bundle_bytes.size());
+
+    const std::vector<uint8_t> merged_bytes = serialize_manifest(merged);
+    if (merged_bytes.empty()) {
+        return fail(CASVFS_ERR_INTERNAL, "merged CMNF fmt 13 manifest could not be serialized");
+    }
+    const Hash32 merged_hash = blake3_hash(merged_bytes.data(), merged_bytes.size());
 
     const bool same_base =
-        has_current_release_ && current_base_version_ == merged_bundle.version &&
-        current_manifest_image_hash_ == bundle_hash;
+        has_current_release_ && current_base_version_ == merged.version &&
+        current_manifest_image_hash_ == merged_hash;
     if (!same_base) {
         if (store_.has_seed()) {
             const Hash32& fp = store_.seed_fingerprint();
@@ -1214,21 +1032,43 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
             }
         }
         const std::string dst = current_manifest_path(cfg_.storage_dir);
-        if (!VolumeStore::atomic_write_file(dst, bundle_bytes.data(), bundle_bytes.size())) {
+        if (!VolumeStore::atomic_write_file(dst, merged_bytes.data(), merged_bytes.size())) {
             manifest_persistence_uncertain_ = true;
             return fail(CASVFS_ERR_IO, "current_manifest.bin could not be written");
         }
-        current_base_version_         = merged_bundle.version;
-        current_manifest_image_hash_  = bundle_hash;
+        current_base_version_         = merged.version;
+        current_manifest_image_hash_  = merged_hash;
         current_manifest_source_path_ = dst;
         has_current_release_          = true;
     }
 
-    current_version_ = merged_bundle.version;
+    current_version_ = merged.version;
     ++view_epoch_;
     applied_patches_.clear();
-    applied_patch_unreadable_keys_.clear();
-    publish_compact_layers_locked(std::move(layers));
+
+    current_envelope_content_hashes_ = std::move(env_hashes);
+    if (!current_envelope_content_hashes_.empty()) {
+        current_content_hash_     = compute_view_content_hash(current_envelope_content_hashes_);
+        has_current_content_hash_ = true;
+    } else {
+        current_content_hash_     = Hash32{};
+        has_current_content_hash_ = false;
+    }
+    current_locked_keys_     = std::move(opened.locked_keys);
+    current_unreadable_keys_.clear();
+    clear_rebind_hints();
+    {
+        std::lock_guard<std::mutex> guard(open_pins_mu_);
+        auto expired = std::remove_if(open_pins_.begin(), open_pins_.end(),
+            [](const std::weak_ptr<OpenEntryBox>& w) { return w.expired(); });
+        open_pins_.erase(expired, open_pins_.end());
+    }
+    snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const bool has_files = !snap->files.empty();
+    table_ = std::move(snap);
+    if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        store_.unload_index();
+    }
     if (out_err_code) *out_err_code = CASVFS_OK;
     return true;
 }
@@ -1262,39 +1102,25 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
         if (why) *why = std::move(message);
         return false;
     };
-    if (!target.validate(why)) return false;
+
+    Manifest merged_manifest{};
+    if (!target.resolve_merged(merged_manifest, why)) return false;
 
     std::map<std::string, TargetEntry> merged;
-    for (const auto& sub : target.base.submanifests) {
+    for (const auto& sh : merged_manifest.shards) {
         Key32 key{};
-        if (!keyring_.get_key(sub.key_id, key)) continue;
+        if (!keyring_.get_key(sh.key_id, key)) continue;
         std::vector<FileEntry> entries;
-        if (!open_submanifest(sub, key, entries)) {
-            return fail("the base release has a submanifest that failed to authenticate");
+        if (!open_shard(sh, key, entries)) {
+            return fail("shard for key_id=" + std::to_string(sh.key_id) +
+                        " failed to authenticate");
         }
         for (auto& fe : entries) {
-            std::string path = fe.virtual_path;
-            merged[std::move(path)] = TargetEntry{sub.key_id, std::move(fe)};
-        }
-    }
-    for (const auto& p : target.patches) {
-        Key32 key{};
-        if (!keyring_.get_key(p.key_id, key)) continue;
-        std::vector<std::string> deletes;
-        std::vector<FileEntry> entries;
-        if (!open_patch_envelope(p, key, deletes, entries)) {
-            return fail("patch p" + std::to_string(p.patch_id) +
-                        " has an envelope that failed to authenticate");
-        }
-        for (const auto& path : deletes) {
-            const auto it = merged.find(path);
-            if (it != merged.end() && it->second.key_id == p.key_id) {
-                merged.erase(it);
+            const std::string path = fe.virtual_path;
+            auto ins = merged.emplace(path, TargetEntry{sh.key_id, std::move(fe)});
+            if (!ins.second) {
+                return fail("manifest contains duplicate virtual_path across shards: " + path);
             }
-        }
-        for (auto& fe : entries) {
-            std::string path = fe.virtual_path;
-            merged[std::move(path)] = TargetEntry{p.key_id, std::move(fe)};
         }
     }
 
@@ -1312,161 +1138,15 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
         if (why) *why = "update session is not active";
         return missing;
     }
-    if (!target.validate(why)) return missing;
+
+    Manifest merged{};
+    if (!target.resolve_merged(merged, why)) return missing;
+
     std::unordered_set<Hash32, Hash32Hash> seen;
-
-    auto resolve_pack_hash = [](const std::vector<PackVolumeEntry>& pack_table,
-                                const DownloadPlanEntry& dp,
-                                PackHash16& out_hash) -> bool {
-        if (dp.remote_pack_idx >= pack_table.size()) return false;
-        out_hash = pack_table[dp.remote_pack_idx].pack_hash;
-        return true;
-    };
-
-    // Fast compact path when planning a base release without patches.
-    if (target.patches.empty()) {
-        const bool has_selector = filter.has_selector();
-        const CompiledFilter compiled(filter);
-        std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
-                                                   filter.locked_key_ids.end());
-
-        std::shared_lock<std::shared_mutex> lock(state_mu_);
-        const bool can_record_hints =
-            has_current_release_ && applied_patches_.empty() && table_ &&
-            table_->has_missing_chunks && target.base.version == current_base_version_ &&
-            target.tip_version() == current_version_;
-        const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
-        std::vector<std::pair<Hash32, uint32_t>> new_hints;
-
-        for (const auto& sub : target.base.submanifests) {
-            Key32 key{};
-            if (!keyring_.get_key(sub.key_id, key)) {
-                const bool take_locked =
-                    !has_selector || locked_wanted.find(sub.key_id) != locked_wanted.end();
-                if (!take_locked) continue;
-                for (const auto& dp : sub.envelope.download_plan) {
-                    if (!seen.insert(dp.chunk_id).second) continue;
-                    PackHash16 ph{};
-                    if (!resolve_pack_hash(sub.pack_table, dp, ph)) continue;
-                    if (!store_.has_chunk(dp.chunk_id)) {
-                        missing.push_back(LocatedMissingChunk{dp, ph});
-                    }
-                }
-                continue;
-            }
-
-            CompactEnvelopeData data;
-            if (!open_submanifest_compact(sub, key, data)) {
-                if (why) *why = "the base release has a submanifest that failed to authenticate";
-                missing.clear();
-                return missing;
-            }
-
-            std::vector<uint8_t> tag_inc;
-            std::vector<uint8_t> tag_exc;
-            const bool default_inc = has_selector && compiled.tags.find(kDefaultTag) != compiled.tags.end();
-            const bool default_exc = has_selector && compiled.exclude.find(kDefaultTag) != compiled.exclude.end();
-            if (has_selector && !compiled.all) {
-                tag_inc.assign(data.tag_names.size(), 0u);
-                tag_exc.assign(data.tag_names.size(), 0u);
-                for (size_t tid = 0; tid < data.tag_names.size(); ++tid) {
-                    if (compiled.tags.find(data.tag_names[tid]) != compiled.tags.end()) {
-                        tag_inc[tid] = 1u;
-                    }
-                    if (compiled.exclude.find(data.tag_names[tid]) != compiled.exclude.end()) {
-                        tag_exc[tid] = 1u;
-                    }
-                }
-            }
-
-            std::string path_probe;
-            for (const auto& rf : data.files) {
-                const std::string_view psv = data.file_path(rf);
-                if (has_selector && !compiled.all) {
-                    bool matched = false;
-                    if (!compiled.paths.empty()) {
-                        path_probe.assign(psv.data(), psv.size());
-                        if (compiled.paths.find(path_probe) != compiled.paths.end()) {
-                            matched = true;
-                        }
-                    }
-                    if (!matched) {
-                        bool excluded = false;
-                        bool included = false;
-                        if (rf.tag_count == 0) {
-                            excluded = default_exc;
-                            included = default_inc;
-                        } else {
-                            for (uint16_t j = 0; j < rf.tag_count; ++j) {
-                                const uint16_t tid = data.tag_indices[rf.tag_begin + j];
-                                if (tag_exc[tid]) {
-                                    excluded = true;
-                                    break;
-                                }
-                                if (tag_inc[tid]) included = true;
-                            }
-                        }
-                        if (excluded) continue;
-                        if (!compiled.tags.empty()) {
-                            if (!included) continue;
-                        } else if (!compiled.exclude_only) {
-                            continue;
-                        }
-                    }
-                }
-
-                uint32_t fi = FrontCodedPaths::kNotFound;
-                if (can_record_hints) fi = table_->paths.find(psv);
-
-                for (uint32_t j = 0; j < rf.chunk_count; ++j) {
-                    const auto& rc = data.chunks[rf.chunk_begin + j];
-                    const auto& dp = sub.envelope.download_plan[rc.plan_pos];
-                    if (!seen.insert(dp.chunk_id).second) continue;
-                    PackHash16 ph{};
-                    if (!resolve_pack_hash(sub.pack_table, dp, ph)) continue;
-                    if (!store_.has_chunk(dp.chunk_id)) {
-                        missing.push_back(LocatedMissingChunk{dp, ph});
-                        if (fi != FrontCodedPaths::kNotFound) {
-                            uint32_t slot = 0;
-                            if (get_file_chunk_slot(*table_, fi, j, slot)) {
-                                new_hints.emplace_back(dp.chunk_id, slot);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (can_record_hints && !new_hints.empty()) {
-            std::lock_guard<std::mutex> guard(rebind_hints_mu_);
-            if (rebind_hints_gen_ != hint_gen) {
-                rebind_hints_.clear();
-                rebind_hints_gen_ = hint_gen;
-            }
-            constexpr size_t kMaxHints = 262144u;
-            for (const auto& kv : new_hints) {
-                if (rebind_hints_.size() >= kMaxHints) break;
-                rebind_hints_[kv.first] = kv.second;
-            }
-        }
-        return missing;
-    }
-
-    std::unordered_map<Hash32, LocatedMissingChunk, Hash32Hash> locations;
-    for (const auto& sub : target.base.submanifests) {
-        for (const auto& dp : sub.envelope.download_plan) {
-            PackHash16 ph{};
-            if (!resolve_pack_hash(sub.pack_table, dp, ph)) continue;
-            locations[dp.chunk_id] = LocatedMissingChunk{dp, ph};
-        }
-    }
-    for (const auto& p : target.patches) {
-        for (const auto& dp : p.envelope.download_plan) {
-            PackHash16 ph{};
-            if (!resolve_pack_hash(p.pack_table, dp, ph)) continue;
-            locations[dp.chunk_id] = LocatedMissingChunk{dp, ph};
-        }
-    }
+    const bool has_selector = filter.has_selector();
+    const CompiledFilter compiled(filter);
+    std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
+                                               filter.locked_key_ids.end());
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     const bool can_record_hints =
@@ -1477,8 +1157,117 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
     const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
     std::vector<std::pair<Hash32, uint32_t>> new_hints;
 
-    auto flush_hints = [&]() {
-        if (!can_record_hints || new_hints.empty()) return;
+    std::unordered_set<std::string> seen_paths;
+    for (const auto& sh : merged.shards) {
+        Key32 key{};
+        if (!keyring_.get_key(sh.key_id, key)) {
+            const bool take_locked =
+                !has_selector || locked_wanted.find(sh.key_id) != locked_wanted.end();
+            if (!take_locked) continue;
+            for (const auto& dp : sh.download_plan) {
+                if (!seen.insert(dp.chunk_id).second) continue;
+                if (dp.remote_pack_idx >= merged.pack_table.size()) continue;
+                if (!store_.has_chunk(dp.chunk_id)) {
+                    missing.push_back(
+                        LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
+                }
+            }
+            continue;
+        }
+
+        CompactEnvelopeData data;
+        if (!open_shard_compact(sh, merged.pack_table, key, data)) {
+            if (why) {
+                *why = "shard for key_id=" + std::to_string(sh.key_id) +
+                       " failed to authenticate";
+            }
+            missing.clear();
+            return missing;
+        }
+
+        std::vector<uint8_t> tag_inc;
+        std::vector<uint8_t> tag_exc;
+        const bool default_inc =
+            has_selector && compiled.tags.find(kDefaultTag) != compiled.tags.end();
+        const bool default_exc =
+            has_selector && compiled.exclude.find(kDefaultTag) != compiled.exclude.end();
+        if (has_selector && !compiled.all) {
+            tag_inc.assign(data.tag_names.size(), 0u);
+            tag_exc.assign(data.tag_names.size(), 0u);
+            for (size_t tid = 0; tid < data.tag_names.size(); ++tid) {
+                if (compiled.tags.find(data.tag_names[tid]) != compiled.tags.end()) {
+                    tag_inc[tid] = 1u;
+                }
+                if (compiled.exclude.find(data.tag_names[tid]) != compiled.exclude.end()) {
+                    tag_exc[tid] = 1u;
+                }
+            }
+        }
+
+        std::string path_probe;
+        for (const auto& rf : data.files) {
+            const std::string_view psv = data.file_path(rf);
+            path_probe.assign(psv.data(), psv.size());
+            if (!seen_paths.insert(path_probe).second) {
+                if (why) *why = "manifest contains duplicate virtual_path across shards: " + path_probe;
+                missing.clear();
+                return missing;
+            }
+
+            if (has_selector && !compiled.all) {
+                bool matched = false;
+                if (!compiled.paths.empty() &&
+                    compiled.paths.find(path_probe) != compiled.paths.end()) {
+                    matched = true;
+                }
+                if (!matched) {
+                    bool excluded = false;
+                    bool included = false;
+                    if (rf.tag_count == 0) {
+                        excluded = default_exc;
+                        included = default_inc;
+                    } else {
+                        for (uint16_t j = 0; j < rf.tag_count; ++j) {
+                            const uint16_t tid = data.tag_indices[rf.tag_begin + j];
+                            if (tag_exc[tid]) {
+                                excluded = true;
+                                break;
+                            }
+                            if (tag_inc[tid]) included = true;
+                        }
+                    }
+                    if (excluded) continue;
+                    if (!compiled.tags.empty()) {
+                        if (!included) continue;
+                    } else if (!compiled.exclude_only) {
+                        continue;
+                    }
+                }
+            }
+
+            uint32_t fi = FrontCodedPaths::kNotFound;
+            if (can_record_hints) fi = table_->paths.find(psv);
+
+            for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+                const auto& rc = data.chunks[rf.chunk_begin + j];
+                const auto& dp = sh.download_plan[rc.plan_pos];
+                if (!seen.insert(dp.chunk_id).second) continue;
+                if (dp.remote_pack_idx >= merged.pack_table.size()) continue;
+                if (!store_.has_chunk(dp.chunk_id)) {
+                    missing.push_back(
+                        LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
+                    if (fi != FrontCodedPaths::kNotFound) {
+                        uint32_t slot = 0;
+                        if (get_file_chunk_slot(*table_, fi, j, slot)) {
+                            new_hints.emplace_back(dp.chunk_id, slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (can_record_hints && !new_hints.empty()) {
         std::lock_guard<std::mutex> guard(rebind_hints_mu_);
         if (rebind_hints_gen_ != hint_gen) {
             rebind_hints_.clear();
@@ -1489,102 +1278,7 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
             if (rebind_hints_.size() >= kMaxHints) break;
             rebind_hints_[kv.first] = kv.second;
         }
-    };
-
-    if (!filter.has_selector()) {
-        std::vector<TargetEntry> all;
-        if (!merge_target_locked(target, all, why)) return missing;
-        for (const auto& te : all) {
-            uint32_t fi = FrontCodedPaths::kNotFound;
-            if (can_record_hints) fi = table_->paths.find(te.entry.virtual_path);
-            for (uint32_t j = 0; j < static_cast<uint32_t>(te.entry.chunks.size()); ++j) {
-                const auto& c = te.entry.chunks[j];
-                if (!seen.insert(c.chunk_id).second) continue;
-                const auto it = locations.find(c.chunk_id);
-                if (it == locations.end()) continue;
-                if (!store_.has_chunk(c.chunk_id)) {
-                    missing.push_back(it->second);
-                    if (fi != FrontCodedPaths::kNotFound) {
-                        uint32_t slot = 0;
-                        if (get_file_chunk_slot(*table_, fi, j, slot)) {
-                            new_hints.emplace_back(c.chunk_id, slot);
-                        }
-                    }
-                }
-            }
-        }
-        auto add_locked_plan = [&](uint32_t kid, const std::vector<PackVolumeEntry>& ptab,
-                                   const std::vector<DownloadPlanEntry>& plan) {
-            Key32 key{};
-            if (keyring_.get_key(kid, key)) return;
-            for (const auto& dp : plan) {
-                if (!seen.insert(dp.chunk_id).second) continue;
-                PackHash16 ph{};
-                if (!resolve_pack_hash(ptab, dp, ph)) continue;
-                if (!store_.has_chunk(dp.chunk_id)) {
-                    missing.push_back(LocatedMissingChunk{dp, ph});
-                }
-            }
-        };
-        for (const auto& sub : target.base.submanifests) {
-            add_locked_plan(sub.key_id, sub.pack_table, sub.envelope.download_plan);
-        }
-        for (const auto& p : target.patches) {
-            add_locked_plan(p.key_id, p.pack_table, p.envelope.download_plan);
-        }
-        flush_hints();
-        return missing;
     }
-
-    const CompiledFilter compiled(filter);
-    std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
-                                               filter.locked_key_ids.end());
-
-    std::vector<TargetEntry> view;
-    if (!merge_target_locked(target, view, why)) return missing;
-    for (const auto& te : view) {
-        if (!compiled.matches(te.entry)) continue;
-        uint32_t fi = FrontCodedPaths::kNotFound;
-        if (can_record_hints) fi = table_->paths.find(te.entry.virtual_path);
-        for (uint32_t j = 0; j < static_cast<uint32_t>(te.entry.chunks.size()); ++j) {
-            const auto& c = te.entry.chunks[j];
-            if (!seen.insert(c.chunk_id).second) continue;
-            const auto it = locations.find(c.chunk_id);
-            if (it == locations.end()) continue;
-            if (!store_.has_chunk(c.chunk_id)) {
-                missing.push_back(it->second);
-                if (fi != FrontCodedPaths::kNotFound) {
-                    uint32_t slot = 0;
-                    if (get_file_chunk_slot(*table_, fi, j, slot)) {
-                        new_hints.emplace_back(c.chunk_id, slot);
-                    }
-                }
-            }
-        }
-    }
-
-    auto add_locked = [&](uint32_t kid, const std::vector<PackVolumeEntry>& ptab,
-                          const std::vector<DownloadPlanEntry>& plan) {
-        Key32 key{};
-        if (keyring_.get_key(kid, key)) return;
-        if (locked_wanted.find(kid) == locked_wanted.end()) return;
-        for (const auto& dp : plan) {
-            if (!seen.insert(dp.chunk_id).second) continue;
-            PackHash16 ph{};
-            if (!resolve_pack_hash(ptab, dp, ph)) continue;
-            if (!store_.has_chunk(dp.chunk_id)) {
-                missing.push_back(LocatedMissingChunk{dp, ph});
-            }
-        }
-    };
-    for (const auto& sub : target.base.submanifests) {
-        add_locked(sub.key_id, sub.pack_table, sub.envelope.download_plan);
-    }
-    for (const auto& p : target.patches) {
-        add_locked(p.key_id, p.pack_table, p.envelope.download_plan);
-    }
-    flush_hints();
-
     return missing;
 }
 
@@ -1620,14 +1314,16 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         return {};
     };
     if (!in_update_session()) return fail("update session is not active");
-    if (!target.validate(why)) return {};
+    if (!patches_version_contiguous(target.base, target.patches, why)) return {};
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
 
     // Compute a digest of the keyring state for every key_id present in `target`.
     std::set<uint32_t> target_key_ids;
-    for (const auto& sub : target.base.submanifests) target_key_ids.insert(sub.key_id);
-    for (const auto& p : target.patches) target_key_ids.insert(p.key_id);
+    for (const auto& sh : target.base.shards) target_key_ids.insert(sh.key_id);
+    for (const auto& p : target.patches) {
+        for (const auto& sh : p.new_shards) target_key_ids.insert(sh.key_id);
+    }
     Hash32 keyring_digest{};
     {
         Blake3Hasher h;
@@ -1661,7 +1357,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         if (cache_slot &&
             cache_slot->base_version == target.base.version &&
             cache_slot->tip_version == tip_ver &&
-            cache_slot->sub_count == target.base.submanifests.size() &&
+            cache_slot->shard_count == target.base.shards.size() &&
             cache_slot->patch_count == target.patches.size() &&
             cache_slot->keyring_digest == keyring_digest) {
             cache = cache_slot;
@@ -1672,88 +1368,35 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         auto built = std::make_shared<TargetPlanCache>();
         built->base_version   = target.base.version;
         built->tip_version    = tip_ver;
-        built->sub_count      = target.base.submanifests.size();
+        built->shard_count    = target.base.shards.size();
         built->patch_count    = target.patches.size();
         built->keyring_digest = keyring_digest;
 
-        struct LayerSpan {
-            uint32_t                 env_begin    = 0;
-            uint32_t                 env_end      = 0;
-            uint32_t                 patch_key_id = 0;
-            bool                     is_patch     = false;
-            std::vector<std::string> tombstones;
-        };
-        std::vector<LayerSpan> layer_spans;
-        layer_spans.reserve(1 + target.patches.size());
-
-        // Open base SubManifests.
-        {
-            LayerSpan sp{};
-            sp.env_begin = static_cast<uint32_t>(built->envelopes.size());
-            for (const auto& sub : target.base.submanifests) {
-                Key32 k{};
-                if (!keyring_.get_key(sub.key_id, k)) continue;
-                CompactEnvelopeData data;
-                if (!open_submanifest_compact(sub, k, data)) {
-                    return fail("the base release has a submanifest that failed to authenticate");
-                }
-                built->envelopes.push_back(std::move(data));
-            }
-            sp.env_end = static_cast<uint32_t>(built->envelopes.size());
-            layer_spans.push_back(std::move(sp));
+        if (!target.resolve_merged(built->merged_manifest, why)) {
+            return {};
         }
 
-        // Open SubPatch envelopes.
-        for (const auto& p : target.patches) {
-            LayerSpan sp{};
-            sp.env_begin    = static_cast<uint32_t>(built->envelopes.size());
-            sp.is_patch     = true;
-            sp.patch_key_id = p.key_id;
+        // Open all unlockable shards of the keyless-merged CMNF fmt 13 Manifest.
+        built->envelopes.reserve(built->merged_manifest.shards.size());
+        for (const auto& sh : built->merged_manifest.shards) {
             Key32 k{};
-            if (keyring_.get_key(p.key_id, k)) {
-                CompactEnvelopeData data;
-                if (!open_patch_envelope_compact(p, k, sp.tombstones, data)) {
-                    return fail("patch p" + std::to_string(p.patch_id) +
-                                " has an envelope that failed to authenticate");
-                }
-                built->envelopes.push_back(std::move(data));
+            if (!keyring_.get_key(sh.key_id, k)) continue;
+            CompactEnvelopeData data;
+            if (!open_shard_compact(sh, built->merged_manifest.pack_table, k, data)) {
+                return fail("shard for key_id=" + std::to_string(sh.key_id) +
+                            " failed to authenticate");
             }
-            sp.env_end = static_cast<uint32_t>(built->envelopes.size());
-            layer_spans.push_back(std::move(sp));
+            built->envelopes.push_back(std::move(data));
         }
 
-        // Merge surviving files and sort by virtual_path for O(log N) single-file queries.
-        if (layer_spans.size() == 1 && built->envelopes.size() == 1) {
-            const uint32_t n = static_cast<uint32_t>(built->envelopes[0].files.size());
-            built->sorted_files.resize(n);
-            for (uint32_t i = 0; i < n; ++i) {
-                built->sorted_files[i] = TargetPlanCache::MergedEntry{0u, i};
+        size_t total_files = 0;
+        for (const auto& env : built->envelopes) total_files += env.files.size();
+        built->sorted_files.reserve(total_files);
+        for (uint32_t ei = 0; ei < static_cast<uint32_t>(built->envelopes.size()); ++ei) {
+            const uint32_t n = static_cast<uint32_t>(built->envelopes[ei].files.size());
+            for (uint32_t fi = 0; fi < n; ++fi) {
+                built->sorted_files.push_back(TargetPlanCache::MergedEntry{ei, fi});
             }
-        } else if (!built->envelopes.empty()) {
-            size_t est = 0;
-            for (const auto& env : built->envelopes) est += env.files.size();
-            std::unordered_map<std::string_view, TargetPlanCache::MergedEntry> merged;
-            merged.reserve(est);
-            for (const auto& sp : layer_spans) {
-                if (sp.is_patch) {
-                    for (const auto& del : sp.tombstones) {
-                        const auto it = merged.find(std::string_view(del));
-                        if (it != merged.end() &&
-                            built->envelopes[it->second.env_idx].key_id == sp.patch_key_id) {
-                            merged.erase(it);
-                        }
-                    }
-                }
-                for (uint32_t ei = sp.env_begin; ei < sp.env_end; ++ei) {
-                    const auto& env = built->envelopes[ei];
-                    const uint32_t n = static_cast<uint32_t>(env.files.size());
-                    for (uint32_t fi = 0; fi < n; ++fi) {
-                        merged[env.file_path(env.files[fi])] = TargetPlanCache::MergedEntry{ei, fi};
-                    }
-                }
-            }
-            built->sorted_files.reserve(merged.size());
-            for (const auto& kv : merged) built->sorted_files.push_back(kv.second);
         }
 
         std::sort(built->sorted_files.begin(), built->sorted_files.end(),
@@ -1761,20 +1404,12 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
                       return built->entry_path(a) < built->entry_path(b);
                   });
 
-        if (!target.patches.empty()) {
-            for (const auto& sub : target.base.submanifests) {
-                for (const auto& dp : sub.envelope.download_plan) {
-                    if (dp.remote_pack_idx >= sub.pack_table.size()) continue;
-                    built->patch_locations[dp.chunk_id] = TargetPlanCache::LocatedPlanEntry{
-                        dp, sub.pack_table[dp.remote_pack_idx].pack_hash};
-                }
-            }
-            for (const auto& p : target.patches) {
-                for (const auto& dp : p.envelope.download_plan) {
-                    if (dp.remote_pack_idx >= p.pack_table.size()) continue;
-                    built->patch_locations[dp.chunk_id] = TargetPlanCache::LocatedPlanEntry{
-                        dp, p.pack_table[dp.remote_pack_idx].pack_hash};
-                }
+        for (size_t i = 1; i < built->sorted_files.size(); ++i) {
+            if (built->entry_path(built->sorted_files[i - 1]) ==
+                built->entry_path(built->sorted_files[i])) {
+                const std::string_view dup = built->entry_path(built->sorted_files[i]);
+                return fail("manifest contains duplicate virtual_path across shards: " +
+                            std::string(dup.data(), dup.size()));
             }
         }
 
@@ -1810,27 +1445,18 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
 
         for (uint32_t j = 0; j < rf.chunk_count; ++j) {
             const auto& rc = env.chunks[rf.chunk_begin + j];
-            const DownloadPlanEntry* dp_ptr = &plan[rc.plan_pos];
-            PackHash16 ph{};
-            if (!cache->patch_locations.empty()) {
-                const auto lit = cache->patch_locations.find(dp_ptr->chunk_id);
-                if (lit == cache->patch_locations.end()) continue;
-                dp_ptr = &lit->second.dp;
-                ph     = lit->second.pack_hash;
-            } else {
-                if (env.pack_table == nullptr ||
-                    dp_ptr->remote_pack_idx >= env.pack_table->size()) {
-                    continue;
-                }
-                ph = (*env.pack_table)[dp_ptr->remote_pack_idx].pack_hash;
+            const DownloadPlanEntry& dp = plan[rc.plan_pos];
+            if (env.pack_table == nullptr || dp.remote_pack_idx >= env.pack_table->size()) {
+                continue;
             }
-            if (!seen.insert(dp_ptr->chunk_id).second) continue;
-            if (!store_.has_chunk(dp_ptr->chunk_id)) {
-                missing.push_back(LocatedMissingChunk{*dp_ptr, ph});
+            const PackHash16 ph = (*env.pack_table)[dp.remote_pack_idx].pack_hash;
+            if (!seen.insert(dp.chunk_id).second) continue;
+            if (!store_.has_chunk(dp.chunk_id)) {
+                missing.push_back(LocatedMissingChunk{dp, ph});
                 if (table_fi != FrontCodedPaths::kNotFound) {
                     uint32_t slot = 0;
                     if (get_file_chunk_slot(*table_, table_fi, j, slot)) {
-                        new_hints.emplace_back(dp_ptr->chunk_id, slot);
+                        new_hints.emplace_back(dp.chunk_id, slot);
                     }
                 }
             }
@@ -1911,25 +1537,20 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         }
     }
 
-    // Locked envelopes (wholesale when unfiltered, or named in locked_key_ids).
-    auto add_locked = [&](uint32_t kid, const std::vector<PackVolumeEntry>& ptab,
-                          const std::vector<DownloadPlanEntry>& plan) {
+    // Locked shards from the keyless-merged CMNF fmt 13 Manifest (wholesale when unfiltered, or
+    // named in locked_key_ids). Deleted locked files are already absent from merged_manifest.
+    for (const auto& sh : cache->merged_manifest.shards) {
         Key32 key{};
-        if (keyring_.get_key(kid, key)) return;
-        if (has_selector && locked_wanted.find(kid) == locked_wanted.end()) return;
-        for (const auto& dp : plan) {
+        if (keyring_.get_key(sh.key_id, key)) continue;
+        if (has_selector && locked_wanted.find(sh.key_id) == locked_wanted.end()) continue;
+        for (const auto& dp : sh.download_plan) {
             if (!seen.insert(dp.chunk_id).second) continue;
-            if (dp.remote_pack_idx >= ptab.size()) continue;
+            if (dp.remote_pack_idx >= cache->merged_manifest.pack_table.size()) continue;
             if (!store_.has_chunk(dp.chunk_id)) {
-                missing.push_back(LocatedMissingChunk{dp, ptab[dp.remote_pack_idx].pack_hash});
+                missing.push_back(LocatedMissingChunk{
+                    dp, cache->merged_manifest.pack_table[dp.remote_pack_idx].pack_hash});
             }
         }
-    };
-    for (const auto& sub : target.base.submanifests) {
-        add_locked(sub.key_id, sub.pack_table, sub.envelope.download_plan);
-    }
-    for (const auto& p : target.patches) {
-        add_locked(p.key_id, p.pack_table, p.envelope.download_plan);
     }
 
     if (can_record_hints && !new_hints.empty()) {
@@ -1978,12 +1599,11 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
         if (why) *why = "no release is mounted to patch";
         return false;
     }
-    const uint32_t expected_sub = target.tip_sub_version(patch.key_id);
-    if (expected_sub == 0 || patch.base_version != expected_sub) {
+    const uint32_t expected_base = target.tip_version();
+    if (patch.base_version != expected_base) {
         if (why) {
-            *why = "the patch for key_id=" + std::to_string(patch.key_id) + " applies to v" +
-                   std::to_string(patch.base_version) + " but the chain is at v" +
-                   std::to_string(expected_sub);
+            *why = "the patch applies to v" + std::to_string(patch.base_version) +
+                   " but the chain is at v" + std::to_string(expected_base);
         }
         return false;
     }
@@ -2685,8 +2305,8 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             }
         }
 
-        // Only reload current_manifest.bin when there are locked/unreadable envelopes or applied
-        // patches that need base-release / plan-level marking.
+        // Only reload current_manifest.bin when there are locked/unreadable shards or an active
+        // unpersisted runtime patch overlay that needs base-release protection.
         const bool chain_on_release = has_current_release_ && !applied_patches_.empty();
         const bool need_disk_manifest =
             has_current_release_ &&
@@ -2695,42 +2315,50 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         if (need_disk_manifest) {
             Manifest base_manifest{};
             if (!load_current_manifest_locked(base_manifest)) return {};
-            for (const auto& sub : base_manifest.submanifests) {
+
+            Manifest active_storage{};
+            const Manifest* active = &base_manifest;
+            if (chain_on_release) {
+                ReleaseTarget t{};
+                t.base    = base_manifest;
+                t.patches = applied_patches_;
+                if (!t.resolve_merged(active_storage, nullptr)) {
+                    // Abort GC conservatively rather than sweeping with an unresolvable overlay.
+                    return {};
+                }
+                active = &active_storage;
+            }
+
+            // Protect every locked or unreadable shard in the active (merged) manifest.
+            for (const auto& sh : active->shards) {
                 Key32 key{};
-                const bool locked = !keyring_.get_key(sub.key_id, key);
-                if (!locked && current_unreadable_keys_.find(sub.key_id) ==
+                const bool locked = !keyring_.get_key(sh.key_id, key);
+                if (!locked && current_unreadable_keys_.find(sh.key_id) ==
                                    current_unreadable_keys_.end()) {
                     continue;
                 }
-                for (const auto& dp : sub.envelope.download_plan) live_hashes.insert(dp.chunk_id);
+                for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
             }
 
-            if (chain_on_release && patches_contiguous_on_base(base_manifest, applied_patches_)) {
-                for (const auto& sub : base_manifest.submanifests) {
+            // When an unpersisted runtime patch overlay is active, also keep the on-disk base
+            // release's chunks alive so a restart back to current_manifest.bin never loses data.
+            if (chain_on_release) {
+                for (const auto& sh : base_manifest.shards) {
                     Key32 key{};
-                    if (!keyring_.get_key(sub.key_id, key)) continue;
+                    if (!keyring_.get_key(sh.key_id, key)) {
+                        for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
+                        continue;
+                    }
                     std::vector<FileEntry> entries;
-                    if (!open_submanifest(sub, key, entries)) continue;
+                    if (!open_shard(sh, key, entries)) {
+                        for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
+                        continue;
+                    }
                     for (const auto& fe : entries) {
                         if (!compiled.matches(fe)) continue;
                         for (const auto& c : fe.chunks) live_hashes.insert(c.chunk_id);
                     }
                 }
-            }
-        }
-
-        if (chain_on_release) {
-            for (size_t layer = 0; layer < applied_patches_.size(); ++layer) {
-                const bool layer_unknown = layer >= applied_patch_unreadable_keys_.size();
-                const auto& p = applied_patches_[layer];
-                Key32 key{};
-                const bool locked = !keyring_.get_key(p.key_id, key);
-                const bool unreadable =
-                    layer_unknown ||
-                    applied_patch_unreadable_keys_[layer].find(p.key_id) !=
-                        applied_patch_unreadable_keys_[layer].end();
-                if (!locked && !unreadable) continue;
-                for (const auto& dp : p.envelope.download_plan) live_hashes.insert(dp.chunk_id);
             }
         }
 

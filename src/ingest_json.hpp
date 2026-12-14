@@ -93,11 +93,7 @@ inline std::string build_release_index(const IngestOptions& opts,
        << json_escape(published_at_or_now(opts)) << "\",\n"
        << "  \"manifest\": {\n"
        << "    \"bytes\": " << report.manifest_bytes << ",\n"
-       << "    \"blake3\": \"" << to_hex(report.manifest_hash) << "\",\n"
-       // true: every SubManifest is inlined in this one object, so the entries in
-       // "submanifests" below describe embedded images rather than separate files. A reader that
-       // skips this would go looking for submanifest/<hash>.bin and find nothing.
-       << "    \"container\": true\n"
+       << "    \"blake3\": \"" << to_hex(report.manifest_hash) << "\"\n"
        << "  },\n"
        << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
        << "  \"packs\": {\n"
@@ -126,7 +122,7 @@ inline std::string build_release_index(const IngestOptions& opts,
     for (size_t i = 0; i < report.release_patches.size(); ++i) {
         const auto& p = report.release_patches[i];
         js << (i == 0 ? "\n" : ",\n")
-           << "    { \"key_id\": " << p.key_id << ", \"from\": " << p.from << ", \"to\": " << p.to
+           << "    { \"from\": " << p.from << ", \"to\": " << p.to
            << ", \"patch_id\": " << p.patch_id << ", \"bytes\": " << p.bytes
            << ", \"blake3\": \"" << to_hex(p.blake3) << "\" }";
     }
@@ -136,7 +132,7 @@ inline std::string build_release_index(const IngestOptions& opts,
     for (size_t i = 0; i < report.rollup_patches.size(); ++i) {
         const auto& r = report.rollup_patches[i];
         js << (i == 0 ? "\n" : ",\n")
-           << "    { \"key_id\": " << r.key_id << ", \"from\": " << r.from << ", \"to\": " << r.to
+           << "    { \"from\": " << r.from << ", \"to\": " << r.to
            << ", \"patch_id\": " << r.patch_id << ", \"bytes\": " << r.bytes
            << ", \"blake3\": \"" << to_hex(r.blake3) << "\""
            << ", \"sealed\": " << (r.sealed ? "true" : "false") << " }";
@@ -171,10 +167,6 @@ struct ReleaseIndexData {
     uint32_t                                     salt_id        = 0;
     uint64_t                                     manifest_bytes = 0;
     Hash32                                       manifest_blake3{};
-    // True when "submanifests" describes images embedded in the manifest object, not separate
-    // submanifest/<hash>.bin files. Absent in releases packed before the container change.
-    bool                                         manifest_container = false;
-    std::vector<SubManifestRef>                  submanifests;
     uint32_t                                     patch_anchor   = 0;
     std::vector<IngestReport::ReleasePatchEntry> patches;
     std::vector<IngestReport::ReleasePatchEntry> rollup_patches;
@@ -408,9 +400,7 @@ inline bool parse_patch_entry(StrictJsonReader& r, bool require_sealed,
             err = "malformed key in patch entry";
             return false;
         }
-        if (key == "key_id") {
-            if (!r.parse_u32(e.key_id)) { err = "invalid 'key_id' in patch entry"; return false; }
-        } else if (key == "from") {
+        if (key == "from") {
             if (!r.parse_u32(e.from)) { err = "invalid 'from' in patch entry"; return false; }
             have_from = true;
         } else if (key == "to") {
@@ -449,56 +439,6 @@ inline bool parse_patch_entry(StrictJsonReader& r, bool require_sealed,
         return false;
     }
     out = e;
-    return true;
-}
-
-inline bool parse_submanifest_entry(StrictJsonReader& r, SubManifestRef& out, std::string& err) {
-    if (!r.consume('{')) {
-        err = "expected '{' in submanifest entry";
-        return false;
-    }
-    bool have_kid = false, have_sub_ver = false, have_bytes = false, have_blake3 = false;
-    SubManifestRef ref{};
-    if (r.consume('}')) {
-        err = "empty submanifest entry";
-        return false;
-    }
-    for (;;) {
-        std::string key;
-        if (!r.parse_string(key) || !r.consume(':')) {
-            err = "malformed key in submanifest entry";
-            return false;
-        }
-        if (key == "key_id") {
-            if (!r.parse_u32(ref.key_id)) { err = "invalid 'key_id' in submanifest entry"; return false; }
-            have_kid = true;
-        } else if (key == "sub_version") {
-            if (!r.parse_u32(ref.sub_version)) { err = "invalid 'sub_version' in submanifest entry"; return false; }
-            have_sub_ver = true;
-        } else if (key == "bytes") {
-            if (!r.parse_u64(ref.sub_bytes) || ref.sub_bytes == 0) {
-                err = "invalid 'bytes' in submanifest entry";
-                return false;
-            }
-            have_bytes = true;
-        } else if (key == "blake3") {
-            std::string hex;
-            if (!r.parse_string(hex) || !parse_hex_hash32(hex, ref.sub_blake3)) {
-                err = "invalid 'blake3' in submanifest entry";
-                return false;
-            }
-            have_blake3 = true;
-        } else {
-            if (!r.skip_value()) { err = "malformed value in submanifest entry"; return false; }
-        }
-        if (r.consume('}')) break;
-        if (!r.consume(',')) { err = "expected ',' or '}' in submanifest entry"; return false; }
-    }
-    if (!have_kid || !have_sub_ver || !have_bytes || !have_blake3) {
-        err = "missing required field in submanifest entry";
-        return false;
-    }
-    out = ref;
     return true;
 }
 
@@ -584,10 +524,6 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
                                 return fail("invalid 'manifest.blake3' in " + index_path);
                             }
                             have_mhash = true;
-                        } else if (mk == "container") {
-                            if (!r.parse_bool(data.manifest_container)) {
-                                return fail("invalid 'manifest.container' in " + index_path);
-                            }
                         } else {
                             if (!r.skip_value()) {
                                 return fail("malformed value in 'manifest' of " + index_path);
@@ -603,27 +539,6 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
                     return fail("missing bytes/blake3 in 'manifest' of " + index_path);
                 }
                 have_manifest = true;
-            } else if (key == "submanifests") {
-                if (!r.consume('[')) return fail("expected '[' for 'submanifests' in " + index_path);
-                if (!r.consume(']')) {
-                    for (;;) {
-                        SubManifestRef ref{};
-                        std::string serr;
-                        if (!json_detail::parse_submanifest_entry(r, ref, serr)) {
-                            return fail(serr + " in " + index_path);
-                        }
-                        if (!data.submanifests.empty() &&
-                            ref.key_id <= data.submanifests.back().key_id) {
-                            return fail("non-ascending or duplicate key_id in 'submanifests' of " +
-                                        index_path);
-                        }
-                        data.submanifests.push_back(ref);
-                        if (r.consume(']')) break;
-                        if (!r.consume(',')) {
-                            return fail("expected ',' or ']' in 'submanifests' of " + index_path);
-                        }
-                    }
-                }
             } else if (key == "patches") {
                 if (!r.consume('[')) return fail("expected '[' for 'patches' in " + index_path);
                 if (!r.consume(']')) {

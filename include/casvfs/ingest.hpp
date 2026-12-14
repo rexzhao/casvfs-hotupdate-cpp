@@ -224,29 +224,17 @@ struct IngestReport {
     casvfs::Hash32                     content_hash{};
     std::map<uint32_t, casvfs::Hash32> envelope_content_hashes;
 
-    // Size and digest of the RootManifest ("CMNF" v12) this run published.
+    // Size and digest of the Manifest ("CMNF" fmt 13) this run published.
     uint64_t manifest_bytes = 0;
     casvfs::Hash32 manifest_hash{};
 
-    // Per-key_id SubManifest ("CSUB" v1) records published or reused by this run (sorted by key_id).
-    struct SubManifestRecord {
-        uint32_t       key_id      = 0;
-        uint32_t       sub_version = 0;
-        uint64_t       bytes       = 0;
-        casvfs::Hash32 blake3{};
-        std::string    path;
-        bool           reused      = false; // true when verbatim byte-identical to previous on disk
-    };
-    std::vector<SubManifestRecord> submanifests;
-
-    // The patch written by this run (key_id = 0), if any.
+    // The patch ("CPAT" fmt 4, covering all key_ids) written by this run, if any.
     std::string patch_path;
     uint64_t    patch_bytes = 0;
     casvfs::Hash32 patch_hash{};
 
     // One step of the client-facing patch chain, as published in release_vNNNN.json.
     struct ReleasePatchEntry {
-        uint32_t       key_id   = 0;
         uint32_t       from     = 0;
         uint32_t       to       = 0;
         uint32_t       patch_id = 0;

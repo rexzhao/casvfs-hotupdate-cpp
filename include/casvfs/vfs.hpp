@@ -89,41 +89,31 @@ struct SyncFilter {
 // it is not serving, plan what that version still needs, download it, and only then switch. The
 // file table is materialised once, at activation.
 struct ReleaseTarget {
-    // Base LocalBundle/Manifest holding the mounted or attached SubManifests (version == 0 means empty).
+    // Base CMNF fmt 13 Manifest (version == 0 means empty).
     Manifest                   base;
-    // Optional CDN RootManifest ("CMNF" v12) driving target version, required SubManifestRefs,
-    // unchanged-SubManifest reuse, and retired key_id removal.
-    RootManifest               target_root;
-    bool                       has_target_root = false;
-    // Per-key_id contiguous SubPatch chains (each patch edits a single key_id).
+    // Contiguous CPAT fmt 4 shard-delta patch chain starting at `base`.
     std::vector<PatchManifest> patches;
-
-    // Current tip sub_version for a single key_id (0 if key_id is absent from base).
-    uint32_t tip_sub_version(uint32_t key_id) const {
-        const SubManifest* sub = base.find_submanifest(key_id);
-        if (!sub) return 0;
-        uint32_t cur = sub->sub_version;
-        for (const auto& p : patches) {
-            if (p.key_id == key_id) cur = p.target_version;
-        }
-        return cur;
-    }
 
     // Overall release version represented by this target.
     uint32_t tip_version() const {
-        uint32_t tip = has_target_root ? target_root.version : base.version;
-        if (base.version > tip) tip = base.version;
-        for (const auto& p : patches) {
-            if (p.target_version > tip) tip = p.target_version;
-        }
-        return tip;
+        return patches.empty() ? base.version : patches.back().target_version;
     }
 
-    // True when every key_id's patches form a contiguous chain starting at its base SubManifest's
-    // sub_version, and (if has_target_root) every SubManifestRef in target_root is satisfied.
+    // Fast version-contiguity check (does not run BLAKE3 verification).
     bool is_contiguous() const;
+    // Keyless merge: folds `base` + `patches` sequentially via merge_patch() into a single
+    // canonical CMNF fmt 13 Manifest, enforcing base_manifest_blake3 and target_manifest_blake3.
+    bool resolve_merged(Manifest& out, std::string* why = nullptr) const;
+    // Full validation (runs keyless resolve_merged).
     bool validate(std::string* why = nullptr) const;
 };
+
+// Keyless serialization of a ReleaseTarget's merged CMNF fmt 13 Manifest.
+// The returned bytes are byte-for-byte identical to the CDN manifest/<hash>.bin of tip_version().
+bool serialize_release_target_manifest(const ReleaseTarget& target,
+                                       std::vector<uint8_t>& out_bytes,
+                                       std::string* why = nullptr,
+                                       int32_t* out_err_code = nullptr);
 
 struct FileTableSnapshot;
 struct OpenEntryBox;
@@ -294,21 +284,20 @@ public:
     // contiguous, or an envelope that had a key and still would not open, is refused.
     bool activate_target(const ReleaseTarget& target, std::string* why = nullptr);
 
-    // Persistently activates a target: merges patched unlocked SubManifests into locally re-sealed
-    // SubManifests (kLocalSubFlagMerged), preserves unpatched/locked SubManifests verbatim without
-    // requiring their keys, atomically writes a single LocalBundle ("CLOC" v1) to
-    // current_manifest.bin, and clears applied_patches_.
+    // Persistently activates a target: folds `target` via keyless merge_patch() into a single
+    // canonical CMNF fmt 13 Manifest (byte-identical to CDN manifest/<hash>.bin, requiring ZERO
+    // keys for locked envelopes), atomically writes it to current_manifest.bin, and clears
+    // applied_patches_.
     // On any failure, the previously mounted state and on-disk current_manifest.bin are untouched.
-    // `out_err_code`, when provided, receives CASVFS_OK / CASVFS_ERR_INVALID_ARG / CASVFS_ERR_CRYPTO / CASVFS_ERR_IO.
+    // `out_err_code`, when provided, receives CASVFS_OK / CASVFS_ERR_INVALID_ARG / CASVFS_ERR_CRYPTO /
+    // CASVFS_ERR_CORRUPT / CASVFS_ERR_IO.
     bool activate_target_persist(const ReleaseTarget& target,
                                  std::string* why = nullptr,
                                  int32_t* out_err_code = nullptr);
 
-    // Serializes the merged LocalBundle ("CLOC" v1) for `target` without modifying the mounted
-    // engine or touching disk. Unpatched locked SubManifests are carried verbatim without keys;
-    // returns false with CASVFS_ERR_CRYPTO only if a patched key_id is locked or fails auth.
-    // Note: the returned CLOC bytes (and any merged SubManifest inside) are client-local state
-    // whose bytes and BLAKE3 digest intentionally differ from CDN manifest/submanifest objects.
+    // Keyless serialization of the merged CMNF fmt 13 Manifest for `target` without modifying the
+    // mounted engine or touching disk. Returned bytes are byte-for-byte identical to CDN's
+    // manifest/<hash>.bin (BLAKE3 == target_manifest_blake3).
     bool serialize_target_manifest(const ReleaseTarget& target,
                                    std::vector<uint8_t>& out_bytes,
                                    std::string* why = nullptr,
@@ -425,29 +414,22 @@ private:
     bool rebuild_file_table_locked() const;
     void rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const;
     bool ensure_fresh_binding_for_missing() const;
-    // One already-decrypted compact layer of a target. Produced by whoever authenticated it,
-    // consumed by publish_compact_layers_locked(), which does no crypto at all.
-    struct CompactOpenedLayer {
-        std::vector<CompactEnvelopeData> envelopes;
-        // Decrypted tombstones for a single-key_id SubPatch layer (empty for base layer).
-        std::vector<std::string>         tombstones;
-        uint32_t                         patch_key_id = 0;
-        bool                             is_patch     = false;
-        // key_ids whose envelope had a key and still would not authenticate.
+    // Already-decrypted shards of a single unified CMNF fmt 13 Manifest.
+    struct CompactOpenedManifest {
+        std::vector<CompactEnvelopeData> shards;
+        // key_ids for which at least one shard had a key and failed to authenticate.
         std::unordered_set<uint32_t>     unreadable_keys;
-        // key_ids whose envelope had no key (locked).
+        // key_ids for which no key was held (locked).
         std::unordered_set<uint32_t>     locked_keys;
     };
-    void publish_compact_layers_locked(std::vector<CompactOpenedLayer> layers) const;
-    bool merge_target_to_local_bundle_locked(const ReleaseTarget& target,
-                                             Manifest& out_bundle,
-                                             std::string* why,
-                                             int32_t* out_err_code) const;
-    // Builds a FileTableSnapshot from already-opened compact layers without requiring state_mu_.
-    // When `out_env_hashes` is non-null, streams canonical envelope content hashes at the same time.
-    std::shared_ptr<FileTableSnapshot> build_snapshot_from_layers(
-        const std::vector<CompactOpenedLayer>& layers,
-        std::map<uint32_t, Hash32>* out_env_hashes) const;
+    void publish_compact_manifest_locked(CompactOpenedManifest opened) const;
+    // Builds a FileTableSnapshot from already-opened shards of one CMNF fmt 13 Manifest without
+    // requiring state_mu_. Rejects cross-shard duplicate virtual_path (returns nullptr and sets
+    // `out_dup_path` if provided).
+    std::shared_ptr<FileTableSnapshot> build_snapshot_from_shards(
+        const std::vector<CompactEnvelopeData>& shards,
+        std::map<uint32_t, Hash32>* out_env_hashes,
+        std::string* out_dup_path = nullptr) const;
     // Clears transient plan-to-table rebind hints.
     void clear_rebind_hints() const;
     // merge_target's body. Requires state_mu_: it reads keyring_, which add_key/remove_key mutate
@@ -535,7 +517,6 @@ private:
     mutable std::unordered_set<uint32_t> current_unreadable_keys_;
     mutable std::unordered_set<uint32_t> current_locked_keys_;
     std::vector<PatchManifest> applied_patches_;
-    mutable std::vector<std::unordered_set<uint32_t>> applied_patch_unreadable_keys_;
     // Only currently open VirtualFileHandles are pinned here (0 bytes for unopened files).
     mutable std::mutex open_pins_mu_;
     mutable std::vector<std::weak_ptr<OpenEntryBox>> open_pins_;

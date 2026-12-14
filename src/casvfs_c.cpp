@@ -248,121 +248,13 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* mani
     try {
         auto* t = new (std::nothrow) casvfs_target();
         if (t == nullptr) return nullptr;
-        uint32_t fmt = 0;
-        if (casvfs::peek_local_bundle_fmt_ver(manifest_bytes, manifest_len, fmt)) {
-            if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, t->value->base)) {
-                delete t;
-                return nullptr;
-            }
-            return t;
+        if (!casvfs::deserialize_manifest(manifest_bytes, manifest_len, t->value->base)) {
+            delete t;
+            return nullptr;
         }
-        if (casvfs::peek_manifest_fmt_ver(manifest_bytes, manifest_len, fmt)) {
-            casvfs::RootManifest root{};
-            if (!casvfs::deserialize_root_manifest(manifest_bytes, manifest_len, root)) {
-                delete t;
-                return nullptr;
-            }
-            t->value->base.version    = root.version;
-            t->value->base.salt_id    = root.salt_id;
-            t->value->target_root     = std::move(root);
-            t->value->has_target_root = true;
-            return t;
-        }
-        delete t;
-        return nullptr;
+        return t;
     } catch (...) {
         return nullptr;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_target_set_root(casvfs_target_t* target,
-                                                      const uint8_t* root_bytes,
-                                                      size_t root_len) {
-    if (target == nullptr || !root_bytes || root_len == 0) return CASVFS_ERR_INVALID_ARG;
-    try {
-        casvfs::RootManifest root{};
-        if (!casvfs::deserialize_root_manifest(root_bytes, root_len, root)) {
-            return CASVFS_ERR_CORRUPT;
-        }
-        detach_target_for_mutation(target);
-        // Drop any SubManifest and patches whose key_id is no longer present in the new root.
-        auto& subs = target->value->base.submanifests;
-        subs.erase(std::remove_if(subs.begin(), subs.end(),
-                                  [&](const casvfs::SubManifest& sm) {
-                                      return root.find_submanifest(sm.key_id) == nullptr;
-                                  }),
-                   subs.end());
-        auto& patches = target->value->patches;
-        patches.erase(std::remove_if(patches.begin(), patches.end(),
-                                     [&](const casvfs::PatchManifest& p) {
-                                         return root.find_submanifest(p.key_id) == nullptr;
-                                     }),
-                      patches.end());
-        if (target->value->base.version == 0) {
-            target->value->base.version = root.version;
-            target->value->base.salt_id = root.salt_id;
-        }
-        target->value->target_root     = std::move(root);
-        target->value->has_target_root = true;
-        return CASVFS_OK;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
-    }
-}
-
-CASVFS_API int32_t CASVFS_CALL casvfs_target_add_submanifest(casvfs_target_t* target,
-                                                             const uint8_t* sub_bytes,
-                                                             size_t sub_len) {
-    if (target == nullptr || !sub_bytes || sub_len == 0) return CASVFS_ERR_INVALID_ARG;
-    try {
-        casvfs::SubManifest sub{};
-        if (!casvfs::deserialize_submanifest(sub_bytes, sub_len, sub)) {
-            return CASVFS_ERR_CORRUPT;
-        }
-        if (target->value->has_target_root) {
-            const casvfs::SubManifestRef* ref =
-                target->value->target_root.find_submanifest(sub.key_id);
-            if (ref == nullptr || sub.sub_version != ref->sub_version ||
-                sub_len != ref->sub_bytes) {
-                return CASVFS_ERR_INVALID_ARG;
-            }
-            if (casvfs::blake3_hash(sub_bytes, sub_len) != ref->sub_blake3) {
-                return CASVFS_ERR_CRYPTO;
-            }
-        }
-        detach_target_for_mutation(target);
-        const uint32_t sub_kid  = sub.key_id;
-        const uint32_t sub_ver  = sub.sub_version;
-        const uint32_t sub_salt = sub.salt_id;
-        sub.local_flags = 0;
-        auto& subs = target->value->base.submanifests;
-        auto it = std::find_if(subs.begin(), subs.end(),
-                               [&](const casvfs::SubManifest& sm) {
-                                   return sm.key_id == sub_kid;
-                               });
-        if (it != subs.end()) {
-            *it = std::move(sub);
-        } else {
-            subs.push_back(std::move(sub));
-            std::sort(subs.begin(), subs.end(),
-                      [](const casvfs::SubManifest& a, const casvfs::SubManifest& b) {
-                          return a.key_id < b.key_id;
-                      });
-        }
-        // Replacing a key_id's SubManifest supersedes any patches previously queued for that key_id.
-        auto& patches = target->value->patches;
-        patches.erase(std::remove_if(patches.begin(), patches.end(),
-                                     [&](const casvfs::PatchManifest& p) {
-                                         return p.key_id == sub_kid;
-                                     }),
-                      patches.end());
-        if (target->value->base.version == 0) {
-            target->value->base.version = sub_ver;
-            target->value->base.salt_id = sub_salt;
-        }
-        return CASVFS_OK;
-    } catch (...) {
-        return CASVFS_ERR_INTERNAL;
     }
 }
 
@@ -404,8 +296,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_add_patch(casvfs_target_t* target,
         if (!casvfs::deserialize_patch_manifest(patch_bytes, patch_len, patch)) {
             return CASVFS_ERR_CORRUPT;
         }
-        const uint32_t expected_sub = target->value->tip_sub_version(patch.key_id);
-        if (expected_sub == 0 || patch.base_version != expected_sub) {
+        const uint32_t expected_base = target->value->tip_version();
+        if (expected_base == 0 || patch.base_version != expected_base) {
             return CASVFS_ERR_INVALID_ARG;
         }
         if (patch.target_version == patch.base_version) return CASVFS_ERR_INVALID_ARG;
@@ -482,17 +374,16 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
     }
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(casvfs_engine_t* engine,
-                                                      const casvfs_target_t* target,
+CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* target,
                                                       uint8_t* out_buf,
                                                       size_t cap,
                                                       size_t* out_len) {
-    if (!engine || !engine->impl || target == nullptr || !out_len) return CASVFS_ERR_INVALID_ARG;
+    if (target == nullptr || !out_len) return CASVFS_ERR_INVALID_ARG;
     if (!out_buf && cap > 0) return CASVFS_ERR_INVALID_ARG;
     try {
         std::vector<uint8_t> bytes;
         int32_t err_code = CASVFS_ERR_INTERNAL;
-        if (!engine->impl->serialize_target_manifest(*target->value, bytes, nullptr, &err_code)) {
+        if (!casvfs::serialize_release_target_manifest(*target->value, bytes, nullptr, &err_code)) {
             return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
         }
         *out_len = bytes.size();
@@ -912,14 +803,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
             }
             casvfs::Manifest m{};
             if (!casvfs::deserialize_manifest(extra_manifests[i], extra_manifest_lens[i], m)) {
-                casvfs::SubManifest sub{};
-                if (!casvfs::deserialize_submanifest(extra_manifests[i], extra_manifest_lens[i],
-                                                     sub)) {
+                casvfs::PatchManifest pm{};
+                if (!casvfs::deserialize_patch_manifest(extra_manifests[i], extra_manifest_lens[i],
+                                                        pm)) {
                     return CASVFS_ERR_CORRUPT;
                 }
-                m.version = sub.sub_version;
-                m.salt_id = sub.salt_id;
-                m.submanifests.push_back(std::move(sub));
+                m.version    = pm.target_version;
+                m.salt_id    = pm.salt_id;
+                m.pack_table = std::move(pm.target_pack_table);
+                m.shards     = std::move(pm.new_shards);
             }
             extra.push_back(std::move(m));
         }

@@ -125,41 +125,6 @@ std::vector<uint8_t> read_file(const fs::path& p) {
     return buf;
 }
 
-// The packer inlines SubManifests in the manifest container, so a release no longer ships
-// submanifest/<hash>.bin. These return the same CSUB bytes the container embeds, so a test that
-// wants to hand one to casvfs_target_add_submanifest can still do so.
-// The other shape a release can reach a target in: a root object plus one CSUB per key. The packer
-// no longer publishes it, but the target ABI still accepts it, so tests synthesize it from the
-// container instead of reading submanifest/ files that do not exist any more.
-struct SplitRoot {
-    std::vector<uint8_t>                                root;
-    std::map<uint32_t, std::vector<uint8_t>>            subs;
-    const std::vector<uint8_t>& at(uint32_t key_id) const { return subs.at(key_id); }
-};
-
-SplitRoot split_root_from_container(const fs::path& manifest_path) {
-    SplitRoot out;
-    const std::vector<uint8_t> bytes = read_file(manifest_path);
-    Manifest m{};
-    if (!deserialize_manifest(bytes.data(), bytes.size(), m)) return out;
-    RootManifest root{};
-    root.version = m.version;
-    root.salt_id = m.salt_id;
-    for (const auto& sub : m.submanifests) {
-        std::vector<uint8_t> sub_bytes = serialize_submanifest(sub);
-        if (sub_bytes.empty()) continue;
-        SubManifestRef ref{};
-        ref.key_id      = sub.key_id;
-        ref.sub_version = sub.sub_version;
-        ref.sub_bytes   = sub_bytes.size();
-        ref.sub_blake3  = blake3_hash(sub_bytes.data(), sub_bytes.size());
-        root.submanifests.push_back(ref);
-        out.subs[sub.key_id] = std::move(sub_bytes);
-    }
-    out.root = serialize_root_manifest(root);
-    return out;
-}
-
 std::string read_file_text(const fs::path& p) {
     const std::vector<uint8_t> b = read_file(p);
     return std::string(b.begin(), b.end());
@@ -185,44 +150,24 @@ bool read_pack_range(const fs::path& pack, uint64_t offset, uint32_t len,
     return ifs.gcount() == static_cast<std::streamsize>(len);
 }
 
-// Deduplicated, sorted union of PackVolumeEntry across all SubManifests of a Manifest.
+// Returns a Manifest's canonical pack_table.
 std::vector<PackVolumeEntry> all_pack_entries(const Manifest& m) {
-    std::map<PackHash16, PackVolumeEntry> by_hash;
-    for (const auto& sub : m.submanifests) {
-        for (const auto& pv : sub.pack_table) by_hash[pv.pack_hash] = pv;
-    }
-    std::vector<PackVolumeEntry> out;
-    out.reserve(by_hash.size());
-    for (const auto& kv : by_hash) out.push_back(kv.second);
-    return out;
-}
-
-std::string cdn_pack_name(const SubManifest& sub, const DownloadPlanEntry& dp) {
-    check(dp.remote_pack_idx < sub.pack_table.size(), "remote_pack_idx out of pack_table range");
-    return casvfs::pack_name_for(sub.pack_table[dp.remote_pack_idx].pack_hash);
+    return m.pack_table;
 }
 
 std::string cdn_pack_name(const PatchManifest& pm, const DownloadPlanEntry& dp) {
-    check(dp.remote_pack_idx < pm.pack_table.size(), "patch remote_pack_idx out of pack_table range");
-    return casvfs::pack_name_for(pm.pack_table[dp.remote_pack_idx].pack_hash);
+    check(dp.remote_pack_idx < pm.target_pack_table.size(),
+          "patch remote_pack_idx out of target_pack_table range");
+    return casvfs::pack_name_for(pm.target_pack_table[dp.remote_pack_idx].pack_hash);
 }
 
 std::string cdn_pack_name(const Manifest& m, const DownloadPlanEntry& dp) {
-    for (const auto& sub : m.submanifests) {
-        for (const auto& entry : sub.envelope.download_plan) {
-            if (entry.chunk_id == dp.chunk_id &&
-                entry.remote_pack_idx == dp.remote_pack_idx &&
-                entry.remote_offset == dp.remote_offset &&
-                entry.comp_len == dp.comp_len) {
-                return cdn_pack_name(sub, dp);
-            }
-        }
-    }
-    check(false, "cdn_pack_name(Manifest, dp): chunk not found in any SubManifest");
-    return {};
+    check(dp.remote_pack_idx < m.pack_table.size(),
+          "manifest remote_pack_idx out of pack_table range");
+    return casvfs::pack_name_for(m.pack_table[dp.remote_pack_idx].pack_hash);
 }
 
-// Loads a CDN RootManifest (CMNF v12 + submanifest/) or CLOC file and returns LocalBundle (CLOC v1) bytes.
+// Loads a CMNF fmt 13 manifest file and returns its canonical serialized bytes.
 std::vector<uint8_t> test_bundle_bytes(const fs::path& manifest_path,
                                        const PathLayout& layout = PathLayout{}) {
     Manifest m{};
@@ -233,30 +178,13 @@ std::vector<uint8_t> test_bundle_bytes(const fs::path& manifest_path,
     return bytes;
 }
 
-// Creates a C ABI casvfs_target_t directly from a CDN RootManifest (CMNF v12) by calling
-// casvfs_target_create(root_bytes) + casvfs_target_add_submanifest(sub_bytes) for each submanifest.
+// Creates a C ABI casvfs_target_t directly from a CMNF fmt 13 manifest file.
 casvfs_target_t* test_create_cdn_target(const fs::path& manifest_path,
-                                        const PathLayout& layout = PathLayout{}) {
-    const std::vector<uint8_t> root_bytes = read_file(manifest_path);
-    casvfs_target_t* t = casvfs_target_create(root_bytes.data(), root_bytes.size());
+                                        const PathLayout& /*layout*/ = PathLayout{}) {
+    const std::vector<uint8_t> bytes = read_file(manifest_path);
+    casvfs_target_t* t = casvfs_target_create(bytes.data(), bytes.size());
     check(t != nullptr, ("test_create_cdn_target: casvfs_target_create failed for " +
                          manifest_path.string()).c_str());
-    uint32_t fmt = 0;
-    if (peek_manifest_fmt_ver(root_bytes.data(), root_bytes.size(), fmt)) {
-        RootManifest root{};
-        check(deserialize_root_manifest(root_bytes.data(), root_bytes.size(), root),
-              "test_create_cdn_target: deserialize_root_manifest failed");
-        const std::string cdn_root =
-            infer_root_from_manifest_path(layout, casvfs::fsutf8::utf8_from_path(manifest_path));
-        for (const auto& ref : root.submanifests) {
-            const std::string sub_p = join_layout_path(
-                cdn_root, submanifest_rel_path(layout, hash32_to_pack_hash16(ref.sub_blake3)));
-            const std::vector<uint8_t> sub_bytes = read_file(casvfs::fsutf8::path_from_utf8(sub_p));
-            check(casvfs_target_add_submanifest(t, sub_bytes.data(), sub_bytes.size()) == CASVFS_OK,
-                  ("test_create_cdn_target: add_submanifest failed for key_id=" +
-                   std::to_string(ref.key_id)).c_str());
-        }
-    }
     return t;
 }
 
@@ -824,17 +752,18 @@ void test_security_and_crash_hardening() {
 
         const std::vector<DownloadPlanEntry> plan{{enc.chunk_id, 0u, 0ull, ref.comp_len}};
         const std::vector<PackVolumeEntry> packs{make_dummy_pack_entry(0x01, ref.comp_len)};
-        // Seal SubManifest legitimately for sub_version 100
-        SubManifest old_sub = seal_submanifest(0, 100, 1, key0, {fe}, packs, plan);
-        check(!old_sub.envelope.cipher_blob.empty(), "Replay test submanifest sealing failed");
+        // Seal EnvelopeShard legitimately for shard_version 100
+        EnvelopeShard old_shard = seal_shard(0, 100, key0, {fe}, plan);
+        check(!old_shard.cipher_blob.empty(), "Replay test shard sealing failed");
 
-        // Attacker tampers sub_version to 200 without re-sealing (AAD mismatch!)
-        SubManifest forged_sub = old_sub;
-        forged_sub.sub_version = 200;
+        // Attacker tampers shard_version to 200 without re-sealing (AAD mismatch!)
+        EnvelopeShard forged_shard = old_shard;
+        forged_shard.shard_version = 200;
         Manifest forged_v200{};
-        forged_v200.version = 200;
-        forged_v200.salt_id = 1;
-        forged_v200.submanifests.push_back(forged_sub);
+        forged_v200.version    = 200;
+        forged_v200.salt_id    = 1;
+        forged_v200.pack_table = packs;
+        forged_v200.shards.push_back(forged_shard);
 
         CasVfs vfs(VfsConfig{(tmp_root / "replay_store").string(), 128 * 1024, 1024 * 1024, {}});
         check(vfs.init(), "Replay test VFS init failed");
@@ -1025,21 +954,35 @@ void append_sealed_file(Manifest& manifest,
                         const std::string& /*unused_legacy_aad*/,
                         const Key32& key,
                         std::vector<FileEntry> entries) {
-    std::vector<PackVolumeEntry> packs{
-        make_dummy_pack_entry(static_cast<uint8_t>(manifest.version & 0xFFu), 1ULL << 30)};
+    if (manifest.salt_id == 0) manifest.salt_id = 1u;
+    PackVolumeEntry dummy =
+        make_dummy_pack_entry(static_cast<uint8_t>(manifest.version & 0xFFu), 1ULL << 30);
+    uint32_t pack_idx = 0;
+    bool found = false;
+    for (size_t i = 0; i < manifest.pack_table.size(); ++i) {
+        if (manifest.pack_table[i].pack_hash == dummy.pack_hash) {
+            pack_idx = static_cast<uint32_t>(i);
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        pack_idx = static_cast<uint32_t>(manifest.pack_table.size());
+        manifest.pack_table.push_back(dummy);
+    }
     std::vector<DownloadPlanEntry> plan;
     for (const auto& fe : entries) {
         for (const auto& c : fe.chunks) {
-            plan.push_back({c.chunk_id, 0u, 0ull, c.comp_len});
+            plan.push_back({c.chunk_id, pack_idx, 0ull, c.comp_len});
         }
     }
-    SubManifest sub = seal_submanifest(key_id, manifest.version,
-                                       manifest.salt_id != 0 ? manifest.salt_id : 1u,
-                                       key, entries, packs, plan);
-    check(!sub.envelope.cipher_blob.empty(), "seal_submanifest could not describe its own download_plan");
-    manifest.submanifests.push_back(std::move(sub));
-    std::sort(manifest.submanifests.begin(), manifest.submanifests.end(),
-              [](const SubManifest& a, const SubManifest& b) { return a.key_id < b.key_id; });
+    EnvelopeShard sh = seal_shard(key_id, manifest.version, key, entries, plan);
+    check(!sh.cipher_blob.empty(), "seal_shard could not describe its own download_plan");
+    manifest.shards.push_back(std::move(sh));
+    std::stable_sort(manifest.shards.begin(), manifest.shards.end(),
+                     [](const EnvelopeShard& a, const EnvelopeShard& b) {
+                         return a.key_id < b.key_id;
+                     });
 }
 
 TestVersion make_test_version(uint32_t version, uint8_t value) {
@@ -1399,7 +1342,7 @@ void test_review_regressions() {
         check(load_manifest_file(rep.manifest_path, m), "cache regression manifest unreadable");
         check(m.total_plan_entries() == 1,
               "test setup: both files should share one chunk id");
-        const std::vector<DownloadPlanEntry>& only_plan = m.submanifests.at(0).envelope.download_plan;
+        const std::vector<DownloadPlanEntry>& only_plan = m.shards.at(0).download_plan;
 
         CasVfs vfs({(root / "store").string(), 0, 0, {}});
         check(vfs.init(), "cache regression init failed");
@@ -1726,7 +1669,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     m.version = 1;
     append_sealed_file(m, 0, "v1:key0", key0, {fe});
     check(m.total_plan_entries() == fe.chunks.size(), "plan must describe every chunk");
-    const std::vector<DownloadPlanEntry>& m_plan = m.submanifests.at(0).envelope.download_plan;
+    const std::vector<DownloadPlanEntry>& m_plan = m.shards.at(0).download_plan;
 
     // 41-byte ChunkRef: 32 bytes of chunk_id + 8 of raw_offset + 4 of comp_len are gone.
     // The fixed part is the tag table (u16 count + strings), the file count, and one
@@ -1748,7 +1691,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     // chunk_id/comp_len, so reads must see the exact original entry including tags.
     {
         std::vector<FileEntry> got;
-        check(open_submanifest(m.submanifests[0], key0, got),
+        check(open_shard(m.shards[0], key0, got),
               "envelope did not round-trip");
         check(got.size() == 1 && got[0].chunks.size() == fe.chunks.size(),
               "round-trip lost files or chunks");
@@ -1776,7 +1719,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     // A wrong expected AAD (cross-version or cross-shard splice) is rejected before use.
     {
         std::vector<FileEntry> got;
-        check(!open_envelope(m.submanifests[0].envelope, key0, submanifest_envelope_aad(2, 0), got),
+        check(!open_envelope(m.shards[0], key0, shard_envelope_aad(2, 0), got),
               "mismatched expected_aad opened an envelope");
     }
 
@@ -1835,29 +1778,29 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
 
     // decompression-bomb guard: a forged plain_raw_len above the hard limit.
     {
-        ManifestEnvelope env = m.submanifests[0].envelope;
+        ManifestEnvelope env = m.shards[0];
         env.plain_raw_len = kMaxEnvelopePlainBytes + 1u;
         std::vector<FileEntry> got;
-        check(!open_envelope(env, key0, submanifest_envelope_aad(1, 0), got),
+        check(!open_envelope(env, key0, shard_envelope_aad(1, 0), got),
               "plain_raw_len above the limit was accepted");
 
         env.plain_raw_len = kMinEnvelopePlainBytes - 1u;
-        check(!open_envelope(env, key0, submanifest_envelope_aad(1, 0), got),
+        check(!open_envelope(env, key0, shard_envelope_aad(1, 0), got),
               "plain_raw_len below the minimum was accepted");
     }
 
     // A forged header is refused (AAD authenticates plain_flags and plain_raw_len).
     {
-        ManifestEnvelope env = m.submanifests[0].envelope;
+        ManifestEnvelope env = m.shards[0];
         const uint32_t honest_len = env.plain_raw_len;
         env.plain_raw_len = honest_len + 1u; // in range, so only the tag can catch it
         std::vector<FileEntry> got;
-        check(!open_envelope(env, key0, submanifest_envelope_aad(1, 0), got),
+        check(!open_envelope(env, key0, shard_envelope_aad(1, 0), got),
               "a forged plain_raw_len inside the legal range was accepted");
 
-        env = m.submanifests[0].envelope;
+        env = m.shards[0];
         env.plain_flags = static_cast<uint8_t>(env.plain_flags ^ 0x01u);
-        check(!open_envelope(env, key0, submanifest_envelope_aad(1, 0), got),
+        check(!open_envelope(env, key0, shard_envelope_aad(1, 0), got),
               "a forged plain_flags was accepted");
     }
 
@@ -1867,7 +1810,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
         empty.version = 1;
         append_sealed_file(empty, 0, "v1:key0", key0, {});
         std::vector<FileEntry> got{fe};
-        check(open_submanifest(empty.submanifests[0], key0, got),
+        check(open_shard(empty.shards[0], key0, got),
               "empty envelope failed to open");
         check(got.empty(), "empty envelope reported files");
     }
@@ -1875,16 +1818,18 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     // A ciphertext blob that cannot hold a nonce and a tag was never sealed (or was
     // truncated) and is malformed, not merely locked: serialize/deserialize must refuse it.
     {
-        SubManifest truncated{};
-        truncated.key_id      = 0;
-        truncated.sub_version = 1;
-        truncated.salt_id     = 1;
-        truncated.envelope.key_id        = 0;
-        truncated.envelope.aad           = submanifest_envelope_aad(1, 0);
-        truncated.envelope.plain_flags   = 0;
-        truncated.envelope.plain_raw_len = kMinEnvelopePlainBytes;
-        truncated.envelope.cipher_blob.assign(kAeadNonceSize + kAeadTagSize - 1, 0xAB);
-        check(serialize_submanifest(truncated).empty(),
+        Manifest truncated{};
+        truncated.version = 1;
+        truncated.salt_id = 1;
+        EnvelopeShard sh{};
+        sh.key_id        = 0;
+        sh.shard_version = 1;
+        sh.aad           = shard_envelope_aad(1, 0);
+        sh.plain_flags   = 0;
+        sh.plain_raw_len = kMinEnvelopePlainBytes;
+        sh.cipher_blob.assign(kAeadNonceSize + kAeadTagSize - 1, 0xAB);
+        truncated.shards.push_back(std::move(sh));
+        check(serialize_manifest(truncated).empty(),
               "an undersized ciphertext blob should be rejected by serializer");
     }
 
@@ -1893,9 +1838,9 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
         Manifest back{};
         const auto bytes = serialize_manifest(m);
         check(deserialize_manifest(bytes.data(), bytes.size(), back), "manifest round-trip failed");
-        check(back.submanifests.size() == 1 &&
-              back.submanifests[0].envelope.plain_raw_len == m.submanifests[0].envelope.plain_raw_len &&
-              back.submanifests[0].envelope.plain_flags == m.submanifests[0].envelope.plain_flags,
+        check(back.shards.size() == 1 &&
+              back.shards[0].plain_raw_len == m.shards[0].plain_raw_len &&
+              back.shards[0].plain_flags == m.shards[0].plain_flags,
               "plain_flags/plain_raw_len were not persisted");
     }
 
@@ -1920,7 +1865,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
         Manifest delta{};
         check(load_manifest_file(rep.manifest_path, delta), "ingested manifest did not load");
         std::vector<FileEntry> entries;
-        check(open_submanifest(delta.submanifests[0], key0, entries),
+        check(open_key_shards(delta, 0, key0, entries),
               "ingested envelope did not open");
         check(entries.size() == 2, "ingested envelope lost files");
         // Files the packager did not classify land in the default tag, never in "no tag".
@@ -1980,7 +1925,7 @@ void test_tag_whitelist_packing() {
     Manifest m{};
     check(load_manifest_file(rep.manifest_path, m), "tagged manifest did not load");
     std::vector<FileEntry> entries;
-    check(open_submanifest(m.submanifests[0], key0, entries),
+    check(open_key_shards(m, 0, key0, entries),
           "tagged envelope did not open");
     check(entries.size() == 3, "tagged envelope lost files");
 
@@ -2247,17 +2192,14 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     // Collect the chunk ids per file, using whichever key that file was sealed under.
     auto chunks_of = [&](uint32_t key_id, const Key32& key, const std::string& want,
                          std::vector<casvfs::Hash32>& out) {
-        for (const auto& sub : m.submanifests) {
-            if (sub.key_id != key_id) continue;
-            std::vector<casvfs::FileEntry> entries;
-            if (!casvfs::open_submanifest(sub, key, entries)) {
-                return false;
-            }
-            for (const auto& fe : entries) {
-                if (fe.virtual_path != want) continue;
-                for (const auto& c : fe.chunks) out.push_back(c.chunk_id);
-                return true;
-            }
+        std::vector<casvfs::FileEntry> entries;
+        if (!casvfs::open_key_shards(m, key_id, key, entries)) {
+            return false;
+        }
+        for (const auto& fe : entries) {
+            if (fe.virtual_path != want) continue;
+            for (const auto& c : fe.chunks) out.push_back(c.chunk_id);
+            return true;
         }
         return false;
     };
@@ -2279,10 +2221,10 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         check(true, "adding the public key failed");
 
     std::vector<casvfs::VolumeStore::PendingChunk> staged;
-    for (const auto& sub : m.submanifests) {
-        for (const auto& dp : sub.envelope.download_plan) {
+    for (const auto& sh : m.shards) {
+        for (const auto& dp : sh.download_plan) {
             std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "rel" / cdn_pack_name(sub, dp), dp.remote_offset,
+            check(read_pack_range(dir / "rel" / cdn_pack_name(m, dp), dp.remote_offset,
                                   dp.comp_len, bytes),
                   "cannot read a planned chunk");
             casvfs::VolumeStore::PendingChunk pc{};
@@ -2356,86 +2298,98 @@ void test_patch_wire_format() {
     const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("PatchKey"), 9);
     const uint32_t base_version = 261110;
 
-    // One SubPatch (CPAT v3) with `fill` embedded in its payload.
-    auto make_patch = [&](uint32_t patch_id, uint8_t fill, std::vector<std::string> deletes) {
-        const std::vector<uint8_t> payload(4096, fill);
-        const auto enc = mle_encrypt_chunk(derive_content_key(key), Key32{}, payload.data(),
-                                           payload.size());
-        FileEntry fe{};
-        fe.virtual_path = "hotfix/a.bin";
-        fe.raw_size     = payload.size();
-        fe.content_key  = derive_content_key(key);
-        ChunkRef ref{};
-        ref.chunk_id = enc.chunk_id;
-        ref.raw_len  = static_cast<uint32_t>(payload.size());
-        ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
-        fe.chunks.push_back(ref);
-
-        DownloadPlanEntry dp{};
-        dp.chunk_id        = enc.chunk_id;
-        dp.remote_pack_idx = 0;
-        dp.remote_offset   = 0;
-        dp.comp_len        = ref.comp_len;
-        std::vector<PackVolumeEntry> packs{make_dummy_pack_entry(0x30, ref.comp_len)};
-        return seal_patch_manifest(0, base_version, base_version + 1, patch_id, 1,
-                                   key, deletes, {fe}, packs, {dp});
+    auto make_manifest = [&](uint32_t ver, uint8_t fill, const std::vector<std::string>& paths) {
+        Manifest m{};
+        m.version = ver;
+        m.salt_id = 1;
+        m.pack_table.push_back(make_dummy_pack_entry(static_cast<uint8_t>(ver & 0xFFu), 1ULL << 20));
+        std::vector<FileEntry> entries;
+        std::vector<DownloadPlanEntry> plan;
+        for (size_t i = 0; i < paths.size(); ++i) {
+            std::vector<uint8_t> payload(4096, static_cast<uint8_t>(fill + i));
+            const auto enc = mle_encrypt_chunk(derive_content_key(key), Key32{}, payload.data(),
+                                               payload.size());
+            FileEntry fe{};
+            fe.virtual_path = paths[i];
+            fe.raw_size     = payload.size();
+            fe.content_key  = derive_content_key(key);
+            ChunkRef ref{};
+            ref.chunk_id = enc.chunk_id;
+            ref.raw_len  = static_cast<uint32_t>(payload.size());
+            ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
+            fe.chunks.push_back(ref);
+            DownloadPlanEntry dp{};
+            dp.chunk_id        = enc.chunk_id;
+            dp.remote_pack_idx = 0;
+            dp.remote_offset   = i * 8192ull;
+            dp.comp_len        = ref.comp_len;
+            plan.push_back(dp);
+            entries.push_back(std::move(fe));
+        }
+        EnvelopeShard sh = seal_shard(0, ver, key, entries, plan);
+        check(!sh.cipher_blob.empty(), "fixture shard sealing failed");
+        m.shards.push_back(std::move(sh));
+        return m;
     };
 
-    // 1. Single patch round trip (with encrypted deleted_paths normalized to sorted order).
+    const Manifest base_m = make_manifest(base_version, 0x10, {"hotfix/a.bin", "hotfix/gone.bin"});
+    const Manifest next_m = make_manifest(base_version + 1, 0x22, {"hotfix/a.bin"});
+
+    auto make_patch = [&](uint32_t patch_id) {
+        PatchManifest pm{};
+        PatchBuildReport rep{};
+        std::string err;
+        check(build_patch_in_memory(base_m, next_m, patch_id, 0, pm, rep, err),
+              ("build_patch_in_memory failed: " + err).c_str());
+        return pm;
+    };
+
+    // 1. Single CPAT v4 patch round trip + keyless merge byte-identity + zero plaintext tombstones.
     {
-        const auto pm = make_patch(1, 0x11, {"hotfix/gone.bin", "hotfix/also_gone.bin"});
-        check(!pm.envelope.cipher_blob.empty(), "patch sealing failed");
+        const auto pm = make_patch(1);
+        check(pm.new_shards.size() == 1, "expected 1 changed shard");
         const auto bytes = serialize_patch_manifest(pm);
         check(!bytes.empty(), "patch serialization failed");
-        // Verify deleted_paths do NOT appear in plaintext on the wire!
         const std::string wire_str(bytes.begin(), bytes.end());
-        check(wire_str.find("hotfix/gone.bin") == std::string::npos,
-              "CPAT v3 must not leak deleted_paths in plaintext");
+        check(wire_str.find("hotfix/gone.bin") == std::string::npos &&
+                  wire_str.find("hotfix/a.bin") == std::string::npos,
+              "CPAT v4 must not leak any file paths or tombstones in plaintext");
 
         PatchManifest back{};
         check(deserialize_patch_manifest(bytes.data(), bytes.size(), back),
               "patch round trip failed");
-        check(back.key_id == 0, "key_id lost in round trip");
         check(back.base_version == base_version, "base_version lost in round trip");
+        check(back.target_version == base_version + 1, "target_version lost in round trip");
         check(back.patch_id == 1, "patch_id lost in round trip");
-        check(back.envelope.download_plan.size() == 1, "download_plan lost in round trip");
+        check(back.target_shard_keys.size() == 1 && back.new_shards.size() == 1,
+              "shard keys / new_shards lost in round trip");
 
-        std::vector<std::string> deletes;
-        std::vector<FileEntry> entries;
-        check(open_patch_envelope(back, key, deletes, entries), "open_patch_envelope failed");
-        check(deletes.size() == 2 && deletes[0] == "hotfix/also_gone.bin" &&
-                  deletes[1] == "hotfix/gone.bin",
-              "deleted_paths must come back sorted after decrypt");
-        check(entries.size() == 1 && entries[0].virtual_path == "hotfix/a.bin",
-              "entries lost in round trip");
+        Manifest merged{};
+        std::string why;
+        check(merge_patch(base_m, back, merged, &why), ("merge_patch failed: " + why).c_str());
+        check(serialize_manifest(merged) == serialize_manifest(next_m),
+              "merged manifest must be byte-identical to target CMNF v13");
 
-        const auto bytes2 =
-            serialize_patch_manifest(make_patch(1, 0x11, {"hotfix/also_gone.bin", "hotfix/gone.bin"}));
+        const auto bytes2 = serialize_patch_manifest(make_patch(1));
         check(bytes == bytes2, "patch serialization must be deterministic");
     }
 
-    // 2. A patch's envelope is bound to (base_version, target_version, patch_id, key_id).
+    // 2. Shard AAD binds (shard_version, key_id) and differs across versions.
     {
-        auto p1 = make_patch(1, 0x11, {});
-        std::vector<std::string> del;
         std::vector<FileEntry> out;
-        auto spliced = p1;
-        spliced.patch_id = 2;
-        spliced.envelope.aad = patch_envelope_aad(base_version, base_version + 1, 2, 0);
-        check(!open_patch_envelope(spliced, key, del, out),
-              "a p1 envelope must not open under p2's AAD");
-        check(open_patch_envelope(p1, key, del, out),
-              "a p1 envelope must open under p1's AAD");
-
-        const std::string patch_aad = patch_envelope_aad(base_version, base_version + 1, 1, 0);
-        check(patch_aad != submanifest_envelope_aad(base_version, 0),
-              "patch AAD must differ from a submanifest AAD");
-        check(patch_aad.compare(0, 9, "subpatch:") == 0, "patch AAD must be namespaced");
+        auto spliced = next_m.shards[0];
+        spliced.shard_version += 1;
+        check(!open_shard(spliced, key, out),
+              "a shard must not open under a different shard_version AAD");
+        check(open_shard(next_m.shards[0], key, out),
+              "untouched shard must open");
+        check(shard_envelope_aad(base_version, 0).compare(0, 6, "shard:") == 0,
+              "shard AAD must be namespaced");
     }
 
-    // 3. Rejections on the single-patch image.
+    // 3. Rejections on the CPAT v4 image.
     {
-        const auto good = make_patch(1, 0x11, {"hotfix/gone.bin"});
+        const auto good = make_patch(1);
         const auto good_bytes = serialize_patch_manifest(good);
         check(!good_bytes.empty(), "fixture should be valid");
 
@@ -2460,30 +2414,24 @@ void test_patch_wire_format() {
         zero_id.patch_id = 0;
         check(serialize_patch_manifest(zero_id).empty(), "patch_id 0 must not serialize");
 
-        for (const char* bad : {"/abs/path.bin", "../escape.bin", "a/../../b.bin", "a\\b.bin",
-                                "", "a/./b.bin", "a//b.bin"}) {
-            auto pm = make_patch(1, 0x11, {bad});
-            check(pm.envelope.cipher_blob.empty() && serialize_patch_manifest(pm).empty(),
-                  ("an invalid tombstone must not serialize: " + std::string(bad)).c_str());
-        }
-        auto dup_deletes = make_patch(1, 0x11, {"x.bin", "x.bin"});
-        check(dup_deletes.envelope.cipher_blob.empty() && serialize_patch_manifest(dup_deletes).empty(),
-              "duplicate tombstones must not serialize");
+        // Duplicate ShardKey16 in target_shard_keys must be refused.
+        auto dup_keys = good;
+        dup_keys.target_shard_keys.push_back(dup_keys.target_shard_keys.front());
+        check(serialize_patch_manifest(dup_keys).empty(),
+              "duplicate target_shard_keys must not serialize");
 
         PatchManifest reparse{};
         check(deserialize_patch_manifest(good_bytes.data(), good_bytes.size(), reparse),
               "sanity: a valid image must parse");
     }
 
-    // 7. Probes let a caller dispatch on magic without committing to a parser.
+    // 4. Probes let a caller dispatch on magic without committing to a parser.
     {
-        const auto single = serialize_patch_manifest(make_patch(3, 0x11, {}));
+        const auto single = serialize_patch_manifest(make_patch(3));
         uint32_t fmt = 0;
         check(peek_patch_fmt_ver(single.data(), single.size(), fmt), "peek must see CPAT");
         check(fmt == kPatchFmtVer, "peek must report the real patch format version");
 
-        // A manifest must not be mistaken for a patch: the two are dispatched on magic, and a
-        // CMNF read as a CPAT would be parsed with the wrong layout.
         Manifest m{};
         m.version = 5;
         m.salt_id = 1;
@@ -2544,17 +2492,17 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
     Manifest base{};
     check(load_manifest_file(manifest_path_of(dir / "cdn", 400).string(), base),
           "base manifest cannot be read");
-    check(base.submanifests.size() == 2, "the fixture must produce two submanifests");
+    check(base.shards.size() == 2, "the fixture must produce two shards");
 
     CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "store init failed");
     vfs.add_key(0, pub_key);
 
     std::vector<VolumeStore::PendingChunk> staged;
-    for (const auto& sub : base.submanifests) {
-        for (const auto& dp : sub.envelope.download_plan) {
+    for (const auto& sh : base.shards) {
+        for (const auto& dp : sh.download_plan) {
             std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "cdn" / cdn_pack_name(sub, dp), dp.remote_offset,
+            check(read_pack_range(dir / "cdn" / cdn_pack_name(base, dp), dp.remote_offset,
                                   dp.comp_len, bytes),
                   "cannot read a planned chunk");
             staged.push_back({dp.chunk_id, std::move(bytes)});
@@ -2569,27 +2517,27 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
     check(!vfs.file_exists("event/a.bin"), "the event envelope must be locked, not readable");
 
     const uint32_t kPatchId = 3;
-    auto reseal_sub_patch = [&](const SubManifest& src, const Key32& key, bool add_new_file) {
-        std::vector<FileEntry> entries;
-        check(open_submanifest(src, key, entries),
-              "the fixture must be able to open its own submanifest");
-        if (add_new_file) {
-            check(!entries.empty(), "the fixture envelope must carry an entry to build on");
-            FileEntry add = entries.front();
-            add.virtual_path = "pub/only_in_patch.txt";
-            entries.push_back(std::move(add));
-        }
-        return seal_patch_manifest(src.key_id, src.sub_version, src.sub_version + 1, kPatchId,
-                                   src.salt_id, key, {}, entries, src.pack_table,
-                                   src.envelope.download_plan);
-    };
+    Manifest v401 = base;
+    v401.version = 401;
+    {
+        std::vector<FileEntry> pub_entries;
+        check(open_shard(base.shards.at(0), pub_key, pub_entries),
+              "the fixture must be able to open its own public shard");
+        check(!pub_entries.empty(), "the fixture envelope must carry an entry to build on");
+        FileEntry add = pub_entries.front();
+        add.virtual_path = "pub/only_in_patch.txt";
+        pub_entries.push_back(std::move(add));
+        v401.shards[0] = seal_shard(0, 401, pub_key, pub_entries, base.shards[0].download_plan);
+    }
+    PatchManifest patch{};
+    PatchBuildReport prep{};
+    std::string err;
+    check(build_patch_in_memory(base, v401, kPatchId, 0, patch, prep, err),
+          ("build_patch_in_memory failed: " + err).c_str());
 
-    const PatchManifest pub_patch = reseal_sub_patch(base.submanifests.at(0), pub_key, true);
-    const PatchManifest ev_patch  = reseal_sub_patch(base.submanifests.at(1), ev_key, false);
     ReleaseTarget target{};
     target.base    = base;
-    target.patches = {pub_patch, ev_patch};
-    std::string err;
+    target.patches = {patch};
     check(vfs.activate_target(target, &err),
           ("applying patches with a still-locked envelope must succeed: " + err).c_str());
     check(vfs.file_exists("pub/only_in_patch.txt"),
@@ -2605,10 +2553,10 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
 
     SyncFilter keep_all{};
     vfs.run_gc(0.0, 8, keep_all);
-    for (const auto& p : target.patches) {
-        for (const auto& dp : p.envelope.download_plan) {
+    for (const auto& sh : v401.shards) {
+        for (const auto& dp : sh.download_plan) {
             check(vfs.store().has_chunk(dp.chunk_id),
-                  "GC collected a chunk of a patch whose readable envelope is still mounted");
+                  "GC collected a chunk of a patch whose readable/locked shard is still mounted");
         }
     }
     // The files are still readable, which is the user-visible half of the same statement.
@@ -2686,17 +2634,16 @@ void test_patch_review_regressions() {
         po.to_manifest   = manifest_path_of(dir / "cdn_next", 101).string();
         po.output_dir    = (dir / "patches").string();
         po.patch_id      = 1;
-        po.keys[0]       = key0;
         PatchBuildReport pr{};
         check(build_patch_between(po, pr, err), ("patch with an empty file failed: " + err).c_str());
 
-        // The real test: the produced patch must parse and its envelope must open.
+        // The real test: the produced patch must parse and its new shard must open.
         PatchManifest pm{};
         check(load_patch_manifest_file(pr.patch_path, pm),
               "a patch containing an empty file must load back");
-        std::vector<std::string> deletes;
+        check(!pm.new_shards.empty(), "expected at least one changed shard");
         std::vector<FileEntry> entries;
-        check(open_patch_envelope(pm, key0, deletes, entries),
+        check(open_shard(pm.new_shards[0], key0, entries),
               "a patch containing an empty file must open");
         bool saw_empty = false;
         for (const auto& fe : entries) {
@@ -2723,10 +2670,10 @@ void test_patch_review_regressions() {
         check(load_manifest_file(manifest_path_of(dir / "cdn", 100).string(), m),
               "manifest load failed");
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
+        for (const auto& sh : m.shards) {
+            for (const auto& dp : sh.download_plan) {
                 std::vector<uint8_t> bytes;
-                check(read_pack_range(dir / "cdn" / cdn_pack_name(sub, dp), dp.remote_offset,
+                check(read_pack_range(dir / "cdn" / cdn_pack_name(m, dp), dp.remote_offset,
                                       dp.comp_len, bytes),
                       "cannot read a planned chunk");
                 VolumeStore::PendingChunk pc{};
@@ -2748,7 +2695,6 @@ void test_patch_review_regressions() {
 
         // A patch for another release is refused, and the refusal must leave the install alone.
         PatchManifest foreign{};
-        foreign.key_id         = 0;
         foreign.base_version   = version + 1;
         foreign.target_version = version + 2;
         foreign.patch_id       = 9;
@@ -2921,9 +2867,6 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
     for (const auto& bad : bad_paths) {
         check(!casvfs::is_valid_virtual_path(bad),
               std::string("this path must be rejected: '").append(bad.c_str()).append("'").c_str());
-        // A tombstone is matched against a FileEntry path, so the two rules must be the same one.
-        check(!casvfs::is_valid_patch_delete_path(bad),
-              "a tombstone must reject exactly what an entry path rejects");
         auto plain = hand_built_envelope_plaintext(bad, 4096);
         std::vector<FileEntry> entries;
         check(!casvfs::deserialize_file_entries(plain.data(), plain.size(), plan, entries),
@@ -2935,8 +2878,6 @@ void test_manifest_bounds_on_paths_and_chunk_sizes() {
                              "a.b/c.d"}) {
         check(casvfs::is_valid_virtual_path(good),
               std::string("this path must be accepted: ").append(good).c_str());
-        check(casvfs::is_valid_patch_delete_path(good),
-              "a tombstone must accept what an entry path accepts");
     }
 
     // 4. The writer refuses the same paths, so a release cannot publish an image that will not
@@ -3079,10 +3020,10 @@ void test_activation_replaces_the_file_table() {
 
     auto stage = [&](const Manifest& m, const fs::path& cdn) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
+        for (const auto& sh : m.shards) {
+            for (const auto& dp : sh.download_plan) {
                 std::vector<uint8_t> bytes;
-                if (!read_pack_range(cdn / cdn_pack_name(sub, dp), dp.remote_offset,
+                if (!read_pack_range(cdn / cdn_pack_name(m, dp), dp.remote_offset,
                                      dp.comp_len, bytes)) {
                     check(false, "cannot read a planned chunk");
                 }
@@ -3199,7 +3140,6 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     po.to_manifest   = manifest_path_of(dir / "cdn_b", 301).string();
     po.output_dir    = (dir / "cdn_b").string();
     po.patch_id      = 1;
-    po.keys[0]       = key0;
     PatchBuildReport prep{};
     check(build_patch_between(po, prep, err), ("make-patch failed: " + err).c_str());
 
@@ -3213,9 +3153,8 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     Hash32 shared_id{};
     {
         bool found = false;
-        for (const auto& sub : base.submanifests) {
-            std::vector<FileEntry> entries;
-            if (!open_submanifest(sub, key0, entries)) continue;
+        std::vector<FileEntry> entries;
+        if (open_key_shards(base, 0, key0, entries)) {
             for (const auto& fe : entries) {
                 if (fe.virtual_path == "shared.txt" && !fe.chunks.empty()) {
                     shared_id = fe.chunks[0].chunk_id;
@@ -3232,10 +3171,10 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
 
     auto stage = [&](const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
+        for (const auto& sh : m.shards) {
+            for (const auto& dp : sh.download_plan) {
                 std::vector<uint8_t> bytes;
-                if (!read_pack_range(dir / "cdn_a" / cdn_pack_name(sub, dp), dp.remote_offset,
+                if (!read_pack_range(dir / "cdn_a" / cdn_pack_name(m, dp), dp.remote_offset,
                                      dp.comp_len, bytes)) {
                     check(false, "cannot read a planned chunk");
                 }
@@ -3255,13 +3194,15 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     check(vfs.activate_manifest(base), "base activation failed");
 
     std::vector<VolumeStore::PendingChunk> patch_chunks;
-    for (const auto& dp : patch.envelope.download_plan) {
-        std::vector<uint8_t> bytes;
-        if (!read_pack_range(dir / "cdn_b" / pack_name_for(patch.pack_table[dp.remote_pack_idx].pack_hash),
-                             dp.remote_offset, dp.comp_len, bytes)) {
-            check(false, "cannot read a patch chunk");
+    for (const auto& sh : patch.new_shards) {
+        for (const auto& dp : sh.download_plan) {
+            std::vector<uint8_t> bytes;
+            if (!read_pack_range(dir / "cdn_b" / pack_name_for(patch.target_pack_table[dp.remote_pack_idx].pack_hash),
+                                 dp.remote_offset, dp.comp_len, bytes)) {
+                check(false, "cannot read a patch chunk");
+            }
+            patch_chunks.push_back({dp.chunk_id, std::move(bytes)});
         }
-        patch_chunks.push_back({dp.chunk_id, std::move(bytes)});
     }
     {
         CasVfs::UpdateSessionGuard session(vfs);
@@ -3272,9 +3213,8 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
 
     Hash32 hd_id{}, core_id{};
     {
-        for (const auto& sub : base.submanifests) {
-            std::vector<FileEntry> entries;
-            if (!open_submanifest(sub, key0, entries)) continue;
+        std::vector<FileEntry> entries;
+        if (open_key_shards(base, 0, key0, entries)) {
             for (const auto& fe : entries) {
                 for (const auto& c : fe.chunks) {
                     if (fe.virtual_path == "other.txt") hd_id = c.chunk_id;
@@ -3297,14 +3237,15 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
 
     {
         std::vector<VolumeStore::PendingChunk> again;
-        const auto& sub0 = base.submanifests.at(0);
-        for (const auto& dp : sub0.envelope.download_plan) {
-            if (!(dp.chunk_id == hd_id)) continue;
-            std::vector<uint8_t> bytes;
-            check(read_pack_range(dir / "cdn_a" / cdn_pack_name(sub0, dp),
-                                  dp.remote_offset, dp.comp_len, bytes),
-                  "cannot re-read the hd chunk");
-            again.push_back({dp.chunk_id, std::move(bytes)});
+        for (const auto& sh : base.shards) {
+            for (const auto& dp : sh.download_plan) {
+                if (!(dp.chunk_id == hd_id)) continue;
+                std::vector<uint8_t> bytes;
+                check(read_pack_range(dir / "cdn_a" / cdn_pack_name(base, dp),
+                                      dp.remote_offset, dp.comp_len, bytes),
+                      "cannot re-read the hd chunk");
+                again.push_back({dp.chunk_id, std::move(bytes)});
+            }
         }
         check(!again.empty(), "the fixture must be able to restore the hd chunk");
         CasVfs::UpdateSessionGuard session(vfs);
@@ -3384,15 +3325,12 @@ void test_patch_equals_release() {
     po.to_manifest   = manifest_path_of(dir / "cdn", 101).string();
     po.output_dir    = (dir / "cdn").string();
     po.patch_id      = 1;
-    po.keys[0]       = key0;
 
     PatchBuildReport prep{};
     std::string err;
     check(build_patch_between(po, prep, err), ("make-patch failed: " + err).c_str());
-    check(prep.files_added == 2, ("expected 2 added, got " + std::to_string(prep.files_added)).c_str());
-    check(prep.files_changed == 2, ("expected 2 changed, got " + std::to_string(prep.files_changed)).c_str());
-    check(prep.files_deleted == 1, ("expected 1 deleted, got " + std::to_string(prep.files_deleted)).c_str());
-    check(prep.files_unchanged == 1, "keep.txt must be reported as unchanged");
+    check(prep.shards_total == 1 && prep.shards_changed == 1 && prep.shards_reused == 0,
+          "expected 1 changed shard out of 1 total");
     check(!prep.patch_path.empty(), "the patch file must be named");
 
     PatchManifest patch{};
@@ -3401,10 +3339,10 @@ void test_patch_equals_release() {
     const std::string cdn = (dir / "cdn").string();
     auto stage = [&](casvfs::CasVfs& vfs, const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
+        for (const auto& sh : m.shards) {
+            for (const auto& dp : sh.download_plan) {
                 std::vector<uint8_t> bytes;
-                if (!read_pack_range(cdn + "/" + cdn_pack_name(sub, dp), dp.remote_offset,
+                if (!read_pack_range(cdn + "/" + cdn_pack_name(m, dp), dp.remote_offset,
                                      dp.comp_len, bytes)) {
                     return false;
                 }
@@ -3421,16 +3359,18 @@ void test_patch_equals_release() {
 
     auto stage_patch = [&](casvfs::CasVfs& vfs, const PatchManifest& pm) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& dp : pm.envelope.download_plan) {
-            std::vector<uint8_t> bytes;
-            if (!read_pack_range(cdn + "/" + pack_name_for(pm.pack_table[dp.remote_pack_idx].pack_hash),
-                                 dp.remote_offset, dp.comp_len, bytes)) {
-                return false;
+        for (const auto& sh : pm.new_shards) {
+            for (const auto& dp : sh.download_plan) {
+                std::vector<uint8_t> bytes;
+                if (!read_pack_range(cdn + "/" + pack_name_for(pm.target_pack_table[dp.remote_pack_idx].pack_hash),
+                                     dp.remote_offset, dp.comp_len, bytes)) {
+                    return false;
+                }
+                VolumeStore::PendingChunk pc{};
+                pc.chunk_id   = dp.chunk_id;
+                pc.ciphertext = std::move(bytes);
+                staged.push_back(std::move(pc));
             }
-            VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = dp.chunk_id;
-            pc.ciphertext = std::move(bytes);
-            staged.push_back(std::move(pc));
         }
         if (staged.empty()) return true;
         CasVfs::UpdateSessionGuard session(vfs);
@@ -3567,7 +3507,6 @@ void test_patch_diff_edge_cases() {
         po.from_manifest = from_path;
         po.to_manifest   = from_path;  // same file: same version, same table
         po.output_dir    = (dir / "same_cdn").string();
-        po.keys[0]       = key0;
 
         PatchBuildReport rep{};
         std::string err;
@@ -3817,10 +3756,10 @@ void test_content_transform_applies_above_the_prefetch_cap() {
     // does, without the network.
     {
         std::vector<casvfs::VolumeStore::PendingChunk> staged;
-        for (const auto& sub : manifest.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
+        for (const auto& sh : manifest.shards) {
+            for (const auto& dp : sh.download_plan) {
                 std::vector<uint8_t> bytes;
-                check(read_pack_range(dir / "cdn" / cdn_pack_name(sub, dp), dp.remote_offset,
+                check(read_pack_range(dir / "cdn" / cdn_pack_name(manifest, dp), dp.remote_offset,
                                       dp.comp_len, bytes),
                       "cannot read a planned chunk from the pack");
                 casvfs::VolumeStore::PendingChunk pc{};
@@ -3845,21 +3784,21 @@ void test_content_transform_applies_above_the_prefetch_cap() {
 }
 
 void test_manifest_fmt_probe() {
-    // 1. RootManifest ("CMNF" fmt 12) probe + older fmt rejection.
-    RootManifest rm{};
-    rm.version = 5;
-    rm.salt_id = 1;
-    const auto root_bytes = serialize_root_manifest(rm);
-    check(root_bytes.size() >= 8, "serialized RootManifest is too short");
+    // CMNF fmt 13 probe + older fmt (<= 12) rejection.
+    Manifest m{};
+    m.version = 5;
+    m.salt_id = 1;
+    const auto man_bytes = serialize_manifest(m);
+    check(man_bytes.size() >= 8, "serialized Manifest is too short");
 
     uint32_t fmt = 0;
-    check(peek_manifest_fmt_ver(root_bytes.data(), root_bytes.size(), fmt) && fmt == kManifestFmtVer,
-          "peek_manifest_fmt_ver did not report kManifestFmtVer");
-    check(!peek_local_bundle_fmt_ver(root_bytes.data(), root_bytes.size(), fmt),
-          "CMNF bytes must not match CLOC probe");
+    check(peek_manifest_fmt_ver(man_bytes.data(), man_bytes.size(), fmt) && fmt == kManifestFmtVer,
+          "peek_manifest_fmt_ver did not report kManifestFmtVer (13)");
+    check(!peek_patch_fmt_ver(man_bytes.data(), man_bytes.size(), fmt),
+          "CMNF bytes must not match CPAT probe");
 
-    for (uint32_t old_fmt : {1u, 11u}) {
-        auto bytes = root_bytes;
+    for (uint32_t old_fmt : {1u, 11u, 12u}) {
+        auto bytes = man_bytes;
         bytes[4] = static_cast<uint8_t>(old_fmt & 0xFFu);
         bytes[5] = static_cast<uint8_t>((old_fmt >> 8) & 0xFFu);
         bytes[6] = static_cast<uint8_t>((old_fmt >> 16) & 0xFFu);
@@ -3867,35 +3806,16 @@ void test_manifest_fmt_probe() {
 
         check(peek_manifest_fmt_ver(bytes.data(), bytes.size(), fmt) && fmt == old_fmt,
               "peek did not report an older format version");
-        RootManifest parsed{};
-        check(!deserialize_root_manifest(bytes.data(), bytes.size(), parsed),
-              "deserialize_root_manifest accepted an older fmt_ver");
-    }
-
-    // 2. LocalBundle ("CLOC" fmt 1) probe + older/wrong fmt rejection.
-    Manifest m{};
-    m.version = 5;
-    m.salt_id = 1;
-    const auto cloc_bytes = serialize_manifest(m);
-    check(cloc_bytes.size() >= 8, "serialized LocalBundle is too short");
-    check(peek_local_bundle_fmt_ver(cloc_bytes.data(), cloc_bytes.size(), fmt) &&
-              fmt == kLocalBundleFmtVer,
-          "peek_local_bundle_fmt_ver did not report kLocalBundleFmtVer");
-    check(!peek_manifest_fmt_ver(cloc_bytes.data(), cloc_bytes.size(), fmt),
-          "CLOC bytes must not match CMNF probe");
-    {
-        auto bad_cloc = cloc_bytes;
-        bad_cloc[4] = 99;
         Manifest parsed{};
-        check(!deserialize_manifest(bad_cloc.data(), bad_cloc.size(), parsed),
-              "deserialize_manifest accepted wrong CLOC fmt_ver");
+        check(!deserialize_manifest(bytes.data(), bytes.size(), parsed),
+              "deserialize_manifest accepted an older fmt_ver");
     }
 
     // Anything without the magic, or too short to carry one, is refused.
     const std::vector<uint8_t> not_a_manifest = {'N', 'O', 'P', 'E', 3, 0, 0, 0};
     check(!peek_manifest_fmt_ver(not_a_manifest.data(), not_a_manifest.size(), fmt),
           "peek accepted a file without the CMNF magic");
-    check(!peek_manifest_fmt_ver(root_bytes.data(), 7, fmt), "peek accepted a truncated header");
+    check(!peek_manifest_fmt_ver(man_bytes.data(), 7, fmt), "peek accepted a truncated header");
     check(!peek_manifest_fmt_ver(nullptr, 0, fmt), "peek accepted an empty buffer");
 
     std::cout << "[PASS] test_manifest_fmt_probe\n";
@@ -4156,11 +4076,11 @@ void test_cli_filtered_sync_end_to_end() {
         write_file(old, v1);
         check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out) != 0,
               "inspect accepted an old-format manifest");
-        check(out.find("Incompatible local bundle format v99") != std::string::npos,
+        check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("inspect should name the version mismatch: " + out).c_str());
         check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out) != 0,
               "activate accepted an old-format manifest");
-        check(out.find("Incompatible local bundle format v99") != std::string::npos,
+        check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("activate should name the version mismatch: " + out).c_str());
     }
 
@@ -4231,25 +4151,15 @@ static Manifest make_three_envelope_manifest(const Key32& k0, const Key32& k2010
     Manifest m{};
     m.version = 100;
     m.salt_id = 1;
+    m.pack_table.push_back(make_dummy_pack_entry(0x64, 1ULL << 30));
 
     auto pub = make_env_fixture(k0, 100, 1, {{"core/main.bin", "core"}, {"hd/hd_tex.bin", "hd_tex"}});
     auto ev1 = make_env_fixture(k20101, 100, 1, {{"event/a.bin", "event_a"}});
     auto ev2 = make_env_fixture(k20102, 100, 1, {{"event/b.bin", "event_b"}});
 
-    auto make_sub = [&](uint32_t kid, const Key32& k, const EnvFixture& fx) {
-        SubManifest s{};
-        s.key_id      = kid;
-        s.sub_version = 100;
-        s.salt_id     = 1;
-        s.pack_table.push_back(make_dummy_pack_entry(0x64, 1ULL << 30));
-        s.envelope    = seal_envelope(kid, "sub:v100:key" + std::to_string(kid),
-                                      k, fx.entries, fx.plan);
-        return s;
-    };
-
-    m.submanifests.push_back(make_sub(0, k0, pub));
-    m.submanifests.push_back(make_sub(20101, k20101, ev1));
-    m.submanifests.push_back(make_sub(20102, k20102, ev2));
+    m.shards.push_back(seal_shard(0, 100, k0, pub.entries, pub.plan));
+    m.shards.push_back(seal_shard(20101, 100, k20101, ev1.entries, ev1.plan));
+    m.shards.push_back(seal_shard(20102, 100, k20102, ev2.entries, ev2.plan));
     return m;
 }
 
@@ -4276,7 +4186,7 @@ void test_locked_key_ids_plan_exactly_that_envelope() {
     };
     const auto chunks_of = [&](uint32_t env_index) {
         std::set<std::string> ids;
-        for (const auto& dp : m.submanifests.at(env_index).envelope.download_plan) {
+        for (const auto& dp : m.shards.at(env_index).download_plan) {
             ids.insert(to_hex(dp.chunk_id));
         }
         return ids;
@@ -4290,9 +4200,9 @@ void test_locked_key_ids_plan_exactly_that_envelope() {
         f.locked_key_ids = {20101};
         const auto got = plan_chunks(f);
         check(got == chunks_of(1), "locked_key_ids=20101 must plan exactly that envelope");
-        check(got.count(to_hex(m.submanifests[0].envelope.download_plan[0].chunk_id)) == 0,
+        check(got.count(to_hex(m.shards[0].download_plan[0].chunk_id)) == 0,
               "a public chunk must not be planned for a locked-only filter");
-        check(got.count(to_hex(m.submanifests[2].envelope.download_plan[0].chunk_id)) == 0,
+        check(got.count(to_hex(m.shards[2].download_plan[0].chunk_id)) == 0,
               "the other locked envelope must not be planned");
     }
 
@@ -4305,9 +4215,9 @@ void test_locked_key_ids_plan_exactly_that_envelope() {
         const auto got   = plan_chunks(f);
         std::set<std::string> want = chunks_of(1);
         // core/main.bin is the first file of the public envelope.
-        want.insert(to_hex(m.submanifests[0].envelope.download_plan[0].chunk_id));
+        want.insert(to_hex(m.shards[0].download_plan[0].chunk_id));
         check(got == want, "tags + locked_key_ids must plan the tag set plus that envelope");
-        check(got.count(to_hex(m.submanifests[0].envelope.download_plan[1].chunk_id)) == 0,
+        check(got.count(to_hex(m.shards[0].download_plan[1].chunk_id)) == 0,
               "hd_tex must stay out of a core-only plan");
     }
 
@@ -4336,7 +4246,7 @@ void test_locked_key_ids_plan_exactly_that_envelope() {
         check(got.size() == 1,
               ("an unlocked envelope must be filtered by tag, got " +
                std::to_string(got.size()) + " chunk(s)").c_str());
-        check(got.count(to_hex(m.submanifests[0].envelope.download_plan[0].chunk_id)) == 1,
+        check(got.count(to_hex(m.shards[0].download_plan[0].chunk_id)) == 1,
               "only the core chunk should remain");
     }
 
@@ -4418,61 +4328,57 @@ void test_plan_is_bound_by_the_aad() {
 
 void test_duplicate_key_id_is_rejected() {
     const Key32 k0 = Key32{};
+    const Key32 k1 = Key32{0x11};
     Manifest m{};
     m.version = 100;
     m.salt_id = 1;
+    m.pack_table.push_back(make_dummy_pack_entry(0x64, 1ULL << 30));
     auto fx1 = make_env_fixture(k0, 100, 1, {{"a.bin", "core"}});
-    auto fx2 = make_env_fixture(k0, 100, 1, {{"b.bin", "core"}});
-    auto make_sub = [&](const EnvFixture& fx) {
-        SubManifest s{};
-        s.key_id      = 0;
-        s.sub_version = 100;
-        s.salt_id     = 1;
-        s.pack_table.push_back(make_dummy_pack_entry(0x64, 1ULL << 30));
-        s.envelope    = seal_envelope(0, "sub:v100:key0", k0, fx.entries, fx.plan);
-        return s;
-    };
-    m.submanifests.push_back(make_sub(fx1));
-    m.submanifests.push_back(make_sub(fx2));
+    auto fx2 = make_env_fixture(k1, 100, 1, {{"b.bin", "core"}});
 
-    // Both serializer and deserializer must refuse duplicate key_ids.
-    check(serialize_manifest(m).empty(),
-          "serialize_manifest must refuse two SubManifests under one key_id");
-
-    // Also verify hand-crafted CLOC bytes with duplicate key_id=0 are refused by the parser.
+    // 1. Duplicate ShardKey16 inside one CMNF v13 manifest must be refused by serialize_manifest.
     {
-        const auto s1_bytes = serialize_submanifest(m.submanifests[0]);
-        const auto s2_bytes = serialize_submanifest(m.submanifests[1]);
-        check(!s1_bytes.empty() && !s2_bytes.empty(), "submanifest serialization failed");
-        auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
-            v.push_back(static_cast<uint8_t>(x & 0xFFu));
-            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
-            v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
-            v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
-        };
-        std::vector<uint8_t> raw;
-        push_u32(raw, kLocalBundleMagic);
-        push_u32(raw, kLocalBundleFmtVer);
-        push_u32(raw, 100u); // version
-        push_u32(raw, 1u);   // salt_id
-        push_u32(raw, 2u);   // sub_count
-        for (const auto& sb : {s1_bytes, s2_bytes}) {
-            push_u32(raw, 0u); // key_id
-            raw.push_back(0u); // local_flags
-            push_u32(raw, static_cast<uint32_t>(sb.size()));
-            raw.insert(raw.end(), sb.begin(), sb.end());
-        }
-        Manifest back{};
-        check(!deserialize_manifest(raw.data(), raw.size(), back),
-              "deserialize_manifest must refuse two SubManifests under one key_id");
+        Manifest dup = m;
+        EnvelopeShard s1 = seal_shard(0, 100, k0, fx1.entries, fx1.plan);
+        dup.shards.push_back(s1);
+        dup.shards.push_back(s1);
+        check(serialize_manifest(dup).empty(),
+              "serialize_manifest must refuse duplicate ShardKey16");
     }
 
-    // And one envelope is still fine, so the check is not simply rejecting everything.
-    m.submanifests.pop_back();
+    // 2. Decreasing key_id order across shards must be refused by serialize_manifest.
+    {
+        Manifest out_of_order = m;
+        out_of_order.shards.push_back(seal_shard(1, 100, k1, fx2.entries, fx2.plan));
+        out_of_order.shards.push_back(seal_shard(0, 100, k0, fx1.entries, fx1.plan));
+        check(serialize_manifest(out_of_order).empty(),
+              "serialize_manifest must refuse non-monotonic key_id order");
+    }
+
+    // 3. Multiple distinct shards under the same key_id ARE allowed when paths are disjoint,
+    //    and cross-shard duplicate virtual_path MUST be rejected on open_key_shards().
+    {
+        auto fx_dup_a = make_env_fixture(k0, 100, 1, {{"dup.bin", "core"}});
+        auto fx_dup_b = make_env_fixture(k0, 100, 1, {{"dup.bin", "core"}, {"extra.bin", "core"}});
+        Manifest cross_dup = m;
+        cross_dup.shards.push_back(seal_shard(0, 100, k0, fx_dup_a.entries, fx_dup_a.plan));
+        cross_dup.shards.push_back(seal_shard(0, 100, k0, fx_dup_b.entries, fx_dup_b.plan));
+        const auto bytes = serialize_manifest(cross_dup);
+        check(!bytes.empty(), "distinct shards under key_id=0 must serialize");
+        Manifest parsed{};
+        check(deserialize_manifest(bytes.data(), bytes.size(), parsed),
+              "distinct shards under key_id=0 must deserialize");
+        std::vector<FileEntry> opened;
+        check(!open_key_shards(parsed, 0, k0, opened),
+              "open_key_shards must reject cross-shard duplicate virtual_path");
+    }
+
+    // 4. Sanity: a clean single-shard manifest round-trips cleanly.
+    m.shards.push_back(seal_shard(0, 100, k0, fx1.entries, fx1.plan));
     const auto ok = serialize_manifest(m);
     Manifest good{};
     check(deserialize_manifest(ok.data(), ok.size(), good),
-          "a single-envelope manifest must still parse");
+          "a single-shard manifest must still parse");
     check(good.total_plan_entries() == 1, "the plan must survive the round trip");
 
     std::cout << "[PASS] test_duplicate_key_id_is_rejected\n";
@@ -4581,11 +4487,11 @@ void test_cli_plan_follows_the_filter() {
         write_file(old, v1);
         check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out) != 0,
               "inspect accepted an old-format manifest");
-        check(out.find("Incompatible local bundle format v99") != std::string::npos,
+        check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("inspect should name the version mismatch: " + out).c_str());
         check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out) != 0,
               "activate accepted an old-format manifest");
-        check(out.find("Incompatible local bundle format v99") != std::string::npos,
+        check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("activate should name the version mismatch: " + out).c_str());
     }
 
@@ -4832,7 +4738,7 @@ void test_input_scan_robustness() {
         check(load_manifest_file(m61_path.string(), m),
               "scan manifest did not load");
         std::vector<FileEntry> entries;
-        check(open_envelope(m.submanifests[0].envelope, key0, "sub:v61:key0", entries),
+        check(open_key_shards(m, 0, key0, entries),
               "scan envelope did not open");
         bool saw_nested = false;
         for (const auto& fe : entries) {
@@ -4936,14 +4842,14 @@ void test_planning_a_damaged_envelope_fails_loudly() {
 
     Manifest good{};
     check(load_manifest_file(rep.manifest_path, good), "manifest unreadable");
-    check(!good.submanifests.empty(), "the fixture must have an envelope");
+    check(!good.shards.empty(), "the fixture must have an envelope");
 
     // Flip a byte in the ciphertext, keeping every length intact: the envelope still parses, still
     // has the right AAD, and fails only when it is actually authenticated - which is the case that
     // a length check cannot catch and that planning has to report.
     Manifest damaged = good;
-    check(!damaged.submanifests[0].envelope.cipher_blob.empty(), "the envelope must carry a blob");
-    auto& dmg_blob = damaged.submanifests[0].envelope.cipher_blob;
+    check(!damaged.shards[0].cipher_blob.empty(), "the envelope must carry a blob");
+    auto& dmg_blob = damaged.shards[0].cipher_blob;
     dmg_blob[dmg_blob.size() / 2] ^= 0xFF;
 
     casvfs_engine_t* eng = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
@@ -5046,9 +4952,9 @@ void test_reactivation_notices_a_repacked_same_version() {
 
     auto stage = [&](CasVfs& vfs, const Manifest& m, const fs::path& cdn) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
-                const fs::path ppath = cdn / cdn_pack_name(sub, dp);
+        for (const auto& shard : m.shards) {
+            for (const auto& dp : shard.download_plan) {
+                const fs::path ppath = cdn / cdn_pack_name(m, dp);
                 std::vector<uint8_t> bytes(dp.comp_len);
                 std::ifstream pfs(ppath, std::ios::binary);
                 check(static_cast<bool>(pfs), "cannot open a pack");
@@ -5159,31 +5065,16 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     auto man = [&](uint32_t v) {
         return manifest_path_of(dir / "cdn", v).string();
     };
-    PatchBuildOptions po0{};
-    po0.from_manifest = man(970);
-    po0.to_manifest   = man(971);
-    po0.output_dir    = (dir / "cdn").string();
-    po0.patch_id      = 1;
-    po0.key_id        = 0;
-    po0.keys[0]       = key0;
-    PatchBuildReport prep0{};
+    PatchBuildOptions po{};
+    po.from_manifest = man(970);
+    po.to_manifest   = man(971);
+    po.output_dir    = (dir / "cdn").string();
+    po.patch_id      = 1;
+    PatchBuildReport prep{};
     std::string err;
-    check(build_patch_between(po0, prep0, err), ("locked patch0 failed: " + err).c_str());
-    PatchManifest patch0{};
-    check(load_patch_manifest_file(prep0.patch_path, patch0), "locked patch0 unreadable");
-
-    PatchBuildOptions po9{};
-    po9.from_manifest = man(970);
-    po9.to_manifest   = man(971);
-    po9.output_dir    = (dir / "cdn").string();
-    po9.patch_id      = 2;
-    po9.key_id        = 9;
-    po9.keys[9]       = keyE;
-    PatchBuildReport prep9{};
-    check(build_patch_between(po9, prep9, err), ("locked patch9 failed: " + err).c_str());
-    PatchManifest patch9{};
-    check(load_patch_manifest_file(prep9.patch_path, patch9), "locked patch9 unreadable");
-    check(patch0.key_id == 0 && patch9.key_id == 9, "each patch must target its own key_id");
+    check(build_patch_between(po, prep, err), ("locked patch failed: " + err).c_str());
+    PatchManifest patch{};
+    check(load_patch_manifest_file(prep.patch_path, patch), "locked patch unreadable");
 
     Manifest v970{};
     check(load_manifest_file(man(970), v970), "v970 unreadable");
@@ -5192,11 +5083,28 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     CasVfs vfs(VfsConfig{(dir / "store").string(), 64u * 1024u * 1024u, 0, {}});
     check(vfs.init(), "locked store init failed");
     vfs.add_key(0, key0);
+    // Stage v970's chunks so the base install actually has v970's locked event_v1 chunks on disk.
+    {
+        std::vector<VolumeStore::PendingChunk> staged_base;
+        for (const auto& sh : v970.shards) {
+            for (const auto& dp : sh.download_plan) {
+                const fs::path ppath = dir / "cdn" / cdn_pack_name(v970, dp);
+                std::vector<uint8_t> bytes(dp.comp_len);
+                std::ifstream pfs(ppath, std::ios::binary);
+                check(static_cast<bool>(pfs), "cannot open base pack");
+                pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+                pfs.read(reinterpret_cast<char*>(bytes.data()),
+                         static_cast<std::streamsize>(bytes.size()));
+                staged_base.push_back(VolumeStore::PendingChunk{dp.chunk_id, std::move(bytes)});
+            }
+        }
+        CasVfs::UpdateSessionGuard session(vfs);
+        check(vfs.commit_downloaded_chunks(staged_base), "base staging failed");
+    }
     check(vfs.activate_manifest(v970), "v970 activation failed");
 
     ReleaseTarget target = vfs.current_target();
-    target.patches.push_back(patch0);
-    target.patches.push_back(patch9);
+    target.patches.push_back(patch);
     check(target.tip_version() == 971, "the chain must tip at v971");
 
     // Planning with a tag and the locked key id: the readable layer is narrowed by the tag, and the
@@ -5210,13 +5118,18 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         check(!missing.empty(), "the locked layer must be planned wholesale");
 
         std::set<std::string> event_ids;
-        for (const auto& dp : patch9.envelope.download_plan) event_ids.insert(to_hex(dp.chunk_id));
-        check(!event_ids.empty(), "the patch must carry an event envelope");
+        for (const auto& sh : patch.new_shards) {
+            if (sh.key_id != 9) continue;
+            for (const auto& dp : sh.download_plan) event_ids.insert(to_hex(dp.chunk_id));
+        }
+        check(!event_ids.empty(), "the patch must carry an event shard");
         std::set<std::string> all_known;
         target.base.for_each_plan_entry(
             [&](const DownloadPlanEntry& dp) { all_known.insert(to_hex(dp.chunk_id)); });
         for (const auto& p : target.patches) {
-            for (const auto& dp : p.envelope.download_plan) all_known.insert(to_hex(dp.chunk_id));
+            for (const auto& sh : p.new_shards) {
+                for (const auto& dp : sh.download_plan) all_known.insert(to_hex(dp.chunk_id));
+            }
         }
         bool saw_event = false;
         for (const auto& dp : missing) {
@@ -5233,10 +5146,13 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         f.tags = {"core"};
         CasVfs::UpdateSessionGuard session(vfs);
         const auto missing = vfs.compute_missing_chunks(target, f);
-        for (const auto& dp : patch9.envelope.download_plan) {
-            for (const auto& got : missing) {
-                check(!(got.chunk_id == dp.chunk_id),
-                      "a locked envelope must not be planned unless it is named");
+        for (const auto& sh : patch.new_shards) {
+            if (sh.key_id != 9) continue;
+            for (const auto& dp : sh.download_plan) {
+                for (const auto& got : missing) {
+                    check(!(got.chunk_id == dp.chunk_id),
+                          "a locked envelope must not be planned unless it is named");
+                }
             }
         }
     }
@@ -5251,10 +5167,10 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         const auto missing = vfs.compute_missing_chunks(target, all_locked);
         std::set<std::string> want;
         for (const auto& dp : missing) want.insert(to_hex(dp.chunk_id));
-        for (const auto& sub : target.base.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
+        for (const auto& sh : target.base.shards) {
+            for (const auto& dp : sh.download_plan) {
                 if (want.count(to_hex(dp.chunk_id)) == 0) continue;
-                const fs::path ppath = dir / "cdn" / cdn_pack_name(sub, dp);
+                const fs::path ppath = dir / "cdn" / cdn_pack_name(target.base, dp);
                 std::vector<uint8_t> bytes(dp.comp_len);
                 std::ifstream pfs(ppath, std::ios::binary);
                 check(static_cast<bool>(pfs), "cannot open a pack");
@@ -5267,19 +5183,21 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
             }
         }
         for (const auto& p : target.patches) {
-            for (const auto& dp : p.envelope.download_plan) {
-                if (want.count(to_hex(dp.chunk_id)) == 0) continue;
-                const fs::path ppath = dir / "cdn" / cdn_pack_name(p, dp);
-                std::vector<uint8_t> bytes(dp.comp_len);
-                std::ifstream pfs(ppath, std::ios::binary);
-                if (!pfs) continue;
-                pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
-                pfs.read(reinterpret_cast<char*>(bytes.data()),
-                         static_cast<std::streamsize>(bytes.size()));
-                VolumeStore::PendingChunk pc{};
-                pc.chunk_id   = dp.chunk_id;
-                pc.ciphertext = std::move(bytes);
-                staged.push_back(std::move(pc));
+            for (const auto& sh : p.new_shards) {
+                for (const auto& dp : sh.download_plan) {
+                    if (want.count(to_hex(dp.chunk_id)) == 0) continue;
+                    const fs::path ppath = dir / "cdn" / cdn_pack_name(p, dp);
+                    std::vector<uint8_t> bytes(dp.comp_len);
+                    std::ifstream pfs(ppath, std::ios::binary);
+                    if (!pfs) continue;
+                    pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+                    pfs.read(reinterpret_cast<char*>(bytes.data()),
+                             static_cast<std::streamsize>(bytes.size()));
+                    VolumeStore::PendingChunk pc{};
+                    pc.chunk_id   = dp.chunk_id;
+                    pc.ciphertext = std::move(bytes);
+                    staged.push_back(std::move(pc));
+                }
             }
         }
         if (!staged.empty()) check(vfs.commit_downloaded_chunks(staged), "staging failed");
@@ -5294,15 +5212,18 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
     // content is unknown rather than unwanted.
     SyncFilter everything{};
     vfs.run_gc(0.0, 8, everything);
-    for (const auto& dp : patch9.envelope.download_plan) {
-        check(vfs.store().has_chunk(dp.chunk_id),
-              "GC must keep a locked patch envelope's plan");
-    }
-    for (const auto& sub : v970.submanifests) {
-        if (sub.key_id != 9) continue;
-        for (const auto& dp : sub.envelope.download_plan) {
+    for (const auto& sh : patch.new_shards) {
+        if (sh.key_id != 9) continue;
+        for (const auto& dp : sh.download_plan) {
             check(vfs.store().has_chunk(dp.chunk_id),
-                  "GC must keep the base's locked envelope plan");
+                  "GC must keep a locked patch shard's plan");
+        }
+    }
+    for (const auto& sh : v970.shards) {
+        if (sh.key_id != 9) continue;
+        for (const auto& dp : sh.download_plan) {
+            check(vfs.store().has_chunk(dp.chunk_id),
+                  "GC must keep the base's locked shard plan");
         }
     }
 
@@ -5405,8 +5326,18 @@ void test_plan_two_phase_state_machine() {
     // A chain that does not join is refused where it is assembled, so a plan is never built from
     // one in the first place. The fixture patch claims to start at 951 on a v950 target.
     {
-        const PatchManifest stray =
-            seal_patch_manifest(0, 951, 952, 1, 1, key0, {"ab/gone.bin"}, {}, {}, {});
+        Manifest m951{}, m952{};
+        check(load_manifest_file(rep.manifest_path, m951), "load v950 for stray patch");
+        m951.version = 951;
+        m952 = m951;
+        m952.version = 952;
+        m952.shards.clear();
+        m952.pack_table.clear();
+        PatchManifest stray{};
+        PatchBuildReport srep{};
+        std::string serr;
+        check(build_patch_in_memory(m951, m952, 1, 0u, stray, srep, serr),
+              ("build stray patch failed: " + serr).c_str());
         const auto stray_bytes = serialize_patch_manifest(stray);
         check(!stray_bytes.empty(), "the stray patch must be a valid image");
 
@@ -5559,7 +5490,6 @@ void test_chain_gc_collects_intermediate_versions() {
         po.to_manifest   = man(to);
         po.output_dir    = (dir / "cdn").string();
         po.patch_id      = id;
-        po.keys[0]       = key0;
         PatchBuildReport rep{};
         std::string err;
         check(build_patch_between(po, rep, err), ("gc chain patch failed: " + err).c_str());
@@ -5577,13 +5507,8 @@ void test_chain_gc_collects_intermediate_versions() {
 
     auto ids_of = [&](const Manifest& m, const std::string& path) {
         std::set<Hash32> ids;
-        for (const auto& sub : m.submanifests) {
-            std::vector<FileEntry> entries;
-            if (!open_envelope(sub.envelope, key0,
-                               "sub:v" + std::to_string(sub.sub_version) + ":key" +
-                                   std::to_string(sub.key_id),
-                               entries))
-                continue;
+        std::vector<FileEntry> entries;
+        if (open_key_shards(m, 0, key0, entries)) {
             for (const auto& fe : entries) {
                 if (fe.virtual_path != path) continue;
                 for (const auto& c : fe.chunks) ids.insert(c.chunk_id);
@@ -5608,9 +5533,9 @@ void test_chain_gc_collects_intermediate_versions() {
     // what a host that pre-downloaded steps would look like.
     auto stage = [&](const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
-                const fs::path ppath = dir / "cdn" / cdn_pack_name(sub, dp);
+        for (const auto& shard : m.shards) {
+            for (const auto& dp : shard.download_plan) {
+                const fs::path ppath = dir / "cdn" / cdn_pack_name(m, dp);
                 std::vector<uint8_t> bytes(dp.comp_len);
                 std::ifstream pfs(ppath, std::ios::binary);
                 check(static_cast<bool>(pfs), "cannot open pack");
@@ -5729,7 +5654,6 @@ void test_c_abi_target_chain_end_to_end() {
         po.to_manifest   = man(to);
         po.output_dir    = (dir / "cdn").string();
         po.patch_id      = id;
-        po.keys[0]       = key0;
         PatchBuildReport rep{};
         std::string err;
         check(build_patch_between(po, rep, err), ("abi patch failed: " + err).c_str());
@@ -5963,7 +5887,6 @@ void test_target_chain_plans_only_the_tip() {
         po.to_manifest   = man(to);
         po.output_dir    = (dir / "cdn").string();
         po.patch_id      = id;
-        po.keys[0]       = key0;
         PatchBuildReport rep{};
         std::string err;
         check(build_patch_between(po, rep, err), ("chain patch failed: " + err).c_str());
@@ -5984,13 +5907,8 @@ void test_target_chain_plans_only_the_tip() {
 
     auto chunk_ids_of = [&](const Manifest& m, const std::string& path) {
         std::set<std::string> ids;
-        for (const auto& sub : m.submanifests) {
-            std::vector<FileEntry> entries;
-            if (!open_envelope(sub.envelope, key0,
-                               "sub:v" + std::to_string(sub.sub_version) + ":key" +
-                                   std::to_string(sub.key_id),
-                               entries))
-                continue;
+        std::vector<FileEntry> entries;
+        if (open_key_shards(m, 0, key0, entries)) {
             for (const auto& fe : entries) {
                 if (fe.virtual_path != path) continue;
                 for (const auto& c : fe.chunks) ids.insert(to_hex(c.chunk_id));
@@ -6008,9 +5926,9 @@ void test_target_chain_plans_only_the_tip() {
     // Stage a manifest's chunks into a store the way a host would, by reading the packs.
     auto stage_all = [&](CasVfs& vfs, const Manifest& m) {
         std::vector<VolumeStore::PendingChunk> staged;
-        for (const auto& sub : m.submanifests) {
-            for (const auto& dp : sub.envelope.download_plan) {
-                const fs::path ppath = dir / "cdn" / cdn_pack_name(sub, dp);
+        for (const auto& shard : m.shards) {
+            for (const auto& dp : shard.download_plan) {
+                const fs::path ppath = dir / "cdn" / cdn_pack_name(m, dp);
                 std::vector<uint8_t> bytes(dp.comp_len);
                 std::ifstream pfs(ppath, std::ios::binary);
                 check(static_cast<bool>(pfs), "cannot open a pack");
@@ -6140,8 +6058,8 @@ void test_target_chain_plans_only_the_tip() {
 void test_patch_names_its_target_version() {
     const Key32 key = blake3_hash(reinterpret_cast<const uint8_t*>("ChainKey"), 8);
 
-    auto make_patch = [&](uint32_t base, uint32_t target, uint32_t id) {
-        std::vector<uint8_t> payload(2048, 0x51);
+    auto make_manifest = [&](uint32_t ver, uint8_t fill) {
+        std::vector<uint8_t> payload(2048, fill);
         const auto enc = mle_encrypt_chunk(derive_content_key(key), Key32{}, payload.data(),
                                            payload.size());
         FileEntry fe{};
@@ -6153,22 +6071,37 @@ void test_patch_names_its_target_version() {
         ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
         fe.chunks.push_back(ref);
 
+        Manifest m{};
+        m.version = ver;
+        m.salt_id = 1;
+        m.pack_table.push_back(make_dummy_pack_entry(fill, ref.comp_len));
         DownloadPlanEntry dp{};
         dp.chunk_id        = enc.chunk_id;
         dp.remote_pack_idx = 0;
         dp.remote_offset   = 0;
         dp.comp_len        = ref.comp_len;
-        PatchManifest pm = seal_patch_manifest(0, base, target, id, 1, key, {}, {fe},
-                                               {make_dummy_pack_entry(0x01, ref.comp_len)}, {dp});
-        if (base != target && base != 0 && target != 0) {
-            check(!pm.envelope.cipher_blob.empty(), "chain fixture: sealing failed");
-        }
+        EnvelopeShard sh = seal_shard(0, ver, key, {fe}, {dp});
+        check(!sh.cipher_blob.empty(), "chain fixture: sealing shard failed");
+        m.shards.push_back(std::move(sh));
+        return m;
+    };
+
+    const Manifest m100 = make_manifest(100, 0x51);
+    const Manifest m101 = make_manifest(101, 0x52);
+    const Manifest m102 = make_manifest(102, 0x53);
+
+    auto make_patch = [&](const Manifest& from, const Manifest& to, uint32_t id) {
+        PatchManifest pm{};
+        PatchBuildReport prep{};
+        std::string err;
+        check(build_patch_in_memory(from, to, id, 0u, pm, prep, err),
+              ("chain fixture patch failed: " + err).c_str());
         return pm;
     };
 
-    // Round trip keeps both endpoints.
+    // Round trip keeps both endpoints and their BLAKE3 commitments.
     {
-        const auto pm = make_patch(100, 101, 1);
+        const auto pm = make_patch(m100, m101, 1);
         const auto bytes = serialize_patch_manifest(pm);
         check(!bytes.empty(), "a two-endpoint patch must serialize");
         PatchManifest back{};
@@ -6176,50 +6109,51 @@ void test_patch_names_its_target_version() {
         check(back.base_version == 100, "base_version lost in round trip");
         check(back.target_version == 101, "target_version lost in round trip");
         check(back.base_version != back.target_version, "a patch must be a step");
+        check(back.base_manifest_blake3 == pm.base_manifest_blake3, "base_manifest_blake3 lost");
+        check(back.target_manifest_blake3 == pm.target_manifest_blake3, "target_manifest_blake3 lost");
     }
 
-    // A patch that lands on its own base is not a step; the reader and the writer both refuse it.
+    // A patch that lands on its own base is not a step; the writer refuses it.
     {
-        PatchManifest self_loop = make_patch(100, 101, 1);
+        PatchManifest self_loop = make_patch(m100, m101, 1);
         self_loop.target_version = 100;
         check(serialize_patch_manifest(self_loop).empty(), "a self-loop patch must not serialize");
     }
 
     // Zero endpoints are refused: an image without them cannot take part in a chain.
     {
-        PatchManifest no_target = make_patch(100, 101, 1);
+        PatchManifest no_target = make_patch(m100, m101, 1);
         no_target.target_version = 0;
         check(serialize_patch_manifest(no_target).empty(), "a patch without a target must not seal");
     }
 
-    // The endpoint is authenticated: an envelope sealed for v101->v102 must not open as v100->v101,
-    // even though base and patch id match. This is what stops one step's sealed table from being
-    // replayed onto a different step out of the same base.
+    // The endpoint is cryptographically committed via target_manifest_blake3: rewriting
+    // target_version on a valid patch causes merge_patch to fail verification.
     {
-        const auto pm = make_patch(100, 101, 1);
-        std::vector<FileEntry> out;
-        std::vector<std::string> del_out;
-        check(open_patch_envelope(pm, key, del_out, out),
-              "setup: the envelope itself opens when named correctly");
+        const auto pm = make_patch(m100, m101, 1);
+        Manifest merged{};
+        std::string why;
+        check(merge_patch(m100, pm, merged, &why), ("valid merge failed: " + why).c_str());
+        check(merged.version == 101, "merged version mismatch");
+
         PatchManifest tampered = pm;
         tampered.target_version = 102;
-        out.clear();
-        del_out.clear();
-        check(!open_patch_envelope(tampered, key, del_out, out),
-              "a v100->v102 AAD must not open a v100->v101 envelope");
+        Manifest bad_out{};
+        check(!merge_patch(m100, tampered, bad_out, &why),
+              "a patch with tampered target_version must fail target_manifest_blake3 verification");
 
-        // And the AAD text differs between the two steps, which is the mechanism behind that.
-        check(patch_envelope_aad(100, 101, 1, 0) != patch_envelope_aad(100, 102, 1, 0),
-              "two steps out of one base must have distinct AADs");
-        // ...and differs from a plain release envelope, so the two can never be swapped.
-        check(patch_envelope_aad(100, 101, 1, 0) != "sub:v100:key0",
-              "a patch AAD must differ from a release AAD");
+        // Shard AAD also binds shard_version + key_id so a shard cannot be relabeled.
+        check(shard_envelope_aad(101, 0) != shard_envelope_aad(102, 0),
+              "two shard versions must have distinct AADs");
+        std::vector<FileEntry> out;
+        check(!open_envelope(m101.shards[0], key, shard_envelope_aad(102, 0), out),
+              "a shard sealed for v101 must not open under v102 AAD");
     }
 
     // Two steps chain: the second starts where the first ended.
     {
-        const auto first  = make_patch(100, 101, 1);
-        const auto second = make_patch(101, 102, 2);
+        const auto first  = make_patch(m100, m101, 1);
+        const auto second = make_patch(m101, m102, 2);
         check(first.target_version == second.base_version,
               "the fixture must produce a chained pair");
         check(second.target_version == 102, "the chain must end where it was built to");
@@ -6289,13 +6223,10 @@ void test_carry_over_refuses_cross_envelope_reuse() {
     Manifest v601{};
     check(load_manifest_file(r2.manifest_path, v601), "v601 manifest unreadable");
     bool found = false;
-    for (const auto& sub : v601.submanifests) {
-        const Key32 k = sub.key_id == 2 ? key2 : key0;
+    for (const auto& sh : v601.shards) {
+        const Key32 k = sh.key_id == 2 ? key2 : key0;
         std::vector<FileEntry> entries;
-        if (!open_envelope(sub.envelope, k,
-                           "sub:v" + std::to_string(sub.sub_version) + ":key" +
-                               std::to_string(sub.key_id),
-                           entries))
+        if (!open_envelope(sh, k, shard_envelope_aad(sh.shard_version, sh.key_id), entries))
             continue;
         for (const auto& fe : entries) {
             if (fe.virtual_path != "event/a.bin") continue;
@@ -6529,13 +6460,8 @@ void test_unchanged_files_are_carried_over() {
     check(load_manifest_file(r2.manifest_path, v2), "v501 manifest unreadable");
     std::map<std::string, std::vector<uint8_t>> contents_v1, contents_v2;
     auto read_all = [&](const Manifest& m, std::map<std::string, std::vector<uint8_t>>& out) {
-        for (const auto& sub : m.submanifests) {
-            std::vector<FileEntry> entries;
-            if (!open_envelope(sub.envelope, key0,
-                               "sub:v" + std::to_string(sub.sub_version) + ":key" +
-                                   std::to_string(sub.key_id),
-                               entries))
-                continue;
+        std::vector<FileEntry> entries;
+        if (open_key_shards(m, 0, key0, entries)) {
             for (const auto& fe : entries) {
                 std::vector<uint8_t> joined;
                 for (const auto& c : fe.chunks) {
@@ -7071,87 +6997,82 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         fe.chunks.push_back(c);
     }
 
-    SubManifest sub{};
-    sub.key_id      = 0;
-    sub.sub_version = 100;
-    sub.salt_id     = 7;
-    sub.pack_table  = packs;
-    sub.envelope    = seal_envelope(0, "sub:v100:key0", key0, {fe}, plan);
-    check(!sub.envelope.cipher_blob.empty(), "CSUB envelope sealing failed");
-
     Manifest m{};
-    m.version = 100;
-    m.salt_id = 7;
-    m.submanifests.push_back(sub);
+    m.version    = 100;
+    m.salt_id    = 7;
+    m.pack_table = packs;
+    EnvelopeShard sh = seal_shard(0, 100, key0, {fe}, plan);
+    check(!sh.cipher_blob.empty(), "CMNF shard sealing failed");
+    m.shards.push_back(std::move(sh));
 
     const auto bytes = serialize_manifest(m);
-    check(!bytes.empty(), "CLOC serialize_manifest failed");
+    check(!bytes.empty(), "CMNF serialize_manifest failed");
 
     Manifest parsed{};
     check(deserialize_manifest(bytes.data(), bytes.size(), parsed),
-          "CLOC deserialize_manifest roundtrip failed");
-    check(parsed.version == 100 && parsed.salt_id == 7, "CLOC header mismatch");
-    check(parsed.submanifests.size() == 1, "CLOC submanifest count mismatch");
-    check(parsed.submanifests[0].pack_table.size() == packs.size(), "CSUB pack_table size mismatch");
+          "CMNF deserialize_manifest roundtrip failed");
+    check(parsed.version == 100 && parsed.salt_id == 7, "CMNF header mismatch");
+    check(parsed.shards.size() == 1, "CMNF shard count mismatch");
+    check(parsed.pack_table.size() == packs.size(), "CMNF pack_table size mismatch");
     for (size_t i = 0; i < packs.size(); ++i) {
-        check(parsed.submanifests[0].pack_table[i].pack_hash == packs[i].pack_hash &&
-                  parsed.submanifests[0].pack_table[i].byte_size == packs[i].byte_size &&
-                  parsed.submanifests[0].pack_table[i].flags == packs[i].flags,
-              "CSUB PackVolumeEntry mismatch after roundtrip");
+        check(parsed.pack_table[i].pack_hash == packs[i].pack_hash &&
+                  parsed.pack_table[i].byte_size == packs[i].byte_size &&
+                  parsed.pack_table[i].flags == packs[i].flags,
+              "CMNF PackVolumeEntry mismatch after roundtrip");
     }
-    check(parsed.submanifests[0].envelope.download_plan.size() == plan.size(),
-          "CSUB plan size mismatch");
+    check(parsed.shards[0].download_plan.size() == plan.size(),
+          "CMNF plan size mismatch");
     for (size_t i = 0; i < plan.size(); ++i) {
         const auto& a = plan[i];
-        const auto& b = parsed.submanifests[0].envelope.download_plan[i];
+        const auto& b = parsed.shards[0].download_plan[i];
         check(a.chunk_id == b.chunk_id &&
                   a.remote_pack_idx == b.remote_pack_idx &&
                   a.remote_offset == b.remote_offset &&
                   a.comp_len == b.comp_len,
-              "CSUB DownloadPlanEntry field mismatch after roundtrip");
+              "CMNF DownloadPlanEntry field mismatch after roundtrip");
     }
 
-    // 2. Any other fmt_ver (e.g. fmt 10) is strictly rejected.
+    // 2. Any other fmt_ver (e.g. fmt 12) is strictly rejected.
     {
         auto bad = bytes;
-        bad[4] = 10;
+        bad[4] = 12;
         bad[5] = 0;
         bad[6] = 0;
         bad[7] = 0;
         Manifest out{};
         check(!deserialize_manifest(bad.data(), bad.size(), out),
-              "deserialize_manifest must reject fmt_ver=10");
+              "deserialize_manifest must reject fmt_ver=12");
     }
 
     // 3. Invalid pack flags (unknown reserved bits), out-of-range remote_pack_idx, and offset+len
     //    exceeding pack byte_size are rejected by serializer.
     {
         Manifest bad_flags = m;
-        bad_flags.submanifests[0].pack_table[0].flags = 0x02;
+        bad_flags.pack_table[0].flags = 0x02;
         check(serialize_manifest(bad_flags).empty(),
               "serialize_manifest must reject unknown pack_table flag bits");
 
         Manifest bad_idx = m;
-        bad_idx.submanifests[0].envelope.download_plan[0].remote_pack_idx = 99;
+        bad_idx.shards[0].download_plan[0].remote_pack_idx = 99;
         check(serialize_manifest(bad_idx).empty(),
               "serialize_manifest must reject out-of-range remote_pack_idx");
 
         Manifest bad_bounds = m;
-        bad_bounds.submanifests[0].envelope.download_plan[0].remote_offset = 1;
+        bad_bounds.shards[0].download_plan[0].remote_offset = 1;
         check(serialize_manifest(bad_bounds).empty(),
               "serialize_manifest must reject remote_offset + comp_len > byte_size");
     }
 
-    // Helper to build a raw CSUB v1 image with custom pack_flags and dp tail bytes.
-    auto build_raw_submanifest = [&](uint8_t pack_flags, uint8_t pack_size_byte,
-                                     const std::vector<uint8_t>& dp_tail_bytes) {
+    // Helper to build a raw CMNF fmt 13 image with custom pack_flags and dp tail bytes.
+    auto build_raw_manifest = [&](uint8_t pack_flags, uint8_t pack_size_byte,
+                                  const std::vector<uint8_t>& dp_tail_bytes) {
         std::vector<DownloadPlanEntry> one = {{make_chunk_id(0xAA), 0u, 0ull, 16u}};
         FileEntry fe1{};
         fe1.virtual_path = "ab/one.bin";
         fe1.tags         = {"core"};
         fe1.raw_size     = 16;
         fe1.chunks.push_back(ChunkRef{one[0].chunk_id, 0, 16, 16, 0});
-        ManifestEnvelope env = seal_envelope(0, "sub:v1:key0", key0, {fe1}, one);
+        EnvelopeShard env = seal_shard(0, 1u, key0, {fe1}, one);
 
         auto push_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
             v.push_back(static_cast<uint8_t>(x & 0xFFu));
@@ -7160,10 +7081,9 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
             v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
         };
         std::vector<uint8_t> raw;
-        push_u32(raw, kSubManifestMagic); // CSUB
-        push_u32(raw, kSubManifestFmtVer);
-        push_u32(raw, 0u); // key_id
-        push_u32(raw, 1u); // sub_version
+        push_u32(raw, kManifestMagic); // CMNF
+        push_u32(raw, kManifestFmtVer);
+        push_u32(raw, 1u); // version
         push_u32(raw, 1u); // salt_id
         // pack_table: count=1, 16B hash, varint byte_size, 1B flags
         raw.push_back(0x01);
@@ -7171,7 +7091,11 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         raw.push_back(pack_size_byte);
         raw.push_back(pack_flags);
 
-        // download_plan: count=1 (CSUB derives aad from sub_version + key_id, no aad on wire)
+        // shards: count=1
+        push_u32(raw, 1u);
+        push_u32(raw, 0u); // key_id
+        push_u32(raw, 1u); // shard_version
+        // download_plan: count=1
         push_u32(raw, 1u);
         raw.insert(raw.end(), one[0].chunk_id.begin(), one[0].chunk_id.end());
         raw.insert(raw.end(), dp_tail_bytes.begin(), dp_tail_bytes.end());
@@ -7186,18 +7110,18 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
     // Sanity check: valid canonical tail parses cleanly.
     {
         // pack_idx=0, offset=0, comp_len=16 against pack byte_size=32
-        const auto good_raw = build_raw_submanifest(kPackFlagSealed, 32, {0x00, 0x00, 0x10});
-        SubManifest out{};
-        check(deserialize_submanifest(good_raw.data(), good_raw.size(), out),
-              "hand-built valid CSUB submanifest must parse");
+        const auto good_raw = build_raw_manifest(kPackFlagSealed, 32, {0x00, 0x00, 0x10});
+        Manifest out{};
+        check(deserialize_manifest(good_raw.data(), good_raw.size(), out),
+              "hand-built valid CMNF manifest must parse");
     }
 
     // 4. Malformed cases: reserved flag bits, pack_idx OOB, offset+len OOB, non-canonical varints,
     //    >10-byte varint, 10th-byte overflow, u32 overflow.
     {
-        const auto bad_flags_raw = build_raw_submanifest(0x02, 32, {0x00, 0x00, 0x10});
-        SubManifest out{};
-        check(!deserialize_submanifest(bad_flags_raw.data(), bad_flags_raw.size(), out),
+        const auto bad_flags_raw = build_raw_manifest(0x02, 32, {0x00, 0x00, 0x10});
+        Manifest out{};
+        check(!deserialize_manifest(bad_flags_raw.data(), bad_flags_raw.size(), out),
               "reserved pack_table flag bits must be rejected");
     }
     const std::vector<std::pair<const char*, std::vector<uint8_t>>> bad_cases = {
@@ -7215,19 +7139,19 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
          {0x00, 0x00, 0x80, 0x80, 0x80, 0x80, 0x10}},
     };
     for (const auto& tc : bad_cases) {
-        const auto raw = build_raw_submanifest(kPackFlagSealed, 32, tc.second);
-        SubManifest out{};
-        check(!deserialize_submanifest(raw.data(), raw.size(), out),
-              (std::string("malformed CSUB must be rejected: ") + tc.first).c_str());
+        const auto raw = build_raw_manifest(kPackFlagSealed, 32, tc.second);
+        Manifest out{};
+        check(!deserialize_manifest(raw.data(), raw.size(), out),
+              (std::string("malformed CMNF must be rejected: ") + tc.first).c_str());
     }
 
     // Truncated stream inside a continuation varint.
     {
-        auto raw = build_raw_submanifest(kPackFlagSealed, 32, {0x80, 0x80});
+        auto raw = build_raw_manifest(kPackFlagSealed, 32, {0x80, 0x80});
         raw.resize(raw.size() - 10);
-        SubManifest out{};
-        check(!deserialize_submanifest(raw.data(), raw.size(), out),
-              "truncated CSUB stream must be rejected");
+        Manifest out{};
+        check(!deserialize_manifest(raw.data(), raw.size(), out),
+              "truncated CMNF stream must be rejected");
     }
 
     // 5. Range merging groups strictly by resolved pack_hash (remote_pack_idx -> pack_table).
@@ -7255,20 +7179,15 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         for (size_t i = 0; i < multi_plan.size(); ++i) {
             f.chunks.push_back(ChunkRef{multi_plan[i].chunk_id, i * 100, 100, 100, 0});
         }
-        SubManifest msub{};
-        msub.key_id      = 0;
-        msub.sub_version = 100;
-        msub.salt_id     = 1;
-        msub.pack_table  = {
+        Manifest mm{};
+        mm.version    = 100;
+        mm.salt_id    = 1;
+        mm.pack_table = {
             {hA, 1000, kPackFlagSealed},
             {hB, 1000, kPackFlagSealed},
             {hC, 1000, 0u},
         };
-        msub.envelope    = seal_envelope(0, "sub:v100:key0", key0, {f}, multi_plan);
-        Manifest mm{};
-        mm.version = 100;
-        mm.salt_id = 1;
-        mm.submanifests.push_back(std::move(msub));
+        mm.shards.push_back(seal_shard(0, 100, key0, {f}, multi_plan));
         CasVfs::UpdateSessionGuard session(vfs);
         const auto ranges = vfs.build_range_sync_plan(mm);
         check(ranges.size() == 3,
@@ -7435,8 +7354,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
         // make-patch outputs content-addressed patch/<32hex>.bin (same hash as auto-generated v200->v201).
         check(run_cli(exe, {"make-patch", "--from", manifest_path_of(cdn, 200, meta).string(),
                             "--to", manifest_path_of(cdn, 201, meta).string(),
-                            "--out", cdn.string(), "--patch", "1",
-                            "--key", "0:" + key_hex}, &out) == 0,
+                            "--out", cdn.string(), "--patch", "1"}, &out) == 0,
               ("CLI make-patch failed: " + out).c_str());
         const fs::path p200_201 = patch_path_of(cdn, 201, 200, 201, meta);
         check(fs::is_regular_file(p200_201),
@@ -7911,8 +7829,7 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
     // A standalone make-patch not listed in any live release JSON is treated as an unreferenced
     // orphan once release_v0103.json is removed.
     check(run_cli(exe, {"make-patch", "--from", m103_path.string(),
-                        "--to", m300_path.string(), "--out", cdn,
-                        "--key", "0:" + key_hex}, &out) == 0,
+                        "--to", m300_path.string(), "--out", cdn}, &out) == 0,
           ("make-patch 103->300 failed: " + out).c_str());
     check(fs::remove(dir / "cdn" / release_rel_path(103), ec) && !ec,
           "removing release_v0103.json failed");
@@ -7968,22 +7885,30 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
         out.write(reinterpret_cast<const char*>(data.data()),
                   static_cast<std::streamsize>(data.size()));
     };
-    std::vector<uint8_t> blob(2048);
-    for (size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>(i * 37 + 11);
-
-    for (int i = 0; i < 400; ++i) {
-        write_file(dir / "src" / "ab" / ("f" + std::to_string(i) + ".bin"), blob);
+    std::vector<uint8_t> blob(64);
+    for (int i = 0; i < 3000; ++i) {
+        uint32_t x = 0x517CC1B7u ^ (static_cast<uint32_t>(i + 1) * 0x9E3779B9u);
+        for (size_t j = 0; j < blob.size(); ++j) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            blob[j] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        char name[32];
+        std::snprintf(name, sizeof(name), "f_%04d.bin", i);
+        write_file(dir / "src" / "ab" / name, blob);
     }
     std::string out;
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
+                        "--max-pack-size", "16384",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
                   &out) == 0, ("base failed: " + out).c_str());
 
     for (uint32_t v : {101u, 102u, 103u}) {
         blob[0] = static_cast<uint8_t>(blob[0] + v);
-        write_file(dir / "src" / "ab" / "f0.bin", blob);
+        write_file(dir / "src" / "ab" / "f_0000.bin", blob);
         check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
-                            "--prev-manifest", cdn,
+                            "--prev-manifest", cdn, "--max-pack-size", "16384",
                             "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
@@ -7991,9 +7916,6 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
     // Here the SubManifest is large and the patches are small, so every step fits the budget and
     // the whole chain survives.
     const auto idx103 = test_release_index_of(dir / "cdn", 103);
-    // A container release inlines its SubManifests, so the byte cost a client pays to start from
-    // scratch is the manifest object itself - that is what the patch chain is measured against.
-    check(idx103.manifest_container, "v103 must be a container release");
     const uint64_t manifest_bytes = idx103.manifest_bytes;
     check(manifest_bytes > 0, "manifest must exist");
     const std::vector<std::pair<uint32_t, uint32_t>> steps = {{100, 101}, {101, 102}, {102, 103}};
@@ -8099,7 +8021,6 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
         po.to_manifest   = manifest_path_of(dir / "cdn", 102).string();
         po.output_dir    = cdn;
         po.patch_id      = 77;
-        po.keys[0]       = key0;
         PatchBuildReport prep{};
         std::string err;
         check(build_patch_between(po, prep, err), ("shortcut build failed: " + err).c_str());
@@ -9638,23 +9559,19 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
     auto man = [&](uint32_t v) {
         return manifest_path_of(dir / "cdn", v).string();
     };
-    auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id, uint32_t kid = 0) {
+    auto make_patch = [&](uint32_t from, uint32_t to, uint32_t id) {
         PatchBuildOptions po{};
         po.from_manifest = man(from);
         po.to_manifest   = man(to);
         po.output_dir    = (dir / "cdn").string();
         po.patch_id      = id;
-        po.key_id        = kid;
-        po.keys[0] = key0;
-        po.keys[9] = key9;
         PatchBuildReport rep{};
         std::string err;
         check(build_patch_between(po, rep, err), ("hash patch failed: " + err).c_str());
         return read_file(rep.patch_path);
     };
-    const auto p1 = make_patch(100, 101, 1, 0);
-    const auto p2 = make_patch(101, 102, 2, 0);
-    const auto p9 = make_patch(100, 101, 3, 9);
+    const auto p1 = make_patch(100, 101, 1);
+    const auto p2 = make_patch(101, 102, 2);
 
     auto m100 = test_bundle_bytes(man(100));
     auto m102 = test_bundle_bytes(man(102));
@@ -9743,7 +9660,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
     check(eng_chain != nullptr, "engine create (chain) failed");
     check(casvfs_add_key(eng_chain, 0, key0.data()) == CASVFS_OK, "add key0 (chain) failed");
 
-    stage_and_activate(eng_chain, m100, {p1, p2, p9});
+    stage_and_activate(eng_chain, m100, {p1, p2});
 
     Hash32 chain_view0{};
     check(casvfs_current_content_hash(eng_chain, chain_view0.data()) == CASVFS_OK,
@@ -9767,7 +9684,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
 
     // Adding a key does not re-publish the table, so re-activate to make the new envelope visible.
     stage_and_activate(eng_fresh, m102, {});
-    stage_and_activate(eng_chain, m100, {p1, p2, p9});
+    stage_and_activate(eng_chain, m100, {p1, p2});
 
     Hash32 fresh_view_all{}, chain_view_all{};
     check(casvfs_current_content_hash(eng_fresh, fresh_view_all.data()) == CASVFS_OK,
@@ -10193,14 +10110,10 @@ void test_front_coded_paths_edge_cases() {
         entries.push_back(std::move(fe));
     }
 
-    SubManifest sub{};
-    sub.key_id      = 0;
-    sub.sub_version = 300;
-    sub.pack_table.push_back(make_dummy_pack_entry(0x30, 1ULL << 30));
-    sub.envelope    = seal_envelope(0, "sub:v300:key0", key0, entries, plan);
     Manifest m{};
     m.version = 300;
-    m.submanifests.push_back(std::move(sub));
+    m.pack_table.push_back(make_dummy_pack_entry(0x30, 1ULL << 30));
+    m.shards.push_back(seal_shard(0, 300, key0, entries, plan));
 
     CasVfs vfs(VfsConfig{(root / "store").string(), 0, 0, {}});
     check(vfs.init(), "front_coded init failed");
@@ -10399,8 +10312,22 @@ void test_incremental_rebind_and_offlock_fallback() {
         check(p1 != nullptr, "cow plan1 create failed");
 
         // Add a patch deleting s/c.bin to `t` AFTER p1 was created from `t`.
-        const PatchManifest pm =
-            seal_patch_manifest(0, 500, 501, 1, m.salt_id, key0, {"s/c.bin"}, {}, {}, {});
+        std::vector<FileEntry> kept_entries;
+        check(open_key_shards(m, 0, key0, kept_entries), "cow open_key_shards failed");
+        kept_entries.erase(
+            std::remove_if(kept_entries.begin(), kept_entries.end(),
+                           [](const FileEntry& fe) { return fe.virtual_path == "s/c.bin"; }),
+            kept_entries.end());
+        Manifest m501{};
+        m501.version    = 501;
+        m501.salt_id    = m.salt_id;
+        m501.pack_table = m.pack_table;
+        m501.shards.push_back(seal_shard(0, 501, key0, kept_entries, m.shards[0].download_plan));
+        PatchManifest pm{};
+        PatchBuildReport prep{};
+        std::string perr;
+        check(build_patch_in_memory(m, m501, 1, 0u, pm, prep, perr),
+              ("cow build_patch_in_memory failed: " + perr).c_str());
         const auto pm_bytes = serialize_patch_manifest(pm);
         check(casvfs_target_add_patch(t, pm_bytes.data(), pm_bytes.size()) == CASVFS_OK,
               "cow add_patch failed");
@@ -10486,22 +10413,13 @@ void test_review_hardening_fixes() {
         dp1.chunk_id = lock_c.chunk_id;
         dp1.comp_len = static_cast<uint32_t>(lock_c.ciphertext.size());
 
-        SubManifest sub0{};
-        sub0.key_id      = 0;
-        sub0.sub_version = 10;
-        sub0.pack_table.push_back(make_dummy_pack_entry(0x10, 1ULL << 30));
-        sub0.envelope    = seal_envelope(0, "sub:v10:key0", key0,
-                                         {mk_entry("pub.bin", pub_raw.size(), pub_c, f0)}, {dp0});
-        SubManifest sub1{};
-        sub1.key_id      = 1;
-        sub1.sub_version = 10;
-        sub1.pack_table.push_back(make_dummy_pack_entry(0x10, 1ULL << 30));
-        sub1.envelope    = seal_envelope(1, "sub:v10:key1", key1,
-                                         {mk_entry("secret.bin", lock_raw.size(), lock_c, f1)}, {dp1});
         Manifest m{};
         m.version = 10;
-        m.submanifests.push_back(std::move(sub0));
-        m.submanifests.push_back(std::move(sub1));
+        m.pack_table.push_back(make_dummy_pack_entry(0x10, 1ULL << 30));
+        m.shards.push_back(seal_shard(0, 10, key0,
+                                      {mk_entry("pub.bin", pub_raw.size(), pub_c, f0)}, {dp0}));
+        m.shards.push_back(seal_shard(1, 10, key1,
+                                      {mk_entry("secret.bin", lock_raw.size(), lock_c, f1)}, {dp1}));
 
         CasVfs vfs(VfsConfig{store_dir.string(), 4096, 0, {}});
         check(vfs.init(), "gc_abort init failed");
@@ -10544,15 +10462,10 @@ void test_review_hardening_fixes() {
             r.comp_len = dp.comp_len;
             r.flags    = flags;
             fe.chunks.push_back(r);
-            SubManifest sub{};
-            sub.key_id      = 0;
-            sub.sub_version = ver;
-            sub.pack_table.push_back(make_dummy_pack_entry(static_cast<uint8_t>(ver), 1ULL << 30));
-            sub.envelope    = seal_envelope(0, "sub:v" + std::to_string(ver) + ":key0",
-                                            key0, {fe}, {dp});
             Manifest m{};
             m.version = ver;
-            m.submanifests.push_back(std::move(sub));
+            m.pack_table.push_back(make_dummy_pack_entry(static_cast<uint8_t>(ver), 1ULL << 30));
+            m.shards.push_back(seal_shard(0, ver, key0, {fe}, {dp}));
             return m;
         };
 
@@ -10603,15 +10516,10 @@ void test_review_hardening_fixes() {
             r.comp_len = dp.comp_len;
             r.flags    = flags;
             fe.chunks.push_back(r);
-            SubManifest sub{};
-            sub.key_id      = 0;
-            sub.sub_version = ver;
-            sub.pack_table.push_back(make_dummy_pack_entry(static_cast<uint8_t>(ver), 1ULL << 30));
-            sub.envelope    = seal_envelope(0, "sub:v" + std::to_string(ver) + ":key0",
-                                            key0, {fe}, {dp});
             Manifest m{};
             m.version = ver;
-            m.submanifests.push_back(std::move(sub));
+            m.pack_table.push_back(make_dummy_pack_entry(static_cast<uint8_t>(ver), 1ULL << 30));
+            m.shards.push_back(seal_shard(0, ver, key0, {fe}, {dp}));
             return m;
         };
 
@@ -10668,14 +10576,10 @@ void test_review_hardening_fixes() {
         r.comp_len = dp.comp_len;
         r.flags    = f0;
         fe.chunks.push_back(r);
-        SubManifest sub{};
-        sub.key_id      = 0;
-        sub.sub_version = 1;
-        sub.pack_table.push_back(make_dummy_pack_entry(0x01, 1ULL << 30));
-        sub.envelope    = seal_envelope(0, "sub:v1:key0", key0, {fe}, {dp});
         Manifest m{};
         m.version = 1;
-        m.submanifests.push_back(std::move(sub));
+        m.pack_table.push_back(make_dummy_pack_entry(0x01, 1ULL << 30));
+        m.shards.push_back(seal_shard(0, 1, key0, {fe}, {dp}));
         const auto m_bytes = serialize_manifest(m);
 
         // Seed store A with the chunk.
@@ -11018,9 +10922,23 @@ void test_strict_update_session_and_target_cache() {
         check(run_plan_and_commit(nullptr, "dlc") > 0, "plan after release_cache must fetch dlc");
         check(run_plan_and_commit(nullptr, "dlc") == 0, "2nd dlc plan must be empty");
 
-        // Patch invalidation: adding a tombstone patch resets TargetPlanCache.
-        const PatchManifest pm =
-            seal_patch_manifest(0, 600, 601, 1, m.salt_id, key0, {"dlc/map.bin"}, {}, {}, {});
+        // Patch invalidation: adding a patch removing dlc/map.bin resets TargetPlanCache.
+        std::vector<FileEntry> kept_entries;
+        check(open_key_shards(m, 0, key0, kept_entries), "strict open_key_shards failed");
+        kept_entries.erase(
+            std::remove_if(kept_entries.begin(), kept_entries.end(),
+                           [](const FileEntry& fe) { return fe.virtual_path == "dlc/map.bin"; }),
+            kept_entries.end());
+        Manifest m601{};
+        m601.version    = 601;
+        m601.salt_id    = m.salt_id;
+        m601.pack_table = m.pack_table;
+        m601.shards.push_back(seal_shard(0, 601, key0, kept_entries, m.shards[0].download_plan));
+        PatchManifest pm{};
+        PatchBuildReport prep{};
+        std::string perr;
+        check(build_patch_in_memory(m, m601, 1, 0u, pm, prep, perr),
+              ("strict build_patch_in_memory failed: " + perr).c_str());
         const auto pm_bytes = serialize_patch_manifest(pm);
         check(casvfs_target_add_patch(t, pm_bytes.data(), pm_bytes.size()) == CASVFS_OK,
               "target_add_patch failed");
@@ -11822,7 +11740,7 @@ void test_reuse_same_version_repack_checkpoint() {
 
     // Incompressible on purpose: repetitive bytes would compress below the volume threshold and
     // the fixture would never produce a sealed volume to reuse.
-    auto shaped = [](uint8_t seed, size_t n) {
+    auto shaped = [](uint32_t seed, size_t n) {
         std::vector<uint8_t> v(n);
         uint64_t x = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ULL);
         for (size_t i = 0; i < n; ++i) {
@@ -12606,11 +12524,13 @@ void test_patch_rollup_epochs_and_retain() {
         const fs::path src = dir / "src";
         const fs::path cdn = dir / "cdn";
 
-        // 200 baseline files make manifest_bytes large (~20 KiB) so tiny 1-file edits stay well
-        // below the 0.90 size ratio and sealing is driven strictly by max_steps = 3.
-        for (int i = 0; i < 200; ++i) {
-            write_file(src / "base" / ("f_" + std::to_string(i) + ".bin"),
-                       make_bytes(512, static_cast<uint32_t>(100 + i)));
+        // 1000 baseline files produce ~4-5 Sorted-CDC shards so editing files in shard 0 stays
+        // well below the 0.90 size ratio and sealing is driven strictly by max_steps = 3.
+        for (int i = 0; i < 1000; ++i) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "f_%04d.bin", i);
+            write_file(src / "base" / name,
+                       make_bytes(256, static_cast<uint32_t>(100 + i)));
         }
 
         auto pack_v = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
@@ -12626,6 +12546,7 @@ void test_patch_rollup_epochs_and_retain() {
             o.patch_rollup            = true;
             o.patch_rollup_max_steps  = 3;
             o.patch_rollup_size_ratio = 0.90;
+            o.max_pack_size           = 16ULL * 1024ULL;
             o.cdc_config              = FastCdcConfig{4096, 8192, 16384};
             std::string err;
             check(run_ingest(o, rep, err),
@@ -12644,7 +12565,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         // v2: step 1 from anchor v1 -> single-step patch only, no duplicate rollup, anchor stays 1.
         const auto v2_edit = make_bytes(512, 2002);
-        write_file(src / "base/f_0.bin", v2_edit);
+        write_file(src / "base/f_0000.bin", v2_edit);
         IngestReport r2{};
         const Manifest m2 = pack_v(2, {m1}, r2);
         check(!r2.patch_path.empty(), "v2 must emit single-step v1->v2");
@@ -12655,7 +12576,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         // v3: step 2 from anchor v1 -> unsealed tail rollup v1->v3, anchor stays 1.
         const auto v3_edit = make_bytes(512, 2003);
-        write_file(src / "base/f_1.bin", v3_edit);
+        write_file(src / "base/f_0001.bin", v3_edit);
         IngestReport r3{};
         const Manifest m3 = pack_v(3, {m1, m2}, r3);
         check(!r3.patch_path.empty(), "v3 must emit single-step v2->v3");
@@ -12672,7 +12593,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         // v4: step 3 from anchor v1 -> hits max_steps=3 -> seals v1->v4, anchor rolls to 4.
         const auto v4_edit = make_bytes(512, 2004);
-        write_file(src / "base/f_2.bin", v4_edit);
+        write_file(src / "base/f_0002.bin", v4_edit);
         IngestReport r4{};
         const Manifest m4 = pack_v(4, {m1, m2, m3}, r4);
         check(!r4.patch_path.empty(), "v4 must emit single-step v3->v4");
@@ -12692,7 +12613,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         // v5: step 1 from new anchor v4 -> single-step v4->v5 only, inherits sealed v1->v4.
         const auto v5_edit = make_bytes(512, 2005);
-        write_file(src / "base/f_3.bin", v5_edit);
+        write_file(src / "base/f_0003.bin", v5_edit);
         IngestReport r5{};
         const Manifest m5 = pack_v(5, {m1, m2, m3, m4}, r5);
         (void)m5;
@@ -12771,10 +12692,10 @@ void test_patch_rollup_epochs_and_retain() {
             check(got == want, (std::string("mismatch ") + vp).c_str());
             casvfs_close(fh);
         };
-        check_file("base/f_0.bin", v2_edit);
-        check_file("base/f_1.bin", v3_edit);
-        check_file("base/f_2.bin", v4_edit);
-        check_file("base/f_3.bin", v5_edit);
+        check_file("base/f_0000.bin", v2_edit);
+        check_file("base/f_0001.bin", v3_edit);
+        check_file("base/f_0002.bin", v4_edit);
+        check_file("base/f_0003.bin", v5_edit);
         casvfs_destroy(eng);
 
         // Retain check: retire v1..v4 release JSONs, keeping only release_v0005.json.
@@ -12809,9 +12730,13 @@ void test_patch_rollup_epochs_and_retain() {
         const fs::path src = dir / "src";
         const fs::path cdn = dir / "cdn";
 
-        for (int i = 0; i < 120; ++i) {
-            write_file(src / "r" / ("f_" + std::to_string(i) + ".bin"),
-                       make_bytes(256, static_cast<uint32_t>(300 + i)));
+        // 2000 files across sealed 16 KiB packs produce ~8 Sorted-CDC shards so touching 1 file
+        // is <35% and touching files across 4 shards lands in [0.35 * manifest_bytes, manifest_bytes).
+        for (int i = 0; i < 2000; ++i) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "f_%04d.bin", i);
+            write_file(src / "r" / name,
+                       make_bytes(128, static_cast<uint32_t>(300 + i)));
         }
 
         auto pack_r = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
@@ -12826,7 +12751,8 @@ void test_patch_rollup_epochs_and_retain() {
             o.auto_patch              = true;
             o.patch_rollup            = true;
             o.patch_rollup_max_steps  = 8;
-            o.patch_rollup_size_ratio = 0.25;
+            o.patch_rollup_size_ratio = 0.35;
+            o.max_pack_size           = 16ULL * 1024ULL;
             o.cdc_config              = FastCdcConfig{4096, 8192, 16384};
             std::string err;
             check(run_ingest(o, rep, err), ("ratio v" + std::to_string(ver) + " failed: " + err).c_str());
@@ -12838,30 +12764,28 @@ void test_patch_rollup_epochs_and_retain() {
         IngestReport r1{};
         const Manifest m1 = pack_r(1, {}, r1);
 
-        // v2: small change (< 25% of manifest) -> anchor stays 1.
-        for (int i = 0; i < 5; ++i) {
-            write_file(src / "r" / ("f_" + std::to_string(i) + ".bin"),
-                       make_bytes(256, static_cast<uint32_t>(4000 + i)));
-        }
+        // v2: small change (< 35% of manifest) -> anchor stays 1.
+        write_file(src / "r/f_0000.bin", make_bytes(128, 4000));
         IngestReport r2{};
         const Manifest m2 = pack_r(2, {m1}, r2);
         check(r2.patch_anchor == 1, "v2 small change must keep anchor at 1");
 
-        // v3: modify 45 more files (~42% of manifest, well above 25% and below 100%) -> early seal!
-        for (int i = 5; i < 50; ++i) {
-            write_file(src / "r" / ("f_" + std::to_string(i) + ".bin"),
-                       make_bytes(256, static_cast<uint32_t>(5000 + i)));
+        // v3: touch files spaced across half of the manifest so ~55% of shards change -> early seal!
+        for (int i = 0; i < 1000; i += 250) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "f_%04d.bin", i);
+            write_file(src / "r" / name,
+                       make_bytes(128, static_cast<uint32_t>(5000 + i)));
         }
         IngestReport r3{};
         const Manifest m3 = pack_r(3, {m1, m2}, r3);
         (void)m3;
         check(!r3.rollup_patch_path.empty(),
               "v3 ratio-sealed rollup must be published");
-        check(!r3.submanifests.empty(), "v3 must publish key_id=0 submanifest");
-        const uint64_t main_sub_bytes = r3.submanifests[0].bytes;
-        check(r3.rollup_patch_bytes * 4 >= main_sub_bytes &&
-                  r3.rollup_patch_bytes < main_sub_bytes,
-              "v3 rollup size must fall in [0.25*main_sub_bytes, main_sub_bytes)");
+        const uint64_t manifest_bytes = r3.manifest_bytes;
+        check(r3.rollup_patch_bytes * 100 >= manifest_bytes * 35 &&
+                  r3.rollup_patch_bytes < manifest_bytes,
+              "v3 rollup size must fall in [0.35*manifest_bytes, manifest_bytes)");
         check(r3.patch_anchor == 3,
               "v3 hitting size ratio before max_steps must roll patch_anchor to 3");
         check(r3.rollup_patches.size() == 1 && r3.rollup_patches[0].sealed,
@@ -12874,9 +12798,11 @@ void test_patch_rollup_epochs_and_retain() {
         const fs::path src = dir / "src";
         const fs::path cdn = dir / "cdn";
 
-        for (int i = 0; i < 40; ++i) {
-            write_file(src / "h" / ("long_asset_name_for_delete_list_" + std::to_string(i) + ".bin"),
-                       make_bytes(256, static_cast<uint32_t>(700 + i)));
+        for (int i = 0; i < 1200; ++i) {
+            char name[48];
+            std::snprintf(name, sizeof(name), "long_asset_name_for_delete_list_%04d.bin", i);
+            write_file(src / "h" / name,
+                       make_bytes(128, static_cast<uint32_t>(700 + i)));
         }
 
         auto pack_h = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
@@ -12891,7 +12817,8 @@ void test_patch_rollup_epochs_and_retain() {
             o.auto_patch              = true;
             o.patch_rollup            = true;
             o.patch_rollup_max_steps  = 8;
-            o.patch_rollup_size_ratio = 0.25;
+            o.patch_rollup_size_ratio = 0.50;
+            o.max_pack_size           = 16ULL * 1024ULL;
             o.cdc_config              = FastCdcConfig{4096, 8192, 16384};
             std::string err;
             check(run_ingest(o, rep, err), ("hard_cap v" + std::to_string(ver) + " failed: " + err).c_str());
@@ -12903,18 +12830,19 @@ void test_patch_rollup_epochs_and_retain() {
         IngestReport r1{};
         const Manifest m1 = pack_h(1, {}, r1);
 
-        // v2: tiny change so anchor stays 1.
-        write_file(src / "h/long_asset_name_for_delete_list_0.bin", make_bytes(256, 9001));
+        // v2: tiny change (1 shard) so anchor stays 1.
+        write_file(src / "h/long_asset_name_for_delete_list_0000.bin", make_bytes(128, 9001));
         IngestReport r2{};
         const Manifest m2 = pack_h(2, {m1}, r2);
         check(r2.patch_anchor == 1, "hard_cap v2 anchor must stay 1");
 
-        // v3: remove 39 of the 40 files -> v3 manifest has only 1 file, while v1->v3 patch must
-        // carry 39 deleted paths + modified file, making rollup_bytes >= manifest_bytes!
-        for (int i = 1; i < 40; ++i) {
-            fs::remove(src / "h" / ("long_asset_name_for_delete_list_" + std::to_string(i) + ".bin"), ec);
+        // v3: remove 1199 of the 1200 files -> v3 has 1 brand-new shard so CPAT bytes > CMNF bytes!
+        for (int i = 1; i < 1200; ++i) {
+            char name[48];
+            std::snprintf(name, sizeof(name), "long_asset_name_for_delete_list_%04d.bin", i);
+            fs::remove(src / "h" / name, ec);
         }
-        write_file(src / "h/long_asset_name_for_delete_list_0.bin", make_bytes(256, 9002));
+        write_file(src / "h/long_asset_name_for_delete_list_0000.bin", make_bytes(128, 9002));
         auto count_patches = [&]() {
             size_t n = 0;
             std::error_code pec;
@@ -12956,7 +12884,7 @@ void test_repack_cleans_intermediate_artifacts_without_breaking_history() {
     const fs::path src = root / "src";
     const fs::path cdn = root / "cdn";
 
-    auto shaped = [](uint8_t seed, size_t n) {
+    auto shaped = [](uint32_t seed, size_t n) {
         std::vector<uint8_t> v(n);
         uint64_t x = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ULL);
         for (size_t i = 0; i < n; ++i) {
@@ -13016,9 +12944,15 @@ void test_repack_cleans_intermediate_artifacts_without_breaking_history() {
     };
 
     // Part 1: Historical pack protection across re-pack.
-    // v100 seals a full volume (a.bin > kThresh) + an unsealed tail (b.bin).
+    // v100 seals full volumes (a.bin > kThresh + 1000 stable files across multiple Sorted-CDC
+    // shards) plus an unsealed tail.
     write_file(src / "ab/a.bin", shaped(1, 76000));
     write_file(src / "ab/b.bin", shaped(2, 18000));
+    for (int i = 0; i < 1000; ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "s_%04d.bin", i);
+        write_file(src / "stable" / name, shaped(static_cast<uint32_t>(100 + i), 128));
+    }
     IngestReport r100{};
     const Manifest m100 = pack(100, {}, true, false, r100);
     check(all_pack_entries(m100).size() >= 2, "v100 must produce a sealed volume plus an unsealed tail");
@@ -13080,12 +13014,8 @@ void test_repack_cleans_intermediate_artifacts_without_breaking_history() {
                std::to_string(on_disk.size()) + " vs " + std::to_string(live_union.size())).c_str());
     }
 
-    // Restore a.bin + stable files so manifests are larger than patches for Part 2 (patches & rollups).
+    // Restore a.bin for Part 2 (patches & rollups).
     write_file(src / "ab/a.bin", shaped(1, 76000));
-    for (int i = 0; i < 60; ++i) {
-        write_file(src / "stable" / ("s_" + std::to_string(i) + ".bin"),
-                   shaped(static_cast<uint8_t>(20 + i), 1024));
-    }
     IngestReport r101_d{};
     const Manifest m101_d = pack(101, {m100}, true, false, r101_d);
 
@@ -13381,6 +13311,11 @@ void test_retain_mark_verify_sweep_and_determinism() {
     for (int i = 0; i < 60; ++i) {
         write_file(src / "a" / ("f" + std::to_string(i) + ".bin"),
                    make_incomp(1024, static_cast<uint32_t>(50 + i)));
+    }
+    for (int i = 0; i < 1000; ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "s_%04d.bin", i);
+        write_file(src / "b" / name, make_incomp(128, static_cast<uint32_t>(1000 + i)));
     }
 
     auto cli_pack = [&](uint32_t ver, const std::string& prev_arg, bool reuse_same,
@@ -14349,16 +14284,16 @@ void test_target_manifest_abi_contract_and_failure_preservation() {
     casvfs_target_t* t101 = casvfs_target_from_mounted(eng);
     check(casvfs_target_add_patch(t101, p100_101.data(), p100_101.size()) == CASVFS_OK, "add p101");
 
-    // 1. Two-call sizing succeeds even though unpatched key9 is locked!
+    // 1. Two-call sizing succeeds completely keylessly!
     size_t needed = 0;
-    check(casvfs_target_manifest(eng, t101, nullptr, 0, &needed) == CASVFS_OK && needed > 16,
-          "casvfs_target_manifest sizing must succeed with locked unpatched key9");
+    check(casvfs_target_manifest(t101, nullptr, 0, &needed) == CASVFS_OK && needed > 16,
+          "casvfs_target_manifest sizing must succeed keylessly");
 
     // 2. Short buffer returns CASVFS_ERR_INVALID_ARG with ZERO partial write!
     {
         std::vector<uint8_t> short_buf(needed - 1, 0xCC);
         size_t req = 0;
-        check(casvfs_target_manifest(eng, t101, short_buf.data(), short_buf.size(), &req) ==
+        check(casvfs_target_manifest(t101, short_buf.data(), short_buf.size(), &req) ==
                   CASVFS_ERR_INVALID_ARG,
               "short buffer must return CASVFS_ERR_INVALID_ARG");
         check(req == needed, "short buffer must still report required length in out_len");
@@ -14367,30 +14302,37 @@ void test_target_manifest_abi_contract_and_failure_preservation() {
         }
     }
 
-    // 3. Exact buffer succeeds, starts with CLOC, and round-trips via casvfs_target_create!
+    // 3. Exact buffer succeeds, starts with CMNF fmt 13, is byte-identical to CDN manifest_v101,
+    //    and round-trips via casvfs_target_create!
     {
         std::vector<uint8_t> exact(needed, 0x00);
         size_t written = 0;
-        check(casvfs_target_manifest(eng, t101, exact.data(), exact.size(), &written) == CASVFS_OK &&
+        check(casvfs_target_manifest(t101, exact.data(), exact.size(), &written) == CASVFS_OK &&
                   written == needed,
               "exact buffer casvfs_target_manifest failed");
         uint32_t fmt = 0;
-        check(peek_local_bundle_fmt_ver(exact.data(), exact.size(), fmt) && fmt == kLocalBundleFmtVer,
-              "casvfs_target_manifest output must be CLOC v1");
+        check(peek_manifest_fmt_ver(exact.data(), exact.size(), fmt) && fmt == kManifestFmtVer,
+              "casvfs_target_manifest output must be CMNF fmt 13");
+        const auto cdn_v101 = read_file(r101.manifest_path);
+        check(exact == cdn_v101,
+              "casvfs_target_manifest output must be byte-identical to server CDN CMNF fmt 13");
         casvfs_target_t* rt = casvfs_target_create(exact.data(), exact.size());
-        check(rt != nullptr, "casvfs_target_create on CLOC output failed");
+        check(rt != nullptr, "casvfs_target_create on CMNF output failed");
         check(casvfs_target_base_version(rt) == 101 && casvfs_target_tip_version(rt) == 101 &&
                   casvfs_target_patch_count(rt) == 0,
-              "round-tripped CLOC target must be base=101, tip=101, patch_count=0");
+              "round-tripped CMNF target must be base=101, tip=101, patch_count=0");
         casvfs_target_destroy(rt);
     }
 
-    // 4. Removing key0 (which IS patched!) must cause casvfs_target_manifest to return CASVFS_ERR_CRYPTO.
+    // 4. Keyless contract: removing key0 STILL lets casvfs_target_manifest succeed, while NULL
+    //    target returns CASVFS_ERR_INVALID_ARG.
     {
         check(casvfs_remove_key(eng, 0) == CASVFS_OK, "remove key0");
         size_t sz = 0;
-        check(casvfs_target_manifest(eng, t101, nullptr, 0, &sz) == CASVFS_ERR_CRYPTO,
-              "casvfs_target_manifest must fail with CASVFS_ERR_CRYPTO when patched key_id is locked");
+        check(casvfs_target_manifest(t101, nullptr, 0, &sz) == CASVFS_OK && sz == needed,
+              "casvfs_target_manifest must remain completely keyless");
+        check(casvfs_target_manifest(nullptr, nullptr, 0, &sz) == CASVFS_ERR_INVALID_ARG,
+              "NULL target must return CASVFS_ERR_INVALID_ARG");
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "restore key0");
     }
 
@@ -14509,23 +14451,19 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
         return m;
     };
 
-    auto sub_rec_of = [](const IngestReport& rep, uint32_t kid) -> const IngestReport::SubManifestRecord* {
-        for (const auto& s : rep.submanifests) {
-            if (s.key_id == kid) return &s;
+    auto shard_of = [](const Manifest& m, uint32_t kid) -> const EnvelopeShard* {
+        for (const auto& sh : m.shards) {
+            if (sh.key_id == kid) return &sh;
         }
         return nullptr;
     };
 
     auto sync_target = [&](casvfs_engine_t* eng, casvfs_target_t* t,
                            const std::vector<uint32_t>& locked_ids) {
+        (void)locked_ids;
         check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session");
         casvfs_plan_t* plan = casvfs_plan_create(eng, t);
         check(plan != nullptr, "plan_create");
-        if (!locked_ids.empty()) {
-            // Plan all unlocked files + specified locked key_ids by using unfiltered plan when
-            // locked_ids are included via a second pass or unfiltered directly.
-            // Unfiltered plans everything (unlocked + locked); verify explicitly.
-        }
         size_t n = 0;
         check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_OK, "plan_build");
         for (size_t i = 0; i < n; ++i) {
@@ -14555,7 +14493,7 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
         casvfs_close(fh);
     };
 
-    // ---- Part A: Untouched locked event SubManifest hash reuse across v100 -> v101 -> v102 ----
+    // ---- Part A: Untouched locked event shard reuse across v100 -> v101 -> v102 ----
     const auto pub100 = make_bytes(1, 20 * 1024);
     const auto pub101 = make_bytes(2, 20 * 1024);
     const auto pub102 = make_bytes(3, 20 * 1024);
@@ -14579,17 +14517,21 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
     IngestReport r102{};
     const Manifest m102 = pack_with_rules(102, {m100, m101}, {ev_rule}, r102);
 
-    const auto* ev100_rec = sub_rec_of(r100, 20101);
-    const auto* ev101_rec = sub_rec_of(r101, 20101);
-    const auto* ev102_rec = sub_rec_of(r102, 20101);
-    check(ev100_rec && ev101_rec && ev102_rec, "event submanifest must exist in v100..v102");
-    check(ev100_rec->sub_version == 100 && ev101_rec->sub_version == 100 && ev102_rec->sub_version == 100,
-          "untouched event submanifest must keep sub_version=100 across v101 and v102");
-    check(ev101_rec->blake3 == ev100_rec->blake3 && ev102_rec->blake3 == ev100_rec->blake3,
-          "untouched event submanifest must reuse byte-identical BLAKE3 hash");
-    check(ev101_rec->reused && ev102_rec->reused, "untouched event submanifest must report reused=true");
-    // A release publishes one manifest container, so no object under submanifest/ is ever
-    // uploaded - not for a reused SubManifest and not for a fresh one.
+    const auto* ev100_sh = shard_of(m100, 20101);
+    const auto* ev101_sh = shard_of(m101, 20101);
+    const auto* ev102_sh = shard_of(m102, 20101);
+    check(ev100_sh && ev101_sh && ev102_sh, "event shard must exist in v100..v102");
+    check(ev100_sh->shard_version == 100 && ev101_sh->shard_version == 100 &&
+              ev102_sh->shard_version == 100,
+          "untouched event shard must keep shard_version=100 across v101 and v102");
+    check(ev101_sh->cipher_blob == ev100_sh->cipher_blob &&
+              ev102_sh->cipher_blob == ev100_sh->cipher_blob,
+          "untouched event shard must reuse verbatim cipher_blob");
+    check(compute_shard_key(*ev101_sh, m101.pack_table) ==
+              compute_shard_key(*ev100_sh, m100.pack_table) &&
+          compute_shard_key(*ev102_sh, m102.pack_table) ==
+              compute_shard_key(*ev100_sh, m100.pack_table),
+          "untouched event shard must keep identical ShardKey16");
     for (const auto* rep : {&r101, &r102}) {
         for (const auto& up : rep->upload_files) {
             check(up.rfind("submanifest/", 0) != 0,
@@ -14598,7 +14540,7 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
     }
 
     // Client with ONLY key0 (ZERO event key) installs v100, then upgrades to v102 via
-    // set_root(root_v102) + add_patch(100->101) + add_patch(101->102) + activate_target_persist!
+    // add_patch(100->101) + add_patch(101->102) + activate_target_persist!
     {
         casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0");
@@ -14610,15 +14552,14 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
 
         const auto p100_101 = read_file(r101.patch_path);
         const auto p101_102 = read_file(r102.patch_path);
-        // No set_root: the mounted v100 base already carries the untouched event SubManifest,
-        // and the chain only carries what changed. A container release has no separate root to
-        // hand over in the first place.
         casvfs_target_t* t102 = casvfs_target_from_mounted(eng);
         check(casvfs_target_add_patch(t102, p100_101.data(), p100_101.size()) == CASVFS_OK, "add p101");
         check(casvfs_target_add_patch(t102, p101_102.data(), p101_102.size()) == CASVFS_OK, "add p102");
         sync_target(eng, t102, {});
         check(casvfs_activate_target_persist(eng, t102) == CASVFS_OK,
-              "persist v102 with locked untouched event submanifest failed");
+              "persist v102 with locked untouched event shard failed");
+        check(read_file(store / "current_manifest.bin") == read_file(r102.manifest_path),
+              "persisted v102 current_manifest.bin must be byte-identical to server manifest_v102");
         casvfs_target_destroy(t102);
         casvfs_destroy(eng);
     }
@@ -14631,7 +14572,6 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
         check(casvfs_open(eng, "event/boss.bin") == nullptr, "locked event must stay hidden");
         check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
               "GC without event key failed");
-        // Now deliver keyEvt -> event/boss.bin must be immediately readable!
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "unlock keyEvt");
         read_all_file(eng, "ab/pub.bin", pub102);
         read_all_file(eng, "event/boss.bin", evt100);
@@ -14641,61 +14581,28 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
         casvfs_destroy(eng);
     }
 
-    // ---- Part B: Modified locked SubManifest replacement (v103) & retirement (v104) WITHOUT event key ----
+    // ---- Part B: Modified locked shard upgrade (v103) & retirement (v104) via keyless CPAT v4 ----
     write_file(src / "event/boss.bin", evt103);
     IngestReport r103{};
     const Manifest m103 = pack_with_rules(103, {m100, m101, m102}, {ev_rule}, r103);
-    const auto* pub103_rec = sub_rec_of(r103, 0);
-    const auto* ev103_rec  = sub_rec_of(r103, 20101);
-    check(pub103_rec != nullptr, "v103 must include key_id=0");
-    check(ev103_rec && ev103_rec->sub_version == 103 && !ev103_rec->reused,
-          "v103 must advance key_id=20101 to sub_version=103");
+    const auto* ev103_sh = shard_of(m103, 20101);
+    check(ev103_sh && ev103_sh->shard_version == 103,
+          "v103 must advance key_id=20101 to shard_version=103");
+    check(!r103.patch_path.empty(), "v103 must emit a keyless CPAT v4 patch");
 
-    // Client restarts with ONLY key0 (NO event key!), calls set_root(v103) + add_submanifest(sub_20101_v103)
-    // (and sub_0_v103 only if v102's unsealed tail rolled).
+    // Client restarts with ONLY key0 (NO event key!) and applies v102->v103 patch keylessly!
     {
         casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0 for v103");
-
-        // The release ships one container, but a split root plus per-key CSUB objects is still a
-        // supported way to hand a target its base - that is what a distribution withholding other
-        // keys' file tables would send. Synthesize that shape from the container so the split path
-        // keeps its coverage.
-        Manifest m103{};
-        {
-            const auto bytes = read_file(r103.manifest_path);
-            check(deserialize_manifest(bytes.data(), bytes.size(), m103), "v103 container");
-        }
-        std::map<uint32_t, std::vector<uint8_t>> split_subs;
-        RootManifest split_root{};
-        split_root.version = m103.version;
-        split_root.salt_id = m103.salt_id;
-        for (const auto& sub : m103.submanifests) {
-            std::vector<uint8_t> bytes = serialize_submanifest(sub);
-            if (bytes.empty()) continue;
-            SubManifestRef ref{};
-            ref.key_id      = sub.key_id;
-            ref.sub_version = sub.sub_version;
-            ref.sub_bytes   = bytes.size();
-            ref.sub_blake3  = blake3_hash(bytes.data(), bytes.size());
-            split_root.submanifests.push_back(ref);
-            split_subs[sub.key_id] = std::move(bytes);
-        }
-        const auto root103 = serialize_root_manifest(split_root);
-        check(!root103.empty(), "split root must serialize");
-        const auto sub_ev103 = split_subs.at(20101);
+        const auto p102_103 = read_file(r103.patch_path);
         casvfs_target_t* t103 = casvfs_target_from_mounted(eng);
-        check(casvfs_target_set_root(t103, root103.data(), root103.size()) == CASVFS_OK, "set_root 103");
-        if (pub103_rec->sub_version != 102) {
-            const auto& sub_pub103 = split_subs.at(0);
-            check(casvfs_target_add_submanifest(t103, sub_pub103.data(), sub_pub103.size()) == CASVFS_OK,
-                  "add_submanifest(0@103) failed");
-        }
-        check(casvfs_target_add_submanifest(t103, sub_ev103.data(), sub_ev103.size()) == CASVFS_OK,
-              "add_submanifest(20101@103) without event key failed");
+        check(casvfs_target_add_patch(t103, p102_103.data(), p102_103.size()) == CASVFS_OK,
+              "add keyless patch v102->v103");
         sync_target(eng, t103, {20101});
         check(casvfs_activate_target_persist(eng, t103) == CASVFS_OK,
-              "persist v103 with replaced locked submanifest failed");
+              "persist v103 with patched locked shard failed");
+        check(read_file(store / "current_manifest.bin") == read_file(r103.manifest_path),
+              "persisted v103 current_manifest.bin must be byte-identical to server manifest_v103");
         casvfs_target_destroy(t103);
         casvfs_destroy(eng);
     }
@@ -14715,20 +14622,21 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
         casvfs_destroy(eng);
     }
 
-    // Retire key_id=20101 in v104 (delete event/boss.bin).
+    // Retire key_id=20101 in v104 (delete event/boss.bin) via keyless patch!
     fs::remove(src / "event/boss.bin", ec);
     IngestReport r104{};
-    (void)pack_with_rules(104, {m100, m101, m102, m103}, {ev_rule}, r104);
-    check(sub_rec_of(r104, 20101) == nullptr, "v104 must retire key_id=20101");
+    const Manifest m104 = pack_with_rules(104, {m100, m101, m102, m103}, {ev_rule}, r104);
+    check(shard_of(m104, 20101) == nullptr, "v104 must retire key_id=20101");
     {
         casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0 v104");
-        const auto root104 = read_file(r104.manifest_path);
-        // The container is self-contained, so it replaces the base outright - no patch chain, no
-        // separate root, and the retired key simply has no SubManifest in it.
-        casvfs_target_t* t104 = casvfs_target_create(root104.data(), root104.size());
-        check(t104 != nullptr, "target create v104");
+        const auto p103_104 = read_file(r104.patch_path);
+        casvfs_target_t* t104 = casvfs_target_from_mounted(eng);
+        check(casvfs_target_add_patch(t104, p103_104.data(), p103_104.size()) == CASVFS_OK,
+              "add retire patch v103->v104");
         check(casvfs_activate_target_persist(eng, t104) == CASVFS_OK, "persist v104 retire failed");
+        check(read_file(store / "current_manifest.bin") == read_file(r104.manifest_path),
+              "persisted v104 current_manifest.bin must be byte-identical to server manifest_v104");
         casvfs_target_destroy(t104);
         casvfs_gc_stats_t gcs{};
         check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
@@ -14780,7 +14688,7 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
     const Manifest mm201 = pack_mig(201, {mm200}, {r_ev}, rm201);
     // v202: shared/hero.bin migrates BACK 0 -> 20101!
     IngestReport rm202{};
-    (void)pack_mig(202, {mm200, mm201}, {r_ev, r_shared_ev}, rm202);
+    const Manifest mm202 = pack_mig(202, {mm200, mm201}, {r_ev, r_shared_ev}, rm202);
 
     auto sync_mig = [&](casvfs_engine_t* eng, casvfs_target_t* t) {
         check(casvfs_begin_update_session(eng) == CASVFS_OK, "mig begin");
@@ -14814,22 +14722,16 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
     check(casvfs_open(meng, "shared/hero.bin") == nullptr,
           "in v200 shared/hero.bin is in locked 20101 and must be invisible");
 
-    // Upgrade v200 -> v201 (20101 -> 0): set_root(v201) + add_submanifest(20101@201) + add_patch(0:200->201) + persist!
+    // Upgrade v200 -> v201 (20101 -> 0) via single keyless CPAT v4 patch!
     {
-        const auto* ev201 = sub_rec_of(rm201, 20101);
-        check(ev201 != nullptr, "v201 must still have key_id=20101 (event/stay.bin)");
-        // Split shape synthesized from the container, same as the earlier case: the ABI path for
-        // a root plus per-key CSUB objects must stay covered even though the packer ships one file.
-        const auto split201 = split_root_from_container(rm201.manifest_path);
-        const auto& sub201 = split201.at(20101);
+        check(shard_of(mm201, 20101) != nullptr, "v201 must still have key_id=20101 (event/stay.bin)");
         const auto p200_201 = read_file(rm201.patch_path);
         casvfs_target_t* t201 = casvfs_target_from_mounted(meng);
-        check(casvfs_target_set_root(t201, split201.root.data(), split201.root.size()) == CASVFS_OK,
-              "set_root 201");
-        check(casvfs_target_add_submanifest(t201, sub201.data(), sub201.size()) == CASVFS_OK, "add sub201");
         check(casvfs_target_add_patch(t201, p200_201.data(), p200_201.size()) == CASVFS_OK, "add p201");
         sync_mig(meng, t201);
         check(casvfs_activate_target_persist(meng, t201) == CASVFS_OK, "persist v201 migration failed");
+        check(read_file(mig_store / "current_manifest.bin") == read_file(rm201.manifest_path),
+              "persisted v201 current_manifest.bin must be byte-identical to server manifest_v201");
         casvfs_target_destroy(t201);
     }
     // With ONLY key0, shared/hero.bin is now PUBLIC and readable!
@@ -14842,21 +14744,16 @@ void test_submanifest_locked_reuse_replace_retire_and_envelope_migration() {
     }
     check(casvfs_remove_key(meng, 20101) == CASVFS_OK, "mig relock keyEvt before v202");
 
-    // Upgrade v201 -> v202 (0 -> 20101): key0 patch deletes shared/hero.bin while sub(20101@202) adds it!
-    // Per-key_id tombstone scoping MUST keep shared/hero.bin in sub(20101)!
+    // Upgrade v201 -> v202 (0 -> 20101) via single keyless CPAT v4 patch!
     {
-        const auto* ev202 = sub_rec_of(rm202, 20101);
-        check(ev202 != nullptr, "v202 must have key_id=20101");
-        const auto split202 = split_root_from_container(rm202.manifest_path);
-        const auto& sub202 = split202.at(20101);
+        check(shard_of(mm202, 20101) != nullptr, "v202 must have key_id=20101");
         const auto p201_202 = read_file(rm202.patch_path);
         casvfs_target_t* t202 = casvfs_target_from_mounted(meng);
-        check(casvfs_target_set_root(t202, split202.root.data(), split202.root.size()) == CASVFS_OK,
-              "set_root 202");
-        check(casvfs_target_add_submanifest(t202, sub202.data(), sub202.size()) == CASVFS_OK, "add sub202");
         check(casvfs_target_add_patch(t202, p201_202.data(), p201_202.size()) == CASVFS_OK, "add p202");
         sync_mig(meng, t202);
         check(casvfs_activate_target_persist(meng, t202) == CASVFS_OK, "persist v202 migration failed");
+        check(read_file(mig_store / "current_manifest.bin") == read_file(rm202.manifest_path),
+              "persisted v202 current_manifest.bin must be byte-identical to server manifest_v202");
         casvfs_target_destroy(t202);
     }
     // With ONLY key0, shared/hero.bin is invisible again!
@@ -14925,14 +14822,11 @@ void test_three_tier_retain_submanifest_gc() {
                         "--rule", "event/:20101"}, &out) == 0,
           ("3tier pack v102 failed: " + out).c_str());
 
-    // Every release carries both keys inline in one manifest object, and nothing else.
+    // Every release carries all shards inline in one CMNF fmt 13 manifest object.
     const auto idx100 = test_release_index_of(cdn, 100, meta);
     const auto idx102 = test_release_index_of(cdn, 102, meta);
-    check(idx100.manifest_container && idx102.manifest_container,
-          "a container release must be marked manifest.container=true");
-    // Both keys live inside the container, so the release index says nothing about them.
-    check(idx100.submanifests.empty() && idx102.submanifests.empty(),
-          "a container release must not repeat its SubManifests in the release index");
+    check(idx100.manifest_bytes > 0 && idx102.manifest_bytes > 0,
+          "releases must record manifest bytes");
     {
         size_t sub_files = 0;
         std::error_code it_ec;
@@ -14943,14 +14837,14 @@ void test_three_tier_retain_submanifest_gc() {
                 fs::relative(it->path(), cdn));
             if (rel.rfind("submanifest/", 0) == 0) ++sub_files;
         }
-        check(sub_files == 0, "a container release must publish no submanifest/ objects");
+        check(sub_files == 0, "CMNF fmt 13 must publish no submanifest/ objects");
     }
 
     const fs::path man102 = manifest_path_of(cdn, 102, meta);
 
-    // A leftover from the older split layout: nothing references it, so retain must reclaim it.
-    const fs::path orphan_sub = cdn / "submanifest/00000000000000000000000000000009.bin";
-    write_file(orphan_sub, std::vector<uint8_t>(64, 0xEE));
+    // An orphan manifest object: nothing references it, so retain must reclaim it.
+    const fs::path orphan_man = cdn / "manifest/00000000000000000000000000000009.bin";
+    write_file(orphan_man, std::vector<uint8_t>(64, 0xEE));
 
     // Case 1: corrupt the live manifest -> retain --apply aborts and deletes nothing.
     {
@@ -14963,7 +14857,7 @@ void test_three_tier_retain_submanifest_gc() {
               "retain --verify-hash must abort on a corrupted live manifest");
         check(out.find("HASH MISMATCH") != std::string::npos,
               ("expected HASH MISMATCH: " + out).c_str());
-        check(fs::exists(orphan_sub), "aborted retain must NOT delete the orphan submanifest");
+        check(fs::exists(orphan_man), "aborted retain must NOT delete the orphan manifest");
         write_file(man102, saved);
     }
 
@@ -14975,21 +14869,21 @@ void test_three_tier_retain_submanifest_gc() {
                       &out) != 0,
               "retain must abort when a live manifest is missing");
         check(out.find("MISSING") != std::string::npos, ("expected MISSING: " + out).c_str());
-        check(fs::exists(orphan_sub), "aborted retain must NOT delete the orphan submanifest");
+        check(fs::exists(orphan_man), "aborted retain must NOT delete the orphan manifest");
         write_file(man102, saved);
     }
 
-    // Retire v100 and v101: their manifests and the orphan leftover go, v102 stays.
+    // Retire v100 and v101: their manifests and the orphan go, v102 stays.
     const fs::path man100 = manifest_path_of(cdn, 100, meta);
     const fs::path man101 = manifest_path_of(cdn, 101, meta);
     check(fs::remove(meta / release_rel_path(100), ec) && !ec, "retire v100");
     check(fs::remove(meta / release_rel_path(101), ec) && !ec, "retire v101");
     check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
                         "--apply", "--verify-hash"}, &out) == 0,
-          ("3tier retain --apply failed: " + out).c_str());
+          ("2tier retain --apply failed: " + out).c_str());
     check(!fs::exists(man100) && !fs::exists(man101),
           "retired releases' manifest objects must be reclaimed");
-    check(!fs::exists(orphan_sub), "the leftover submanifest must be reclaimed");
+    check(!fs::exists(orphan_man), "the orphan manifest must be reclaimed");
     check(fs::exists(man102), "the live v102 manifest must survive");
     check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
                         "--manifest", "102"}, &out) == 0,
@@ -15005,6 +14899,747 @@ void test_three_tier_retain_submanifest_gc() {
 
     fs::remove_all(root, ec);
     std::cout << "[PASS] test_three_tier_retain_submanifest_gc\n";
+}
+
+// Spec III.1: Sorted-CDC sharding stability and locality under >= 1000 files.
+void test_sorted_cdc_sharding_stability_and_locality() {
+    const fs::path root = test_temp_root() / "casvfs_sorted_cdc_locality";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("CdcLocSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("CdcLocKey0"), 10);
+    const fs::path src = root / "src";
+    const fs::path cdn = root / "cdn";
+
+    auto make_bytes = [](uint32_t seed, size_t n) {
+        std::vector<uint8_t> b(n);
+        uint32_t x = 0x13579BDFu ^ (seed * 0x9E3779B9u);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            b[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        return b;
+    };
+
+    const int kFiles = 1200;
+    for (int i = 0; i < kFiles; ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "file_%04d.bin", i);
+        write_file(src / "a" / name, make_bytes(static_cast<uint32_t>(i + 1), 128));
+    }
+
+    auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
+        IngestOptions o{};
+        o.input_dir          = src.string();
+        o.output_dir         = cdn.string();
+        o.version            = ver;
+        o.salt_id            = 1;
+        o.global_salt        = salt;
+        o.envelope_keys[0]   = key0;
+        o.max_pack_size      = 16ULL * 1024ULL;
+        o.previous_manifests = prev;
+        o.auto_patch         = true;
+        std::string err;
+        check(run_ingest(o, rep, err), ("cdc pack v" + std::to_string(ver) + ": " + err).c_str());
+        Manifest m{};
+        check(load_manifest_file(rep.manifest_path, m), "load cdc manifest");
+        return m;
+    };
+
+    auto shard_paths_of = [&](const Manifest& m) {
+        std::vector<std::vector<std::string>> out;
+        out.reserve(m.shards.size());
+        for (const auto& sh : m.shards) {
+            std::vector<FileEntry> entries;
+            check(open_shard(sh, key0, entries), "open_shard failed");
+            std::vector<std::string> paths;
+            paths.reserve(entries.size());
+            for (const auto& fe : entries) paths.push_back(fe.virtual_path);
+            out.push_back(std::move(paths));
+        }
+        return out;
+    };
+
+    IngestReport r100{};
+    const Manifest m100 = pack(100, {}, r100);
+    check(m100.shards.size() >= 3,
+          ("1200 files must split into >=3 Sorted-CDC shards, got " +
+           std::to_string(m100.shards.size())).c_str());
+    const auto paths100 = shard_paths_of(m100);
+    std::string prev_path;
+    for (size_t s = 0; s < paths100.size(); ++s) {
+        const size_t cnt = paths100[s].size();
+        check(cnt <= kShardMaxFiles, "shard exceeded kShardMaxFiles");
+        if (s + 1 < paths100.size()) {
+            check(cnt >= kShardMinFiles, "non-final shard smaller than kShardMinFiles");
+        } else {
+            check(cnt >= 1, "final shard must be non-empty");
+        }
+        for (const auto& vp : paths100[s]) {
+            check(prev_path.empty() || prev_path < vp, "paths must be strictly sorted across shards");
+            prev_path = vp;
+        }
+    }
+
+    auto shard_all_sealed = [](const Manifest& m, const EnvelopeShard& sh) {
+        for (const auto& dp : sh.download_plan) {
+            if ((m.pack_table[dp.remote_pack_idx].flags & kPackFlagSealed) == 0) return false;
+        }
+        return true;
+    };
+
+    // 1. Content-only modification must NOT alter ANY shard boundary, must reuse N-1 shards'
+    //    cipher_blob + shard_version verbatim, and EVERY sealed untouched shard must keep
+    //    100% identical ShardKey16.
+    write_file(src / "a/file_0600.bin", make_bytes(999999u, 256));
+    IngestReport r101{};
+    const Manifest m101 = pack(101, {m100}, r101);
+    const auto paths101 = shard_paths_of(m101);
+    check(paths101 == paths100,
+          "modifying file content must NEVER change any Sorted-CDC shard boundary");
+    size_t reused_cipher_101 = 0, sealed_reused_key_101 = 0, changed_cipher_101 = 0;
+    for (size_t s = 0; s < m101.shards.size(); ++s) {
+        if (m101.shards[s].cipher_blob == m100.shards[s].cipher_blob) {
+            check(m101.shards[s].shard_version == 100,
+                  "reused shard must preserve shard_version verbatim");
+            ++reused_cipher_101;
+            if (shard_all_sealed(m100, m100.shards[s])) {
+                check(compute_shard_key(m100.shards[s], m100.pack_table) ==
+                          compute_shard_key(m101.shards[s], m101.pack_table),
+                      "every untouched sealed-pack shard must keep 100% identical ShardKey16");
+                ++sealed_reused_key_101;
+            }
+        } else {
+            check(m101.shards[s].shard_version == 101, "changed shard must advance shard_version");
+            ++changed_cipher_101;
+        }
+    }
+    check(changed_cipher_101 == 1 && reused_cipher_101 + 1 == m100.shards.size(),
+          ("content edit must re-encrypt exactly 1 shard, changed=" +
+           std::to_string(changed_cipher_101)).c_str());
+    check(sealed_reused_key_101 >= 3,
+          ("expected >=3 sealed untouched shards with identical ShardKey16, got " +
+           std::to_string(sealed_reused_key_101)).c_str());
+
+    // 2. Head insertion ("0000_head.bin") must affect only 1..2 head shards; all remaining shards
+    //    reuse cipher_blob verbatim, and every sealed non-head shard keeps identical ShardKey16.
+    write_file(src / "0000_head.bin", make_bytes(777777u, 128));
+    IngestReport r102{};
+    const Manifest m102 = pack(102, {m100, m101}, r102);
+    std::map<std::vector<uint8_t>, size_t> blob_idx_101;
+    for (size_t s = 0; s < m101.shards.size(); ++s) {
+        blob_idx_101[m101.shards[s].cipher_blob] = s;
+    }
+    size_t reused_cipher_102 = 0, sealed_reused_key_102 = 0;
+    for (const auto& sh : m102.shards) {
+        auto it = blob_idx_101.find(sh.cipher_blob);
+        if (it != blob_idx_101.end()) {
+            const auto& prev_sh = m101.shards[it->second];
+            check(sh.shard_version == prev_sh.shard_version,
+                  "head-insert unaffected shard must reuse verbatim shard_version");
+            ++reused_cipher_102;
+            if (shard_all_sealed(m101, prev_sh)) {
+                check(compute_shard_key(sh, m102.pack_table) ==
+                          compute_shard_key(prev_sh, m101.pack_table),
+                      "every sealed non-head shard must keep 100% identical ShardKey16");
+                ++sealed_reused_key_102;
+            }
+        }
+    }
+    check(reused_cipher_102 + 2 >= m101.shards.size(),
+          ("head insertion must reuse cipher_blob on >=N-2 shards, reused=" +
+           std::to_string(reused_cipher_102) + "/" + std::to_string(m101.shards.size())).c_str());
+    check(sealed_reused_key_102 >= 3,
+          ("expected >=3 sealed non-head shards keeping ShardKey16 on head insert, got " +
+           std::to_string(sealed_reused_key_102)).c_str());
+
+    // 3. Head deletion restores exact v101 boundaries and reuses all non-head shards verbatim.
+    fs::remove(src / "0000_head.bin", ec);
+    IngestReport r103{};
+    const Manifest m103 = pack(103, {m100, m101, m102}, r103);
+    check(shard_paths_of(m103) == paths101,
+          "deleting inserted head file must restore exact Sorted-CDC boundaries");
+    std::map<std::vector<uint8_t>, size_t> blob_idx_102;
+    for (size_t s = 0; s < m102.shards.size(); ++s) {
+        blob_idx_102[m102.shards[s].cipher_blob] = s;
+    }
+    size_t reused_cipher_103 = 0, sealed_reused_key_103 = 0;
+    for (const auto& sh : m103.shards) {
+        auto it = blob_idx_102.find(sh.cipher_blob);
+        if (it != blob_idx_102.end()) {
+            const auto& prev_sh = m102.shards[it->second];
+            check(sh.shard_version == prev_sh.shard_version,
+                  "head-delete unaffected shard must reuse verbatim shard_version");
+            ++reused_cipher_103;
+            if (shard_all_sealed(m102, prev_sh)) {
+                check(compute_shard_key(sh, m103.pack_table) ==
+                          compute_shard_key(prev_sh, m102.pack_table),
+                      "every sealed non-head shard must keep 100% identical ShardKey16 on delete");
+                ++sealed_reused_key_103;
+            }
+        }
+    }
+    check(reused_cipher_103 + 2 >= m102.shards.size(),
+          ("head deletion must reuse cipher_blob on >=N-2 shards, reused=" +
+           std::to_string(reused_cipher_103) + "/" + std::to_string(m102.shards.size())).c_str());
+    check(sealed_reused_key_103 >= 3,
+          ("expected >=3 sealed non-head shards keeping ShardKey16 on head delete, got " +
+           std::to_string(sealed_reused_key_103)).c_str());
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_sorted_cdc_sharding_stability_and_locality\n";
+}
+
+// Spec III.2: Keyless full-chain hotupdate, byte-for-byte isomorphism, and locked-envelope GC.
+void test_keyless_hotupdate_byte_isomorphism_and_locked_gc() {
+    const fs::path root = test_temp_root() / "casvfs_keyless_iso_gc";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt   = blake3_hash(reinterpret_cast<const uint8_t*>("IsoGcSalt"), 9);
+    const Key32 key0   = blake3_hash(reinterpret_cast<const uint8_t*>("IsoGcKey0"), 9);
+    const Key32 keyEvt = blake3_hash(reinterpret_cast<const uint8_t*>("IsoGcKeyE"), 9);
+    const fs::path src   = root / "src";
+    const fs::path cdn   = root / "cdn";
+    const fs::path store = root / "store";
+
+    auto make_bytes = [](uint32_t seed, size_t n) {
+        std::vector<uint8_t> b(n);
+        uint32_t x = 0x2468ACE0u ^ (seed * 0x9E3779B9u);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            b[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        return b;
+    };
+
+    const auto pub1_v1   = make_bytes(1, 20 * 1024);
+    const auto pub1_v2   = make_bytes(2, 20 * 1024);
+    const auto pub1_v3   = make_bytes(3, 20 * 1024);
+    const auto pub2_v2   = make_bytes(4, 16 * 1024);
+    const auto pub_del   = make_bytes(5, 18 * 1024);
+    const auto evt1_v1   = make_bytes(10, 24 * 1024);
+    const auto evt1_v2   = make_bytes(11, 24 * 1024);
+    const auto evt1_v3   = make_bytes(12, 24 * 1024);
+    const auto evt2_v2   = make_bytes(13, 16 * 1024);
+    const auto evt3_v3   = make_bytes(14, 16 * 1024);
+    const auto evt_del   = make_bytes(15, 28 * 1024);
+
+    EnvelopeRule ev_rule{"event/", 20101};
+    auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
+        IngestOptions o{};
+        o.input_dir            = src.string();
+        o.output_dir           = cdn.string();
+        o.version              = ver;
+        o.salt_id              = 1;
+        o.global_salt          = salt;
+        o.envelope_keys[0]     = key0;
+        o.envelope_keys[20101] = keyEvt;
+        o.rules                = {ev_rule};
+        o.previous_manifests   = prev;
+        o.auto_patch           = false; // build patches offline keylessly below!
+        std::string err;
+        check(run_ingest(o, rep, err), ("iso pack v" + std::to_string(ver) + ": " + err).c_str());
+        Manifest m{};
+        check(load_manifest_file(rep.manifest_path, m), "load iso manifest");
+        return m;
+    };
+
+    // v1
+    write_file(src / "ab/pub1.bin", pub1_v1);
+    write_file(src / "ab/pub_del.bin", pub_del);
+    write_file(src / "event/e1.bin", evt1_v1);
+    write_file(src / "event/e_del.bin", evt_del);
+    IngestReport r1{};
+    const Manifest m1 = pack(1, {}, r1);
+
+    // v2
+    write_file(src / "ab/pub1.bin", pub1_v2);
+    write_file(src / "ab/pub2.bin", pub2_v2);
+    write_file(src / "event/e1.bin", evt1_v2);
+    write_file(src / "event/e2.bin", evt2_v2);
+    IngestReport r2{};
+    const Manifest m2 = pack(2, {m1}, r2);
+
+    // v3: modify both envelopes, delete ab/pub_del.bin & event/e_del.bin, add event/e3.bin
+    write_file(src / "ab/pub1.bin", pub1_v3);
+    fs::remove(src / "ab/pub_del.bin", ec);
+    write_file(src / "event/e1.bin", evt1_v3);
+    write_file(src / "event/e3.bin", evt3_v3);
+    fs::remove(src / "event/e_del.bin", ec);
+    IngestReport r3{};
+    const Manifest m3 = pack(3, {m1, m2}, r3);
+
+    // Collect chunks uniquely owned by event/e_del.bin (server-side check helper).
+    std::set<Hash32> evt_del_chunks;
+    {
+        std::vector<FileEntry> entries;
+        check(open_key_shards(m1, 20101, keyEvt, entries), "open v1 event shards");
+        for (const auto& fe : entries) {
+            if (fe.virtual_path == "event/e_del.bin") {
+                for (const auto& c : fe.chunks) evt_del_chunks.insert(c.chunk_id);
+            }
+        }
+        check(!evt_del_chunks.empty(), "event/e_del.bin must have chunks");
+    }
+    // Verify none of evt_del_chunks appear anywhere in v3's download_plan (zero plaintext tombstones).
+    m3.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+        check(evt_del_chunks.count(dp.chunk_id) == 0,
+              "deleted locked file's chunks must exit v3 download_plan");
+    });
+
+    // Offline KEYLESS patch building: v1->v2, v2->v3, and roll-up v1->v3!
+    auto build_keyless_patch = [&](const std::string& from_p, const std::string& to_p,
+                                   uint32_t pid) {
+        PatchBuildOptions po{};
+        po.from_manifest = from_p;
+        po.to_manifest   = to_p;
+        po.output_dir    = cdn.string();
+        po.patch_id      = pid;
+        PatchBuildReport pr{};
+        std::string err;
+        check(build_patch_between(po, pr, err), ("keyless patch failed: " + err).c_str());
+        check(!pr.identical && !pr.patch_path.empty(), "patch must be emitted");
+        return read_file(pr.patch_path);
+    };
+    const auto p12 = build_keyless_patch(r1.manifest_path, r2.manifest_path, 1);
+    const auto p23 = build_keyless_patch(r2.manifest_path, r3.manifest_path, 2);
+    const auto p13 = build_keyless_patch(r1.manifest_path, r3.manifest_path, 3);
+
+    // Also test CLI `make-patch` with ZERO --key arguments if CLI binary is present.
+    if (!cli_bin().empty()) {
+        std::string out;
+        check(run_cli(cli_bin(), {"make-patch", "--from", r1.manifest_path, "--to", r3.manifest_path,
+                                  "--out", (root / "cli_patch_out").string(), "--patch", "3"},
+                      &out) == 0,
+              ("keyless CLI make-patch failed: " + out).c_str());
+    }
+
+    const auto server_m1 = read_file(r1.manifest_path);
+    const auto server_m3 = read_file(r3.manifest_path);
+    const Hash32 server_m3_b3 = blake3_hash(server_m3.data(), server_m3.size());
+
+    auto sync_and_commit = [&](casvfs_engine_t* eng, casvfs_target_t* t) {
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin");
+        casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+        check(plan != nullptr, "plan_create");
+        size_t n = 0;
+        check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_OK, "plan_build");
+        for (size_t i = 0; i < n; ++i) {
+            const char* phex = nullptr;
+            uint64_t s = 0, e = 0;
+            check(casvfs_plan_get_range(plan, i, &phex, &s, &e) == CASVFS_OK, "get_range");
+            std::vector<uint8_t> buf(static_cast<size_t>(e - s + 1));
+            std::ifstream pfs(cdn / test_pack_path_from_hex(phex), std::ios::binary);
+            check(static_cast<bool>(pfs), "open pack");
+            pfs.seekg(static_cast<std::streamoff>(s));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                  "commit_range");
+        }
+        check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "flush");
+        casvfs_plan_destroy(plan);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "end");
+    };
+
+    // Client holds ONLY key_id = 0 (NEVER key_id = 20101 during v1 -> v2 -> v3 upgrade!).
+    {
+        casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
+        check(eng != nullptr, "client engine create");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0");
+
+        casvfs_target_t* t1 = casvfs_target_create(server_m1.data(), server_m1.size());
+        check(t1 != nullptr, "t1");
+        sync_and_commit(eng, t1);
+        check(casvfs_activate_target(eng, t1) == CASVFS_OK, "activate v1");
+        casvfs_target_destroy(t1);
+
+        // Apply v1->v2 and v2->v3 chain without key 20101!
+        casvfs_target_t* t3 = casvfs_target_from_mounted(eng);
+        check(casvfs_target_add_patch(t3, p12.data(), p12.size()) == CASVFS_OK, "add p12");
+        check(casvfs_target_add_patch(t3, p23.data(), p23.size()) == CASVFS_OK, "add p23");
+
+        // Verify casvfs_target_manifest() is byte-for-byte identical to server manifest_v3.bin!
+        size_t mlen = 0;
+        check(casvfs_target_manifest(t3, nullptr, 0, &mlen) == CASVFS_OK && mlen == server_m3.size(),
+              "target_manifest sizing mismatch");
+        std::vector<uint8_t> merged_bytes(mlen);
+        size_t written = 0;
+        check(casvfs_target_manifest(t3, merged_bytes.data(), merged_bytes.size(), &written) ==
+                  CASVFS_OK && written == mlen,
+              "target_manifest write failed");
+        check(merged_bytes == server_m3 &&
+                  blake3_hash(merged_bytes.data(), merged_bytes.size()) == server_m3_b3,
+              "casvfs_target_manifest must be byte-for-byte identical to server manifest_v3");
+
+        // Verify roll-up patch p13 ALSO produces byte-for-byte identical manifest_v3!
+        {
+            casvfs_target_t* t3_ru = casvfs_target_create(server_m1.data(), server_m1.size());
+            check(casvfs_target_add_patch(t3_ru, p13.data(), p13.size()) == CASVFS_OK, "add p13");
+            size_t rlen = 0;
+            check(casvfs_target_manifest(t3_ru, nullptr, 0, &rlen) == CASVFS_OK &&
+                      rlen == server_m3.size(),
+                  "rollup target_manifest size mismatch");
+            std::vector<uint8_t> ru_bytes(rlen);
+            check(casvfs_target_manifest(t3_ru, ru_bytes.data(), ru_bytes.size(), &rlen) == CASVFS_OK,
+                  "rollup target_manifest read");
+            check(ru_bytes == server_m3,
+                  "roll-up patch merge must be byte-for-byte identical to server manifest_v3");
+            casvfs_target_destroy(t3_ru);
+        }
+
+        sync_and_commit(eng, t3);
+        check(casvfs_activate_target_persist(eng, t3) == CASVFS_OK,
+              "keyless activate_target_persist v3 failed");
+        casvfs_target_destroy(t3);
+
+        // On-disk current_manifest.bin must be byte-for-byte identical to server manifest_v3!
+        const auto disk_m3 = read_file(store / "current_manifest.bin");
+        check(disk_m3 == server_m3 && blake3_hash(disk_m3.data(), disk_m3.size()) == server_m3_b3,
+              "persisted current_manifest.bin must be byte-for-byte identical to server manifest_v3");
+
+        // Run GC STILL WITHOUT key 20101 -> deleted locked file's chunks must be reclaimed!
+        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
+              "GC without key 20101 failed");
+        casvfs_destroy(eng);
+    }
+
+    // Verify GC reclaimed evt_del_chunks via CasVfs store inspection.
+    {
+        CasVfs check_vfs(VfsConfig{store.string(), 1u << 20, 0, {}});
+        check(check_vfs.init(), "reopen for store inspection failed");
+        for (const auto& cid : evt_del_chunks) {
+            check(!check_vfs.store().has_chunk(cid),
+                  "GC must reclaim deleted locked-envelope file's chunks after persist");
+        }
+    }
+
+    // Restart engine, inject key_id = 20101 -> v3 files readable, deleted files gone!
+    {
+        casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
+        check(eng != nullptr, "restarted engine");
+        check(casvfs_mounted_version(eng) == 3, "restarted mounted version must be 3");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0");
+        check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "inject key 20101");
+
+        auto check_read = [&](const char* vp, const std::vector<uint8_t>& want) {
+            casvfs_file_t* fh = casvfs_open(eng, vp);
+            check(fh != nullptr, (std::string("missing after restart: ") + vp).c_str());
+            std::vector<uint8_t> got(want.size());
+            check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
+                          static_cast<int64_t>(want.size()) && got == want,
+                  (std::string("data mismatch after restart: ") + vp).c_str());
+            casvfs_close(fh);
+        };
+        check_read("ab/pub1.bin", pub1_v3);
+        check_read("ab/pub2.bin", pub2_v2);
+        check_read("event/e1.bin", evt1_v3);
+        check_read("event/e2.bin", evt2_v2);
+        check_read("event/e3.bin", evt3_v3);
+        check(casvfs_open(eng, "ab/pub_del.bin") == nullptr, "deleted pub_del must not exist");
+        check(casvfs_open(eng, "event/e_del.bin") == nullptr, "deleted event/e_del must not exist");
+        casvfs_destroy(eng);
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_keyless_hotupdate_byte_isomorphism_and_locked_gc\n";
+}
+
+// Spec III.3: Anti-tamper, anti-rollback, cross-shard duplicate virtual_path rejection,
+// and pack compaction shard relocation.
+void test_shard_anti_tamper_duplicate_path_and_compaction() {
+    const fs::path root = test_temp_root() / "casvfs_shard_tamper_dup_compact";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt   = blake3_hash(reinterpret_cast<const uint8_t*>("TampSalt"), 8);
+    const Key32 key0   = blake3_hash(reinterpret_cast<const uint8_t*>("TampKey0"), 8);
+    const Key32 keyEvt = blake3_hash(reinterpret_cast<const uint8_t*>("TampKeyE"), 8);
+
+    auto make_bytes = [](uint32_t seed, size_t n) {
+        std::vector<uint8_t> b(n);
+        uint32_t x = 0xDEADBEEFu ^ (seed * 0x9E3779B9u);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            b[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        return b;
+    };
+
+    // ---- 1. Anti-tamper & anti-partial-rollback on CPAT v4 ----
+    {
+        const fs::path src = root / "tamper_src";
+        const fs::path cdn = root / "tamper_cdn";
+        for (int i = 0; i < 600; ++i) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "f_%04d.bin", i);
+            write_file(src / "t" / name, make_bytes(static_cast<uint32_t>(i + 1), 128));
+        }
+        auto pack_t = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
+            IngestOptions o{};
+            o.input_dir          = src.string();
+            o.output_dir         = cdn.string();
+            o.version            = ver;
+            o.salt_id            = 1;
+            o.global_salt        = salt;
+            o.envelope_keys[0]   = key0;
+            o.previous_manifests = prev;
+            o.auto_patch         = true;
+            std::string err;
+            check(run_ingest(o, rep, err), ("tamper pack: " + err).c_str());
+            Manifest m{};
+            check(load_manifest_file(rep.manifest_path, m), "load tamper manifest");
+            return m;
+        };
+        IngestReport r1{}, r2{};
+        const Manifest m1 = pack_t(1, {}, r1);
+        check(m1.shards.size() >= 2, "tamper fixture needs >= 2 shards");
+        write_file(src / "t/f_0000.bin", make_bytes(99999u, 256));
+        const Manifest m2 = pack_t(2, {m1}, r2);
+        (void)m2;
+        PatchManifest p12{};
+        check(load_patch_manifest_file(r2.patch_path, p12), "load p12");
+
+        // 1a. Swap two target_shard_keys (keeping new_shards ordered to match wire syntax) ->
+        //     merge_patch & casvfs_target_manifest must reject due to target_manifest_blake3 mismatch!
+        PatchManifest swapped = p12;
+        std::swap(swapped.target_shard_keys[0], swapped.target_shard_keys[1]);
+        std::map<ShardKey16, size_t> pos_map;
+        for (size_t i = 0; i < swapped.target_shard_keys.size(); ++i) {
+            pos_map[swapped.target_shard_keys[i]] = i;
+        }
+        std::sort(swapped.new_shards.begin(), swapped.new_shards.end(),
+                  [&](const EnvelopeShard& a, const EnvelopeShard& b) {
+                      return pos_map.at(compute_shard_key(a, swapped.target_pack_table)) <
+                             pos_map.at(compute_shard_key(b, swapped.target_pack_table));
+                  });
+        Manifest bad_out{};
+        std::string why;
+        check(!merge_patch(m1, swapped, bad_out, &why),
+              "swapped target_shard_keys must be rejected by merge_patch");
+        const auto m1_bytes = read_file(r1.manifest_path);
+        const auto sw_bytes = serialize_patch_manifest(swapped);
+        check(!sw_bytes.empty(), "swapped patch still serializes on wire");
+        casvfs_target_t* t_sw = casvfs_target_create(m1_bytes.data(), m1_bytes.size());
+        check(casvfs_target_add_patch(t_sw, sw_bytes.data(), sw_bytes.size()) == CASVFS_OK,
+              "add swapped patch");
+        size_t sz = 0;
+        check(casvfs_target_manifest(t_sw, nullptr, 0, &sz) == CASVFS_ERR_CORRUPT,
+              "casvfs_target_manifest must return CASVFS_ERR_CORRUPT on swapped target_shard_keys");
+        casvfs_target_destroy(t_sw);
+
+        // 1b. Partial rollback: replace changed shard 0 in target_shard_keys with its older valid
+        //     v1 ShardKey16 and drop it from new_shards -> rejected by target_manifest_blake3!
+        PatchManifest rollback = p12;
+        const ShardKey16 old_k0 = compute_shard_key(m1.shards[0], m1.pack_table);
+        rollback.target_shard_keys[0] = old_k0;
+        rollback.new_shards.clear();
+        check(!merge_patch(m1, rollback, bad_out, &why),
+              "partial rollback substituting valid older shard must fail target_manifest_blake3");
+    }
+
+    // ---- 2. Malicious CMNF v13 with duplicate virtual_path across shards ----
+    {
+        const Key32 ck0 = derive_content_key(key0);
+        auto mk_fe = [&](const char* vp, uint8_t fill, DownloadPlanEntry& out_dp) {
+            std::vector<uint8_t> raw(256, fill);
+            const auto enc = mle_encrypt_chunk(ck0, Key32{}, raw.data(), raw.size());
+            FileEntry fe{};
+            fe.virtual_path = vp;
+            fe.raw_size     = raw.size();
+            fe.chunks.push_back(ChunkRef{enc.chunk_id, 0, 256,
+                                         static_cast<uint32_t>(enc.ciphertext.size()), 0});
+            out_dp.chunk_id        = enc.chunk_id;
+            out_dp.remote_pack_idx = 0;
+            out_dp.remote_offset   = 0;
+            out_dp.comp_len        = static_cast<uint32_t>(enc.ciphertext.size());
+            return fe;
+        };
+        DownloadPlanEntry dp1{}, dp2{};
+        const FileEntry f1 = mk_fe("dup/clash.bin", 0x11, dp1);
+        const FileEntry f2 = mk_fe("dup/clash.bin", 0x22, dp2);
+
+        Manifest mal{};
+        mal.version = 50;
+        mal.salt_id = 1;
+        mal.pack_table.push_back(make_dummy_pack_entry(0x50, 1ULL << 20));
+        mal.shards.push_back(seal_shard(0, 50, key0, {f1}, {dp1}));
+        mal.shards.push_back(seal_shard(0, 51, key0, {f2}, {dp2})); // distinct ShardKey16, SAME path!
+
+        const auto mal_bytes = serialize_manifest(mal);
+        check(!mal_bytes.empty(), "malicious manifest serializes (encrypted paths opaque on wire)");
+
+        std::vector<FileEntry> opened;
+        check(!open_key_shards(mal, 0, key0, opened),
+              "open_key_shards must reject cross-shard duplicate virtual_path");
+
+        const fs::path dup_store = root / "dup_store";
+        CasVfs vfs(VfsConfig{dup_store.string(), 1u << 20, 0, {}});
+        check(vfs.init(), "dup vfs init");
+        vfs.add_key(0, key0);
+        check(!vfs.activate_manifest(mal),
+              "CasVfs::activate_manifest must reject cross-shard duplicate virtual_path");
+
+        casvfs_engine_t* eng = casvfs_create((root / "dup_cabi").string().c_str(), 1u << 20, 0);
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "dup cabi add_key");
+        casvfs_target_t* t_mal = casvfs_target_create(mal_bytes.data(), mal_bytes.size());
+        check(t_mal != nullptr, "dup target create");
+        check(casvfs_activate_target(eng, t_mal) != CASVFS_OK,
+              "casvfs_activate_target must reject cross-shard duplicate virtual_path");
+        check(casvfs_activate_target_persist(eng, t_mal) != CASVFS_OK,
+              "casvfs_activate_target_persist must reject cross-shard duplicate virtual_path");
+        check(!fs::exists(root / "dup_cabi/current_manifest.bin"),
+              "rejected persist must NOT write current_manifest.bin");
+        casvfs_target_destroy(t_mal);
+        casvfs_destroy(eng);
+    }
+
+    // ---- 3. Pack compaction relocation: ShardKey16 changes, cipher_blob reused, byte-identical ----
+    {
+        const fs::path src   = root / "cmp_src";
+        const fs::path cdn   = root / "cmp_cdn";
+        const fs::path store = root / "cmp_store";
+
+        const auto evt_data  = make_bytes(301, 10 * 1024);
+        const auto pub_dead1 = make_bytes(302, 26 * 1024);
+        const auto pub_dead2 = make_bytes(303, 26 * 1024);
+        const auto pub_live  = make_bytes(304, 12 * 1024);
+        EnvelopeRule ev_rule{"event/", 20101};
+
+        auto pack_c = [&](uint32_t ver, const std::vector<Manifest>& prev, bool compact,
+                          IngestReport& rep) -> Manifest {
+            IngestOptions o{};
+            o.input_dir            = src.string();
+            o.output_dir           = cdn.string();
+            o.version              = ver;
+            o.salt_id              = 1;
+            o.global_salt          = salt;
+            o.envelope_keys[0]     = key0;
+            o.envelope_keys[20101] = keyEvt;
+            o.rules                = {ev_rule};
+            o.max_pack_size        = 32ULL * 1024ULL;
+            o.cdc_config           = FastCdcConfig{4096, 8192, 16384};
+            o.previous_manifests   = prev;
+            o.auto_patch           = true;
+            o.compact_dead_ratio   = compact ? 0.01 : 0.0;
+            o.force_compact_all    = compact;
+            std::string err;
+            check(run_ingest(o, rep, err), ("cmp pack v" + std::to_string(ver) + ": " + err).c_str());
+            Manifest m{};
+            check(load_manifest_file(rep.manifest_path, m), "load cmp manifest");
+            return m;
+        };
+
+        auto find_shard = [](const Manifest& m, uint32_t kid) -> const EnvelopeShard* {
+            for (const auto& sh : m.shards) {
+                if (sh.key_id == kid) return &sh;
+            }
+            return nullptr;
+        };
+
+        // v10: pack event + pub_dead1 (exceeds 32 KiB so sealed pack holds event + pub_dead1!)
+        write_file(src / "event/keep.bin", evt_data);
+        write_file(src / "ab/churn.bin", pub_dead1);
+        write_file(src / "ab/live.bin", pub_live);
+        IngestReport r10{};
+        const Manifest m10 = pack_c(10, {}, false, r10);
+
+        // v11: overwrite ab/churn.bin -> creates high dead ratio in the sealed pack holding event/keep.bin
+        write_file(src / "ab/churn.bin", pub_dead2);
+        IngestReport r11{};
+        const Manifest m11 = pack_c(11, {m10}, false, r11);
+
+        // v12: force compaction -> event/keep.bin relocates to a NEW pack_hash while content is untouched!
+        IngestReport r12{};
+        const Manifest m12 = pack_c(12, {m10, m11}, true, r12);
+        check(r12.compacted_chunks > 0, "compaction must rewrite sealed packs");
+
+        const auto* ev11 = find_shard(m11, 20101);
+        const auto* ev12 = find_shard(m12, 20101);
+        check(ev11 && ev12, "event shard must exist in v11 and v12");
+        check(ev12->shard_version == ev11->shard_version &&
+                  ev12->cipher_blob == ev11->cipher_blob,
+              "compaction relocation must reuse untouched shard's cipher_blob without re-encryption");
+        const ShardKey16 sk11 = compute_shard_key(*ev11, m11.pack_table);
+        const ShardKey16 sk12 = compute_shard_key(*ev12, m12.pack_table);
+        check(sk12 != sk11,
+              "compaction moving chunk to new pack_hash must change ShardKey16");
+
+        // v11->v12 patch must automatically carry the relocated locked shard!
+        check(!r12.patch_path.empty(), "compaction must emit a patch");
+        PatchManifest p11_12{};
+        check(load_patch_manifest_file(r12.patch_path, p11_12), "load compaction patch");
+        bool patch_has_ev12 = false;
+        for (const auto& sh : p11_12.new_shards) {
+            if (sh.key_id == 20101 && compute_shard_key(sh, p11_12.target_pack_table) == sk12) {
+                patch_has_ev12 = true;
+            }
+        }
+        check(patch_has_ev12, "patch must automatically carry the relocated locked shard");
+
+        // Client WITHOUT key 20101 upgrades v11 -> v12 -> current_manifest.bin byte-identical to v12!
+        casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "cmp add key0");
+        auto sync_c = [&](casvfs_target_t* t) {
+            check(casvfs_begin_update_session(eng) == CASVFS_OK, "cmp begin");
+            casvfs_plan_t* plan = casvfs_plan_create(eng, t);
+            size_t n = 0;
+            check(casvfs_plan_build(plan, &n, nullptr) == CASVFS_OK, "cmp build");
+            for (size_t i = 0; i < n; ++i) {
+                const char* phex = nullptr;
+                uint64_t s = 0, e = 0;
+                check(casvfs_plan_get_range(plan, i, &phex, &s, &e) == CASVFS_OK, "cmp range");
+                std::vector<uint8_t> buf(static_cast<size_t>(e - s + 1));
+                std::ifstream pfs(cdn / test_pack_path_from_hex(phex), std::ios::binary);
+                pfs.seekg(static_cast<std::streamoff>(s));
+                pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+                check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+                      "cmp commit");
+            }
+            check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "cmp flush");
+            casvfs_plan_destroy(plan);
+            check(casvfs_end_update_session(eng) == CASVFS_OK, "cmp end");
+        };
+
+        const auto m11_bytes = read_file(r11.manifest_path);
+        const auto m12_bytes = read_file(r12.manifest_path);
+        casvfs_target_t* t11 = casvfs_target_create(m11_bytes.data(), m11_bytes.size());
+        sync_c(t11);
+        check(casvfs_activate_target(eng, t11) == CASVFS_OK, "activate v11");
+        casvfs_target_destroy(t11);
+
+        const auto p12_bytes = read_file(r12.patch_path);
+        casvfs_target_t* t12 = casvfs_target_from_mounted(eng);
+        check(casvfs_target_add_patch(t12, p12_bytes.data(), p12_bytes.size()) == CASVFS_OK,
+              "add compaction patch");
+        sync_c(t12);
+        check(casvfs_activate_target_persist(eng, t12) == CASVFS_OK,
+              "persist after compaction patch failed");
+        casvfs_target_destroy(t12);
+        check(read_file(store / "current_manifest.bin") == m12_bytes,
+              "current_manifest.bin after compaction patch must be byte-identical to server v12");
+
+        // Unlock key 20101 and read back untouched event/keep.bin!
+        check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "unlock 20101");
+        casvfs_file_t* fh = casvfs_open(eng, "event/keep.bin");
+        check(fh != nullptr, "open event/keep.bin after compaction");
+        std::vector<uint8_t> got(evt_data.size());
+        check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
+                      static_cast<int64_t>(evt_data.size()) && got == evt_data,
+              "event/keep.bin bytes mismatch after compaction");
+        casvfs_close(fh);
+        casvfs_destroy(eng);
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_shard_anti_tamper_duplicate_path_and_compaction\n";
 }
 
 int main() {
@@ -15104,6 +15739,9 @@ int main() {
     test_target_manifest_abi_contract_and_failure_preservation();
     test_submanifest_locked_reuse_replace_retire_and_envelope_migration();
     test_three_tier_retain_submanifest_gc();
+    test_sorted_cdc_sharding_stability_and_locality();
+    test_keyless_hotupdate_byte_isomorphism_and_locked_gc();
+    test_shard_anti_tamper_duplicate_path_and_compaction();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

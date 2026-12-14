@@ -34,11 +34,23 @@ private:
     std::unordered_map<uint32_t, Key32> keys_;
 };
 
-// Hard bounds on an envelope's decompressed plaintext (decompression-bomb guard).
+// Hard bounds on an envelope shard's decompressed plaintext (decompression-bomb guard).
 // The lower bound is the tag count (u16) plus the file count (u32) of an empty envelope,
-// which must stay representable so a manifest without files is still a valid manifest.
+// which must stay representable so an empty shard stays parseable.
 constexpr uint32_t kMaxEnvelopePlainBytes = 256u * 1024u * 1024u;
 constexpr uint32_t kMinEnvelopePlainBytes = 6u;
+constexpr uint32_t kMaxManifestShards     = 1000000u;
+
+// Sorted-CDC deterministic envelope sharding parameters (zero-config, fixed across builds).
+// Within each key_id, FileEntries sorted strictly ascending by UTF-8 virtual_path are cut at
+// index i when:
+//   1. i + 1 == entries.size(), OR
+//   2. cur.size() >= kShardMaxFiles, OR
+//   3. cur.size() >= kShardMinFiles && (BLAKE3(entries[i].virtual_path)[0] & kShardAvgMask) == 0.
+// Expected ~256 files/shard; small envelopes (<= 128 files) naturally stay as 1 shard.
+constexpr uint32_t kShardMinFiles = 128u;
+constexpr uint8_t  kShardAvgMask  = 0x7Fu;
+constexpr uint32_t kShardMaxFiles = 512u;
 
 // Serialize FileEntries against the manifest's download_plan. Only references whose
 // chunk_id appears in `download_plan` can be serialized; the plan index replaces the
@@ -80,53 +92,53 @@ bool open_envelope(const ManifestEnvelope& env,
                    const std::string& expected_aad,
                    std::vector<FileEntry>& out_entries);
 
-// Canonical AAD for a SubManifest ("CSUB" v1): "sub:v<sub_version>:key<key_id>".
-std::string submanifest_envelope_aad(uint32_t sub_version, uint32_t key_id);
+// Canonical AAD for a CMNF fmt 13 EnvelopeShard: "shard:v<shard_version>:key<key_id>".
+// Does not bind the shard's array index so shifting positions never invalidates ciphertext.
+std::string shard_envelope_aad(uint32_t shard_version, uint32_t key_id);
 
-// Seal a self-contained per-key_id SubManifest ("CSUB" v1).
-// Returns an empty-cipher SubManifest if serialization fails (e.g. chunk missing from plan or
-// invalid pack_table/download_plan bounds).
-SubManifest seal_submanifest(uint32_t key_id,
-                             uint32_t sub_version,
-                             uint32_t salt_id,
-                             const Key32& key,
-                             const std::vector<FileEntry>& entries,
-                             const std::vector<PackVolumeEntry>& pack_table,
-                             const std::vector<DownloadPlanEntry>& download_plan,
-                             int compression_level = 3);
+// Deterministic Sorted-CDC partitioning of FileEntries for one key_id.
+// Sorts `entries` strictly ascending by UTF-8 virtual_path and cuts strictly by virtual_path hash
+// (never hashing file content, chunks, or tags).
+std::vector<std::vector<FileEntry>> split_entries_sorted_cdc(std::vector<FileEntry> entries);
 
-// Open a SubManifest using its canonical submanifest_envelope_aad(sub.sub_version, sub.key_id).
-bool open_submanifest(const SubManifest& sub,
-                      const Key32& key,
-                      std::vector<FileEntry>& out_entries);
+// Ordered BLAKE3 digest of a shard's download_plan (chunk_id || LE32(comp_len) per row).
+// Shared by envelope_aad_with_meta() and ingest shard-reuse comparison.
+Hash32 compute_plan_meta_hash(const std::vector<DownloadPlanEntry>& download_plan);
 
-// ---- SubManifest ("CSUB" fmt 1, CDN file submanifest/<32hex>.bin) ----
-std::vector<uint8_t> serialize_submanifest(const SubManifest& sub);
-bool deserialize_submanifest(const uint8_t* data, size_t len, SubManifest& out);
-bool peek_submanifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
-bool save_submanifest_file(const std::string& path, const SubManifest& sub);
-bool load_submanifest_file(const std::string& path, SubManifest& out);
+// Computes the 16-byte content identity of an EnvelopeShard independent of pack_table indices.
+// Hashes domain prefix "casvfs:shard_key:v1", shard header, cipher_blob, and download_plan with
+// resolved pack_hash(16B) + remote_offset + comp_len.
+// Returns all-zero ShardKey16 only if any dp.remote_pack_idx is out of range for `pack_table`.
+ShardKey16 compute_shard_key(const EnvelopeShard& shard,
+                             const std::vector<PackVolumeEntry>& pack_table);
 
-// ---- RootManifest ("CMNF" fmt 12, CDN file manifest/<32hex>.bin) ----
-std::vector<uint8_t> serialize_root_manifest(const RootManifest& root);
-bool deserialize_root_manifest(const uint8_t* data, size_t len, RootManifest& out);
-// Reads just the format version out of a RootManifest ("CMNF") image.
-bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
-bool save_root_manifest_file(const std::string& path, const RootManifest& root);
-bool load_root_manifest_file(const std::string& path, RootManifest& out);
+// Seal a CMNF fmt 13 EnvelopeShard using canonical shard_envelope_aad(shard_version, key_id).
+EnvelopeShard seal_shard(uint32_t key_id,
+                         uint32_t shard_version,
+                         const Key32& key,
+                         const std::vector<FileEntry>& entries,
+                         const std::vector<DownloadPlanEntry>& download_plan,
+                         int compression_level = 3);
 
-// ---- LocalBundle / complete in-memory Manifest ("CLOC" fmt 1, local current_manifest.bin) ----
-// Serialize / deserialize a LocalBundle ("CLOC" v1) image embedding all SubManifests.
+// Open a single CMNF fmt 13 EnvelopeShard using shard_envelope_aad(shard.shard_version, shard.key_id).
+bool open_shard(const EnvelopeShard& shard,
+                const Key32& key,
+                std::vector<FileEntry>& out_entries);
+
+// Open all shards belonging to `key_id` inside `manifest`, rejecting any duplicate virtual_path
+// across shards (returns false on auth failure or cross-shard duplicate virtual_path).
+bool open_key_shards(const Manifest& manifest,
+                     uint32_t key_id,
+                     const Key32& key,
+                     std::vector<FileEntry>& out_entries);
+
+// ---- Manifest ("CMNF" fmt 13) -- unified format for CDN manifest/<32hex>.bin and local current_manifest.bin ----
 std::vector<uint8_t> serialize_manifest(const Manifest& manifest);
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out);
-bool peek_local_bundle_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
+// Reads just the format version out of a CMNF image.
+bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver);
 
-// Writes a LocalBundle ("CLOC" v1) atomically.
 bool save_manifest_file(const std::string& path, const Manifest& manifest);
-
-// Loads either a LocalBundle ("CLOC" v1) directly OR a CDN RootManifest ("CMNF" v12),
-// automatically loading and BLAKE3-verifying every referenced submanifest/<32hex>.bin.
-// When `cdn_dir` is empty for a CMNF file, the CDN root is inferred from `path` via `layout`.
 bool load_manifest_file(const std::string& path, Manifest& out);
 bool load_manifest_file(const std::string& path, const PathLayout& layout, Manifest& out,
                         const std::string& cdn_dir = {});
