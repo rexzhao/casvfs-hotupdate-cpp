@@ -83,6 +83,42 @@ void write_varint_u64(BinWriter& w, uint64_t v) {
     w.write_u8(static_cast<uint8_t>(v));
 }
 
+size_t varint_size_u64(uint64_t v) noexcept {
+    size_t n = 1;
+    while (v >= 0x80u) {
+        v >>= 7;
+        ++n;
+    }
+    return n;
+}
+
+size_t estimate_pack_table_bytes(const std::vector<PackVolumeEntry>& pack_table) noexcept {
+    size_t total = varint_size_u64(pack_table.size());
+    for (const auto& pv : pack_table) {
+        total += pv.pack_hash.size() + varint_size_u64(pv.byte_size) + 1u;
+    }
+    return total;
+}
+
+size_t estimate_envelope_shard_bytes(const EnvelopeShard& shard) noexcept {
+    // key_id(4) + shard_version(4) + dp_count(4) + plain_flags(1) + plain_raw_len(4) + blob_len(4)
+    size_t total = 21u + shard.cipher_blob.size();
+    for (const auto& dp : shard.download_plan) {
+        total += 32u + varint_size_u64(dp.remote_pack_idx) +
+                 varint_size_u64(dp.remote_offset) + varint_size_u64(dp.comp_len);
+    }
+    return total;
+}
+
+size_t estimate_manifest_bytes(const Manifest& m) noexcept {
+    // magic(4) + fmt_ver(4) + version(4) + salt_id(4) + shard_count(4)
+    size_t total = 20u + estimate_pack_table_bytes(m.pack_table);
+    for (const auto& sh : m.shards) {
+        total += estimate_envelope_shard_bytes(sh);
+    }
+    return total;
+}
+
 bool read_varint_u64(BinReader& r, uint64_t& out) {
     uint64_t result = 0;
     for (unsigned i = 0; i < 10; ++i) {
@@ -834,65 +870,83 @@ std::vector<std::vector<FileEntry>> split_entries_sorted_cdc(std::vector<FileEnt
 
 Hash32 compute_plan_meta_hash(const std::vector<DownloadPlanEntry>& download_plan) {
     Blake3Hasher h;
+    constexpr size_t kEntryBytes   = 36u; // 32B chunk_id + 4B comp_len
+    constexpr size_t kBatchEntries = 112u; // 4032 bytes on stack
+    uint8_t buf[kBatchEntries * kEntryBytes];
+    size_t pos = 0;
     for (const auto& dp : download_plan) {
-        h.update(dp.chunk_id.data(), dp.chunk_id.size());
-        const uint8_t le[4] = {
-            static_cast<uint8_t>(dp.comp_len & 0xFFu),
-            static_cast<uint8_t>((dp.comp_len >> 8) & 0xFFu),
-            static_cast<uint8_t>((dp.comp_len >> 16) & 0xFFu),
-            static_cast<uint8_t>((dp.comp_len >> 24) & 0xFFu),
-        };
-        h.update(le, sizeof(le));
+        std::memcpy(buf + pos, dp.chunk_id.data(), 32u);
+        buf[pos + 32u] = static_cast<uint8_t>(dp.comp_len & 0xFFu);
+        buf[pos + 33u] = static_cast<uint8_t>((dp.comp_len >> 8) & 0xFFu);
+        buf[pos + 34u] = static_cast<uint8_t>((dp.comp_len >> 16) & 0xFFu);
+        buf[pos + 35u] = static_cast<uint8_t>((dp.comp_len >> 24) & 0xFFu);
+        pos += kEntryBytes;
+        if (pos == sizeof(buf)) {
+            h.update(buf, pos);
+            pos = 0;
+        }
     }
+    if (pos > 0) h.update(buf, pos);
     return h.finalize();
 }
 
 ShardKey16 compute_shard_key(const EnvelopeShard& shard,
                              const std::vector<PackVolumeEntry>& pack_table) {
     static constexpr char kDomain[] = "casvfs:shard_key:v1";
-    Blake3Hasher h;
-    auto update_u8 = [&](uint8_t v) { h.update(&v, 1); };
-    auto update_u32 = [&](uint32_t v) {
-        const uint8_t b[4] = {
-            static_cast<uint8_t>(v & 0xFFu),
-            static_cast<uint8_t>((v >> 8) & 0xFFu),
-            static_cast<uint8_t>((v >> 16) & 0xFFu),
-            static_cast<uint8_t>((v >> 24) & 0xFFu),
-        };
-        h.update(b, sizeof(b));
+    auto put_le32 = [](uint8_t* dst, uint32_t v) noexcept {
+        dst[0] = static_cast<uint8_t>(v & 0xFFu);
+        dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
     };
-    auto update_u64 = [&](uint64_t v) {
-        const uint8_t b[8] = {
-            static_cast<uint8_t>(v & 0xFFu),
-            static_cast<uint8_t>((v >> 8) & 0xFFu),
-            static_cast<uint8_t>((v >> 16) & 0xFFu),
-            static_cast<uint8_t>((v >> 24) & 0xFFu),
-            static_cast<uint8_t>((v >> 32) & 0xFFu),
-            static_cast<uint8_t>((v >> 40) & 0xFFu),
-            static_cast<uint8_t>((v >> 48) & 0xFFu),
-            static_cast<uint8_t>((v >> 56) & 0xFFu),
-        };
-        h.update(b, sizeof(b));
+    auto put_le64 = [](uint8_t* dst, uint64_t v) noexcept {
+        dst[0] = static_cast<uint8_t>(v & 0xFFu);
+        dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        dst[4] = static_cast<uint8_t>((v >> 32) & 0xFFu);
+        dst[5] = static_cast<uint8_t>((v >> 40) & 0xFFu);
+        dst[6] = static_cast<uint8_t>((v >> 48) & 0xFFu);
+        dst[7] = static_cast<uint8_t>((v >> 56) & 0xFFu);
     };
 
-    h.update(reinterpret_cast<const uint8_t*>(kDomain), sizeof(kDomain) - 1);
-    update_u32(shard.key_id);
-    update_u32(shard.shard_version);
-    update_u8(shard.plain_flags);
-    update_u32(shard.plain_raw_len);
-    update_u32(static_cast<uint32_t>(shard.cipher_blob.size()));
+    Blake3Hasher h;
+    constexpr size_t kDomainLen = sizeof(kDomain) - 1u;
+    uint8_t hdr[kDomainLen + 17u];
+    std::memcpy(hdr, kDomain, kDomainLen);
+    put_le32(hdr + kDomainLen, shard.key_id);
+    put_le32(hdr + kDomainLen + 4u, shard.shard_version);
+    hdr[kDomainLen + 8u] = shard.plain_flags;
+    put_le32(hdr + kDomainLen + 9u, shard.plain_raw_len);
+    put_le32(hdr + kDomainLen + 13u, static_cast<uint32_t>(shard.cipher_blob.size()));
+    h.update(hdr, sizeof(hdr));
+
     if (!shard.cipher_blob.empty()) {
         h.update(shard.cipher_blob.data(), shard.cipher_blob.size());
     }
-    update_u32(static_cast<uint32_t>(shard.download_plan.size()));
+
+    uint8_t dp_count_le[4];
+    put_le32(dp_count_le, static_cast<uint32_t>(shard.download_plan.size()));
+    h.update(dp_count_le, sizeof(dp_count_le));
+
+    constexpr size_t kDpBytes      = 60u; // 32B chunk_id + 16B pack_hash + 8B offset + 4B comp_len
+    constexpr size_t kBatchEntries = 64u; // 3840 bytes on stack
+    uint8_t buf[kBatchEntries * kDpBytes];
+    size_t pos = 0;
     for (const auto& dp : shard.download_plan) {
         if (dp.remote_pack_idx >= pack_table.size()) return ShardKey16{};
-        h.update(dp.chunk_id.data(), dp.chunk_id.size());
+        std::memcpy(buf + pos, dp.chunk_id.data(), 32u);
         const auto& ph = pack_table[dp.remote_pack_idx].pack_hash;
-        h.update(ph.data(), ph.size());
-        update_u64(dp.remote_offset);
-        update_u32(dp.comp_len);
+        std::memcpy(buf + pos + 32u, ph.data(), 16u);
+        put_le64(buf + pos + 48u, dp.remote_offset);
+        put_le32(buf + pos + 56u, dp.comp_len);
+        pos += kDpBytes;
+        if (pos == sizeof(buf)) {
+            h.update(buf, pos);
+            pos = 0;
+        }
     }
+    if (pos > 0) h.update(buf, pos);
 
     const Hash32 digest = h.finalize();
     ShardKey16 out{};
@@ -954,32 +1008,63 @@ bool open_key_shards(const Manifest& manifest,
     return true;
 }
 
-std::vector<uint8_t> serialize_manifest(const Manifest& m) {
-    if (m.shards.size() > kMaxManifestShards) return {};
-    if (!detail::validate_pack_table(m.pack_table)) return {};
+namespace detail {
 
-    std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
-    seen_keys.reserve(m.shards.size());
-    for (size_t i = 0; i < m.shards.size(); ++i) {
-        if (i > 0 && m.shards[i].key_id < m.shards[i - 1].key_id) return {};
-        if (!detail::validate_plan_against_pack_table(m.pack_table, m.shards[i].download_plan)) {
-            return {};
+std::vector<uint8_t> serialize_manifest_internal(const Manifest& m,
+                                                 std::vector<ShardKey16>* out_shard_keys,
+                                                 bool verify_unique_keys,
+                                                 std::vector<uint8_t>* scratch_buf) {
+    if (out_shard_keys) out_shard_keys->clear();
+    if (m.shards.size() > kMaxManifestShards) return {};
+    if (!validate_pack_table(m.pack_table)) return {};
+
+    if (verify_unique_keys || out_shard_keys != nullptr) {
+        std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
+        if (verify_unique_keys) seen_keys.reserve(m.shards.size());
+        std::vector<ShardKey16> keys;
+        if (out_shard_keys) keys.reserve(m.shards.size());
+        for (size_t i = 0; i < m.shards.size(); ++i) {
+            if (i > 0 && m.shards[i].key_id < m.shards[i - 1].key_id) return {};
+            if (!validate_plan_against_pack_table(m.pack_table, m.shards[i].download_plan)) {
+                return {};
+            }
+            const ShardKey16 sk = compute_shard_key(m.shards[i], m.pack_table);
+            if (verify_unique_keys && !seen_keys.insert(sk).second) return {};
+            if (out_shard_keys) keys.push_back(sk);
         }
-        const ShardKey16 sk = compute_shard_key(m.shards[i], m.pack_table);
-        if (!seen_keys.insert(sk).second) return {};
+        if (out_shard_keys) *out_shard_keys = std::move(keys);
+    } else {
+        for (size_t i = 1; i < m.shards.size(); ++i) {
+            if (m.shards[i].key_id < m.shards[i - 1].key_id) return {};
+        }
     }
 
-    BinWriter w;
+    BinWriter w = scratch_buf ? BinWriter(std::move(*scratch_buf)) : BinWriter();
+    w.reserve(estimate_manifest_bytes(m));
     w.write_u32(kManifestMagic);
     w.write_u32(kManifestFmtVer);
     w.write_u32(m.version);
     w.write_u32(m.salt_id);
-    if (!detail::write_pack_table(w, m.pack_table)) return {};
+    if (!write_pack_table(w, m.pack_table)) {
+        if (out_shard_keys) out_shard_keys->clear();
+        if (scratch_buf) *scratch_buf = w.take();
+        return {};
+    }
     w.write_u32(static_cast<uint32_t>(m.shards.size()));
     for (const auto& sh : m.shards) {
-        if (!detail::write_envelope_shard(w, sh, m.pack_table)) return {};
+        if (!write_envelope_shard(w, sh, m.pack_table)) {
+            if (out_shard_keys) out_shard_keys->clear();
+            if (scratch_buf) *scratch_buf = w.take();
+            return {};
+        }
     }
     return w.take();
+}
+
+} // namespace detail
+
+std::vector<uint8_t> serialize_manifest(const Manifest& m) {
+    return detail::serialize_manifest_internal(m, nullptr, true);
 }
 
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {

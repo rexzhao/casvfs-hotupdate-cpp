@@ -10,7 +10,11 @@
 #include <string>
 #include <vector>
 
-namespace casvfs::detail {
+namespace casvfs {
+
+struct PatchManifest;
+
+namespace detail {
 
 // Authenticates the envelope header fields and its download_plan alongside the AEAD payload.
 std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
@@ -18,8 +22,35 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
                                    const std::vector<DownloadPlanEntry>& download_plan);
 
 void write_varint_u64(binio::BinWriter& w, uint64_t v);
+size_t varint_size_u64(uint64_t v) noexcept;
 bool read_varint_u64(binio::BinReader& r, uint64_t& out);
 bool read_varint_u32(binio::BinReader& r, uint32_t& out);
+
+// Exact serialized byte size helpers for pre-reserving BinWriter buffers.
+size_t estimate_pack_table_bytes(const std::vector<PackVolumeEntry>& pack_table) noexcept;
+size_t estimate_envelope_shard_bytes(const EnvelopeShard& shard) noexcept;
+size_t estimate_manifest_bytes(const Manifest& m) noexcept;
+
+// Internal CMNF v13 serializer that can optionally emit per-shard ShardKey16 values, skip
+// redundant uniqueness hashing when the caller has already verified unique target_shard_keys,
+// and reuse a caller-supplied scratch buffer to avoid repeated large-block OS allocations.
+std::vector<uint8_t> serialize_manifest_internal(const Manifest& m,
+                                                 std::vector<ShardKey16>* out_shard_keys,
+                                                 bool verify_unique_keys,
+                                                 std::vector<uint8_t>* scratch_buf = nullptr);
+
+// Internal keyless merge step allowing a multi-step patch chain to reuse the verified hash,
+// ShardKey16 vector, scratch serialization buffer, and (when `movable_base` is non-null) move
+// reused shards directly out of a temporary intermediate Manifest instead of deep-copying them.
+bool merge_patch_step(const Manifest& base,
+                      Manifest* movable_base,
+                      const Hash32* precomputed_base_hash,
+                      const std::vector<ShardKey16>* precomputed_base_keys,
+                      const PatchManifest& patch,
+                      Manifest& out,
+                      std::string* why,
+                      std::vector<uint8_t>* out_bytes,
+                      std::vector<uint8_t>* scratch_buf = nullptr);
 
 // Validates pack_table (strictly ascending unique pack_hash, valid flags).
 bool validate_pack_table(const std::vector<PackVolumeEntry>& pack_table);
@@ -61,4 +92,5 @@ bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
                                       const std::vector<DownloadPlanEntry>& download_plan,
                                       CompactEnvelopeData& out);
 
-} // namespace casvfs::detail
+} // namespace detail
+} // namespace casvfs

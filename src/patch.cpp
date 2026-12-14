@@ -33,7 +33,9 @@ bool read_whole_patch_file(const std::string& path, std::vector<uint8_t>& out) {
         ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(sz)));
 }
 
-bool validate_patch_structure(const PatchManifest& p) {
+bool validate_patch_structure(const PatchManifest& p,
+                              std::vector<ShardKey16>* out_new_shard_keys = nullptr) {
+    if (out_new_shard_keys) out_new_shard_keys->clear();
     if (p.base_version == 0 || p.target_version == 0 || p.base_version == p.target_version ||
         p.patch_id == 0) {
         return false;
@@ -50,6 +52,8 @@ bool validate_patch_structure(const PatchManifest& p) {
         }
     }
 
+    std::vector<ShardKey16> new_keys;
+    if (out_new_shard_keys) new_keys.reserve(p.new_shards.size());
     size_t prev_pos = 0;
     bool have_prev = false;
     for (const auto& sh : p.new_shards) {
@@ -62,9 +66,11 @@ bool validate_patch_structure(const PatchManifest& p) {
         if (have_prev && it->second <= prev_pos) {
             return false; // duplicate or out-of-order new_shard relative to target_shard_keys
         }
+        if (out_new_shard_keys) new_keys.push_back(sk);
         prev_pos = it->second;
         have_prev = true;
     }
+    if (out_new_shard_keys) *out_new_shard_keys = std::move(new_keys);
     return true;
 }
 
@@ -73,7 +79,14 @@ bool validate_patch_structure(const PatchManifest& p) {
 std::vector<uint8_t> serialize_patch_manifest(const PatchManifest& p) {
     if (!validate_patch_structure(p)) return {};
 
+    size_t est = 24u + 64u + detail::estimate_pack_table_bytes(p.target_pack_table) +
+                 4u + p.target_shard_keys.size() * sizeof(ShardKey16) + 4u;
+    for (const auto& sh : p.new_shards) {
+        est += detail::estimate_envelope_shard_bytes(sh);
+    }
+
     BinWriter w;
+    w.reserve(est);
     w.write_u32(kPatchMagic);
     w.write_u32(kPatchFmtVer);
     w.write_u32(p.base_version);
@@ -177,11 +190,17 @@ bool peek_patch_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ver) 
     return true;
 }
 
-bool merge_patch(const Manifest& base,
-                 const PatchManifest& patch,
-                 Manifest& out,
-                 std::string* why,
-                 std::vector<uint8_t>* out_bytes) {
+namespace detail {
+
+bool merge_patch_step(const Manifest& base,
+                      Manifest* movable_base,
+                      const Hash32* precomputed_base_hash,
+                      const std::vector<ShardKey16>* precomputed_base_keys,
+                      const PatchManifest& patch,
+                      Manifest& out,
+                      std::string* why,
+                      std::vector<uint8_t>* out_bytes,
+                      std::vector<uint8_t>* scratch_buf) {
     if (out_bytes) out_bytes->clear();
     auto fail = [&](std::string msg) {
         if (why) *why = std::move(msg);
@@ -196,17 +215,36 @@ bool merge_patch(const Manifest& base,
         return fail("patch has invalid base/target version endpoints");
     }
 
-    // 1. Authenticate base manifest exact BLAKE3.
-    const std::vector<uint8_t> base_bytes = serialize_manifest(base);
-    if (base_bytes.empty()) {
-        return fail("base manifest cannot be serialized canonically");
-    }
-    const Hash32 base_hash = blake3_hash(base_bytes.data(), base_bytes.size());
-    if (base_hash != patch.base_manifest_blake3) {
-        return fail("base manifest BLAKE3 does not match patch.base_manifest_blake3");
+    std::vector<uint8_t> local_scratch;
+    std::vector<uint8_t>* scratch = scratch_buf ? scratch_buf : &local_scratch;
+
+    // 1. Authenticate base manifest exact BLAKE3 and collect its ShardKey16s in a single pass
+    //    (or reuse the verified hash & keys carried forward from the previous step of a chain).
+    std::vector<ShardKey16> computed_base_keys;
+    const std::vector<ShardKey16>* base_keys = nullptr;
+    if (precomputed_base_hash != nullptr && precomputed_base_keys != nullptr &&
+        precomputed_base_keys->size() == base.shards.size()) {
+        if (*precomputed_base_hash != patch.base_manifest_blake3) {
+            return fail("base manifest BLAKE3 does not match patch.base_manifest_blake3");
+        }
+        base_keys = precomputed_base_keys;
+    } else {
+        std::vector<uint8_t> base_bytes =
+            serialize_manifest_internal(base, &computed_base_keys, true, scratch);
+        if (base_bytes.empty()) {
+            return fail("base manifest cannot be serialized canonically");
+        }
+        const Hash32 base_hash = blake3_hash(base_bytes.data(), base_bytes.size());
+        // Recycle the serialized base buffer for the merged output below.
+        *scratch = std::move(base_bytes);
+        if (base_hash != patch.base_manifest_blake3) {
+            return fail("base manifest BLAKE3 does not match patch.base_manifest_blake3");
+        }
+        base_keys = &computed_base_keys;
     }
 
-    if (!validate_patch_structure(patch)) {
+    std::vector<ShardKey16> new_shard_keys;
+    if (!validate_patch_structure(patch, &new_shard_keys)) {
         return fail("patch structure validation failed");
     }
 
@@ -217,21 +255,23 @@ bool merge_patch(const Manifest& base,
         target_pack_idx[patch.target_pack_table[i].pack_hash] = static_cast<uint32_t>(i);
     }
 
-    // 3. Index base shards and patch new_shards by ShardKey16.
+    // 3. Index base shards and patch new_shards by their already-computed ShardKey16s.
     std::unordered_map<ShardKey16, size_t, ShardKey16Hash> base_shard_map;
-    base_shard_map.reserve(base.shards.size());
-    for (size_t i = 0; i < base.shards.size(); ++i) {
-        base_shard_map[compute_shard_key(base.shards[i], base.pack_table)] = i;
+    base_shard_map.reserve(base_keys->size());
+    for (size_t i = 0; i < base_keys->size(); ++i) {
+        base_shard_map[(*base_keys)[i]] = i;
     }
 
     std::unordered_map<ShardKey16, size_t, ShardKey16Hash> new_shard_map;
-    new_shard_map.reserve(patch.new_shards.size());
-    for (size_t i = 0; i < patch.new_shards.size(); ++i) {
-        new_shard_map[compute_shard_key(patch.new_shards[i], patch.target_pack_table)] = i;
+    new_shard_map.reserve(new_shard_keys.size());
+    for (size_t i = 0; i < new_shard_keys.size(); ++i) {
+        new_shard_map[new_shard_keys[i]] = i;
     }
 
     // 4. Assemble target shards in exact target_shard_keys order, remapping remote_pack_idx for
     //    reused base shards without decrypting anything.
+    //    Because validate_patch_structure proved target_shard_keys has no duplicates, each base
+    //    shard is referenced at most once and can be moved directly when movable_base is provided.
     Manifest merged{};
     merged.version    = patch.target_version;
     merged.salt_id    = patch.salt_id;
@@ -250,7 +290,11 @@ bool merge_patch(const Manifest& base,
                 return fail("missing shard referenced by patch.target_shard_keys[" +
                             std::to_string(i) + "]");
             }
-            sh = base.shards[bit->second];
+            if (movable_base != nullptr) {
+                sh = std::move(movable_base->shards[bit->second]);
+            } else {
+                sh = base.shards[bit->second];
+            }
             for (auto& dp : sh.download_plan) {
                 if (dp.remote_pack_idx >= base.pack_table.size()) {
                     return fail("base shard has out-of-range remote_pack_idx");
@@ -270,18 +314,36 @@ bool merge_patch(const Manifest& base,
     }
 
     // 5. Serialize merged CMNF v13 and enforce exact byte-for-byte BLAKE3 identity.
-    std::vector<uint8_t> merged_bytes = serialize_manifest(merged);
+    //    ShardKey16 uniqueness is already guaranteed because target_shard_keys is unique and
+    //    pack_hash-preserving index remapping leaves ShardKey16 invariant.
+    std::vector<uint8_t> merged_bytes = serialize_manifest_internal(merged, nullptr, false, scratch);
     if (merged_bytes.empty()) {
         return fail("merged manifest failed canonical serialization");
     }
     const Hash32 merged_hash = blake3_hash(merged_bytes.data(), merged_bytes.size());
     if (merged_hash != patch.target_manifest_blake3) {
+        *scratch = std::move(merged_bytes);
         return fail("merged manifest BLAKE3 mismatch (tampered or mismatched target_manifest_blake3)");
     }
 
     out = std::move(merged);
-    if (out_bytes) *out_bytes = std::move(merged_bytes);
+    if (out_bytes) {
+        *out_bytes = std::move(merged_bytes);
+    } else if (scratch_buf) {
+        *scratch_buf = std::move(merged_bytes);
+    }
     return true;
+}
+
+} // namespace detail
+
+bool merge_patch(const Manifest& base,
+                 const PatchManifest& patch,
+                 Manifest& out,
+                 std::string* why,
+                 std::vector<uint8_t>* out_bytes) {
+    return detail::merge_patch_step(base, nullptr, nullptr, nullptr, patch, out, why, out_bytes,
+                                    nullptr);
 }
 
 bool load_release_snapshot(const std::string& manifest_path,

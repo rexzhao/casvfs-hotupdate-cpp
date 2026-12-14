@@ -707,6 +707,21 @@ struct OpenEntryBox {
     }
 };
 
+// Keyless merged CMNF fmt 13 Manifest (and canonical serialized bytes) cached on casvfs_target_t
+// so plan_build, casvfs_target_manifest (two-call idiom), and activate_target_persist reuse a
+// single keyless patch-chain merge. Immutable once published; cleared on add_patch,
+// casvfs_target_release_cache, and target destruction.
+struct ResolvedTargetCache {
+    uint32_t             base_version     = 0;
+    uint32_t             tip_version      = 0;
+    size_t               shard_count      = 0;
+    size_t               patch_count      = 0;
+    Manifest             merged_manifest;
+    std::vector<uint8_t> merged_bytes;
+    Hash32               merged_hash{};
+    bool                 has_merged_bytes = false;
+};
+
 // Reusable decoded file table cached on casvfs_target_t during an active update/streaming window.
 // Built lazily on the first casvfs_plan_build() for a target, validated against the keyring digest
 // on every reuse, and discarded on casvfs_target_add_patch / casvfs_target_release_cache / destroy.
@@ -716,17 +731,20 @@ struct TargetPlanCache {
         uint32_t file_idx = 0;
     };
 
-    uint32_t                         base_version = 0;
-    uint32_t                         tip_version  = 0;
-    size_t                           shard_count  = 0;
-    size_t                           patch_count  = 0;
-    Hash32                           keyring_digest{};
-    // Owns the keyless-merged CMNF fmt 13 Manifest so `envelopes[*].download_plan` and
-    // `envelopes[*].pack_table` pointers remain valid for the lifetime of this cache.
-    Manifest                         merged_manifest;
-    std::vector<CompactEnvelopeData> envelopes;
-    // All unlocked files in `merged_manifest`, sorted strictly ascending by virtual_path.
-    std::vector<MergedEntry>         sorted_files;
+    uint32_t                                   base_version = 0;
+    uint32_t                                   tip_version  = 0;
+    size_t                                     shard_count  = 0;
+    size_t                                     patch_count  = 0;
+    Hash32                                     keyring_digest{};
+    // Shared immutable keyless-merged CMNF fmt 13 Manifest so `envelopes[*].download_plan` and
+    // `envelopes[*].pack_table` pointers remain valid for the lifetime of this cache without
+    // duplicating `merged_manifest` across plan, manifest export, and activation.
+    std::shared_ptr<const ResolvedTargetCache> resolved;
+    std::vector<CompactEnvelopeData>           envelopes;
+    // All unlocked files in `resolved->merged_manifest`, sorted strictly ascending by virtual_path.
+    std::vector<MergedEntry>                   sorted_files;
+
+    const Manifest& merged_manifest() const noexcept { return resolved->merged_manifest; }
 
     std::string_view entry_path(const MergedEntry& me) const noexcept {
         const auto& env = envelopes[me.env_idx];

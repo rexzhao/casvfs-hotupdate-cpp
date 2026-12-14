@@ -17,6 +17,11 @@ namespace binio {
 
 class BinWriter {
 public:
+    BinWriter() = default;
+    explicit BinWriter(std::vector<uint8_t>&& reuse) noexcept : buf_(std::move(reuse)) {
+        buf_.clear();
+    }
+    void reserve(size_t n) { buf_.reserve(n); }
     void write_u8(uint8_t v) { buf_.push_back(v); }
     void write_u16(uint16_t v) {
         buf_.push_back(static_cast<uint8_t>(v & 0xFFu));

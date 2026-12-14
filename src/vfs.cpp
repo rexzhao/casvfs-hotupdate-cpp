@@ -1,6 +1,7 @@
 #include "casvfs/vfs.hpp"
 #include "casvfs/casvfs_c.h"
 #include "compact_file_table.hpp"
+#include "manifest_internal.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
 #include "casvfs/codec.hpp"
@@ -173,11 +174,18 @@ bool ReleaseTarget::resolve_merged(Manifest& out,
         out = base;
         return true;
     }
-    Manifest cur = base;
+    Manifest cur{};
+    std::vector<uint8_t> scratch_bytes;
     for (size_t i = 0; i < patches.size(); ++i) {
         Manifest next{};
         std::vector<uint8_t>* step_bytes = (i + 1 == patches.size()) ? out_bytes : nullptr;
-        if (!merge_patch(cur, patches[i], next, why, step_bytes)) {
+        const Manifest& src = (i == 0) ? base : cur;
+        Manifest* movable_src = (i == 0) ? nullptr : &cur;
+        const Hash32* prev_hash = (i == 0) ? nullptr : &patches[i - 1].target_manifest_blake3;
+        const std::vector<ShardKey16>* prev_keys =
+            (i == 0) ? nullptr : &patches[i - 1].target_shard_keys;
+        if (!detail::merge_patch_step(src, movable_src, prev_hash, prev_keys, patches[i], next,
+                                      why, step_bytes, &scratch_bytes)) {
             return false;
         }
         cur = std::move(next);
@@ -189,6 +197,96 @@ bool ReleaseTarget::resolve_merged(Manifest& out,
 bool ReleaseTarget::validate(std::string* why) const {
     Manifest tmp{};
     return resolve_merged(tmp, why);
+}
+
+bool resolve_target_cached(const ReleaseTarget& target,
+                           bool require_bytes,
+                           std::shared_ptr<const ResolvedTargetCache>& cache_slot,
+                           std::mutex& cache_mu,
+                           std::shared_ptr<const ResolvedTargetCache>& out,
+                           std::string* why,
+                           int32_t* out_err_code) {
+    out.reset();
+    auto fail = [&](int32_t code, std::string msg) {
+        if (out_err_code) *out_err_code = code;
+        if (why) *why = std::move(msg);
+        return false;
+    };
+    if (!target.is_contiguous()) {
+        std::string cwhy;
+        patches_version_contiguous(target.base, target.patches, &cwhy);
+        return fail(CASVFS_ERR_INVALID_ARG, std::move(cwhy));
+    }
+
+    const uint32_t tip_ver = target.tip_version();
+    auto matches_target = [&](const std::shared_ptr<const ResolvedTargetCache>& r) -> bool {
+        if (!r) return false;
+        if (r->base_version != target.base.version || r->tip_version != tip_ver ||
+            r->shard_count != target.base.shards.size() ||
+            r->patch_count != target.patches.size()) {
+            return false;
+        }
+        if (!target.patches.empty()) {
+            if (!r->has_merged_bytes || r->merged_hash != target.patches.back().target_manifest_blake3) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    {
+        std::lock_guard<std::mutex> cg(cache_mu);
+        if (matches_target(cache_slot) && (!require_bytes || cache_slot->has_merged_bytes)) {
+            out = cache_slot;
+            if (out_err_code) *out_err_code = CASVFS_OK;
+            return true;
+        }
+    }
+
+    auto built = std::make_shared<ResolvedTargetCache>();
+    built->base_version = target.base.version;
+    built->tip_version  = tip_ver;
+    built->shard_count  = target.base.shards.size();
+    built->patch_count  = target.patches.size();
+
+    if (target.patches.empty()) {
+        if (require_bytes) {
+            std::vector<uint8_t> bytes = serialize_manifest(target.base);
+            if (bytes.empty()) {
+                return fail(CASVFS_ERR_CORRUPT,
+                            "base manifest could not be serialized canonically");
+            }
+            built->merged_hash      = blake3_hash(bytes.data(), bytes.size());
+            built->merged_bytes     = std::move(bytes);
+            built->has_merged_bytes = true;
+        }
+        built->merged_manifest = target.base;
+    } else {
+        std::string mwhy;
+        if (!target.resolve_merged(built->merged_manifest, &mwhy, &built->merged_bytes)) {
+            return fail(CASVFS_ERR_CORRUPT, std::move(mwhy));
+        }
+        if (built->merged_bytes.empty()) {
+            return fail(CASVFS_ERR_INTERNAL,
+                        "failed to serialize merged CMNF fmt 13 manifest");
+        }
+        built->merged_hash      = target.patches.back().target_manifest_blake3;
+        built->has_merged_bytes = true;
+    }
+
+    {
+        std::lock_guard<std::mutex> cg(cache_mu);
+        if (!matches_target(cache_slot) ||
+            (built->has_merged_bytes && !cache_slot->has_merged_bytes)) {
+            cache_slot = built;
+            out        = std::move(built);
+        } else {
+            out = cache_slot;
+        }
+    }
+
+    if (out_err_code) *out_err_code = CASVFS_OK;
+    return true;
 }
 
 bool serialize_release_target_manifest(const ReleaseTarget& target,
@@ -853,15 +951,31 @@ bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
 }
 
 bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
+    Manifest merged{};
+    if (!target.resolve_merged(merged, why)) return false;
+    return activate_target_with_resolved(target, merged, why);
+}
+
+bool CasVfs::activate_target_cached(const ReleaseTarget& target,
+                                    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+                                    std::mutex& cache_mu,
+                                    std::string* why) {
+    std::shared_ptr<const ResolvedTargetCache> resolved;
+    if (!resolve_target_cached(target, false, resolved_slot, cache_mu, resolved, why)) {
+        return false;
+    }
+    return activate_target_with_resolved(target, resolved->merged_manifest, why);
+}
+
+bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
+                                           const Manifest& merged,
+                                           std::string* why) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
 
     const auto fail = [&](std::string message) {
         if (why) *why = std::move(message);
         return false;
     };
-
-    Manifest merged{};
-    if (!target.resolve_merged(merged, why)) return false;
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
@@ -911,10 +1025,12 @@ bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     if (!same_base) {
         if (store_.has_seed()) {
             const Hash32& fp = store_.seed_fingerprint();
-            if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
-                                                fp.size())) {
-                manifest_persistence_uncertain_ = true;
-                return fail("seed_binding.bin could not be written");
+            if (read_seed_binding(cfg_.storage_dir, fp) != BindingState::Match) {
+                if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
+                                                    fp.size())) {
+                    manifest_persistence_uncertain_ = true;
+                    return fail("seed_binding.bin could not be written");
+                }
             }
         }
         const std::string dst = current_manifest_path(cfg_.storage_dir);
@@ -968,8 +1084,6 @@ bool CasVfs::serialize_target_manifest(const ReleaseTarget& target,
 bool CasVfs::activate_target_persist(const ReleaseTarget& target,
                                      std::string* why,
                                      int32_t* out_err_code) {
-    std::lock_guard<std::mutex> update_lock(update_mu_);
-
     auto fail = [&](int32_t code, std::string msg) {
         if (out_err_code) *out_err_code = code;
         if (why) *why = std::move(msg);
@@ -988,6 +1102,46 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
     if (!target.resolve_merged(merged, &merge_why, &merged_bytes)) {
         return fail(CASVFS_ERR_CORRUPT, std::move(merge_why));
     }
+    if (merged_bytes.empty()) {
+        return fail(CASVFS_ERR_INTERNAL, "merged CMNF fmt 13 manifest could not be serialized");
+    }
+    const Hash32 merged_hash = target.patches.empty()
+        ? blake3_hash(merged_bytes.data(), merged_bytes.size())
+        : target.patches.back().target_manifest_blake3;
+    return activate_target_persist_with_resolved(target, merged, merged_bytes, merged_hash, why,
+                                                 out_err_code);
+}
+
+bool CasVfs::activate_target_persist_cached(
+    const ReleaseTarget& target,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    std::string* why,
+    int32_t* out_err_code) {
+    std::shared_ptr<const ResolvedTargetCache> resolved;
+    if (!resolve_target_cached(target, true, resolved_slot, cache_mu, resolved, why,
+                               out_err_code)) {
+        return false;
+    }
+    return activate_target_persist_with_resolved(
+        target, resolved->merged_manifest, resolved->merged_bytes, resolved->merged_hash, why,
+        out_err_code);
+}
+
+bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
+                                                   const Manifest& merged,
+                                                   const std::vector<uint8_t>& merged_bytes,
+                                                   const Hash32& merged_hash,
+                                                   std::string* why,
+                                                   int32_t* out_err_code) {
+    (void)target;
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+
+    auto fail = [&](int32_t code, std::string msg) {
+        if (out_err_code) *out_err_code = code;
+        if (why) *why = std::move(msg);
+        return false;
+    };
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
@@ -1029,7 +1183,6 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
     if (merged_bytes.empty()) {
         return fail(CASVFS_ERR_INTERNAL, "merged CMNF fmt 13 manifest could not be serialized");
     }
-    const Hash32 merged_hash = blake3_hash(merged_bytes.data(), merged_bytes.size());
 
     const bool same_base =
         has_current_release_ && current_base_version_ == merged.version &&
@@ -1037,10 +1190,12 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
     if (!same_base) {
         if (store_.has_seed()) {
             const Hash32& fp = store_.seed_fingerprint();
-            if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
-                                                fp.size())) {
-                manifest_persistence_uncertain_ = true;
-                return fail(CASVFS_ERR_IO, "seed_binding.bin could not be written");
+            if (read_seed_binding(cfg_.storage_dir, fp) != BindingState::Match) {
+                if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
+                                                    fp.size())) {
+                    manifest_persistence_uncertain_ = true;
+                    return fail(CASVFS_ERR_IO, "seed_binding.bin could not be written");
+                }
             }
         }
         const std::string dst = current_manifest_path(cfg_.storage_dir);
@@ -1321,6 +1476,19 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
     const SyncFilter& filter,
     const SyncPlanOptions& opts,
     std::string* why) const {
+    std::shared_ptr<const ResolvedTargetCache> local_resolved;
+    return build_range_sync_plan_cached(target, cache_slot, local_resolved, cache_mu, filter, opts,
+                                        why);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    const SyncFilter& filter,
+    const SyncPlanOptions& opts,
+    std::string* why) const {
     auto fail = [&](std::string msg) -> std::vector<MergedRangeRequest> {
         if (why) *why = std::move(msg);
         return {};
@@ -1377,24 +1545,27 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
     }
 
     if (!cache) {
+        std::shared_ptr<const ResolvedTargetCache> resolved;
+        if (!resolve_target_cached(target, false, resolved_slot, cache_mu, resolved, why)) {
+            return {};
+        }
+
         auto built = std::make_shared<TargetPlanCache>();
         built->base_version   = target.base.version;
         built->tip_version    = tip_ver;
         built->shard_count    = target.base.shards.size();
         built->patch_count    = target.patches.size();
         built->keyring_digest = keyring_digest;
+        built->resolved       = std::move(resolved);
 
-        if (!target.resolve_merged(built->merged_manifest, why)) {
-            return {};
-        }
-
+        const Manifest& merged_m = built->merged_manifest();
         // Open all unlockable shards of the keyless-merged CMNF fmt 13 Manifest.
-        built->envelopes.reserve(built->merged_manifest.shards.size());
-        for (const auto& sh : built->merged_manifest.shards) {
+        built->envelopes.reserve(merged_m.shards.size());
+        for (const auto& sh : merged_m.shards) {
             Key32 k{};
             if (!keyring_.get_key(sh.key_id, k)) continue;
             CompactEnvelopeData data;
-            if (!open_shard_compact(sh, built->merged_manifest.pack_table, k, data)) {
+            if (!open_shard_compact(sh, merged_m.pack_table, k, data)) {
                 return fail("shard for key_id=" + std::to_string(sh.key_id) +
                             " failed to authenticate");
             }
@@ -1551,16 +1722,17 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
 
     // Locked shards from the keyless-merged CMNF fmt 13 Manifest (wholesale when unfiltered, or
     // named in locked_key_ids). Deleted locked files are already absent from merged_manifest.
-    for (const auto& sh : cache->merged_manifest.shards) {
+    const Manifest& merged_m = cache->merged_manifest();
+    for (const auto& sh : merged_m.shards) {
         Key32 key{};
         if (keyring_.get_key(sh.key_id, key)) continue;
         if (has_selector && locked_wanted.find(sh.key_id) == locked_wanted.end()) continue;
         for (const auto& dp : sh.download_plan) {
             if (!seen.insert(dp.chunk_id).second) continue;
-            if (dp.remote_pack_idx >= cache->merged_manifest.pack_table.size()) continue;
+            if (dp.remote_pack_idx >= merged_m.pack_table.size()) continue;
             if (!store_.has_chunk(dp.chunk_id)) {
                 missing.push_back(LocatedMissingChunk{
-                    dp, cache->merged_manifest.pack_table[dp.remote_pack_idx].pack_hash});
+                    dp, merged_m.pack_table[dp.remote_pack_idx].pack_hash});
             }
         }
     }

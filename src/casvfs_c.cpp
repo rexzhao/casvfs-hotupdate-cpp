@@ -34,8 +34,9 @@ struct casvfs_file {
 // a handle into the engine's state - would make "assemble the target for a version I am not
 // serving" impossible, which is the whole reason the type exists.
 struct TargetPlanCacheBox {
-    std::mutex                                mu;
-    std::shared_ptr<casvfs::TargetPlanCache>  cache;
+    std::mutex                                        mu;
+    std::shared_ptr<casvfs::TargetPlanCache>          cache;
+    std::shared_ptr<const casvfs::ResolvedTargetCache> resolved;
 };
 
 struct casvfs_target {
@@ -237,6 +238,7 @@ void detach_target_for_mutation(casvfs_target* target) {
     } else if (target->cache_box) {
         std::lock_guard<std::mutex> cg(target->cache_box->mu);
         target->cache_box->cache.reset();
+        target->cache_box->resolved.reset();
     }
 }
 
@@ -326,6 +328,7 @@ CASVFS_API void CASVFS_CALL casvfs_target_release_cache(casvfs_target_t* target)
     try {
         std::lock_guard<std::mutex> cg(target->cache_box->mu);
         target->cache_box->cache.reset();
+        target->cache_box->resolved.reset();
     } catch (...) {
     }
 }
@@ -354,6 +357,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
                                                       const casvfs_target_t* target) {
     if (!engine || !engine->impl || target == nullptr) return CASVFS_ERR_INVALID_ARG;
     try {
+        if (target->cache_box) {
+            return engine->impl->activate_target_cached(
+                       *target->value, target->cache_box->resolved, target->cache_box->mu)
+                       ? CASVFS_OK
+                       : CASVFS_ERR_INVALID_ARG;
+        }
         return engine->impl->activate_target(*target->value) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
     } catch (...) {
         return CASVFS_ERR_INTERNAL;
@@ -365,7 +374,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
     if (!engine || !engine->impl || target == nullptr) return CASVFS_ERR_INVALID_ARG;
     try {
         int32_t err_code = CASVFS_ERR_INTERNAL;
-        if (engine->impl->activate_target_persist(*target->value, nullptr, &err_code)) {
+        const bool ok = target->cache_box
+            ? engine->impl->activate_target_persist_cached(
+                  *target->value, target->cache_box->resolved, target->cache_box->mu, nullptr,
+                  &err_code)
+            : engine->impl->activate_target_persist(*target->value, nullptr, &err_code);
+        if (ok) {
             return CASVFS_OK;
         }
         return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
@@ -381,6 +395,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* tar
     if (target == nullptr || !out_len) return CASVFS_ERR_INVALID_ARG;
     if (!out_buf && cap > 0) return CASVFS_ERR_INVALID_ARG;
     try {
+        if (target->cache_box) {
+            std::shared_ptr<const casvfs::ResolvedTargetCache> resolved;
+            int32_t err_code = CASVFS_ERR_INTERNAL;
+            if (!casvfs::resolve_target_cached(*target->value, true, target->cache_box->resolved,
+                                               target->cache_box->mu, resolved, nullptr,
+                                               &err_code)) {
+                return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
+            }
+            const auto& bytes = resolved->merged_bytes;
+            *out_len = bytes.size();
+            if (!out_buf) return CASVFS_OK; // sizing call (cap == 0)
+            if (cap < bytes.size()) return CASVFS_ERR_INVALID_ARG;
+            if (!bytes.empty()) std::memcpy(out_buf, bytes.data(), bytes.size());
+            return CASVFS_OK;
+        }
         std::vector<uint8_t> bytes;
         int32_t err_code = CASVFS_ERR_INTERNAL;
         if (!casvfs::serialize_release_target_manifest(*target->value, bytes, nullptr, &err_code)) {
@@ -505,8 +534,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         std::vector<casvfs::MergedRangeRequest> ranges;
         if (plan->target_cache) {
             ranges = impl->build_range_sync_plan_cached(
-                *plan->target, plan->target_cache->cache, plan->target_cache->mu,
-                plan->filter, plan->opts, &why);
+                *plan->target, plan->target_cache->cache, plan->target_cache->resolved,
+                plan->target_cache->mu, plan->filter, plan->opts, &why);
         } else {
             ranges = impl->build_range_sync_plan(*plan->target, plan->filter,
                                                  plan->opts, &why);

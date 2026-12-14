@@ -122,7 +122,19 @@ bool serialize_release_target_manifest(const ReleaseTarget& target,
 struct FileTableSnapshot;
 struct OpenEntryBox;
 struct CompactEnvelopeData;
+struct ResolvedTargetCache;
 struct TargetPlanCache;
+
+// Resolves (or reuses) a keyless-merged CMNF fmt 13 snapshot cached by the caller (e.g.
+// casvfs_target_t). Immutable once published; cleared when the target is mutated or its cache is
+// explicitly released.
+bool resolve_target_cached(const ReleaseTarget& target,
+                           bool require_bytes,
+                           std::shared_ptr<const ResolvedTargetCache>& cache_slot,
+                           std::mutex& cache_mu,
+                           std::shared_ptr<const ResolvedTargetCache>& out,
+                           std::string* why = nullptr,
+                           int32_t* out_err_code = nullptr);
 
 // Immutable file snapshot. Its chunks stay GC-live while any copy of entry exists.
 // Handles may be destroyed after the VFS, but reads require a live originating VFS.
@@ -278,6 +290,14 @@ public:
         const SyncFilter& filter,
         const SyncPlanOptions& opts = SyncPlanOptions{},
         std::string* why = nullptr) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan_cached(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{},
+        std::string* why = nullptr) const;
 
     // Publishes a target: the base becomes the mounted release and the patches become its overlay.
     // Atomic from a reader's point of view - the table is built from the merged view and swapped
@@ -287,6 +307,10 @@ public:
     // decision, made with build_range_sync_plan first. It does authenticate: a chain that is not
     // contiguous, or an envelope that had a key and still would not open, is refused.
     bool activate_target(const ReleaseTarget& target, std::string* why = nullptr);
+    bool activate_target_cached(const ReleaseTarget& target,
+                                std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+                                std::mutex& cache_mu,
+                                std::string* why = nullptr);
 
     // Persistently activates a target: folds `target` via keyless merge_patch() into a single
     // canonical CMNF fmt 13 Manifest (byte-identical to CDN manifest/<hash>.bin, requiring ZERO
@@ -298,6 +322,11 @@ public:
     bool activate_target_persist(const ReleaseTarget& target,
                                  std::string* why = nullptr,
                                  int32_t* out_err_code = nullptr);
+    bool activate_target_persist_cached(const ReleaseTarget& target,
+                                        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+                                        std::mutex& cache_mu,
+                                        std::string* why = nullptr,
+                                        int32_t* out_err_code = nullptr);
 
     // Keyless serialization of the merged CMNF fmt 13 Manifest for `target` without modifying the
     // mounted engine or touching disk. Returned bytes are byte-for-byte identical to CDN's
@@ -466,6 +495,15 @@ private:
         const ReleaseTarget& target,
         const SyncFilter& filter,
         std::string* why = nullptr) const;
+    bool activate_target_with_resolved(const ReleaseTarget& target,
+                                       const Manifest& merged,
+                                       std::string* why);
+    bool activate_target_persist_with_resolved(const ReleaseTarget& target,
+                                               const Manifest& merged,
+                                               const std::vector<uint8_t>& merged_bytes,
+                                               const Hash32& merged_hash,
+                                               std::string* why,
+                                               int32_t* out_err_code);
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(

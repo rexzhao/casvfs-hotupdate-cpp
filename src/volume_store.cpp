@@ -241,30 +241,81 @@ AtomicReplaceStatus atomic_replace_file_status(const std::string& staging_path,
 
 AtomicReplaceStatus atomic_write_file_status(const std::string& path,
                                              const uint8_t* data, size_t len) {
+    if (len > 0 && data == nullptr) {
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
     const std::string tmp = make_staging_path(path);
     std::error_code ec;
-    {
-        std::ofstream ofs(fsutf8::path_from_utf8(tmp), std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            fs::remove(fsutf8::path_from_utf8(tmp), ec);
-            return AtomicReplaceStatus::FailedBeforeRename;
-        }
-        if (len > 0) {
-            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-            if (!ofs) {
-                ofs.close();
-                fs::remove(fsutf8::path_from_utf8(tmp), ec);
-                return AtomicReplaceStatus::FailedBeforeRename;
-            }
-        }
-        ofs.flush();
-        if (!ofs) {
-            ofs.close();
-            fs::remove(fsutf8::path_from_utf8(tmp), ec);
-            return AtomicReplaceStatus::FailedBeforeRename;
-        }
+    // Write and fsync on a single open handle so the staging file is not closed and reopened
+    // (which avoids extra open/close syscalls and duplicate AV scans on Windows).
+    constexpr size_t kWriteChunkBytes = 16u * 1024u * 1024u;
+#if defined(_WIN32)
+    const std::wstring wide_tmp = fsutf8::wide_from_utf8(tmp);
+    if (wide_tmp.empty()) {
+        return AtomicReplaceStatus::FailedBeforeRename;
     }
-    return atomic_replace_file_status(tmp, path);
+    HANDLE h = CreateFileW(wide_tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+    bool write_ok = true;
+    size_t offset = 0;
+    while (offset < len) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, kWriteChunkBytes));
+        DWORD written = 0;
+        if (!WriteFile(h, data + offset, chunk, &written, nullptr) || written == 0) {
+            write_ok = false;
+            break;
+        }
+        offset += static_cast<size_t>(written);
+    }
+    const bool flush_ok = write_ok && (FlushFileBuffers(h) != FALSE);
+    const bool close_ok = (CloseHandle(h) != FALSE);
+    if (!flush_ok || !close_ok) {
+        fs::remove(fsutf8::path_from_utf8(tmp), ec);
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+#else
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+    bool write_ok = true;
+    size_t offset = 0;
+    while (offset < len) {
+        const size_t chunk = std::min<size_t>(len - offset, kWriteChunkBytes);
+        ssize_t n;
+        do {
+            n = ::write(fd, data + offset, chunk);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            write_ok = false;
+            break;
+        }
+        offset += static_cast<size_t>(n);
+    }
+    bool sync_ok = false;
+    if (write_ok) {
+        int rc;
+        do { rc = ::fsync(fd); } while (rc < 0 && errno == EINTR);
+        sync_ok = (rc == 0);
+    }
+    const int close_rc = ::close(fd);
+    if (!sync_ok || close_rc != 0) {
+        fs::remove(fsutf8::path_from_utf8(tmp), ec);
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+#endif
+    if (!atomic_rename_path(tmp, path)) {
+        fs::remove(fsutf8::path_from_utf8(tmp), ec);
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+    // The file fsync above does not make the renamed directory entry durable.
+    if (!fsync_directory_path(fsutf8::path_from_utf8(path).parent_path())) {
+        return AtomicReplaceStatus::FailedAfterRename;
+    }
+    return AtomicReplaceStatus::Ok;
 }
 
 } // namespace
