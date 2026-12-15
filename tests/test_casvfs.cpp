@@ -36,9 +36,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -3917,7 +3921,9 @@ void append_quoted(std::wstring& out, const std::wstring& arg) {
 }
 
 int run_child_redirected(const std::string& exe, const std::vector<std::string>& args,
-                         const fs::path& capture) {
+                         const fs::path& capture, std::string& out_captured) {
+    out_captured.clear();
+
     std::wstring cmdline;
     append_quoted(cmdline, widen_arg(exe));
     for (const auto& a : args) {
@@ -3928,53 +3934,101 @@ int run_child_redirected(const std::string& exe, const std::vector<std::string>&
     SECURITY_ATTRIBUTES sa{};
     sa.nLength        = sizeof(sa);
     sa.bInheritHandle = TRUE;
-    HANDLE out_file = CreateFileW(widen_arg(capture.string()).c_str(), GENERIC_WRITE,
-                                  FILE_SHARE_READ, &sa, CREATE_ALWAYS,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (out_file == INVALID_HANDLE_VALUE) return -1;
+    // Open with READ|WRITE and full sharing, using the native UTF-16 path directly (capture.c_str(),
+    // never capture.string() through CP_UTF8). Reading back from this same handle before closing it
+    // avoids closing and re-opening by path, eliminating AV/EDR on-close scan races and silent
+    // ifstream open failures.
+    HANDLE out_file = CreateFileW(capture.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (out_file == INVALID_HANDLE_VALUE) {
+        std::cerr << "[run_cli] CreateFileW(capture) failed, err=" << GetLastError() << "\n";
+        return -1;
+    }
+
+    // Give stderr its own distinct inheritable handle referencing the same kernel file object
+    // rather than aliasing the exact same raw HANDLE value in both hStdOutput and hStdError.
+    HANDLE err_file = INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(GetCurrentProcess(), out_file, GetCurrentProcess(), &err_file, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS)) {
+        err_file = out_file;
+    }
 
     // stdin gets an explicit NUL device rather than this process's handle: under a build tool the
     // parent's STD_INPUT_HANDLE is often invalid or a closed pipe, and passing that through
-    // STARTF_USESTDHANDLES leaves the child with a stdin the C runtime cannot initialise. The
-    // symptom was not an error but silence - the CLI exited 0 having written nothing.
+    // STARTF_USESTDHANDLES leaves the child with a stdin the C runtime cannot initialise.
     HANDLE in_file = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                                  OPEN_EXISTING, 0, nullptr);
 
-    STARTUPINFOW si{};
-    si.cb          = sizeof(si);
-    si.dwFlags     = STARTF_USESTDHANDLES;
-    si.hStdOutput  = out_file;
-    si.hStdError   = out_file;
-    si.hStdInput   = in_file;
+    STARTUPINFOEXW siex{};
+    siex.StartupInfo.cb         = sizeof(siex.StartupInfo);
+    siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+    siex.StartupInfo.hStdOutput = out_file;
+    siex.StartupInfo.hStdError  = err_file;
+    siex.StartupInfo.hStdInput  = in_file;
+
+    // Limit handle inheritance strictly to the three stdio handles so stray inheritable handles
+    // opened by earlier tests never leak into the child process.
+    std::vector<HANDLE> inherit_list;
+    inherit_list.push_back(out_file);
+    if (err_file != out_file && err_file != INVALID_HANDLE_VALUE) inherit_list.push_back(err_file);
+    if (in_file != INVALID_HANDLE_VALUE) inherit_list.push_back(in_file);
+
+    std::vector<uint8_t> attr_buf;
+    DWORD create_flags = 0;
+    bool has_attr_list = false;
+#if defined(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    if (attr_size > 0) {
+        attr_buf.resize(attr_size);
+        auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+            if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                          inherit_list.data(),
+                                          inherit_list.size() * sizeof(HANDLE), nullptr, nullptr)) {
+                siex.StartupInfo.cb = sizeof(siex);
+                siex.lpAttributeList = attr_list;
+                create_flags |= EXTENDED_STARTUPINFO_PRESENT;
+                has_attr_list = true;
+            } else {
+                DeleteProcThreadAttributeList(attr_list);
+            }
+        }
+    }
+#endif
 
     PROCESS_INFORMATION pi{};
-    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0,
-                                        nullptr, nullptr, &si, &pi);
+    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                                        create_flags, nullptr, nullptr, &siex.StartupInfo, &pi);
+    const DWORD start_err = started ? 0 : GetLastError();
+#if defined(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+    if (has_attr_list) {
+        DeleteProcThreadAttributeList(siex.lpAttributeList);
+    }
+#endif
     if (!started) {
+        std::cerr << "[run_cli] CreateProcessW failed, err=" << start_err << "\n";
         if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
+        if (err_file != out_file && err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
         CloseHandle(out_file);
         return -1;
     }
 
-    // Wait until the process has really exited, and check that it did.
-    //
-    // The version this replaces called WaitForSingleObject(INFINITE) and then trusted
-    // GetExitCodeProcess. When the wait returns without WAIT_OBJECT_0 - which WIndows permits for
-    // reasons other than the process ending - the exit code is still STILL_ACTIVE and closing the
-    // output handle truncates whatever the child had not flushed yet. That is what a lost capture
-    // actually was: not an empty pipe, but a parent reading a file whose writer was still running.
-    // It showed up as an occasional empty capture on large outputs (retain --verbose) and as a
-    // truncated one that also failed its status check (verify).
+    // Close the duplicate stderr handle in the parent right away; out_file stays open so we can
+    // read the child's complete output straight from the kernel file object after the child exits.
+    if (err_file != out_file && err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
+    if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
+
     DWORD code = STILL_ACTIVE;
+    DWORD last_wait = WAIT_FAILED;
     for (int attempt = 0; attempt < 10; ++attempt) {
-        const DWORD waited = WaitForSingleObject(pi.hProcess, 120000);
-        if (waited == WAIT_OBJECT_0) {
+        last_wait = WaitForSingleObject(pi.hProcess, 120000);
+        if (last_wait == WAIT_OBJECT_0) {
             GetExitCodeProcess(pi.hProcess, &code);
             break;
         }
-        if (waited == WAIT_FAILED) break;
-        // WAIT_TIMEOUT (or WAIT_ABANDONED): the child is evidently still working. Keep waiting
-        // rather than reporting a status and a capture that are both meaningless.
+        if (last_wait == WAIT_FAILED) break;
     }
     if (code == STILL_ACTIVE) {
         TerminateProcess(pi.hProcess, 1);
@@ -3983,7 +4037,26 @@ int run_child_redirected(const std::string& exe, const std::vector<std::string>&
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
+
+    // Read captured bytes directly from the already-open out_file handle.
+    LARGE_INTEGER file_sz{};
+    const BOOL got_sz = GetFileSizeEx(out_file, &file_sz);
+    LARGE_INTEGER zero{};
+    if (SetFilePointerEx(out_file, zero, nullptr, FILE_BEGIN)) {
+        char buf[8192];
+        DWORD got = 0;
+        while (ReadFile(out_file, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            out_captured.append(buf, got);
+        }
+    }
+    if (out_captured.empty()) {
+        std::cerr << "[run_cli] empty capture diag: verb="
+                  << (args.empty() ? std::string() : args[0])
+                  << " code=" << code << " (0x" << std::hex << code << std::dec << ")"
+                  << " wait=" << last_wait
+                  << " got_sz=" << got_sz << " file_sz=" << file_sz.QuadPart
+                  << " last_err=" << GetLastError() << "\n";
+    }
     CloseHandle(out_file);
     return static_cast<int>(code);
 }
@@ -4000,11 +4073,11 @@ bool cli_command_is_read_only(const std::vector<std::string>& args) {
     if (args.empty()) return false;
     const std::string& verb = args[0];
 
-    // A --config file can set anything the command line can, including apply = 1. Its contents
-    // are not parsed here, so a command taking one is treated as mutating: guessing wrong would
-    // re-run a real deletion against the fixture.
+    // An @file response file can carry anything the command line can, including --apply. Its
+    // contents are not parsed here, so a command taking one is treated as mutating: guessing
+    // wrong would re-run a real deletion against the fixture.
     for (const auto& a : args) {
-        if (a == "--config") return false;
+        if (a.size() > 1 && a[0] == '@') return false;
     }
 
     if (verb == "--version" || verb == "--help" || verb == "verify" || verb == "ls" ||
@@ -4030,35 +4103,38 @@ bool cli_command_is_read_only(const std::vector<std::string>& args) {
 int run_cli(const std::string& exe, const std::vector<std::string>& args,
             std::string* out_text = nullptr, bool rerun_if_capture_is_empty = false) {
     static std::atomic<unsigned> sequence{0};
+#if defined(_WIN32)
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
     const fs::path capture =
-        test_temp_root() / ("cli_capture_" + std::to_string(sequence.fetch_add(1)) + ".txt");
+        test_temp_root() / ("cli_capture_" + std::to_string(pid) + "_" +
+                            std::to_string(sequence.fetch_add(1)) + ".txt");
     std::error_code rm_ec;
     fs::remove(capture, rm_ec);
 
-    auto launch = [&]() {
+    auto launch = [&](std::string& captured) {
 #if defined(_WIN32)
-        return run_child_redirected(exe, args, capture);
+        return run_child_redirected(exe, args, capture, captured);
 #else
         std::string cmd = "\"" + exe + "\"";
         for (const auto& a : args) cmd += " \"" + a + "\"";
         cmd += " > \"" + capture.string() + "\" 2>&1";
         const int raw = std::system(cmd.c_str());
+        std::ifstream ifs(capture, std::ios::binary);
+        captured.assign((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
         return WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
 #endif
     };
-    auto read_capture = [&]() {
-        std::ifstream ifs(capture, std::ios::binary);
-        return std::string((std::istreambuf_iterator<char>(ifs)),
-                           std::istreambuf_iterator<char>());
-    };
 
-    int status = launch();
-    std::string text = read_capture();
+    std::string text;
+    int status = launch(text);
     if (rerun_if_capture_is_empty || cli_command_is_read_only(args)) {
         // Up to three attempts: a lost capture is rare but can happen twice in a row.
         for (int attempt = 0; attempt < 2 && text.empty() && status == 0; ++attempt) {
-            status = launch();
-            text   = read_capture();
+            status = launch(text);
         }
     }
 
@@ -11604,21 +11680,32 @@ void test_cli_custom_path_layout_end_to_end() {
     custom_lay.build    = "v<version:0>/build.conf";
     custom_lay.md5      = "v<version:0>/digests.md5.zst";
 
-    const fs::path common_conf = root / "conf" / "common.conf";
+    const fs::path key_file = root / "conf" / "key0.txt";
     {
-        std::ofstream ofs(common_conf, std::ios::binary | std::ios::trunc);
-        ofs << "salt    = " << salt_hex << "\n"
-            << "salt-id = 1\n"
-            << "key     = 0:" << key_hex << "\n"
-            << "min = 4096\n"
-            << "avg = 16384\n"
-            << "max = 65536\n"
-            << "pack-path     = " << custom_lay.pack << "\n"
-            << "manifest-path = " << custom_lay.manifest << "\n"
-            << "patch-path    = " << custom_lay.patch << "\n"
-            << "release-path  = " << custom_lay.release << "\n"
-            << "build-path    = " << custom_lay.build << "\n"
-            << "md5-path      = " << custom_lay.md5 << "\n";
+        std::ofstream ofs(key_file, std::ios::binary | std::ios::trunc);
+        ofs << key_hex << "\n";
+    }
+    // Single shared @common.args for all commands using [section] scoping — zero duplicated option tables.
+    const fs::path common_args = root / "conf" / "common.args";
+    {
+        std::ofstream ofs(common_args, std::ios::binary | std::ios::trunc);
+        ofs << "[pack, make-patch, verify, retain, plan, sync]\n"
+            << "--pack-path     " << custom_lay.pack << "\n"
+            << "--manifest-path " << custom_lay.manifest << "\n"
+            << "--patch-path    " << custom_lay.patch << "\n"
+            << "--release-path  " << custom_lay.release << "\n"
+            << "--build-path    " << custom_lay.build << "\n"
+            << "--md5-path      " << custom_lay.md5 << "\n"
+            << "\n"
+            << "[pack, plan, sync, dump]\n"
+            << "--key 0:file:" << key_file.string() << "\n"
+            << "\n"
+            << "[pack]\n"
+            << "--salt    " << salt_hex << "\n"
+            << "--salt-id 1\n"
+            << "--min 4096\n"
+            << "--avg 16384\n"
+            << "--max 65536\n";
     }
 
     auto make_bytes = [](size_t n, uint8_t seed) {
@@ -11639,7 +11726,7 @@ void test_cli_custom_path_layout_end_to_end() {
     const std::string src_str  = (root / "src").string();
     const std::string cdn_str  = cdn_dir.string();
     const std::string meta_str = meta_dir.string();
-    const std::string cfg_str  = common_conf.string();
+    const std::string at_common = "@" + common_args.string();
 
     // v100 (base, split across >=2 volumes via small --max-pack-size, with file-list + MD5).
     const std::vector<uint8_t> a_v100 = make_bytes(48 * 1024, 1);
@@ -11653,7 +11740,7 @@ void test_cli_custom_path_layout_end_to_end() {
             << "ab/b.bin = core @22222222222222222222222222222222\n";
     }
     std::string out;
-    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+    check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
                         "--meta-dir", meta_str, "--version", "100", "--max-pack-size", "32768", "--file-list", fl100.string()}, &out, false) == 0,
           ("custom layout pack v100 failed: " + out).c_str());
 
@@ -11699,7 +11786,7 @@ void test_cli_custom_path_layout_end_to_end() {
         ofs << "ab/a.bin = core @11111111111111111111111111111111\n"
             << "ab/b.bin = core @33333333333333333333333333333333\n";
     }
-    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+    check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
                         "--meta-dir", meta_str, "--version", "101", "--max-pack-size", "32768",
                         "--file-list", fl101.string()}, &out, false) == 0,
           ("custom layout pack v101 failed: " + out).c_str());
@@ -11716,7 +11803,7 @@ void test_cli_custom_path_layout_end_to_end() {
     // v102 (auto-discovers v101 and its ancestor chain via custom PathLayout).
     const std::vector<uint8_t> c_v102 = make_bytes(16 * 1024, 5);
     write_file(root / "src" / "ab" / "c.bin", c_v102);
-    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+    check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
                         "--meta-dir", meta_str, "--version", "102"}, &out, false) == 0,
           ("custom layout pack v102 failed: " + out).c_str());
     const fs::path m102_path = manifest_path_of(cdn_dir, 102, meta_dir, custom_lay);
@@ -11734,7 +11821,7 @@ void test_cli_custom_path_layout_end_to_end() {
     }
 
     // make-patch without --out must infer CDN root from nested --to CAS manifest path.
-    check(run_cli(exe, {"make-patch", "--config", cfg_str,
+    check(run_cli(exe, {"make-patch", at_common,
                         "--from", m100_path.string(),
                         "--to", m102_path.string(),
                         "--patch", "7"}, &out, false) == 0,
@@ -11743,7 +11830,7 @@ void test_cli_custom_path_layout_end_to_end() {
           ("make-patch did not infer CDN root for custom CAS layout: " + out).c_str());
 
     // verify without --cdn must infer CDN root from nested --manifest CAS path.
-    check(run_cli(exe, {"verify", "--config", cfg_str,
+    check(run_cli(exe, {"verify", at_common,
                         "--manifest", m102_path.string()}, &out, true) == 0,
           ("verify without --cdn failed: " + out).c_str());
     check(out.find("verify OK") != std::string::npos, ("verify output unexpected: " + out).c_str());
@@ -11752,7 +11839,7 @@ void test_cli_custom_path_layout_end_to_end() {
     // while keeping live packs.
     const std::string orphan_name = "p_deadbeefdeadbeefdeadbeefdeadbeef.bin";
     write_file(cdn_dir / "packs" / orphan_name, std::vector<uint8_t>(64, 0xAA));
-    check(run_cli(exe, {"retain", "--config", cfg_str, "--cdn", cdn_str, "--meta-dir", meta_str,
+    check(run_cli(exe, {"retain", at_common, "--cdn", cdn_str, "--meta-dir", meta_str,
                         "--verbose"}, &out) == 0,
           ("retain with custom layout failed: " + out).c_str());
     const auto keep_pos = out.find("Live objects:");
@@ -11767,14 +11854,14 @@ void test_cli_custom_path_layout_end_to_end() {
           ("retain must mark unreferenced pack as deletable: " + out).c_str());
 
     // A bare version number resolves via release.json in --meta-dir through the configured templates.
-    check(run_cli(exe, {"verify", "--config", cfg_str, "--cdn", cdn_str, "--meta-dir", meta_str,
+    check(run_cli(exe, {"verify", at_common, "--cdn", cdn_str, "--meta-dir", meta_str,
                         "--manifest", "102"}, &out, true) == 0,
           ("verify by bare version must resolve through the layout: " + out).c_str());
-    check(run_cli(exe, {"plan", "--config", cfg_str, "--store", store_dir.string(),
+    check(run_cli(exe, {"plan", at_common, "--store", store_dir.string(),
                         "--cdn", cdn_str, "--meta-dir", meta_str, "--manifest", "102"}, &out, true) == 0,
           ("plan by bare version must resolve through the layout: " + out).c_str());
     {
-        check(run_cli(exe, {"verify", "--config", cfg_str, "--cdn", cdn_str, "--meta-dir", meta_str,
+        check(run_cli(exe, {"verify", at_common, "--cdn", cdn_str, "--meta-dir", meta_str,
                             "--manifest", "424242"}, &out, true) != 0,
               "verify must fail for a version that has no release");
         check(out.find("retain") != std::string::npos || out.find("release") != std::string::npos,
@@ -11782,19 +11869,19 @@ void test_cli_custom_path_layout_end_to_end() {
     }
 
     // sync + dump end-to-end against custom layout CDN.
-    check(run_cli(exe, {"sync", "--config", cfg_str, "--store", store_dir.string(),
+    check(run_cli(exe, {"sync", at_common, "--store", store_dir.string(),
                         "--cdn", cdn_str, "--meta-dir", meta_str,
                         "--manifest", "102",
                         "--activate"}, &out, false) == 0,
           ("sync by bare version with custom layout failed: " + out).c_str());
     const fs::path dumped = root / "dumped_c.bin";
-    check(run_cli(exe, {"dump", "--config", cfg_str, "--store", store_dir.string(),
+    check(run_cli(exe, {"dump", at_common, "--store", store_dir.string(),
                         "--file", "ab/c.bin", "--out", dumped.string()}, &out, true) == 0,
           ("dump after custom-layout sync failed: " + out).c_str());
     check(read_file(dumped) == c_v102, "dumped file bytes mismatch");
 
     // CLI override: invalid --pack-path must fail cleanly.
-    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+    check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
                         "--version", "103", "--pack-path", "../escape/<hash>.bin"}, &out, false) != 0,
           "invalid --pack-path override must be rejected");
 
@@ -11802,12 +11889,12 @@ void test_cli_custom_path_layout_end_to_end() {
     // accepts it. The ratio reaches a multiplication with manifest_bytes, where NaN would make
     // every sealing decision false - a silent "never seal" rather than an error.
     for (const char* bad : {"nan", "NaN", "inf", "-inf"}) {
-        check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+        check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
                             "--version", "104", "--patch-rollup-size-ratio", bad},
                       &out, false) != 0,
               (std::string("non-finite --patch-rollup-size-ratio must be rejected: ") + bad).c_str());
     }
-    check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
+    check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
                         "--version", "104", "--patch-rollup-size-ratio", "1.0"}, &out, false) != 0,
           "a ratio of 1.0 must be rejected (it seals on every release)");
 
@@ -16534,7 +16621,17 @@ void test_channel_path_layout_validation_and_isolation() {
         check(!is_valid_channel_name(bad), "is_valid_channel_name must reject invalid names");
     }
 
-    // Default layout + channel isolates release/build/md5 while keeping pack/manifest/patch shared.
+    // Built-in defaults carry `<channel>` explicitly in release/build/md5 and share pack/manifest/patch.
+    PathLayout def{};
+    check(def.release == "release/<channel>/release_v<version>.json",
+          ("unexpected default release template: " + def.release).c_str());
+    check(def.build == "build/<channel>/build_v<version>.conf",
+          ("unexpected default build template: " + def.build).c_str());
+    check(def.md5 == "md5/<channel>/manifest_v<version>.md5.zst",
+          ("unexpected default md5 template: " + def.md5).c_str());
+    check(validate_layout(def, err), ("default layout invalid: " + err).c_str());
+
+    // Default layout + channel substitutes `<channel>` while keeping pack/manifest/patch shared.
     PathLayout lay{};
     check(apply_channel_to_layout(lay, "android", err), ("apply_channel failed: " + err).c_str());
     check(validate_layout(lay, err), ("channel layout invalid: " + err).c_str());
@@ -16562,27 +16659,135 @@ void test_channel_path_layout_validation_and_isolation() {
     check(!parse_release_rel_path(lay, "release/release_v0100.json", parsed_ver),
           "channel layout must not match root channel");
 
-    // Empty channel is a no-op (100% backward compatible).
+    // Empty channel collapses standalone `<channel>` directory segments cleanly (100% backward compatible).
     PathLayout noop{};
-    check(apply_channel_to_layout(noop, "", err), "empty channel must be a no-op");
+    check(apply_channel_to_layout(noop, "", err), "empty channel must succeed");
     check(noop.release == "release/release_v<version>.json" &&
               noop.build == "build/build_v<version>.conf" &&
               noop.md5 == "md5/manifest_v<version>.md5.zst",
-          "empty channel must leave default templates unchanged");
+          "empty channel must collapse standalone <channel> directory segments");
+    check(release_rel_path(def, 100) == "release/release_v0100.json",
+          "unresolved default layout must render empty-channel path");
+    check(parse_release_rel_path(def, "release/release_v0100.json", parsed_ver) && parsed_ver == 100,
+          "unresolved default layout must parse empty-channel path");
 
-    // Explicit overrides are preserved while non-overridden fields receive `<channel>/`.
-    PathLayout custom{};
-    custom.release = "custom_rel/r_<version>.json";
-    PathLayoutOverrides ov{};
-    ov.release = true;
-    check(apply_channel_to_layout(custom, "ios", err, ov),
-          ("apply_channel with override failed: " + err).c_str());
-    check(custom.release == "custom_rel/r_<version>.json",
-          "explicitly overridden release-path must not be rewritten by --channel");
-    check(custom.build == "build/ios/build_v<version>.conf",
-          "non-overridden build-path must still receive channel segment");
-    check(custom.md5 == "md5/ios/manifest_v<version>.md5.zst",
-          "non-overridden md5-path must still receive channel segment");
+    // Templates without `<channel>` are NEVER rewritten by `--channel` (no forced insertion).
+    PathLayout no_ch{};
+    no_ch.release = "custom_rel/r_<version>.json";
+    no_ch.build   = "custom_bld/b_<version>.conf";
+    no_ch.md5     = "custom_md5/m_<version>.md5.zst";
+    check(validate_layout(no_ch, err), ("channel-less custom layout must be valid: " + err).c_str());
+    check(apply_channel_to_layout(no_ch, "ios", err),
+          ("apply_channel on channel-less layout failed: " + err).c_str());
+    check(no_ch.release == "custom_rel/r_<version>.json",
+          "release-path without <channel> must not have channel forcibly inserted");
+    check(no_ch.build == "custom_bld/b_<version>.conf",
+          "build-path without <channel> must not have channel forcibly inserted");
+    check(no_ch.md5 == "custom_md5/m_<version>.md5.zst",
+          "md5-path without <channel> must not have channel forcibly inserted");
+
+    // Custom `<channel>` placement (leading directory or inline in filename) obeys the exact same rule.
+    PathLayout custom_ch{};
+    custom_ch.release = "<channel>/v<version:0>/release.json";
+    custom_ch.build   = "meta/build_<channel>_v<version>.conf";
+    custom_ch.md5     = "<channel>/digests/v<version>.md5.zst";
+    check(validate_layout(custom_ch, err), ("custom <channel> layout invalid: " + err).c_str());
+    const PathLayout custom_and = apply_channel_to_layout(custom_ch, "android");
+    check(release_rel_path(custom_and, 7) == "android/v7/release.json",
+          "leading <channel> must substitute cleanly");
+    check(build_record_rel_path(custom_and, 7) == "meta/build_android_v0007.conf",
+          "inline <channel> must substitute cleanly");
+    const PathLayout custom_empty = apply_channel_to_layout(custom_ch, "");
+    check(release_rel_path(custom_empty, 7) == "v7/release.json",
+          "leading <channel> with empty channel must collapse cleanly");
+    check(build_record_rel_path(custom_empty, 7) == "meta/build__v0007.conf",
+          "inline <channel> with empty channel must substitute to empty");
+
+    // Invalid `<channel>` usages must be rejected by validate_layout.
+    {
+        PathLayout bad_pack{};
+        bad_pack.pack = "pack/<channel>/<hash>.bin";
+        check(!validate_layout(bad_pack, err), "pack-path must not allow <channel>");
+
+        PathLayout bad_width{};
+        bad_width.release = "release/<channel:4>/r_<version>.json";
+        check(!validate_layout(bad_width, err), "<channel> must reject width specifiers");
+
+        PathLayout bad_leaf{};
+        bad_leaf.release = "v<version>/<channel>";
+        check(!validate_layout(bad_leaf, err),
+              "template with <channel> as sole filename must be rejected");
+    }
+
+    // End-to-end CLI check: flat common.conf with explicit `<channel>` vs without `<channel>`.
+    const std::string exe = cli_bin();
+    if (!exe.empty()) {
+        const fs::path root = test_temp_root() / "casvfs_channel_template_e2e";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        const fs::path src = root / "src";
+        write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x5A));
+        const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ChTmplSalt"), 10));
+        const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ChTmplKey0"), 10));
+        std::string out;
+
+        // (a) Custom `<channel>` template in `@file`: pack android + no-channel + retain.
+        const fs::path cdn_a  = root / "cdn_a";
+        const fs::path meta_a = root / "meta_a";
+        const fs::path conf_a = root / "layout_custom.args";
+        {
+            std::ofstream ofs(conf_a, std::ios::binary | std::ios::trunc);
+            ofs << "--release-path <channel>/rel/v<version>.json\n"
+                << "--build-path   <channel>/bld/v<version>.conf\n"
+                << "--md5-path     <channel>/md5/v<version>.md5.zst\n";
+        }
+        check(run_cli(exe, {"pack", "@" + conf_a.string(), "--channel", "android",
+                            "--in", src.string(), "--out", cdn_a.string(), "--meta-dir", meta_a.string(),
+                            "--version", "10", "--salt", salt_hex, "--key", "0:" + key_hex},
+                      &out, false) == 0,
+              ("custom <channel> pack android failed: " + out).c_str());
+        check(run_cli(exe, {"pack", "@" + conf_a.string(),
+                            "--in", src.string(), "--out", cdn_a.string(), "--meta-dir", meta_a.string(),
+                            "--version", "10", "--salt", salt_hex, "--key", "0:" + key_hex},
+                      &out, false) == 0,
+              ("custom <channel> pack empty-channel failed: " + out).c_str());
+        check(fs::exists(meta_a / "android/rel/v0010.json"),
+              "custom <channel> release for android missing");
+        check(fs::exists(meta_a / "rel/v0010.json"),
+              "custom <channel> release for empty channel missing");
+        check(run_cli(exe, {"retain", "@" + conf_a.string(),
+                            "--cdn", cdn_a.string(), "--meta-dir", meta_a.string(), "--verbose"},
+                      &out) == 0,
+              ("retain with custom <channel> template failed: " + out).c_str());
+        check(out.find("Checked releases: 2") != std::string::npos,
+              ("retain must discover both android and empty-channel releases: " + out).c_str());
+
+        // (b) `@file` omitting `<channel>`: passing `--channel ios` must NOT insert `ios/`.
+        const fs::path cdn_b  = root / "cdn_b";
+        const fs::path meta_b = root / "meta_b";
+        const fs::path conf_b = root / "layout_no_ch.args";
+        {
+            std::ofstream ofs(conf_b, std::ios::binary | std::ios::trunc);
+            ofs << "--release-path flat_rel/r_<version>.json\n"
+                << "--build-path   flat_bld/b_<version>.conf\n"
+                << "--md5-path     flat_md5/m_<version>.md5.zst\n";
+        }
+        check(run_cli(exe, {"pack", "@" + conf_b.string(), "--channel", "ios",
+                            "--in", src.string(), "--out", cdn_b.string(), "--meta-dir", meta_b.string(),
+                            "--version", "10", "--salt", salt_hex, "--key", "0:" + key_hex},
+                      &out, false) == 0,
+              ("channel-less template pack failed: " + out).c_str());
+        check(fs::exists(meta_b / "flat_rel/r_0010.json"),
+              "channel-less template must write directly to flat_rel/r_0010.json");
+        check(!fs::exists(meta_b / "flat_rel/ios/r_0010.json"),
+              "channel-less template must NOT forcibly insert ios/");
+        check(run_cli(exe, {"retain", "@" + conf_b.string(),
+                            "--cdn", cdn_b.string(), "--meta-dir", meta_b.string()},
+                      &out) == 0,
+              ("retain on channel-less template failed: " + out).c_str());
+
+        fs::remove_all(root, ec);
+    }
 
     std::cout << "[PASS] test_channel_path_layout_validation_and_isolation\n";
 }
@@ -17170,6 +17375,61 @@ void test_multi_root_retain_shared_pack_safety() {
     std::cout << "[PASS] test_multi_root_retain_shared_pack_safety\n";
 }
 
+void test_pack_rejects_missing_or_zero_version() {
+    const fs::path root = test_temp_root() / "casvfs_pack_version_validation";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path src = root / "src";
+    const fs::path cdn = root / "cdn";
+    write_file(src / "a.bin", std::vector<uint8_t>(1024, 0x42));
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("VerSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("VerKey0"), 7);
+
+    // 1. Library API rejects version == 0.
+    {
+        IngestOptions opts{};
+        opts.input_dir = src.string();
+        opts.output_dir = cdn.string();
+        opts.version = 0;
+        opts.global_salt = salt;
+        opts.envelope_keys[0] = key0;
+        IngestReport rep{};
+        std::string err;
+        check(!run_ingest(opts, rep, err), "run_ingest must reject version == 0");
+        check(err.find("version") != std::string::npos,
+              ("run_ingest version==0 error must mention version: " + err).c_str());
+        check(!fs::exists(cdn / "release"), "rejected run_ingest must not write release/");
+    }
+
+    // 2. CLI rejects omitted --version, --version 0, and malformed values.
+    const std::string exe = cli_bin();
+    if (!exe.empty()) {
+        const std::string salt_hex = to_hex(salt);
+        const std::string key_hex = to_hex(key0);
+        std::string out;
+
+        check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) != 0,
+              "cli pack without --version must fail");
+        check(out.find("--version") != std::string::npos,
+              ("cli pack missing --version should mention --version: " + out).c_str());
+
+        for (const char* bad : {"0", "-1", "+1", "abc"}) {
+            check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
+                                "--version", bad, "--salt", salt_hex, "--key", "0:" + key_hex},
+                          &out, false) != 0,
+                  (std::string("cli pack --version ") + bad + " must fail").c_str());
+            check(out.find("--version") != std::string::npos,
+                  (std::string("cli pack --version ") + bad + " error should mention --version: " + out).c_str());
+        }
+        check(!fs::exists(cdn / "release"), "rejected cli pack must not write release/");
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_pack_rejects_missing_or_zero_version\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -17286,6 +17546,7 @@ int main() {
     test_multi_channel_shared_cas_dedup_end_to_end();
     test_channel_monotonic_version_gate_and_isolation();
     test_multi_root_retain_shared_pack_safety();
+    test_pack_rejects_missing_or_zero_version();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

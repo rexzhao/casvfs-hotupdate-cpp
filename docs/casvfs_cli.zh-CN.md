@@ -41,34 +41,36 @@ cmake --build build\msvc-zstd --config Release
 ### 全局选项
 
 ```
---config <file>    从配置文件读选项（可重复，'include = x' 可嵌套）
---dump-config      打印合并后的最终配置，不执行命令
+@<file>            从参数文件原地展开 CLI flag（可重复、可嵌套）
 ```
 
-行格式 `key = value`，`#` 注释，`[pack]` `[sync]` 等分段。`salt` / `key` 支持 `file:<path>` 和 `env:<NAME>`——生产环境应优先通过 `--config` 搭配这两种间接引用，避免明文密钥出现在命令行历史或进程列表中。命令行覆盖配置文件。
+参数文件里直接写普通的 CLI flag（类似 gcc/clang/curl 的 `@file`），空格或换行分隔，`#` 注释，单双引号保护空格与 `#`，文件内嵌套 `@other` 相对当前文件解析，后出现的参数覆盖先出现的。支持可选的 `[cmd]` / `[cmd1, cmd2]` / `[global]` 分段（文件顶部默认全局生效），可以把所有命令的特定 flag 和公共 flag 写在同一份文件里，无需维护重复的选项表。`--salt`、`--key <id>:<secret>`、`--domain-rule` 均直接支持 `file:<path>` 和 `env:<NAME>`——生产环境应优先使用这两种间接引用，避免明文密钥出现在命令行历史或进程列表中。
 
 `pack` 遍历 `--in` 目录及处理 `--file-list` 时会跟随符号链接（便于构建流水线拼装资源树），因此打包输入目录应为受控可信目录。
 
 ```
-# deploy/casvfs/common.conf —— 一条内容线共用
-salt    = env:CASVFS_SALT
-salt-id = 1
-min     = 4096
-avg     = 16384
-max     = 65536
-
-# deploy/casvfs/v0201.conf
-include  = common.conf
+# deploy/casvfs/common.args —— 一条内容线所有命令共用同一份文件
 [pack]
-in       = D:/assets/v0201
-out      = D:/cdn
-version  = 261204
-key      = 0:env:CASVFS_KEY0
+--salt    env:CASVFS_SALT
+--salt-id 1
+--min     4096
+--avg     16384
+--max     65536
+
+[pack, sync]
+--key     0:env:CASVFS_KEY0
+
+# deploy/casvfs/v0201.args
+@common.args
+[pack]
+--in      D:/assets/v0201
+--out     D:/cdn
+--version 261204
 ```
 
 ```bash
-casvfs_cli pack --config deploy/casvfs/v0201.conf
-casvfs_cli pack --config deploy/casvfs/v0201.conf --version 261205   # 临时覆盖一项
+casvfs_cli pack @deploy/casvfs/v0201.args
+casvfs_cli pack @deploy/casvfs/v0201.args --version 261205   # 临时覆盖一项
 ```
 
 ### 密钥模型
@@ -118,25 +120,26 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
   - 构建记录：`build/build_v0100.conf`（每个版本都写，脱敏后的生效配置）
   - 增量加速侧车：`md5/manifest_v0100.md5.zst`（按版本号独立命名，zstd 压缩存储，便于 `retain` 按存量版本同步回收）
 
-**自定义输出路径布局（`common.conf`）**
+**自定义输出路径布局（`@layout.args`）**
 
-以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可在 `common.conf` 顶层（全局段）配置以下 6 个相对路径模板（同时支持同名 CLI 参数 `--pack-path` / `--manifest-path` 等临时覆盖）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` / `gc` / `inspect` 共享同一套配置：
+以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可以把以下 6 个模板 flag 放进公共参数文件 `@layout.args` 供各命令复用（或直接传 CLI 参数 `--pack-path` / `--manifest-path` 等）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` / `gc` / `inspect` 均接受同名 flag：
 
-```ini
-# common.conf（顶层全局段，模板相对于 --out / --meta-dir / --cdn，不会按 .conf 目录重定位）
-pack-path     = pack/<hash>.bin
-manifest-path = manifest/<hash>.bin
-patch-path    = patch/<hash>.bin
-release-path  = release/release_v<version>.json
-build-path    = build/build_v<version>.conf
-md5-path      = md5/manifest_v<version>.md5.zst
+```
+# layout.args（纯 CLI flag，模板相对于 --out / --meta-dir / --cdn）
+--pack-path     pack/<hash>.bin
+--manifest-path manifest/<hash>.bin
+--patch-path    patch/<hash>.bin
+--release-path  release/<channel>/release_v<version>.json
+--build-path    build/<channel>/build_v<version>.conf
+--md5-path      md5/<channel>/manifest_v<version>.md5.zst
 ```
 
-上面的值是默认布局，只为了说明写法；不改配置就是这些。
+上面的值是默认布局，只为了说明写法；在 `@file` 中填与不填走完全相同的模板解析规则。
 
 - **可用占位符与默认最小补零宽度**：
-  - `<hash>`：内容寻址哈希（32 位小写十六进制，BLAKE3 前 16 字节）。**`pack-path`、`manifest-path`、`patch-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定。
-  - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），用于 `release-path`、`build-path`、`md5-path`。
+  - `<hash>`：内容寻址哈希（32 位小写十六进制，BLAKE3 前 16 字节）。**`pack-path`、`manifest-path`、`patch-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` / `<channel>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定。
+  - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），`release-path`、`build-path`、`md5-path` 必填。
+  - `<channel>`：可选通道名占位符（允许 `[A-Za-z0-9._-]` 且非 `.`/`..`），可用于 `release-path`、`build-path`、`md5-path`。未传 `--channel` 时，独立目录段 `<channel>` 自动折叠（如 `release/<channel>/release_v<version>.json` -> `release/release_v<version>.json`）；若模板本身未写 `<channel>`，则永远不会强制插入通道目录。
 - **自定义补零宽度**：支持 `<version:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零。
 - **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），六个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
 
@@ -258,7 +261,7 @@ casvfs_cli pack ... --patch-id 7
 
 ```bash
 # 开发期：固定 v100，改几个文件反复重打
-casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
+casvfs_cli pack @./deploy/v100.args --reuse-same-version
 # 发版前或定期清理未被引用的中间产物
 casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 ```
@@ -272,10 +275,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 多个平台或发布通道可以通过 `--channel <name>`（仅允许 `[A-Za-z0-9._-]` 且非 `.` / `..`；省略则使用默认根目录）共享同一个 `--out ./cdn` 对象池：
 
 - **对象池全局共享**：`pack/`、`manifest/`、`patch/` 均为内容寻址不可变对象，跨通道共享同一目录。
-- **版本记录按通道隔离**：未显式覆写对应路径模板时，`release/`、`build/`、`md5/` 自动在父目录后插入 `<ch>/`：
-  - `release/<ch>/release_v<version>.json`
-  - `build/<ch>/build_v<version>.conf`
-  - `md5/<ch>/manifest_v<version>.md5.zst`
+- **版本记录按模板 `<channel>` 占位符隔离**：默认模板自带 `<channel>`（`release/<channel>/release_v<version>.json`、`build/<channel>/build_v<version>.conf`、`md5/<channel>/manifest_v<version>.md5.zst`）；传入 `--channel` 时替换占位符，未传 `--channel` 时独立 `<channel>` 目录段自动折叠；若用户在模板中省略 `<channel>`，也不会被强制插入通道段。
 - **跨通道零拷贝去重**：`pack` 自动扫描 `--meta-dir` / `--out` 下其他所有通道的最新存活 `release_v*.json`，校验 `manifest_blake3` 后直接读取明文 `download_plan` 建立只读共享去重池（**完全不需要其他通道密钥**）。命中的 chunk 直接引用已有 `pack/<32hex>.bin`，不写入新分卷也不重复进入 `upload_files`，且绝不污染本通道的版本号、补丁链、rollup 或 carry-over 状态。
 
 ```bash
@@ -316,10 +316,10 @@ meta/md5/manifest_v0200.md5.zst      zstd 压缩摘要旁路，解压后一行 "
 
 旁路文件缺失、摘要对不上、文件在上一版里不存在，或者内容变换插件改过内容而调用方没有声明确实没变（`assume-transform-unchanged`）——任一情况都退回正常流程：读、切块、比对。**这个摘要只是加速器，删掉它只会变慢，不会出错。**
 
-`scripts/gen_tag_filelist.py` 会从 `packagelist.txt` 自动带上摘要：
+`build/gen_tag_filelist.py` 会从 `packagelist.txt` 自动带上摘要：
 
 ```bash
-python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
+python3 build/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
 # 输出中每条 manifest 文件都带 @md5；download 列表里的条目没有摘要，保持原样
 ```
 

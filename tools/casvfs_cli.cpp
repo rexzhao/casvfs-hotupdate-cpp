@@ -77,7 +77,10 @@ bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out,
 }
 
 bool parse_u32(const std::string& s, uint32_t& out) {
-    if (s.empty() || s[0] == '-') return false;
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
     try {
         size_t idx = 0;
         unsigned long v = std::stoul(s, &idx, 10);
@@ -136,11 +139,18 @@ bool parse_double(const std::string& s, double& out) {
     }
 }
 
-bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_key) {
+bool parse_key_arg(const std::string& arg, uint32_t& out_id, casvfs::Key32& out_key,
+                   std::string* out_err = nullptr) {
     auto sep = arg.find(':');
     if (sep == std::string::npos) return false;
     if (!parse_u32(arg.substr(0, sep), out_id)) return false;
-    return casvfs::from_hex(arg.substr(sep + 1), out_key);
+    std::string hex;
+    std::string sec_err;
+    if (!cli_cfg::resolve_secret(arg.substr(sep + 1), hex, sec_err)) {
+        if (out_err) *out_err = sec_err;
+        return false;
+    }
+    return casvfs::from_hex(hex, out_key);
 }
 
 using casvfs::pack_rel_path;
@@ -152,39 +162,22 @@ enum class ArgOutcome {
     bad_value, // shared, but unusable - the reason has already been printed
 };
 
-ArgOutcome consume_layout_option(int argc, char** argv, int& i, casvfs::PathLayout& layout,
-                                 casvfs::PathLayoutOverrides* overrides = nullptr) {
+ArgOutcome consume_layout_option(int argc, char** argv, int& i, casvfs::PathLayout& layout) {
     const std::string a = argv[i];
     std::string* dst = nullptr;
-    bool* overridden = nullptr;
-    if (a == "--pack-path") {
-        dst = &layout.pack;
-        if (overrides) overridden = &overrides->pack;
-    } else if (a == "--manifest-path") {
-        dst = &layout.manifest;
-        if (overrides) overridden = &overrides->manifest;
-    } else if (a == "--release-path") {
-        dst = &layout.release;
-        if (overrides) overridden = &overrides->release;
-    } else if (a == "--build-path") {
-        dst = &layout.build;
-        if (overrides) overridden = &overrides->build;
-    } else if (a == "--patch-path") {
-        dst = &layout.patch;
-        if (overrides) overridden = &overrides->patch;
-    } else if (a == "--md5-path") {
-        dst = &layout.md5;
-        if (overrides) overridden = &overrides->md5;
-    } else {
-        return ArgOutcome::not_mine;
-    }
+    if (a == "--pack-path")          dst = &layout.pack;
+    else if (a == "--manifest-path") dst = &layout.manifest;
+    else if (a == "--release-path")  dst = &layout.release;
+    else if (a == "--build-path")    dst = &layout.build;
+    else if (a == "--patch-path")    dst = &layout.patch;
+    else if (a == "--md5-path")      dst = &layout.md5;
+    else return ArgOutcome::not_mine;
 
     if (i + 1 >= argc) {
         std::cerr << "Missing value for " << a << "\n";
         return ArgOutcome::bad_value;
     }
     *dst = argv[++i];
-    if (overridden) *overridden = true;
     return ArgOutcome::consumed;
 }
 
@@ -266,16 +259,13 @@ void print_usage(const char* prog) {
         << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
         << "  diff-dedup    Measure FastCDC chunk & byte reuse ratio between two builds\n"
         << "  genkey        Derive a deterministic 32-byte hex key via BLAKE3\n\n"
-        << "Global options (any command):\n"
-        << "  --config <file>  Load options from a config file (repeatable; 'include = x' nests)\n"
-        << "                   Line format: 'key = value', sections '[pack]' '[sync]' ...,\n"
-        << "                   '#' comments. 'salt'/'key' accept file:<path> or env:<NAME>.\n"
-        << "                   Command line overrides the file. --dump-config shows the result.\n"
-        << "                   Prefer --config with env:/file: in production so secrets do not appear\n"
-        << "                   in shell history or the process list.\n"
-        << "                   The path templates (pack-path, manifest-path, patch-path,\n"
-        << "                   release-path, build-path, md5-path) live in the same\n"
-        << "                   file: pass it to plan/sync/verify/retain/make-patch too.\n\n"
+        << "Response files & secrets (any command):\n"
+        << "  @<file>          Expand CLI flags from a file in-place (repeatable, nestable,\n"
+        << "                   optional [cmd] / [cmd1, cmd2] / [global] sections, '#' comments,\n"
+        << "                   single/double quotes).\n"
+        << "  env:<NAME> / file:<path>\n"
+        << "                   Supported by --salt, --key <id>:<secret>, and --domain-rule so\n"
+        << "                   plaintext keys never appear in shell history or process listings.\n\n"
         << "Examples:\n"
         << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex>\n"
         << "  " << prog << " pack --in ./common --in ./android --out ./cdn --channel android --version 261204 \\\n"
@@ -299,7 +289,7 @@ void print_usage(const char* prog) {
         << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch/<hpatch>.bin\n"
         << "  " << prog << " activate --store ./s --cdn ./cdn [--channel <ch>] --manifest 100 --key 0:<hex>\n"
         << "  " << prog << " retain  --cdn ./cdn [--meta-dir ./meta] [--verify-hash] [--apply] [--json] [--verbose]\n"
-        << "  " << prog << " pack --config ./deploy/v201.conf   # same as the flags above\n";
+        << "  " << prog << " pack @./deploy/v201.args   # expand flags from response file\n";
 }
 
 // One pack volume a release still needs, and what it claims from it.
@@ -418,8 +408,8 @@ int cmd_pack(int argc, char** argv) {
     // the plugin still sitting next to the CLI.
     bool no_transform = false;
     casvfs::IngestOptions opts{};
-    casvfs::PathLayoutOverrides layout_overrides{};
     std::string channel;
+    bool has_version = false;
     bool has_salt = false;
     std::string file_list_path;
     // Tag selection applied to the file list: only the entries whose tags match are packed.
@@ -453,18 +443,36 @@ int cmd_pack(int argc, char** argv) {
             }
         } else if (a == "--version") {
             const char* v = need_val(); if (!v) return 1;
-            if (!parse_u32(v, opts.version)) { std::cerr << "Invalid --version: " << v << "\n"; return 1; }
+            if (!parse_u32(v, opts.version) || opts.version == 0) {
+                std::cerr << "Invalid --version (expected an integer >= 1): " << v << "\n";
+                return 1;
+            }
+            has_version = true;
         } else if (a == "--salt-id") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.salt_id)) { std::cerr << "Invalid --salt-id: " << v << "\n"; return 1; }
         } else if (a == "--salt") {
             const char* v = need_val(); if (!v) return 1;
-            if (!casvfs::from_hex(v, opts.global_salt)) { std::cerr << "Invalid --salt (expected 64 hex)\n"; return 1; }
+            std::string salt_hex, sec_err;
+            if (!cli_cfg::resolve_secret(v, salt_hex, sec_err)) {
+                std::cerr << "Invalid --salt: " << sec_err << "\n";
+                return 1;
+            }
+            if (!casvfs::from_hex(salt_hex, opts.global_salt)) {
+                std::cerr << "Invalid --salt (expected 64 hex, env:NAME, or file:PATH)\n";
+                return 1;
+            }
             has_salt = true;
         } else if (a == "--key") {
             const char* v = need_val(); if (!v) return 1;
             uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key (expected id:64hex)\n"; return 1; }
+            std::string sec_err;
+            if (!parse_key_arg(v, kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
+                return 1;
+            }
             opts.envelope_keys[kid] = k;
         } else if (a == "--rule") {
             const char* v = need_val(); if (!v) return 1;
@@ -478,17 +486,22 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--domain-rule") {
             const char* v = need_val(); if (!v) return 1;
             std::string s = v;
-            auto p2 = s.rfind(':');
-            auto p1 = (p2 != std::string::npos && p2 > 0) ? s.rfind(':', p2 - 1) : std::string::npos;
+            auto p1 = s.find(':');
+            auto p2 = (p1 != std::string::npos) ? s.find(':', p1 + 1) : std::string::npos;
             if (p1 == std::string::npos || p2 == std::string::npos) {
-                std::cerr << "Invalid --domain-rule (expected prefix:key_id:64hex_salt)\n";
+                std::cerr << "Invalid --domain-rule (expected prefix:key_id:64hex_salt|env:NAME|file:PATH)\n";
                 return 1;
             }
             casvfs::EnvelopeRule r{};
             r.path_prefix = s.substr(0, p1);
             if (!parse_u32(s.substr(p1 + 1, p2 - p1 - 1), r.key_id)) { std::cerr << "Invalid key_id in --domain-rule\n"; return 1; }
             r.use_domain_salt = true;
-            if (!casvfs::from_hex(s.substr(p2 + 1), r.domain_salt)) { std::cerr << "Invalid domain salt hex\n"; return 1; }
+            std::string salt_hex, sec_err;
+            if (!cli_cfg::resolve_secret(s.substr(p2 + 1), salt_hex, sec_err)) {
+                std::cerr << "Invalid --domain-rule salt: " << sec_err << "\n";
+                return 1;
+            }
+            if (!casvfs::from_hex(salt_hex, r.domain_salt)) { std::cerr << "Invalid domain salt hex\n"; return 1; }
             opts.rules.push_back(std::move(r));
         } else if (a == "--prev-pack-dir") {
             const char* v = need_val(); if (!v) return 1;
@@ -587,8 +600,7 @@ int cmd_pack(int argc, char** argv) {
         } else if (const ArgOutcome co = consume_channel_option(argc, argv, i, channel);
                    co != ArgOutcome::not_mine) {
             if (co == ArgOutcome::bad_value) return 1;
-        } else if (const ArgOutcome lo =
-                       consume_layout_option(argc, argv, i, opts.path_layout, &layout_overrides);
+        } else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, opts.path_layout);
                    lo != ArgOutcome::not_mine) {
             if (lo == ArgOutcome::bad_value) return 1;
         } else {
@@ -597,14 +609,19 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
-    if (opts.input_dirs.empty() || opts.output_dir.empty() || !has_salt || opts.envelope_keys.empty()) {
-        std::cerr << "Missing required arguments (--in, --out, --salt, --key)\n";
+    if (opts.input_dirs.empty() || opts.output_dir.empty() || !has_version ||
+        !has_salt || opts.envelope_keys.empty()) {
+        std::cerr << "Missing required arguments (--in, --out, --version, --salt, --key)\n";
         return 1;
     }
 
     std::string err;
     const casvfs::PathLayout base_layout = opts.path_layout;
-    if (!casvfs::apply_channel_to_layout(opts.path_layout, channel, err, layout_overrides)) {
+    if (!casvfs::validate_layout(base_layout, err)) {
+        std::cerr << "Invalid path layout: " << err << "\n";
+        return 1;
+    }
+    if (!casvfs::apply_channel_to_layout(opts.path_layout, channel, err)) {
         std::cerr << "Invalid channel: " << err << "\n";
         return 1;
     }
@@ -737,9 +754,9 @@ int cmd_pack(int argc, char** argv) {
 
     // Auto-discover OTHER channels' active releases under meta_dir / output_dir to populate the
     // read-only cross-channel CAS dedup pool (`opts.shared_pool_manifests`).
-    // Strictly separated from `previous_manifests`: keyless (only reads plaintext download_plan
-    // headers) and verifies manifest_blake3 before accepting each manifest.
-    {
+    // Only active when `base_layout.release` actually contains `<channel>`: templates without
+    // `<channel>` have no sibling channels.
+    if (casvfs::detail::template_has_placeholder(base_layout.release, "channel")) {
         std::map<std::string, std::map<uint32_t, std::string>> other_releases;
         std::vector<std::string> scan_dirs;
         if (!opts.meta_dir.empty()) scan_dirs.push_back(opts.meta_dir);
@@ -1119,7 +1136,6 @@ struct TargetArgs {
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     casvfs::SyncPlanOptions                         plan_opts{};
     casvfs::PathLayout                              path_layout{};
-    casvfs::PathLayoutOverrides                     layout_overrides{};
 };
 
 // --tag and --exclude-tag, shared by every command that takes them (plan, sync, activate, gc).
@@ -1179,8 +1195,7 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
         if (co != ArgOutcome::not_mine) return co;
     }
     {
-        const ArgOutcome lo =
-            consume_layout_option(argc, argv, i, out.path_layout, &out.layout_overrides);
+        const ArgOutcome lo = consume_layout_option(argc, argv, i, out.path_layout);
         if (lo != ArgOutcome::not_mine) return lo;
     }
 
@@ -1286,8 +1301,11 @@ int cmd_plan(int argc, char** argv) {
     }
     {
         std::string layout_err;
-        if (!casvfs::apply_channel_to_layout(targs.path_layout, targs.channel, layout_err,
-                                             targs.layout_overrides)) {
+        if (!casvfs::validate_layout(targs.path_layout, layout_err)) {
+            std::cerr << "Invalid path layout: " << layout_err << "\n";
+            return 1;
+        }
+        if (!casvfs::apply_channel_to_layout(targs.path_layout, targs.channel, layout_err)) {
             std::cerr << "Invalid channel: " << layout_err << "\n";
             return 1;
         }
@@ -1618,8 +1636,11 @@ int cmd_sync(int argc, char** argv) {
     }
     {
         std::string layout_err;
-        if (!casvfs::apply_channel_to_layout(targs.path_layout, targs.channel, layout_err,
-                                             targs.layout_overrides)) {
+        if (!casvfs::validate_layout(targs.path_layout, layout_err)) {
+            std::cerr << "Invalid path layout: " << layout_err << "\n";
+            return 1;
+        }
+        if (!casvfs::apply_channel_to_layout(targs.path_layout, targs.channel, layout_err)) {
             std::cerr << "Invalid channel: " << layout_err << "\n";
             return 1;
         }
@@ -1993,7 +2014,6 @@ int cmd_activate(int argc, char** argv) {
     std::string meta_dir;
     std::string channel;
     casvfs::PathLayout layout{};
-    casvfs::PathLayoutOverrides layout_overrides{};
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     casvfs::SyncFilter filter{};
     for (int i = 2; i < argc; ++i) {
@@ -2019,8 +2039,7 @@ int cmd_activate(int argc, char** argv) {
         } else if (const ArgOutcome co = consume_channel_option(argc, argv, i, channel);
                    co != ArgOutcome::not_mine) {
             if (co == ArgOutcome::bad_value) return 1;
-        } else if (const ArgOutcome lo =
-                       consume_layout_option(argc, argv, i, layout, &layout_overrides);
+        } else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
                    lo != ArgOutcome::not_mine) {
             if (lo == ArgOutcome::bad_value) return 1;
         } else {
@@ -2039,7 +2058,11 @@ int cmd_activate(int argc, char** argv) {
     }
     {
         std::string layout_err;
-        if (!casvfs::apply_channel_to_layout(layout, channel, layout_err, layout_overrides)) {
+        if (!casvfs::validate_layout(layout, layout_err)) {
+            std::cerr << "Invalid path layout: " << layout_err << "\n";
+            return 1;
+        }
+        if (!casvfs::apply_channel_to_layout(layout, channel, layout_err)) {
             std::cerr << "Invalid channel: " << layout_err << "\n";
             return 1;
         }
@@ -3113,7 +3136,6 @@ int cmd_verify(int argc, char** argv) {
     std::string meta_dir;
     std::string channel;
     casvfs::PathLayout layout{};
-    casvfs::PathLayoutOverrides layout_overrides{};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--manifest") && i + 1 < argc) manifest_path = argv[++i];
@@ -3123,8 +3145,7 @@ int cmd_verify(int argc, char** argv) {
                  co != ArgOutcome::not_mine) {
             if (co == ArgOutcome::bad_value) return 1;
         }
-        else if (const ArgOutcome lo =
-                     consume_layout_option(argc, argv, i, layout, &layout_overrides);
+        else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
                  lo != ArgOutcome::not_mine) {
             if (lo == ArgOutcome::bad_value) return 1;
         }
@@ -3143,7 +3164,11 @@ int cmd_verify(int argc, char** argv) {
     }
     {
         std::string layout_err;
-        if (!casvfs::apply_channel_to_layout(layout, channel, layout_err, layout_overrides)) {
+        if (!casvfs::validate_layout(layout, layout_err)) {
+            std::cerr << "Invalid path layout: " << layout_err << "\n";
+            return 1;
+        }
+        if (!casvfs::apply_channel_to_layout(layout, channel, layout_err)) {
             std::cerr << "Invalid channel: " << layout_err << "\n";
             return 1;
         }
@@ -3228,33 +3253,21 @@ int main(int argc, char** argv) {
     cli_utf8::Args args = cli_utf8::from_process(argc, argv);
     argc = args.argc();
     argv = args.argv();
-    if (argc < 2) {
-        print_usage(argv[0]);
-        return 1;
-    }
+    auto flush_all = []() {
+        std::cout.flush();
+        std::cerr.flush();
+        std::fflush(stdout);
+        std::fflush(stderr);
+    };
 
-    // --config <file> is expanded into the equivalent options before dispatch so
-    // every command (and its existing parser) supports it without changes. The
-    // command line always comes last, so an explicit flag overrides the file.
+    // Expand any `@file` response-file arguments in-place before command dispatch so every command
+    // sees plain CLI flags with zero config-specific code.
     std::vector<std::string> expanded_storage;
-    std::vector<std::string> trace;
-    std::string config_err;
-    bool dump_config = false;
-    for (int i = 2; i < argc; ++i) {
-        if (std::string(argv[i]) == "--dump-config") dump_config = true;
-    }
-    if (!cli_cfg::expand(argc, argv, expanded_storage, trace, config_err)) {
-        std::cerr << "Config error: " << config_err << "\n";
+    std::string expand_err;
+    if (!cli_cfg::expand(argc, argv, expanded_storage, expand_err)) {
+        std::cerr << "Args file error: " << expand_err << "\n";
+        flush_all();
         return 1;
-    }
-    if (dump_config) {
-        std::cout << "Effective configuration for '" << argv[1] << "' (lowest -> highest precedence):\n"
-                  << "  built-in defaults < config entries < command line\n";
-        if (trace.empty()) {
-            std::cout << "  (no config entries applied)\n";
-        }
-        for (const auto& line : trace) std::cout << "  " << line << "\n";
-        return 0;
     }
 
     std::vector<char*> expanded_argv;
@@ -3263,6 +3276,12 @@ int main(int argc, char** argv) {
     expanded_argv.push_back(nullptr);
     argc = static_cast<int>(expanded_storage.size());
     argv = expanded_argv.data();
+
+    if (argc < 2) {
+        print_usage(argv[0]);
+        flush_all();
+        return 1;
+    }
 
     // Every branch below records into `rc` instead of returning, so the streams can be flushed
     // once on the way out.

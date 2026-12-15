@@ -647,6 +647,10 @@ void build_chain_from_release(const std::string& output_dir,
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
     out_report = IngestReport{};
     if (!validate_layout(opts.path_layout, out_error)) return false;
+    if (opts.version == 0) {
+        out_error = "IngestOptions::version must be >= 1 (version 0 is reserved for unmounted state)";
+        return false;
+    }
     std::error_code ec;
     // A file without a tag belongs to no subscription, so it could be collected while a
     // client still lists it. An empty default would make that happen silently.

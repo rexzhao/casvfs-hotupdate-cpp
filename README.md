@@ -192,10 +192,10 @@ library has no `add-key` command: without persistence the command would be meani
 > `activate_target` deliberately does not force versions to increase, so that an emergency rollback
 > is possible; anti-rollback is the host's decision.
 >
-> **Operations note.** In production pass `--key` and `--salt` through `--config` with `env:` /
-> `file:`, so plaintext secrets never appear in shell history or a process listing. The packer
-> follows symlinks inside the input tree (so a build pipeline can assemble one), which means `--in`
-> must be a controlled directory.
+> **Operations note.** In production pass `--key` and `--salt` via `env:` / `file:` (directly or
+> inside an `@file` response file), so plaintext secrets never appear in shell history or a process
+> listing. The packer follows symlinks inside the input tree (so a build pipeline can assemble one),
+> which means `--in` must be a controlled directory.
 
 ### Ship core assets, stream the rest
 

@@ -37,38 +37,44 @@ README for the split.
 ### Global options
 
 ```
---config <file>    read options from a config file (repeatable; 'include = x' nests)
---dump-config      print the merged configuration and exit without running the command
+@<file>            expand CLI flags from a response file in-place (repeatable, nestable)
 ```
 
-Line format is `key = value`, `#` starts a comment, `[pack]` `[sync]` and friends are sections.
-`salt` and `key` accept `file:<path>` and `env:<NAME>` — in production pass them that way through
-`--config` so plaintext secrets never reach shell history or a process listing. Command-line flags
-override the file.
+Response files contain plain CLI flags separated by whitespace or newlines (like gcc/clang/curl
+`@file`), `#` starts a comment, single/double quotes preserve spaces and `#`, and nested `@other`
+paths resolve relative to the referencing file. Optional `[cmd]`, `[cmd1, cmd2]`, or `[global]`
+section headers let one shared file hold command-specific flags alongside shared ones without a
+duplicated option table. Later flags override earlier ones.
+`--salt`, `--key <id>:<secret>`, and `--domain-rule` accept `file:<path>` and `env:<NAME>` directly
+on the command line or inside `@file` — in production pass them that way so plaintext secrets never
+reach shell history or a process listing.
 
 `pack` follows symlinks while walking `--in` and while processing `--file-list` (so a build pipeline
 can assemble one tree from several), which means the input directory must be controlled and trusted.
 
-```ini
-# deploy/casvfs/common.conf — shared by one content line
-salt    = env:CASVFS_SALT
-salt-id = 1
-min     = 4096
-avg     = 16384
-max     = 65536
-
-# deploy/casvfs/v0201.conf
-include  = common.conf
+```
+# deploy/casvfs/common.args — shared across commands in one content line
 [pack]
-in       = D:/assets/v0201
-out      = D:/cdn
-version  = 261204
-key      = 0:env:CASVFS_KEY0
+--salt    env:CASVFS_SALT
+--salt-id 1
+--min     4096
+--avg     16384
+--max     65536
+
+[pack, sync]
+--key     0:env:CASVFS_KEY0
+
+# deploy/casvfs/v0201.args
+@common.args
+[pack]
+--in      D:/assets/v0201
+--out     D:/cdn
+--version 261204
 ```
 
 ```bash
-casvfs_cli pack --config deploy/casvfs/v0201.conf
-casvfs_cli pack --config deploy/casvfs/v0201.conf --version 261205   # override one value
+casvfs_cli pack @deploy/casvfs/v0201.args
+casvfs_cli pack @deploy/casvfs/v0201.args --version 261205   # override one flag
 ```
 
 ### Key model
@@ -137,27 +143,32 @@ the only GC root:
 
 **Custom path layout (`common.conf`)**
 
-The defaults above are what you get with no configuration. A project can set six relative path
-templates in the top-level (global) section of `common.conf`, or override them per invocation with
-the matching CLI flags (`--pack-path`, `--manifest-path`, …). `pack`, `make-patch`, `retain`,
-`verify`, `sync`, `plan`, `activate`, `gc` and `inspect` all read the same layout:
+The defaults above are what you get with no configuration. A project can put the six relative path
+template flags into a shared `@layout.args` file, or pass them directly on the command line
+(`--pack-path`, `--manifest-path`, …). `pack`, `make-patch`, `retain`, `verify`, `sync`, `plan`,
+`activate`, `gc` and `inspect` all accept the same flags:
 
-```ini
-# common.conf (top-level; templates are relative to --out / --meta-dir / --cdn, never to the .conf)
-pack-path     = pack/<hash>.bin
-manifest-path = manifest/<hash>.bin
-patch-path    = patch/<hash>.bin
-release-path  = release/release_v<version>.json
-build-path    = build/build_v<version>.conf
-md5-path      = md5/manifest_v<version>.md5.zst
+```
+# layout.args (plain CLI flags; templates are relative to --out / --meta-dir / --cdn)
+--pack-path     pack/<hash>.bin
+--manifest-path manifest/<hash>.bin
+--patch-path    patch/<hash>.bin
+--release-path  release/<channel>/release_v<version>.json
+--build-path    build/<channel>/build_v<version>.conf
+--md5-path      md5/<channel>/manifest_v<version>.md5.zst
 ```
 
 - **Placeholders and default padding**
   - `<hash>`: the content hash (32 lowercase hex characters, first 16 bytes of BLAKE3).
     **`pack-path`, `manifest-path` and `patch-path` must use `<hash>` and nothing else** — no
-    `<version>`, no width suffix. The directory prefix, separators and extension are free.
+    `<version>`, no `<channel>`, no width suffix. The directory prefix, separators and extension are free.
   - `<version>`: at least 4 digits (`0100`; values wider than 4 print as they are, e.g. `261029`).
-    Used by `release-path`, `build-path` and `md5-path`.
+    Required in `release-path`, `build-path` and `md5-path`.
+  - `<channel>`: optional channel name (`[A-Za-z0-9._-]`, neither `.` nor `..`), allowed in
+    `release-path`, `build-path` and `md5-path`. When `--channel` is omitted, a standalone `<channel>`
+    directory segment collapses cleanly (e.g. `release/<channel>/release_v<version>.json` ->
+    `release/release_v<version>.json`). Templates that omit `<channel>` never have a channel forcibly
+    inserted.
 - **Custom padding**: `<version:N>` with `N` in `0..16`; `<version:0>` means no padding.
 - **Constraints**: every template must be a safe relative path (no absolute paths, no `.` / `..`,
   no empty segments), the six must not collide, and a repeated placeholder must resolve to the same
@@ -308,7 +319,7 @@ itself.
 
 ```bash
 # Development: hold v100 and re-pack as you edit
-casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
+casvfs_cli pack @./deploy/v100.args --reuse-same-version
 # Before shipping, or periodically: reclaim what nothing references
 casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 ```
@@ -328,12 +339,12 @@ root channel):
 
 - **Shared object pools** (`pack/`, `manifest/`, `patch/`) are content-addressed and globally shared
   across all channels without path changes.
-- **Channel-isolated version records** (`release/`, `build/`, `md5/`) automatically insert `<ch>/`
-  after their parent directory (unless explicitly overridden via `--release-path` / `--build-path` /
-  `--md5-path`):
-  - `release/<ch>/release_v<version>.json`
-  - `build/<ch>/build_v<version>.conf`
-  - `md5/<ch>/manifest_v<version>.md5.zst`
+- **Channel-isolated version records** (`release-path`, `build-path`, `md5-path`) substitute the
+  `<channel>` placeholder in the template (built-in defaults already include `<channel>`:
+  `release/<channel>/release_v<version>.json`, `build/<channel>/build_v<version>.conf`,
+  `md5/<channel>/manifest_v<version>.md5.zst`). Omitting `--channel` collapses the standalone
+  `<channel>` directory segment; templates without `<channel>` are left untouched without forced
+  channel insertion.
 - **Cross-channel zero-copy deduplication**: `pack` automatically discovers the latest live release
   of every *other* channel under `--meta-dir` / `--out`, verifies each `manifest_blake3`, and indexes
   its plaintext `download_plan` headers into a read-only dedup pool (no keys from other channels
@@ -388,10 +399,10 @@ plugin that changed content without the caller declaring it unchanged
 (`assume-transform-unchanged`) — any of these falls back to the normal path: read, chunk, compare.
 **The digest is only an accelerator; deleting it costs speed, not correctness.**
 
-`scripts/gen_tag_filelist.py` writes those digests from `packagelist.txt`:
+`build/gen_tag_filelist.py` writes those digests from `packagelist.txt`:
 
 ```bash
-python3 scripts/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
+python3 build/gen_tag_filelist.py -i packagelist.txt -o tag.txt --exclude-tags dynamic,download
 # every manifest-eligible file gets an @md5; download-list entries keep none
 ```
 
