@@ -277,6 +277,17 @@ endif()
 include(GNUInstallDirs)
 install(DIRECTORY include/casvfs DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
+# Third-party licences travel with the binaries they are compiled into. The bundled MSVC zstd is a
+# static library, so a casvfs.dll built here contains zstd code and its BSD notice has to be
+# reproduced in the distribution - zstd.h carries the attribution for source consumers, but a
+# shipped DLL has no headers next to it. Deliberately not the project's own LICENSE: this says what
+# someone else's code requires, nothing about the terms this library is offered under.
+install(FILES third_party/msvc-zstd/LICENSE
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/casvfs
+    RENAME third-party-zstd.txt
+    OPTIONAL
+)
+
 set(_casvfs_exported_targets)
 if(TARGET casvfs_shared)
     install(TARGETS casvfs_shared

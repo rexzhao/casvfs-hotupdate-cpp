@@ -96,7 +96,11 @@ apt install libzstd-dev && ./scripts/build_linux.sh   # or
 pacman -S mingw-w64-ucrt-x86_64-zstd
 ```
 
-MSVC uses the prebuilt static libraries in `third_party/msvc-zstd`.
+MSVC uses the prebuilt static libraries in `third_party/msvc-zstd`. That copy is zstd 1.5.7 under
+the BSD-3-Clause licence, reproduced in `third_party/msvc-zstd/LICENSE`; because it is linked
+statically, a `casvfs.dll` built with it contains zstd code, and `cmake --install` places that notice
+under `share/licenses/casvfs/` so it travels with the binary. Distributions that link the system zstd
+instead inherit whatever that package requires.
 
 ## Quick start
 
