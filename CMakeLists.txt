@@ -135,8 +135,7 @@ set(CASVFS_CJSON_SRC third_party/cjson/cJSON.c)
 set(CASVFS_JSON_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson")
 set_source_files_properties(${CASVFS_CJSON_SRC} PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson"
-    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>"
-    C_VISIBILITY_PRESET hidden)
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>")
 
 # Every target that compiles this project's sources reaches into third_party/: codec*.cpp include
 # <zstd.h>, and tools/casvfs_cli.cpp includes ../src/ingest_json.hpp which includes <cJSON.h>.

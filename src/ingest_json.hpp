@@ -214,6 +214,15 @@ inline bool find_duplicate_key(const cJSON* object, std::string& out_key) {
 
 // A whole number in [0, limit]. cJSON stores 1.5, -1 and 1e30 as doubles just as happily as 100,
 // and truncating them into a version or a byte count would be silent corruption.
+//
+// The 2^53 ceiling is not arbitrary. A double holds integers exactly only up to 2^53; above that a
+// JSON number is rounded to a neighbour and cannot be told apart from it. Worse, casting a rounded
+// value at or above 2^64 is undefined behaviour - and `static_cast<double>(UINT64_MAX)` itself
+// rounds *up* to 2^64, so a limit of UINT64_MAX would let exactly that value through. Every field
+// this reads (byte counts, versions, patch ids) is many orders of magnitude below 2^53, so refusing
+// anything larger costs nothing and closes the hole.
+inline constexpr double kMaxExactJsonInteger = 9007199254740992.0;  // 2^53
+
 inline bool as_u64(const cJSON* item, uint64_t limit, uint64_t& out,
                    const std::string& where, std::string& err) {
     if (item == nullptr) {
@@ -227,6 +236,10 @@ inline bool as_u64(const cJSON* item, uint64_t limit, uint64_t& out,
     const double v = item->valuedouble;
     if (!std::isfinite(v) || v < 0.0 || std::floor(v) != v) {
         err = where + " must be a non-negative whole number";
+        return false;
+    }
+    if (v >= kMaxExactJsonInteger) {
+        err = where + " is too large to be represented exactly";
         return false;
     }
     if (v > static_cast<double>(limit)) {

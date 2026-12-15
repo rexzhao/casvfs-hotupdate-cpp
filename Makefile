@@ -29,10 +29,13 @@ ZSTD_DEFS := -DZSTD_DISABLE_ASM=1 -DZSTD_LEGACY_SUPPORT=0 \
 # -fvisibility=hidden matters: on ELF every symbol is exported by default, and ZSTDLIB_VISIBILITY=
 # makes zstd declare none of its own, so without this the .so leaks 86 ZSTD_* entries. Windows does
 # not need it (a PE DLL exports nothing unless asked), which is why this only showed up on Linux.
-ZSTD_CFLAGS := $(CC) -O2 -std=c11 -w -fvisibility=hidden $(ZSTD_DEFS) -Ithird_party/zstd
+# -fPIC is required, not optional: zstddeclib.o is linked into libcasvfs.so, and a toolchain that
+# does not default to PIE rejects that with "relocation R_X86_64_PC32 ... recompile with -fPIC".
+# Debian/Ubuntu build PIE by default, which is why its absence went unnoticed.
+ZSTD_CFLAGS := $(CC) -O2 -std=c11 -w -fPIC -fvisibility=hidden $(ZSTD_DEFS) -Ithird_party/zstd
 # Vendored JSON parser: hidden visibility so no cJSON_* symbol reaches the shared library, and its
 # upstream warnings suppressed while this project's own C++ stays at -Wall -Wextra.
-CJSON_CFLAGS := $(CC) -O2 -std=c11 -w -fvisibility=hidden -Ithird_party/cjson
+CJSON_CFLAGS := $(CC) -O2 -std=c11 -w -fPIC -fvisibility=hidden -Ithird_party/cjson
 ZSTD_DEC_OBJ  = $(BUILD_DIR)/zstddeclib.o
 ZSTD_FULL_OBJ = $(BUILD_DIR)/zstd_full.o
 

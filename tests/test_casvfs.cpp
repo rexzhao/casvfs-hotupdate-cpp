@@ -14209,6 +14209,101 @@ void test_activate_target_persist_restart_gc_and_chaining() {
 //     leaves prior mounted state intact and leaves zero .tmp files).
 // casvfs_last_error() is the only way a C caller learns *why* a call failed: the integer codes
 // collapse a truncated volume, a broken patch chain and a duplicate path into the same -5.
+// The release index reader has to be stricter than the parser underneath it. cJSON accepts
+// duplicate keys, trailing bytes, embedded NULs and numbers that are not integers; every one of
+// those would turn into silent corruption downstream - a duplicated "patches" array hides objects
+// from retain's reachability walk, and a non-integral byte count truncates.
+void test_release_index_rejects_malformed_json() {
+    const fs::path dir = test_temp_root() / "casvfs_release_json";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const std::string hex64(64, 'a');
+    const std::string good =
+        "{\"version\":100,\"manifest\":{\"bytes\":1234,\"blake3\":\"" + hex64 + "\"}}";
+
+    auto read = [&](const std::string& body, std::string& why) {
+        const fs::path p = dir / "idx.json";
+        {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+        }
+        casvfs::detail::ReleaseIndexData out{};
+        why.clear();
+        return casvfs::detail::read_release_index(p.string(), out, &why);
+    };
+
+    // The baseline parses, so every rejection below is about the one thing that changed.
+    {
+        std::string why;
+        check(read(good, why), ("a well-formed index must parse: " + why).c_str());
+    }
+
+    struct Case {
+        const char* what;
+        std::string body;
+    };
+    const std::vector<Case> cases = {
+        // cJSON keeps the last of a repeated key silently.
+        {"duplicate top-level key",
+         "{\"version\":100,\"version\":101,\"manifest\":{\"bytes\":1,\"blake3\":\"" + hex64 +
+             "\"}}"},
+        {"duplicate key inside manifest",
+         "{\"version\":100,\"manifest\":{\"bytes\":1,\"bytes\":2,\"blake3\":\"" + hex64 +
+             "\"}}"},
+        // Anything after the root object means the file is not what this writer produced.
+        {"trailing garbage", good + " trailing"},
+        // An embedded NUL truncates the document and hides the rest from the parser.
+        {"embedded NUL", std::string("{\"version\":100,") + '\0' +
+                             "\"manifest\":{\"bytes\":1,\"blake3\":\"" + hex64 + "\"}}"},
+        // A double is not a version or a byte count.
+        {"fractional version",
+         "{\"version\":100.5,\"manifest\":{\"bytes\":1,\"blake3\":\"" + hex64 + "\"}}"},
+        {"string byte count",
+         "{\"version\":100,\"manifest\":{\"bytes\":\"1\",\"blake3\":\"" + hex64 + "\"}}"},
+        {"negative byte count",
+         "{\"version\":100,\"manifest\":{\"bytes\":-1,\"blake3\":\"" + hex64 + "\"}}"},
+        // 2^64: static_cast<double>(UINT64_MAX) rounds *up* to exactly this value, so a limit of
+        // UINT64_MAX would admit it and the following cast to uint64_t would be undefined.
+        {"byte count of 2^64",
+         "{\"version\":100,\"manifest\":{\"bytes\":18446744073709551616,\"blake3\":\"" + hex64 +
+             "\"}}"},
+        // 2^53: the largest integer a double still holds exactly; one past it is a different value
+        // after rounding, so it has to be refused rather than silently approximated.
+        {"byte count of 2^53",
+         "{\"version\":100,\"manifest\":{\"bytes\":9007199254740992,\"blake3\":\"" + hex64 +
+             "\"}}"},
+        // Required fields.
+        {"missing manifest", "{\"version\":100}"},
+        {"missing version", "{\"manifest\":{\"bytes\":1,\"blake3\":\"" + hex64 + "\"}}"},
+        // A patch entry has to be a whole number too; the same cast path reads it.
+        {"fractional patch bytes",
+         "{\"version\":100,\"manifest\":{\"bytes\":1,\"blake3\":\"" + hex64 +
+             "\"},\"patches\":[{\"from\":100,\"to\":101,\"patch_id\":1,\"bytes\":1.5,"
+             "\"blake3\":\"" + hex64 + "\"}]}"},
+    };
+
+    for (const auto& c : cases) {
+        std::string why;
+        check(!read(c.body, why), (std::string("must reject ") + c.what).c_str());
+        check(!why.empty(), (std::string("rejection must explain itself: ") + c.what).c_str());
+    }
+
+    // 2^53 - 1 is still exactly representable, so it must be accepted rather than swept up by the
+    // ceiling above.
+    {
+        std::string why;
+        const std::string body =
+            "{\"version\":100,\"manifest\":{\"bytes\":9007199254740991,\"blake3\":\"" +
+            hex64 + "\"}}";
+        check(read(body, why), ("2^53-1 must be accepted: " + why).c_str());
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_release_index_rejects_malformed_json\n";
+}
+
 void test_last_error_reports_why_for_c_callers() {
     const fs::path dir = test_temp_root() / "casvfs_last_error";
     std::error_code ec;
@@ -15848,6 +15943,7 @@ int main() {
     test_repack_sealed_volumes_and_retain_reachability();
     test_mounted_version_after_patch_chain_and_same_base_no_rewrite();
     test_activate_target_persist_restart_gc_and_chaining();
+    test_release_index_rejects_malformed_json();
     test_last_error_reports_why_for_c_callers();
     test_target_manifest_abi_contract_and_failure_preservation();
     test_shard_locked_reuse_replace_retire_and_envelope_migration();
