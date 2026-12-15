@@ -86,25 +86,30 @@ python3 scripts/build_all.py --target linux      # or drive it directly; --targe
 
 Android needs an NDK (`--ndk <path>` or `ANDROID_NDK_HOME`). Artifacts land in `dist/`.
 
-### zstd is required
+### zstd is required, and bundled
 
-Not an option: it is the only compression format on the wire, so a build without it fails loudly
-rather than silently degrading.
+It is the only compression format on the wire, so a build without it fails loudly rather than
+silently degrading. It also always comes from `third_party/zstd` - zstd v1.5.7 as the official
+single-file amalgamations - so **nothing needs installing**:
 
 ```bash
-apt install libzstd-dev && ./scripts/build_linux.sh   # or
-pacman -S mingw-w64-ucrt-x86_64-zstd
+./scripts/build_linux.sh     # no apt/pacman step
 ```
 
-**Nothing needs installing.** zstd v1.5.7 ships in `third_party/zstd` as the official single-file
-amalgamations: the client runtime links `zstddeclib.c` (decompressor only) and the offline half links
-`zstd.c` (full), so a shipped `.so`/`.dll` contains no encoder it could call. `-DCASVFS_USE_SYSTEM_ZSTD=ON`
-links the platform package instead when a distribution prefers that.
+The client runtime links `zstddeclib.c` (decompressor only) and the offline half links `zstd.c`
+(full), so a shipped `.so`/`.dll` contains no encoder it could call.
+
+There is deliberately no option to link a system libzstd. There used to be, and every path through
+it was a way to be wrong: the CMake package exists on some distributions and not others, so the
+exported target could name an imported target the consumer could not resolve; the `find_library`
+fallback had to link a bare name and could not carry its directory without baking a build-machine
+path into a package that is supposed to be relocatable; and an MSVC build that resolved a MinGW
+prefix died inside `vcruntime.h` with an error that reads like a library bug. Bundling removes all
+three, and a shipped library then contains exactly the zstd it was tested with.
 
 The bundled copy is BSD-3-Clause, reproduced in `third_party/zstd/LICENSE`. `cmake --install` places
 that notice under `share/licenses/casvfs/`, and `scripts/build_all.py` does the same for every
-`dist/<target>/` it produces. A distribution that links a system zstd instead inherits whatever that
-package requires.
+`dist/<target>/` it produces.
 
 ## Quick start
 

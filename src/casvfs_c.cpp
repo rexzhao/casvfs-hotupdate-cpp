@@ -537,7 +537,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine
     }
 
     CASVFS_GUARD_BEGIN
-        return engine->impl->end_update_session(true) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+        if (engine->impl->end_update_session(true)) return CASVFS_OK;
+        return fail(CASVFS_ERR_INVALID_ARG, "no update session is active on this engine");
     CASVFS_GUARD_END
 }
 
@@ -595,7 +596,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* tar
             if (!casvfs::resolve_target_cached(*target->value, true, target->cache_box->resolved,
                                                target->cache_box->mu, resolved, nullptr,
                                                &err_code)) {
-                return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
+                return fail(err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG,
+                            "the target's patch chain could not be resolved into one manifest; a "
+                            "step is missing, does not authenticate, or does not join the one "
+                            "before it");
             }
             const auto& bytes = resolved->merged_bytes;
             *out_len = bytes.size();
@@ -608,7 +612,9 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* tar
         std::vector<uint8_t> bytes;
         int32_t err_code = CASVFS_ERR_INTERNAL;
         if (!casvfs::serialize_release_target_manifest(*target->value, bytes, nullptr, &err_code)) {
-            return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
+            return fail(err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG,
+                        "the target's patch chain could not be merged into one manifest; a step is "
+                        "missing, does not authenticate, or does not join the one before it");
         }
         *out_len = bytes.size();
         if (!out_buf) return CASVFS_OK; // sizing call (cap == 0)
@@ -626,10 +632,6 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
         note_failure("engine or target is NULL");
         return nullptr;
     }
-    if (!engine->impl->in_update_session()) {
-        note_failure("no update session is active; call casvfs_begin_update_session first");
-        return nullptr;
-    }
     try {
         std::unique_ptr<casvfs_plan_t> plan(new (std::nothrow) casvfs_plan());
         if (!plan) {
@@ -645,7 +647,14 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
         plan->filter       = casvfs::SyncFilter{};
         plan->opts         = casvfs::SyncPlanOptions{};
         {
+            // The session check and the registration have to be one step. Checking before the lock
+            // and inserting after it lets a concurrent end_update_session() see no plans, end the
+            // session, and leave this call returning a plan that was created outside a session.
             std::lock_guard<std::mutex> guard(engine->plans_mu);
+            if (!engine->impl->in_update_session()) {
+                note_failure("no update session is active; call casvfs_begin_update_session first");
+                return nullptr;
+            }
             engine->plans.insert(plan.get());
         }
         return plan.release();
@@ -927,7 +936,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
             plan->pending.size() < CASVFS_PLAN_FLUSH_CHUNKS) {
             return CASVFS_OK;
         }
-        return flush_pending(*impl, *plan) ? CASVFS_OK : CASVFS_ERR_IO;
+        if (flush_pending(*impl, *plan)) return CASVFS_OK;
+        return fail(CASVFS_ERR_IO,
+                    "the buffered chunks could not be written to the store; the range was verified "
+                    "but is not durable, and retrying the same range will re-verify it");
     CASVFS_GUARD_END
 }
 

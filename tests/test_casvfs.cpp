@@ -3933,17 +3933,25 @@ int run_child_redirected(const std::string& exe, const std::vector<std::string>&
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (out_file == INVALID_HANDLE_VALUE) return -1;
 
+    // stdin gets an explicit NUL device rather than this process's handle: under a build tool the
+    // parent's STD_INPUT_HANDLE is often invalid or a closed pipe, and passing that through
+    // STARTF_USESTDHANDLES leaves the child with a stdin the C runtime cannot initialise. The
+    // symptom was not an error but silence - the CLI exited 0 having written nothing.
+    HANDLE in_file = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, nullptr);
+
     STARTUPINFOW si{};
     si.cb          = sizeof(si);
     si.dwFlags     = STARTF_USESTDHANDLES;
     si.hStdOutput  = out_file;
     si.hStdError   = out_file;
-    si.hStdInput   = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput   = in_file;
 
     PROCESS_INFORMATION pi{};
     const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0,
                                         nullptr, nullptr, &si, &pi);
     if (!started) {
+        if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
         CloseHandle(out_file);
         return -1;
     }
@@ -3953,20 +3961,44 @@ int run_child_redirected(const std::string& exe, const std::vector<std::string>&
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
     CloseHandle(out_file);
     return static_cast<int>(code);
 }
 #endif
 
-// `rerun_if_capture_is_empty` exists for commands of which a second run is the same question.
+// True when a second run of this command would ask exactly the same question.
 //
-// Capture can still come back empty on a child that exited 0 (the CLI's output never reached the
-// file). Re-running a query is harmless and makes the suite robust. Re-running a mutation is not:
-// a second "sync" finds the chunks the first one committed and truthfully reports
-// "Ranges Fetched: 0", which is exactly how test_cli_plan_follows_the_filter used to fail. Those
-// call sites pass false, so a lost capture fails the test instead of corrupting it.
+// Only used to decide whether a lost capture may be retried. Anything that writes to the CDN or to
+// the store must answer false: a second "sync" finds the chunks the first run committed and
+// truthfully reports "Ranges Fetched: 0", which is how test_cli_plan_follows_the_filter used to fail
+// about one run in four. Derived from the verb rather than passed by the caller so a new call site
+// cannot get it wrong by omission.
+bool cli_command_is_read_only(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+    const std::string& verb = args[0];
+    if (verb == "--version" || verb == "--help" || verb == "verify" || verb == "ls" ||
+        verb == "inspect" || verb == "dump" || verb == "plan") {
+        return true;
+    }
+    if (verb == "retain") {
+        // Dry-run unless --apply: without it retain only reports what it would delete.
+        for (const auto& a : args) {
+            if (a == "--apply") return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// `rerun_if_capture_is_empty` defaults to false, and the automatic read-only check above is ORed
+// with it - either one is enough to allow a retry, and a mutating command cannot opt in by accident.
+//
+// Capture can come back empty on a child that exited 0 (the CLI's output never reached the file).
+// Re-running a query is harmless and makes the suite robust; re-running a mutation silently changes
+// the fixture. This default means the mistake is a failed test rather than an altered one.
 int run_cli(const std::string& exe, const std::vector<std::string>& args,
-            std::string* out_text = nullptr, bool rerun_if_capture_is_empty = true) {
+            std::string* out_text = nullptr, bool rerun_if_capture_is_empty = false) {
     static std::atomic<unsigned> sequence{0};
     const fs::path capture =
         test_temp_root() / ("cli_capture_" + std::to_string(sequence.fetch_add(1)) + ".txt");
@@ -3992,10 +4024,12 @@ int run_cli(const std::string& exe, const std::vector<std::string>& args,
 
     int status = launch();
     std::string text = read_capture();
-    if (text.empty() && status == 0 && rerun_if_capture_is_empty) {
-        // Retrying is only safe because the caller said a second run asks the same question.
-        status = launch();
-        text   = read_capture();
+    if (rerun_if_capture_is_empty || cli_command_is_read_only(args)) {
+        // Up to three attempts: a lost capture is rare but can happen twice in a row.
+        for (int attempt = 0; attempt < 2 && text.empty() && status == 0; ++attempt) {
+            status = launch();
+            text   = read_capture();
+        }
     }
 
     if (out_text != nullptr) *out_text = std::move(text);
@@ -4043,7 +4077,7 @@ void test_cli_filtered_sync_end_to_end() {
           ("cli sync --tag core failed: " + out).c_str());
     check(out.find("nothing is mounted yet") != std::string::npos,
           ("a filtered sync must report that it did not mount: " + out).c_str());
-    check(run_cli(exe, {"ls", "--store", store, "--key", "0:" + key_hex}, &out) == 0,
+    check(run_cli(exe, {"ls", "--store", store, "--key", "0:" + key_hex}, &out, true) == 0,
           ("ls after a filtered sync failed: " + out).c_str());
     check(out.find("active v0") != std::string::npos,
           ("a filtered sync must leave the store unmounted: " + out).c_str());
@@ -4057,7 +4091,7 @@ void test_cli_filtered_sync_end_to_end() {
               ("sync --activate failed: " + out).c_str());
         check(out.find("downloaded and activated") != std::string::npos,
               ("sync --activate must say it mounted: " + out).c_str());
-        check(run_cli(exe, {"ls", "--store", auto_store, "--key", "0:" + key_hex}, &out) == 0,
+        check(run_cli(exe, {"ls", "--store", auto_store, "--key", "0:" + key_hex}, &out, true) == 0,
               "ls after sync --activate failed");
         check(out.find("active v12") != std::string::npos,
               ("sync --activate must leave the release mounted: " + out).c_str());
@@ -4087,7 +4121,7 @@ void test_cli_filtered_sync_end_to_end() {
         // otherwise, which is why the mode line says "activated" and not "complete".
         check(run_cli(exe, {"dump", "--store", auto_store, "--file", "ab/ch3.ab",
                             "--key", "0:" + key_hex,
-                            "--out", (root / "auto_dump.ab").string()}, &out) != 0,
+                            "--out", (root / "auto_dump.ab").string()}, &out, true) != 0,
               "a tag that was not fetched must not become readable through --activate");
     }
 
@@ -4101,7 +4135,7 @@ void test_cli_filtered_sync_end_to_end() {
           ("activate with the same filter should pass: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
-                        "--out", (root / "dumped.ab").string()}, &out) == 0,
+                        "--out", (root / "dumped.ab").string()}, &out, true) == 0,
           ("the filtered file should read back: " + out).c_str());
 
     // 3. The store keeps no notion of what it "owns", so a gc that is not told otherwise keeps
@@ -4111,7 +4145,7 @@ void test_cli_filtered_sync_end_to_end() {
           ("cli gc failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
-                        "--out", (root / "dumped_after_gc.ab").string()}, &out) == 0,
+                        "--out", (root / "dumped_after_gc.ab").string()}, &out, true) == 0,
           ("a file of the mounted manifest must survive gc: " + out).c_str());
 
     // 4. A fresh store that only fetches a non-core file: no bogus hash/I-O error, and the data
@@ -4126,7 +4160,7 @@ void test_cli_filtered_sync_end_to_end() {
     check(run_cli(exe, {"gc", "--store", fresh, "--threshold", "0",
                         "--keep-manifest", manifest}, &out, false) == 0,
           "fresh filtered gc failed");
-    check(run_cli(exe, {"ls", "--store", fresh}, &out) == 0, "fresh filtered ls failed");
+    check(run_cli(exe, {"ls", "--store", fresh}, &out, true) == 0, "fresh filtered ls failed");
     check(out.find("indexed chunks=1") != std::string::npos,
           ("gc reclaimed the only chunk of a protected filtered install: " + out).c_str());
     // Completing the download, then mounting, are two calls: sync never mounts on its own.
@@ -4138,7 +4172,7 @@ void test_cli_filtered_sync_end_to_end() {
           ("activating the completed install failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", fresh, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
-                        "--out", (root / "dumped_fresh.ab").string()}, &out) == 0,
+                        "--out", (root / "dumped_fresh.ab").string()}, &out, true) == 0,
           ("the completed install should read the file back: " + out).c_str());
 
     // 5. Readiness follows the filter, so the same command line that downloaded a file can also
@@ -4156,7 +4190,7 @@ void test_cli_filtered_sync_end_to_end() {
           "activate must refuse while a file is still missing");
     check(out.find("chunk(s) of the release are missing") != std::string::npos,
           ("the refusal must say what is missing: " + out).c_str());
-    check(run_cli(exe, {"ls", "--store", forced, "--key", "0:" + key_hex}, &out) == 0,
+    check(run_cli(exe, {"ls", "--store", forced, "--key", "0:" + key_hex}, &out, true) == 0,
           "ls after a refused activate failed");
     check(out.find("active v0") != std::string::npos,
           ("a refused activation must leave the store unmounted: " + out).c_str());
@@ -4169,7 +4203,7 @@ void test_cli_filtered_sync_end_to_end() {
         v1[4] = 99; v1[5] = 0; v1[6] = 0; v1[7] = 0;
         const fs::path old = root / "manifest_old.bin";
         write_file(old, v1);
-        check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out) != 0,
+        check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out, true) != 0,
               "inspect accepted an old-format manifest");
         check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("inspect should name the version mismatch: " + out).c_str());
@@ -4518,7 +4552,8 @@ void test_cli_plan_follows_the_filter() {
         std::vector<std::string> args = {"plan", "--store", store, "--cdn", cdn,
                                          "--manifest", manifest, "--key", "0:" + key_hex};
         args.insert(args.end(), extra.begin(), extra.end());
-        return run_cli(exe, args, &text);
+        // Read-only, so a lost capture may be retried: a second `plan` asks the same question.
+        return run_cli(exe, args, &text, true);
     };
 
     // 1. No selector at all: the whole plan, because the filter defaults to "everything visible".
@@ -4580,7 +4615,7 @@ void test_cli_plan_follows_the_filter() {
         v1[4] = 99; v1[5] = 0; v1[6] = 0; v1[7] = 0;
         const fs::path old = root / "manifest_old.bin";
         write_file(old, v1);
-        check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out) != 0,
+        check(run_cli(exe, {"inspect", "--manifest", old.string()}, &out, true) != 0,
               "inspect accepted an old-format manifest");
         check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("inspect should name the version mismatch: " + out).c_str());
@@ -6969,7 +7004,7 @@ void test_cli_retain_and_verify() {
           ("retain --apply failed: " + out).c_str());
     check(!fs::exists(fs::path(cdn) / p100) && !fs::exists(fs::path(cdn) / p101),
           "retain --apply must remove retired packs");
-    check(run_cli(exe, {"verify", "--manifest", m201_path.string()}, &out) == 0,
+    check(run_cli(exe, {"verify", "--manifest", m201_path.string()}, &out, true) == 0,
           ("verify failed after applying retain: " + out).c_str());
     check(out.find("verify OK") != std::string::npos, ("verify should pass: " + out).c_str());
 
@@ -6982,7 +7017,7 @@ void test_cli_retain_and_verify() {
         fs::rename(base_pack, parked, ec);
         check(!ec, "parking the v201 pack failed");
     }
-    check(run_cli(exe, {"verify", "--manifest", m201_path.string()}, &out) != 0,
+    check(run_cli(exe, {"verify", "--manifest", m201_path.string()}, &out, true) != 0,
           "verify accepted a manifest whose pack is missing");
     check(out.find("MISSING") != std::string::npos,
           ("verify should report the missing pack: " + out).c_str());
@@ -7038,7 +7073,7 @@ void test_cli_retain_and_verify() {
         check(!ec && full_size > 16, "fixture pack is unexpectedly small");
         fs::resize_file(base_pack, full_size - 16, ec);
         check(!ec, "truncating the pack failed");
-        check(run_cli(exe, {"verify", "--manifest", m201_path.string()}, &out) != 0,
+        check(run_cli(exe, {"verify", "--manifest", m201_path.string()}, &out, true) != 0,
               "verify accepted a truncated pack");
         check(out.find("TRUNCATED") != std::string::npos,
               ("verify should report the truncation: " + out).c_str());
@@ -9008,7 +9043,7 @@ void test_readonly_seed_overlay_lifecycle() {
         const std::string m200 = manifest_path_of(dir / "big_cdn", 200).string();
 
         check(run_cli(cli, {"ls", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
-                            "--key", "0:" + key_hex}, &out) == 0,
+                            "--key", "0:" + key_hex}, &out, true) == 0,
               ("ls --seed failed: " + out).c_str());
         check(out.find("v200") != std::string::npos,
               ("ls --seed must report the seed's release: " + out).c_str());
@@ -11682,7 +11717,7 @@ void test_cli_custom_path_layout_end_to_end() {
 
     // verify without --cdn must infer CDN root from nested --manifest CAS path.
     check(run_cli(exe, {"verify", "--config", cfg_str,
-                        "--manifest", m102_path.string()}, &out) == 0,
+                        "--manifest", m102_path.string()}, &out, true) == 0,
           ("verify without --cdn failed: " + out).c_str());
     check(out.find("verify OK") != std::string::npos, ("verify output unexpected: " + out).c_str());
 
@@ -11706,14 +11741,14 @@ void test_cli_custom_path_layout_end_to_end() {
 
     // A bare version number resolves via release.json in --meta-dir through the configured templates.
     check(run_cli(exe, {"verify", "--config", cfg_str, "--cdn", cdn_str, "--meta-dir", meta_str,
-                        "--manifest", "102"}, &out) == 0,
+                        "--manifest", "102"}, &out, true) == 0,
           ("verify by bare version must resolve through the layout: " + out).c_str());
     check(run_cli(exe, {"plan", "--config", cfg_str, "--store", store_dir.string(),
-                        "--cdn", cdn_str, "--meta-dir", meta_str, "--manifest", "102"}, &out) == 0,
+                        "--cdn", cdn_str, "--meta-dir", meta_str, "--manifest", "102"}, &out, true) == 0,
           ("plan by bare version must resolve through the layout: " + out).c_str());
     {
         check(run_cli(exe, {"verify", "--config", cfg_str, "--cdn", cdn_str, "--meta-dir", meta_str,
-                            "--manifest", "424242"}, &out) != 0,
+                            "--manifest", "424242"}, &out, true) != 0,
               "verify must fail for a version that has no release");
         check(out.find("retain") != std::string::npos || out.find("release") != std::string::npos,
               ("the failure must explain the missing release: " + out).c_str());
@@ -11727,7 +11762,7 @@ void test_cli_custom_path_layout_end_to_end() {
           ("sync by bare version with custom layout failed: " + out).c_str());
     const fs::path dumped = root / "dumped_c.bin";
     check(run_cli(exe, {"dump", "--config", cfg_str, "--store", store_dir.string(),
-                        "--file", "ab/c.bin", "--out", dumped.string()}, &out) == 0,
+                        "--file", "ab/c.bin", "--out", dumped.string()}, &out, true) == 0,
           ("dump after custom-layout sync failed: " + out).c_str());
     check(read_file(dumped) == c_v102, "dumped file bytes mismatch");
 
@@ -13492,7 +13527,7 @@ void test_retain_mark_verify_sweep_and_determinism() {
 
     // Verify + sync + dump v3 succeeds completely after sweep!
     check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
-                        "--manifest", "3"}, &out) == 0,
+                        "--manifest", "3"}, &out, true) == 0,
           ("verify v3 after retain --apply failed: " + out).c_str());
     check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", cdn.string(),
                         "--meta-dir", meta.string(), "--manifest", "3",
@@ -13500,7 +13535,7 @@ void test_retain_mark_verify_sweep_and_determinism() {
           ("sync v3 after retain --apply failed: " + out).c_str());
     const fs::path dumped = root / "dumped_f1.bin";
     check(run_cli(exe, {"dump", "--store", store.string(), "--file", "a/f1.bin",
-                        "--out", dumped.string(), "--key", "0:" + key_hex}, &out) == 0,
+                        "--out", dumped.string(), "--key", "0:" + key_hex}, &out, true) == 0,
           ("dump v3 after retain --apply failed: " + out).c_str());
     check(read_file(dumped) == final_f1, "dumped v3 file bytes mismatch after sweep");
 
@@ -13925,7 +13960,7 @@ void test_repack_sealed_volumes_and_retain_reachability() {
     check(!fs::exists(cdn / shared_rel),
           "old pre-compact sealed volume must be reclaimed by retain once v100 is retired");
     check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
-                        "--manifest", "101"}, &out) == 0,
+                        "--manifest", "101"}, &out, true) == 0,
           ("verify v101 after reclaiming old sealed volume failed: " + out).c_str());
 
     fs::remove_all(root, ec);
@@ -15712,7 +15747,7 @@ void test_two_tier_retain_manifest_gc() {
     check(!fs::exists(orphan_man), "the orphan manifest must be reclaimed");
     check(fs::exists(man102), "the live v102 manifest must survive");
     check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
-                        "--manifest", "102"}, &out) == 0,
+                        "--manifest", "102"}, &out, true) == 0,
           ("verify v102 after 3tier retain failed: " + out).c_str());
 
     // Deterministic second pass: nothing left to reclaim.

@@ -48,6 +48,20 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
     uint64_t max_volume_size_bytes,
     size_t lru_cache_bytes);
 
+/* Releases the engine and everything it owns.
+ *
+ * Threading contract, stated because it cannot be enforced without reference counting every handle
+ * and is not worth that cost: casvfs_destroy() must be the last call on this engine. No other thread
+ * may be inside casvfs_open / casvfs_plan_* / casvfs_end_update_session / casvfs_plan_destroy /
+ * casvfs_run_gc / casvfs_activate_target* when it runs. This is the same rule a C library has for
+ * free(): the handle is released, and anything still holding it is a caller bug.
+ *
+ * Plans created on the engine may be destroyed after it - their engine back-pointer is cleared
+ * first, so casvfs_plan_destroy() sees a dead engine rather than freed memory - but they must not
+ * be *used* after it, since a plan's chunk ids, ranges and impl all belong to the engine.
+ *
+ * Everything else in this header is safe to call concurrently from several threads, and the
+ * update-session/plan interaction is serialized internally: see casvfs_end_update_session(). */
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
 
 /* Reports the library version, for a host that logs what it loaded. */

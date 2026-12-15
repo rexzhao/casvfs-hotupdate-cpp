@@ -79,22 +79,26 @@ python3 scripts/build_all.py --target linux      # 或直接用它，--target �
 
 Android 需要 NDK（`--ndk <path>` 或 `ANDROID_NDK_HOME`）。产物落在 `dist/`。
 
-### 依赖 zstd
+### 依赖 zstd，但已内置
 
-zstd 是硬依赖，不是选项：它是线上唯一的压缩格式，缺了它构建直接报错而不是静默降级。
+zstd 是硬依赖，不是选项：它是线上唯一的压缩格式，缺了它构建直接报错而不是静默降级。而且它始终来自
+`third_party/zstd` —— 官方单文件合并版 zstd v1.5.7 —— 所以**什么都不用装**：
 
 ```bash
-apt install libzstd-dev && ./scripts/build_linux.sh   # 或
-pacman -S mingw-w64-ucrt-x86_64-zstd
+./scripts/build_linux.sh     # 不需要 apt/pacman 那一步
 ```
 
-**什么都不用装。** zstd v1.5.7 以官方单文件合并版放在 `third_party/zstd`：客户端运行时链
-`zstddeclib.c`（只有解压器），离线侧链 `zstd.c`（完整）。所以发出去的 `.so`/`.dll` 里不含任何它
-可以调用的编码器。分发方若更愿意用平台包，加 `-DCASVFS_USE_SYSTEM_ZSTD=ON`。
+客户端运行时链 `zstddeclib.c`（只有解压器），离线侧链 `zstd.c`（完整）。所以发出去的
+`.so`/`.dll` 里不含任何它可以调用的编码器。
+
+刻意不提供「链接系统 libzstd」的选项。曾经有过，而它每一条路径都是一种出错方式：CMake package
+有时有的发行版有、有的没有，于是导出的 target 可能指向消费方解析不了的 imported target；
+`find_library` 回退只能链裸库名，又无法把所在目录带过去而不把构建机的绝对路径烘进一个本该可重定位的
+包；而 MSVC 构建一旦解析到 MinGW 的前缀，就会死在 `vcruntime.h` 里，报错读起来像是库的 bug。内置
+把这三条一并去掉，且发出去的库里的 zstd 恰好就是被测过的那个。
 
 内置的那份是 BSD-3-Clause，声明在 `third_party/zstd/LICENSE`。`cmake --install` 会把它放到
-`share/licenses/casvfs/`，`scripts/build_all.py` 对它产出的每个 `dist/<target>/` 做同样的事。改用
-系统 zstd 的分发则遵循那个包自己的条款。
+`share/licenses/casvfs/`，`scripts/build_all.py` 对它产出的每个 `dist/<target>/` 做同样的事。
 
 ## 快速上手
 

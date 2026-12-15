@@ -8,21 +8,19 @@ CFLAGS   ?= -O2 -w -fPIC
 LDFLAGS  ?= -pthread
 
 # zstd is a hard dependency: it is the only compressed form the wire has (a chunk that does not
-# shrink is stored raw, flags = 0), so a build without it cannot read a single current pack. It is
-# detected here rather than in each caller's CXXFLAGS, and a missing one is an error instead of a
-# silent fallback to a codec the current pipeline no longer writes.
+# shrink is stored raw, flags = 0), so a build without it cannot read a single current pack.
 #
-# ZSTD_DIR points at an install prefix; without it the compiler's own include/lib path is used,
-# which is where MSYS2 and distro packages put it.
-# Bundled zstd, decompressor-only for the client library and the full amalgamation for everything
-# offline. Nothing has to be installed; USE_SYSTEM_ZSTD=1 links the platform package instead.
+# It is always the bundled copy under third_party/zstd - there is no option to link a system libzstd,
+# deliberately. There used to be, and every path through it was a way to be wrong: the CMake package
+# exists on some distributions and not others, the fallback had to link a bare name and could not
+# carry the directory without baking a build-machine path into a relocatable package, and an MSVC
+# build that resolved a MinGW prefix died inside vcruntime.h. Bundling removes all three, and a
+# shipped library then contains exactly the zstd it was tested with.
 #
 # The defines are load-bearing rather than cosmetic:
 #   ZSTD_DISABLE_ASM          the bundled asm paths are fragile on ARMv7 and buy nothing here
 #   ZSTD_LEGACY_SUPPORT=0     no pre-0.8 frames exist on any content line this packer produces
 #   *VISIBILITY=              empty, so no ZSTD_* symbol enters the shared library's export table
-ZSTD_DIR ?=
-USE_SYSTEM_ZSTD ?= 0
 ZSTD_DEFS := -DZSTD_DISABLE_ASM=1 -DZSTD_LEGACY_SUPPORT=0 \
              -DZSTDLIB_VISIBILITY= -DZSTDLIB_STATIC_API= -DZSTDERRORLIB_VISIBILITY=
 # Vendored C is compiled quietly; this project's own C++ stays under -Wall -Wextra.
@@ -39,25 +37,10 @@ CJSON_CFLAGS := $(CC) -O2 -std=c11 -w -fPIC -fvisibility=hidden -Ithird_party/cj
 ZSTD_DEC_OBJ  = $(BUILD_DIR)/zstddeclib.o
 ZSTD_FULL_OBJ = $(BUILD_DIR)/zstd_full.o
 
-ifeq ($(USE_SYSTEM_ZSTD),1)
-ZSTD_HEADER := $(firstword $(wildcard $(if $(ZSTD_DIR),$(ZSTD_DIR)/include/)zstd.h \
-                                        /c/msys64/ucrt64/include/zstd.h \
-                                        /usr/include/zstd.h))
-ifeq ($(ZSTD_HEADER),)
-$(error USE_SYSTEM_ZSTD=1 but zstd.h not found; install libzstd-dev / mingw-w64-ucrt-x86_64-zstd or set ZSTD_DIR=<prefix>)
-endif
-ZSTD_CPPFLAGS := $(if $(ZSTD_DIR),-I$(ZSTD_DIR)/include)
-ZSTD_LDFLAGS  := $(if $(ZSTD_DIR),-L$(ZSTD_DIR)/lib) -lzstd
-ZSTD_DEC_OBJ  =
-ZSTD_FULL_OBJ =
-else
 ZSTD_CPPFLAGS := -Ithird_party/zstd
 ZSTD_LDFLAGS  :=
-endif
 
-# cJSON is vendored and unconditional, so its include path does not belong to either zstd branch.
-# It used to sit in the bundled branch only, which broke USE_SYSTEM_ZSTD=1: ingest.cpp, the CLI and
-# the tests all include <cJSON.h> to read release indexes, and none of them could find it.
+# cJSON reads release indexes, which the offline half does; it is bundled for the same reason zstd is.
 ZSTD_CPPFLAGS += -Ithird_party/cjson
 
 # The tools read the process command line with GetCommandLineW + CommandLineToArgvW
@@ -174,9 +157,9 @@ $(BUILD_DIR):
 # diagnoses before it was tracked.
 DEPS := $(LIB_OBJS:.o=.d)
 
-# -MMD tracks headers, not command lines: pointing ZSTD_DIR somewhere else leaves every object "up
-# to date" while the binary keeps the previous headers and library. A stamp file with the current
-# flags invalidates the objects whenever that prefix changes.
+# -MMD tracks headers, not command lines. The codec flags are fixed now, but a stale build/ from an
+# older checkout - or a hand-edited makefile - is exactly the case this stamp exists for, and it
+# costs one file read.
 # Kept next to build/ rather than inside it: $(file ...) is evaluated while the makefile is
 # parsed, which is before $(BUILD_DIR) is created (and after `make clean` removed it).
 CODEFLAGS_STAMP := $(BUILD_DIR)/.codecflags

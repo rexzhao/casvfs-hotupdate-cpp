@@ -58,16 +58,21 @@ find_package(Threads REQUIRED)
 set(CASVFS_EXTRA_LIBS Threads::Threads)
 set(CASVFS_EXTRA_DEFS "")
 
-# zstd is a hard dependency: it is the only compressed form the wire has (a chunk that does not
-# shrink is stored raw), so a build without it cannot read a current pack at all. There is no
-# "no compression" fallback - the previous CASVFS_USE_ZSTD=OFF produced a binary that looked fine
-# and failed on every release.
+# zstd is a hard dependency, and it is always the bundled copy: third_party/zstd holds the official
+# single-file amalgamations at v1.5.7.
 #
-# It is bundled, not required from the host: third_party/zstd holds the official single-file
-# amalgamations at v1.5.7. The client runtime links zstddeclib.c (decompressor only) and the
-# offline half links zstd.c (full), so a shipped .so/.dll contains no encoder it could call. Set
-# CASVFS_USE_SYSTEM_ZSTD=ON to link the platform package instead.
-option(CASVFS_USE_SYSTEM_ZSTD "Link system libzstd instead of the bundled single-file zstd" OFF)
+# There is no option to link a system libzstd, deliberately. There used to be, and every path through
+# it was a way to be wrong: the CMake package exists on some distributions and not others, so the
+# exported target could name an imported target the consumer could not resolve; the find_library
+# fallback had to link a bare name, and could not carry the directory without baking a
+# build-machine path into a package that is supposed to be relocatable; and an MSVC build that
+# resolved a MinGW prefix died inside vcruntime.h with an error that reads like a library bug.
+# Bundling removes all three, and a shipped library then contains exactly the zstd it was tested
+# with - which is the only version whose behaviour this project can vouch for.
+#
+# The split is what keeps the encoder out of the client: the runtime links zstddeclib.c
+# (decompressor only) and the offline half links zstd.c (full), so a shipped .so/.dll contains no
+# encoder it could call, and a runtime source that calls ZSTD_compress* fails to link.
 
 set(CASVFS_ZSTD_DEFS
     ZSTD_DISABLE_ASM=1          # the bundled asm paths are fragile on ARMv7 and buy nothing here
@@ -77,68 +82,21 @@ set(CASVFS_ZSTD_DEFS
     ZSTDERRORLIB_VISIBILITY=
 )
 
-if(CASVFS_USE_SYSTEM_ZSTD)
-    find_package(zstd QUIET)
-    if(TARGET zstd::libzstd_static)
-        list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_static)
-        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_static INTERFACE_INCLUDE_DIRECTORIES)
-    elseif(TARGET zstd::libzstd_shared)
-        list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_shared)
-        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_shared INTERFACE_INCLUDE_DIRECTORIES)
-    else()
-        find_library(ZSTD_LIB NAMES zstd libzstd)
-        find_path(ZSTD_INC NAMES zstd.h)
-        if(NOT ZSTD_LIB OR NOT ZSTD_INC)
-            message(FATAL_ERROR
-                "CASVFS_USE_SYSTEM_ZSTD=ON but libzstd was not found. Install it "
-                "(apt install libzstd-dev / pacman -S mingw-w64-ucrt-x86_64-zstd) or point "
-                "-Dzstd_DIR at a prefix. Without the option the bundled copy is used and nothing "
-                "has to be installed.")
-        endif()
-        # Link by name, not by the absolute path find_library just returned: casvfs_static exports
-        # its link dependencies PUBLIC, so that path would be written into casvfsTargets.cmake and
-        # the installed package would resolve zstd only on the machine that built it. The bare name
-        # goes through the normal library search path - which is where a distro's libzstd lives,
-        # and the reason this fallback exists at all.
-        list(APPEND CASVFS_EXTRA_LIBS zstd)
-        set(CASVFS_ZSTD_INCLUDES ${ZSTD_INC})
-        # The bare name only resolves if its directory is searched, and a zstd in a prefix the
-        # compiler does not look at by default would otherwise fail to link this build itself.
-        # PRIVATE on purpose: a link directory added to the export would reintroduce exactly the
-        # machine-specific path the paragraph above avoids.
-        get_filename_component(CASVFS_ZSTD_LIB_DIR "${ZSTD_LIB}" DIRECTORY)
-        set(CASVFS_ZSTD_LINK_DIRS ${CASVFS_ZSTD_LIB_DIR})
-    endif()
-    # A zstd from a foreign toolchain prefix brings that toolchain's C runtime headers with it.
-    # MSVC then takes stdint.h / corecrt.h from there and dies inside vcruntime.h with
-    # "'uintptr_t': undeclared identifier", which reads like a library bug. Fail here instead.
-    if(MSVC AND CASVFS_ZSTD_INCLUDES)
-        foreach(dir IN LISTS CASVFS_ZSTD_INCLUDES)
-            if(EXISTS "${dir}/corecrt.h")
-                message(FATAL_ERROR
-                    "zstd resolved to ${dir}, a prefix belonging to another C runtime. MSVC cannot "
-                    "mix it with its own headers. Use a zstd built for MSVC, or leave "
-                    "CASVFS_USE_SYSTEM_ZSTD off and use the bundled copy.")
-            endif()
-        endforeach()
-    endif()
-else()
-    set(CASVFS_ZSTD_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd")
+set(CASVFS_ZSTD_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd")
 
-    # Compiled straight into whichever target needs it. Per-source properties carry the options
-    # that an OBJECT library would have carried, without creating a target that cannot be
-    # installed and therefore cannot be referenced by an exported one.
-    set(CASVFS_ZSTD_DEC_SRC third_party/zstd/zstddeclib.c)
-    set(CASVFS_ZSTD_FULL_SRC third_party/zstd/zstd.c)
-    set_source_files_properties(${CASVFS_ZSTD_DEC_SRC} ${CASVFS_ZSTD_FULL_SRC} PROPERTIES
-        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd"
-        COMPILE_DEFINITIONS "${CASVFS_ZSTD_DEFS}"
-        # Vendored C is not written to this project's warning standard and is not held to it.
-        # -fvisibility=hidden is load-bearing: ELF exports every symbol by default and
-        # ZSTDLIB_VISIBILITY= stops zstd declaring its own, so without it the .so leaks the whole
-        # ZSTD_* API. Windows needs nothing here (a PE DLL exports only what it is asked to).
-        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>")
-endif()
+# Compiled straight into whichever target needs it. Per-source properties carry the options that an
+# OBJECT library would have carried, without creating a target that cannot be installed and
+# therefore cannot be referenced by an exported one.
+set(CASVFS_ZSTD_DEC_SRC third_party/zstd/zstddeclib.c)
+set(CASVFS_ZSTD_FULL_SRC third_party/zstd/zstd.c)
+set_source_files_properties(${CASVFS_ZSTD_DEC_SRC} ${CASVFS_ZSTD_FULL_SRC} PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd"
+    COMPILE_DEFINITIONS "${CASVFS_ZSTD_DEFS}"
+    # Vendored C is not written to this project's warning standard and is not held to it.
+    # -fvisibility=hidden is load-bearing: ELF exports every symbol by default and ZSTDLIB_VISIBILITY=
+    # stops zstd declaring its own, so without it the .so leaks the whole ZSTD_* API. Windows needs
+    # nothing here (a PE DLL exports only what it is asked to).
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>")
 
 # cJSON reads release indexes, which only the offline half does. A game client parses them with
 # whatever its platform already ships, so this never reaches casvfs_shared.
@@ -162,13 +120,9 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
     # $<TARGET_OBJECTS:> rather than target_link_libraries: folding the objects in keeps the
     # export set free of a target that is never installed (an OBJECT library cannot be), and it
     # makes the encoder's absence a link error rather than a convention.
-    if(CASVFS_USE_SYSTEM_ZSTD)
-        add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES})
-    else()
-        # Decompressor half only. If a runtime source ever calls ZSTD_compress*, this link fails -
-        # which is the point: "the shipped library contains no encoder" stops being a promise.
-        add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES} ${CASVFS_ZSTD_DEC_SRC})
-    endif()
+    # Decompressor half only. If a runtime source ever calls ZSTD_compress*, this link fails -
+    # which is the point: "the shipped library contains no encoder" stops being a promise.
+    add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES} ${CASVFS_ZSTD_DEC_SRC})
     set_target_properties(casvfs_shared PROPERTIES OUTPUT_NAME "casvfs")
     # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.1 and create symlinks.
     # Android loads the file straight from jniLibs by its exact name, so a versioned soname
@@ -188,9 +142,6 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
             ${CASVFS_ZSTD_INCLUDES}
     )
     target_compile_definitions(casvfs_shared PRIVATE CASVFS_EXPORTS ${CASVFS_EXTRA_DEFS})
-    if(CASVFS_ZSTD_LINK_DIRS)
-        target_link_directories(casvfs_shared PRIVATE ${CASVFS_ZSTD_LINK_DIRS})
-    endif()
     target_link_libraries(casvfs_shared PRIVATE ${CASVFS_EXTRA_LIBS})
     # No optimisation flag here: -O2 /O2 hardcoded in the target overrides whatever the
     # build type chose, so a Debug build silently came out optimised and a RelWithDebInfo
@@ -209,12 +160,8 @@ endif()
 
 # Static library (.a on Linux/Android/iOS/macOS, .lib on Windows)
 if(CASVFS_BUILD_STATIC)
-    if(CASVFS_USE_SYSTEM_ZSTD)
-        add_library(casvfs_static STATIC ${CASVFS_SOURCES} ${CASVFS_CJSON_SRC})
-    else()
-        add_library(casvfs_static STATIC ${CASVFS_SOURCES}
-            ${CASVFS_ZSTD_FULL_SRC} ${CASVFS_CJSON_SRC})
-    endif()
+    add_library(casvfs_static STATIC ${CASVFS_SOURCES}
+        ${CASVFS_ZSTD_FULL_SRC} ${CASVFS_CJSON_SRC})
     if(CASVFS_BUILD_SHARED AND NOT IOS AND NOT WIN32)
         set_target_properties(casvfs_static PROPERTIES OUTPUT_NAME "casvfs")
     elseif(WIN32)
@@ -233,9 +180,6 @@ if(CASVFS_BUILD_STATIC)
     # CASVFS_EXTRA_DEFS is PUBLIC, not PRIVATE: a consumer that compiles a header without the
     # flags it was built with disagrees with the library it links.
     target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC ${CASVFS_EXTRA_DEFS})
-    if(CASVFS_ZSTD_LINK_DIRS)
-        target_link_directories(casvfs_static PRIVATE ${CASVFS_ZSTD_LINK_DIRS})
-    endif()
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
     # PRIVATE: CMake folds an OBJECT library's objects into this archive, so a consumer of
     # libcasvfs.a already has zstd and cJSON inside it and needs nothing else. PUBLIC would put
@@ -409,50 +353,12 @@ if(_casvfs_exported_targets)
 
     include(CMakePackageConfigHelpers)
 
-    # Written into the installed casvfsConfig.cmake as one line, or a comment when there is nothing
-    # to resolve. Only a package built with CASVFS_USE_SYSTEM_ZSTD=ON leaves zstd to the consumer;
-    # the default build compiles it in and must stay installable with nothing else present.
-    if(CASVFS_USE_SYSTEM_ZSTD)
-        set(CASVFS_ZSTD_CONFIG_DEPENDENCY
-"# This package was built with CASVFS_USE_SYSTEM_ZSTD=ON, so libzstd is a dependency of the
-# consumer and has to be present, not merely look present.
-#
-# The export may name zstd::libzstd_static / zstd::libzstd_shared, in which case the imported
-# target has to exist before casvfsTargets.cmake is included - otherwise CMake fails inside that
-# file with an error about an undefined target, which points at the wrong place. When the export
-# instead names the bare library, the linker resolves it through its normal search paths.
-if(NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared)
-    find_package(zstd QUIET)
-endif()
-if(NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared)
-    find_library(CASVFS_ZSTD_LIBRARY NAMES zstd libzstd)
-    if(NOT CASVFS_ZSTD_LIBRARY)
-        set(casvfs_FOUND FALSE)
-        set(casvfs_NOT_FOUND_MESSAGE
-            \"casvfs was built with CASVFS_USE_SYSTEM_ZSTD=ON and needs libzstd, which was not found. Install it, or use a build of casvfs that bundles zstd.\")
-        return()
-    endif()
-    # The export was written by a build that found zstd through its CMake package, so
-    # casvfsTargets.cmake names zstd::libzstd_static or zstd::libzstd_shared directly. A consumer
-    # with only the library and no package would then fail on an undefined imported target, and the
-    # error appears inside casvfsTargets.cmake rather than here. Stand the names up from the library
-    # that was actually found, so the export resolves either way.
-    if(NOT TARGET zstd::libzstd_static)
-        add_library(zstd::libzstd_static UNKNOWN IMPORTED)
-        set_target_properties(zstd::libzstd_static PROPERTIES
-            IMPORTED_LOCATION \"\${CASVFS_ZSTD_LIBRARY}\")
-    endif()
-    if(NOT TARGET zstd::libzstd_shared)
-        add_library(zstd::libzstd_shared UNKNOWN IMPORTED)
-        set_target_properties(zstd::libzstd_shared PROPERTIES
-            IMPORTED_LOCATION \"\${CASVFS_ZSTD_LIBRARY}\")
-    endif()
-    unset(CASVFS_ZSTD_LIBRARY)
-endif()")
-    else()
-        set(CASVFS_ZSTD_CONFIG_DEPENDENCY
-"# zstd is compiled into this package from the bundled amalgamation: no external dependency.")
-    endif()
+    # zstd is compiled into every artifact, so an installed package resolves it from nothing. The
+    # substituted fragment says so in the generated config, where a reader of the package - not of
+    # this file - will look for it.
+    set(CASVFS_ZSTD_CONFIG_DEPENDENCY
+"# zstd is compiled into this package from the bundled amalgamation (third_party/zstd, v1.5.7):
+# there is no external dependency to resolve and nothing has to be installed alongside casvfs.")
 
     configure_package_config_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/casvfsConfig.cmake.in
