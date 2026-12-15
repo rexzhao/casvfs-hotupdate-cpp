@@ -88,11 +88,13 @@ apt install libzstd-dev && ./scripts/build_linux.sh   # 或
 pacman -S mingw-w64-ucrt-x86_64-zstd
 ```
 
-MSVC 用 `third_party/msvc-zstd` 里预编译的静态库，不必另装。那份是 zstd 1.5.7，BSD-3-Clause
-许可，声明在 `third_party/msvc-zstd/LICENSE`；因为是静态链接，用它构建的 `casvfs.dll` 里含有 zstd
-代码，所以 `cmake --install` 会把该声明放到 `share/licenses/casvfs/`。`scripts/build_all.py` 对它产出的
-每个 `dist/<target>/` 做同样的事——Android 与 iOS 没有系统 zstd 可链，必然是内嵌的。改用系统 zstd
-的分发则遵循那个包自己的条款。
+**什么都不用装。** zstd v1.5.7 以官方单文件合并版放在 `third_party/zstd`：客户端运行时链
+`zstddeclib.c`（只有解压器），离线侧链 `zstd.c`（完整）。所以发出去的 `.so`/`.dll` 里不含任何它
+可以调用的编码器。分发方若更愿意用平台包，加 `-DCASVFS_USE_SYSTEM_ZSTD=ON`。
+
+内置的那份是 BSD-3-Clause，声明在 `third_party/zstd/LICENSE`。`cmake --install` 会把它放到
+`share/licenses/casvfs/`，`scripts/build_all.py` 对它产出的每个 `dist/<target>/` 做同样的事。改用
+系统 zstd 的分发则遵循那个包自己的条款。
 
 ## 快速上手
 

@@ -14,15 +14,43 @@ LDFLAGS  ?= -pthread
 #
 # ZSTD_DIR points at an install prefix; without it the compiler's own include/lib path is used,
 # which is where MSYS2 and distro packages put it.
+# Bundled zstd, decompressor-only for the client library and the full amalgamation for everything
+# offline. Nothing has to be installed; USE_SYSTEM_ZSTD=1 links the platform package instead.
+#
+# The defines are load-bearing rather than cosmetic:
+#   ZSTD_DISABLE_ASM          the bundled asm paths are fragile on ARMv7 and buy nothing here
+#   ZSTD_LEGACY_SUPPORT=0     no pre-0.8 frames exist on any content line this packer produces
+#   *VISIBILITY=              empty, so no ZSTD_* symbol enters the shared library's export table
 ZSTD_DIR ?=
+USE_SYSTEM_ZSTD ?= 0
+ZSTD_DEFS := -DZSTD_DISABLE_ASM=1 -DZSTD_LEGACY_SUPPORT=0 \
+             -DZSTDLIB_VISIBILITY= -DZSTDLIB_STATIC_API= -DZSTDERRORLIB_VISIBILITY=
+# Vendored C is compiled quietly; this project's own C++ stays under -Wall -Wextra.
+# -fvisibility=hidden matters: on ELF every symbol is exported by default, and ZSTDLIB_VISIBILITY=
+# makes zstd declare none of its own, so without this the .so leaks 86 ZSTD_* entries. Windows does
+# not need it (a PE DLL exports nothing unless asked), which is why this only showed up on Linux.
+ZSTD_CFLAGS := $(CC) -O2 -std=c11 -w -fvisibility=hidden $(ZSTD_DEFS) -Ithird_party/zstd
+# Vendored JSON parser: hidden visibility so no cJSON_* symbol reaches the shared library, and its
+# upstream warnings suppressed while this project's own C++ stays at -Wall -Wextra.
+CJSON_CFLAGS := $(CC) -O2 -std=c11 -w -fvisibility=hidden -Ithird_party/cjson
+ZSTD_DEC_OBJ  = $(BUILD_DIR)/zstddeclib.o
+ZSTD_FULL_OBJ = $(BUILD_DIR)/zstd_full.o
+
+ifeq ($(USE_SYSTEM_ZSTD),1)
 ZSTD_HEADER := $(firstword $(wildcard $(if $(ZSTD_DIR),$(ZSTD_DIR)/include/)zstd.h \
                                         /c/msys64/ucrt64/include/zstd.h \
                                         /usr/include/zstd.h))
 ifeq ($(ZSTD_HEADER),)
-$(error zstd.h not found. It is required: install it (apt install libzstd-dev / pacman -S mingw-w64-ucrt-x86_64-zstd) or set ZSTD_DIR=<prefix>)
+$(error USE_SYSTEM_ZSTD=1 but zstd.h not found; install libzstd-dev / mingw-w64-ucrt-x86_64-zstd or set ZSTD_DIR=<prefix>)
 endif
 ZSTD_CPPFLAGS := $(if $(ZSTD_DIR),-I$(ZSTD_DIR)/include)
 ZSTD_LDFLAGS  := $(if $(ZSTD_DIR),-L$(ZSTD_DIR)/lib) -lzstd
+ZSTD_DEC_OBJ  =
+ZSTD_FULL_OBJ =
+else
+ZSTD_CPPFLAGS := -Ithird_party/zstd -Ithird_party/cjson
+ZSTD_LDFLAGS  :=
+endif
 
 # The tools read the process command line with GetCommandLineW + CommandLineToArgvW
 # (tools/utf8_argv.hpp) so non-ANSI paths survive. MinGW links shell32 by default, but naming
@@ -40,7 +68,10 @@ BUILD_DIR := build/make
 RUNTIME_SRCS := src/crypto.cpp src/codec.cpp src/manifest.cpp \
                 src/patch.cpp src/volume_store.cpp \
                 src/vfs.cpp src/casvfs_c.cpp
-OFFLINE_SRCS := src/fastcdc.cpp src/ingest.cpp src/patch_build.cpp
+OFFLINE_SRCS := src/fastcdc.cpp src/ingest.cpp src/patch_build.cpp \
+                src/codec_encode.cpp src/manifest_seal.cpp
+# cJSON lives only in the offline half: a client reads release indexes with its own platform parser.
+OFFLINE_CJSON := third_party/cjson/cJSON.c
 LIB_SRCS  := $(RUNTIME_SRCS) $(OFFLINE_SRCS)
 
 RUNTIME_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(RUNTIME_SRCS))
@@ -153,15 +184,26 @@ endif
 $(LIB_OBJS): | $(BUILD_DIR)
 
 
+$(BUILD_DIR)/cJSON.o: third_party/cjson/cJSON.c | $(BUILD_DIR)
+	$(CJSON_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_EXPORTS -c $< -o $@
 
 -include $(DEPS)
 
-$(SHARED_LIB): $(RUNTIME_OBJS)
+# The client library links the decompressor half only, which is what makes "no encoder ships" a
+# link-time fact: a runtime source calling ZSTD_compress* fails here rather than at a buyer's site.
+$(ZSTD_DEC_OBJ): third_party/zstd/zstddeclib.c | $(BUILD_DIR)
+	$(ZSTD_CFLAGS) -c $< -o $@
+
+$(ZSTD_FULL_OBJ): third_party/zstd/zstd.c | $(BUILD_DIR)
+	$(ZSTD_CFLAGS) -c $< -o $@
+
+$(SHARED_LIB): $(RUNTIME_OBJS) $(ZSTD_DEC_OBJ)
 	$(CXX) -shared -o $@ $^ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
-$(STATIC_LIB): $(LIB_OBJS)
+$(STATIC_LIB): $(LIB_OBJS) $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o
 	$(AR) rcs $@ $^
 
 # The tools include their headers from this directory (quoted includes resolve next to
@@ -248,10 +290,14 @@ measure: $(MEASURE_BIN)
 	@echo "built $(MEASURE_BIN)"
 	@echo "run: ./$(MEASURE_BIN) <store-dir> <manifest> <key-id:64hex>"
 
-assert-test:
+# Rebuilds the library sources with _GLIBCXX_ASSERTIONS, so it cannot reuse libcasvfs.a. The
+# vendored C objects are prebuilt instead: they are C, unaffected by the C++ assertion flag, and
+# compiling zstd.c with $(CXX) would feed C to a C++ front end.
+assert-test: $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o
 	@mkdir -p $(BUILD_DIR)/tmp
 	$(CXX) $(CXXFLAGS) $(ASSERT_FLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC -o $(ASSERT_BIN) \
-		$(LIB_SRCS) tests/test_casvfs.cpp $(LDFLAGS) $(ZSTD_LDFLAGS)
+		$(LIB_SRCS) tests/test_casvfs.cpp $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o \
+		$(LDFLAGS) $(ZSTD_LDFLAGS)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(ASSERT_BIN)
 
 clean:

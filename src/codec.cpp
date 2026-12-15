@@ -24,28 +24,6 @@ const char* missing_codec_name(uint8_t flags) noexcept {
     return codec == kChunkCodecZstd ? nullptr : "unknown";
 }
 
-CompressResult smart_compress(const uint8_t* raw, size_t raw_len, int level) {
-    CompressResult res{};
-    if (raw_len == 0) {
-        res.flags = 0;
-        return res;
-    }
-
-    const size_t bound = ZSTD_compressBound(raw_len);
-    std::vector<uint8_t> comp(bound);
-    const size_t csize = ZSTD_compress(comp.data(), comp.size(), raw, raw_len, level);
-    // zstd legitimately returns >= raw_len on incompressible input; the raw form below is smaller,
-    // so it wins. This is the only fallback: one encoder, one flag value.
-    if (!ZSTD_isError(csize) && csize < raw_len) {
-        comp.resize(csize);
-        res.payload = std::move(comp);
-        res.flags   = static_cast<uint8_t>(kChunkFlagCompressed | kChunkCodecZstd);
-        return res;
-    }
-    res.payload.assign(raw, raw + raw_len);
-    res.flags = 0;
-    return res;
-}
 
 bool smart_decompress(const uint8_t* payload, size_t payload_len,
                       uint8_t flags, size_t expected_raw_len,

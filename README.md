@@ -96,12 +96,15 @@ apt install libzstd-dev && ./scripts/build_linux.sh   # or
 pacman -S mingw-w64-ucrt-x86_64-zstd
 ```
 
-MSVC uses the prebuilt static libraries in `third_party/msvc-zstd`. That copy is zstd 1.5.7 under
-the BSD-3-Clause licence, reproduced in `third_party/msvc-zstd/LICENSE`; because it is linked
-statically, a `casvfs.dll` built with it contains zstd code, and `cmake --install` places that notice
-under `share/licenses/casvfs/`. `scripts/build_all.py` does the same for every `dist/<target>/` it
-produces, because Android and iOS have no system zstd to link against and always embed one.
-Distributions that link the system zstd instead inherit whatever that package requires.
+**Nothing needs installing.** zstd v1.5.7 ships in `third_party/zstd` as the official single-file
+amalgamations: the client runtime links `zstddeclib.c` (decompressor only) and the offline half links
+`zstd.c` (full), so a shipped `.so`/`.dll` contains no encoder it could call. `-DCASVFS_USE_SYSTEM_ZSTD=ON`
+links the platform package instead when a distribution prefers that.
+
+The bundled copy is BSD-3-Clause, reproduced in `third_party/zstd/LICENSE`. `cmake --install` places
+that notice under `share/licenses/casvfs/`, and `scripts/build_all.py` does the same for every
+`dist/<target>/` it produces. A distribution that links a system zstd instead inherits whatever that
+package requires.
 
 ## Quick start
 

@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-project(casvfs VERSION 1.0.0 LANGUAGES CXX)
+project(casvfs VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# The vendored zstd and cJSON are C. Hidden visibility keeps their symbols out of the shared
+# library's export table, which is what lets check_export_table prove nothing leaked.
+set(CMAKE_C_VISIBILITY_PRESET hidden)
 
 # Build options
 option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
@@ -42,6 +45,10 @@ set(CASVFS_OFFLINE_SOURCES
     src/fastcdc.cpp
     src/ingest.cpp
     src/patch_build.cpp
+    # Sealing and compression call zstd's encoder; the client links only the decoder half, so
+    # these live here or casvfs_shared fails to link.
+    src/codec_encode.cpp
+    src/manifest_seal.cpp
 )
 
 set(CASVFS_SOURCES ${CASVFS_RUNTIME_SOURCES} ${CASVFS_OFFLINE_SOURCES})
@@ -52,57 +59,89 @@ set(CASVFS_EXTRA_LIBS Threads::Threads)
 set(CASVFS_EXTRA_DEFS "")
 
 # zstd is a hard dependency: it is the only compressed form the wire has (a chunk that does not
-# shrink is stored raw), so a build without it cannot read a current pack at all. No option, no
-# fallback - the previous "-DCASVFS_USE_ZSTD=OFF" produced a binary that looked fine and failed on
-# every release.
+# shrink is stored raw), so a build without it cannot read a current pack at all. There is no
+# "no compression" fallback - the previous CASVFS_USE_ZSTD=OFF produced a binary that looked fine
+# and failed on every release.
 #
-# A zstd built for MSVC ships in third_party/msvc-zstd (v1.5.7, static, x64). Prefer it when
-# building with MSVC: MSYS2/distro zstd is built against another C runtime and MSVC cannot include
-# its headers (the corecrt.h check below exists precisely for that), which would otherwise need
-# -Dzstd_DIR by hand on every Windows machine.
-    if(MSVC AND NOT zstd_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/msvc-zstd/lib/cmake/zstd/zstdConfig.cmake")
-        set(zstd_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/msvc-zstd/lib/cmake/zstd"
-            CACHE PATH "zstd package for MSVC (bundled)" FORCE)
-    endif()
+# It is bundled, not required from the host: third_party/zstd holds the official single-file
+# amalgamations at v1.5.7. The client runtime links zstddeclib.c (decompressor only) and the
+# offline half links zstd.c (full), so a shipped .so/.dll contains no encoder it could call. Set
+# CASVFS_USE_SYSTEM_ZSTD=ON to link the platform package instead.
+option(CASVFS_USE_SYSTEM_ZSTD "Link system libzstd instead of the bundled single-file zstd" OFF)
+
+set(CASVFS_ZSTD_DEFS
+    ZSTD_DISABLE_ASM=1          # the bundled asm paths are fragile on ARMv7 and buy nothing here
+    ZSTD_LEGACY_SUPPORT=0       # no pre-0.8 frames exist on any content line this packer produces
+    ZSTDLIB_VISIBILITY=         # empty: no ZSTD_* symbol enters the export table
+    ZSTDLIB_STATIC_API=
+    ZSTDERRORLIB_VISIBILITY=
+)
+
+if(CASVFS_USE_SYSTEM_ZSTD)
     find_package(zstd QUIET)
-    set(CASVFS_ZSTD_INCLUDES "")
     if(TARGET zstd::libzstd_static)
         list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_static)
-        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_static
-                            INTERFACE_INCLUDE_DIRECTORIES)
+        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_static INTERFACE_INCLUDE_DIRECTORIES)
     elseif(TARGET zstd::libzstd_shared)
         list(APPEND CASVFS_EXTRA_LIBS zstd::libzstd_shared)
-        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_shared
-                            INTERFACE_INCLUDE_DIRECTORIES)
+        get_target_property(CASVFS_ZSTD_INCLUDES zstd::libzstd_shared INTERFACE_INCLUDE_DIRECTORIES)
     else()
         find_library(ZSTD_LIB NAMES zstd libzstd)
         find_path(ZSTD_INC NAMES zstd.h)
         if(NOT ZSTD_LIB OR NOT ZSTD_INC)
             message(FATAL_ERROR
-                "libzstd was not found, and it is required: it is the only compressed codec the "
-                "format has, so a build without it cannot read a current pack at all. Install it "
-                "(vcpkg install zstd / apt install libzstd-dev / "
-                "pacman -S mingw-w64-ucrt-x86_64-zstd) or point -Dzstd_DIR at a prefix.")
+                "CASVFS_USE_SYSTEM_ZSTD=ON but libzstd was not found. Install it "
+                "(apt install libzstd-dev / pacman -S mingw-w64-ucrt-x86_64-zstd) or point "
+                "-Dzstd_DIR at a prefix. Without the option the bundled copy is used and nothing "
+                "has to be installed.")
         endif()
         list(APPEND CASVFS_EXTRA_LIBS ${ZSTD_LIB})
-        include_directories(${ZSTD_INC})
         set(CASVFS_ZSTD_INCLUDES ${ZSTD_INC})
     endif()
-    # A zstd from a *foreign* toolchain prefix brings that toolchain's C runtime headers
-    # with it. MSVC then takes stdint.h / corecrt.h from that directory instead of its
-    # own and dies inside vcruntime.h with "'uintptr_t': undeclared identifier", which
-    # reads like a library bug. Fail here instead, where the fix is obvious.
+    # A zstd from a foreign toolchain prefix brings that toolchain's C runtime headers with it.
+    # MSVC then takes stdint.h / corecrt.h from there and dies inside vcruntime.h with
+    # "'uintptr_t': undeclared identifier", which reads like a library bug. Fail here instead.
     if(MSVC AND CASVFS_ZSTD_INCLUDES)
         foreach(dir IN LISTS CASVFS_ZSTD_INCLUDES)
             if(EXISTS "${dir}/corecrt.h")
                 message(FATAL_ERROR
-                    "zstd resolved to ${dir}, a prefix belonging to another C runtime "
-                    "(it ships corecrt.h). MSVC cannot mix it with its own headers. "
-                    "Use a zstd built for MSVC (e.g. vcpkg install zstd) or point "
-                    "-Dzstd_DIR=<prefix>/lib/cmake/zstd at it.")
+                    "zstd resolved to ${dir}, a prefix belonging to another C runtime. MSVC cannot "
+                    "mix it with its own headers. Use a zstd built for MSVC, or leave "
+                    "CASVFS_USE_SYSTEM_ZSTD off and use the bundled copy.")
             endif()
         endforeach()
     endif()
+else()
+    set(CASVFS_ZSTD_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd")
+
+    # Compiled straight into whichever target needs it. Per-source properties carry the options
+    # that an OBJECT library would have carried, without creating a target that cannot be
+    # installed and therefore cannot be referenced by an exported one.
+    set(CASVFS_ZSTD_DEC_SRC third_party/zstd/zstddeclib.c)
+    set(CASVFS_ZSTD_FULL_SRC third_party/zstd/zstd.c)
+    set_source_files_properties(${CASVFS_ZSTD_DEC_SRC} ${CASVFS_ZSTD_FULL_SRC} PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd"
+        COMPILE_DEFINITIONS "${CASVFS_ZSTD_DEFS}"
+        # Vendored C is not written to this project's warning standard and is not held to it.
+        # -fvisibility=hidden is load-bearing: ELF exports every symbol by default and
+        # ZSTDLIB_VISIBILITY= stops zstd declaring its own, so without it the .so leaks the whole
+        # ZSTD_* API. Windows needs nothing here (a PE DLL exports only what it is asked to).
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>")
+endif()
+
+# cJSON reads release indexes, which only the offline half does. A game client parses them with
+# whatever its platform already ships, so this never reaches casvfs_shared.
+set(CASVFS_CJSON_SRC third_party/cjson/cJSON.c)
+set(CASVFS_JSON_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson")
+set_source_files_properties(${CASVFS_CJSON_SRC} PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson"
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>"
+    C_VISIBILITY_PRESET hidden)
+
+# Every target that compiles this project's sources reaches into third_party/: codec*.cpp include
+# <zstd.h>, and tools/casvfs_cli.cpp includes ../src/ingest_json.hpp which includes <cJSON.h>.
+# A directory-level include keeps that in one place instead of repeating it per target.
+include_directories(${CASVFS_ZSTD_INCLUDES} ${CASVFS_JSON_INCLUDES})
 
 # Shared library (.so on Linux/Android, .dll on Windows, .dylib on macOS)
 if(CASVFS_BUILD_SHARED AND NOT IOS)
@@ -110,7 +149,16 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
     # linked in: a game client never packs, and shipping the packer in the .so/.dll would carry
     # the chunker plus the whole ingest pipeline on every phone. Anything that needs both links
     # casvfs_static instead.
-    add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES})
+    # $<TARGET_OBJECTS:> rather than target_link_libraries: folding the objects in keeps the
+    # export set free of a target that is never installed (an OBJECT library cannot be), and it
+    # makes the encoder's absence a link error rather than a convention.
+    if(CASVFS_USE_SYSTEM_ZSTD)
+        add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES})
+    else()
+        # Decompressor half only. If a runtime source ever calls ZSTD_compress*, this link fails -
+        # which is the point: "the shipped library contains no encoder" stops being a promise.
+        add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES} ${CASVFS_ZSTD_DEC_SRC})
+    endif()
     set_target_properties(casvfs_shared PROPERTIES OUTPUT_NAME "casvfs")
     # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.1 and create symlinks.
     # Android loads the file straight from jniLibs by its exact name, so a versioned soname
@@ -125,6 +173,9 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
+        PRIVATE
+            # Bundled zstd.h. cJSON is not here: no runtime source parses JSON.
+            ${CASVFS_ZSTD_INCLUDES}
     )
     target_compile_definitions(casvfs_shared PRIVATE CASVFS_EXPORTS ${CASVFS_EXTRA_DEFS})
     target_link_libraries(casvfs_shared PRIVATE ${CASVFS_EXTRA_LIBS})
@@ -145,7 +196,12 @@ endif()
 
 # Static library (.a on Linux/Android/iOS/macOS, .lib on Windows)
 if(CASVFS_BUILD_STATIC)
-    add_library(casvfs_static STATIC ${CASVFS_SOURCES})
+    if(CASVFS_USE_SYSTEM_ZSTD)
+        add_library(casvfs_static STATIC ${CASVFS_SOURCES} ${CASVFS_CJSON_SRC})
+    else()
+        add_library(casvfs_static STATIC ${CASVFS_SOURCES}
+            ${CASVFS_ZSTD_FULL_SRC} ${CASVFS_CJSON_SRC})
+    endif()
     if(CASVFS_BUILD_SHARED AND NOT IOS AND NOT WIN32)
         set_target_properties(casvfs_static PROPERTIES OUTPUT_NAME "casvfs")
     elseif(WIN32)
@@ -157,11 +213,23 @@ if(CASVFS_BUILD_STATIC)
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CASVFS_ZSTD_INCLUDES}
+            ${CASVFS_JSON_INCLUDES}
     )
     # CASVFS_EXTRA_DEFS is PUBLIC, not PRIVATE: a consumer that compiles a header without the
     # flags it was built with disagrees with the library it links.
     target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC ${CASVFS_EXTRA_DEFS})
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
+    # PRIVATE: CMake folds an OBJECT library's objects into this archive, so a consumer of
+    # libcasvfs.a already has zstd and cJSON inside it and needs nothing else. PUBLIC would put
+    # those object libraries into the export set and make find_package demand them.
+    if(TARGET casvfs_zstd_declib_full)
+        target_link_libraries(casvfs_static PRIVATE casvfs_zstd_declib_full)
+    endif()
+    if(TARGET casvfs_cjson)
+        target_link_libraries(casvfs_static PRIVATE casvfs_cjson)
+    endif()
     if(MSVC)
         target_compile_options(casvfs_static PRIVATE /W4 /utf-8)
     else()
@@ -282,10 +350,15 @@ install(DIRECTORY include/casvfs DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 # reproduced in the distribution - zstd.h carries the attribution for source consumers, but a
 # shipped DLL has no headers next to it. Deliberately not the project's own LICENSE: this says what
 # someone else's code requires, nothing about the terms this library is offered under.
-install(FILES third_party/msvc-zstd/LICENSE
+# Two vendored components now, and only the zstd one is linked into the client library; cJSON is
+# offline-only but still ships source in this tree.
+install(FILES third_party/zstd/LICENSE
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/casvfs
     RENAME third-party-zstd.txt
-    OPTIONAL
+)
+install(FILES third_party/cjson/LICENSE
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/casvfs
+    RENAME third-party-cjson.txt
 )
 
 set(_casvfs_exported_targets)
