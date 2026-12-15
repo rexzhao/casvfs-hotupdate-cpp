@@ -2,6 +2,7 @@
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
 #include "casvfs/fastcdc.hpp"
+#include "../src/compact_file_table.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/patch.hpp"
@@ -9,6 +10,7 @@
 #include "../src/fs_utf8.hpp"
 #include "../src/bin_io.hpp"
 #include "../src/pack_name.hpp"
+#include "../src/manifest_internal.hpp"
 #include "../src/ingest_json.hpp"
 #include "../src/virtual_path.hpp"
 #include "casvfs/vfs.hpp"
@@ -1733,14 +1735,6 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     }
 
     // Tampered payloads: every one of these must be rejected, never partially applied.
-    auto sealed_payload = [&](const std::vector<FileEntry>& entries,
-                              const std::vector<DownloadPlanEntry>& plan,
-                              ManifestEnvelope& env, std::vector<uint8_t>& plain) {
-        plain.clear();
-        if (!serialize_file_entries(entries, plan, plain)) return false;
-        env = seal_envelope(0, "v1:key0", key0, entries, plan);
-        return !env.cipher_blob.empty();
-    };
 
     // Out-of-range plan_index: a chunk that points past the plan.
     {
@@ -1763,14 +1757,52 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
               "serializer accepted a chunk index beyond the plan");
     }
 
-    // raw_size that does not match the sum of raw_len must be rejected on open.
+    // raw_size that does not match the sum of raw_len is refused on both sides.
     {
+        // The writer now refuses to produce one at all, which is what stops a packer from
+        // publishing a shard every client drops on open.
         FileEntry mismatched = fe;
         mismatched.raw_size += 1;
-        ManifestEnvelope env{};
+        std::vector<uint8_t> never;
+        check(!serialize_file_entries({mismatched}, m_plan, never),
+              "serializer accepted sum(raw_len) != raw_size");
+
+        // The reader is a security boundary, so it is exercised independently of the writer:
+        // build the payload by hand with a raw_size that is one byte too large and seal it
+        // directly, bypassing the entry-level validation above.
         std::vector<uint8_t> plain;
-        check(sealed_payload({mismatched}, m_plan, env, plain),
-              "setup: sealing a mismatched raw_size should work");
+        auto put_u16 = [&](uint16_t v) {
+            plain.push_back(static_cast<uint8_t>(v & 0xFF));
+            plain.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        };
+        auto put_u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                plain.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+        };
+        auto put_u64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; ++i)
+                plain.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+        };
+        auto put_str = [&](const std::string& v) {
+            put_u32(static_cast<uint32_t>(v.size()));
+            plain.insert(plain.end(), v.begin(), v.end());
+        };
+        put_u16(0);                     // no tags in the table
+        put_u32(1);                     // one file
+        put_str(fe.virtual_path);
+        put_u64(fe.raw_size + 1);       // lies about the total by one byte
+        put_u16(0);                     // the file carries no tags
+        put_u32(1);                     // one chunk
+        put_u32(0);                     // plan_pos
+        put_u32(fe.chunks[0].raw_len);
+        plain.push_back(fe.chunks[0].flags);
+
+        ManifestEnvelope env{};
+        env.aad = "v1:key0";
+        env.key_id = 0;
+        env.download_plan = m_plan;
+        check(detail::seal_raw_envelope_payload(plain, key0, 3, env),
+              "setup: sealing a hand-built payload should work");
         std::vector<FileEntry> got;
         check(!open_envelope(env, key0, "v1:key0", got),
               "sum(raw_len) != raw_size was accepted");
@@ -14308,6 +14340,285 @@ void test_release_index_rejects_malformed_json() {
 // activate passed nullptr where the reason belongs, plan_build had the reason in hand and dropped
 // it. A caller then saw CASVFS_ERR_INVALID_ARG with nothing to distinguish a damaged envelope from
 // a bad argument.
+// The packer must not be able to emit a chunk the client refuses to read back. kMaxChunkRawBytes is
+// enforced by the reader on every ChunkRef, so a --max above it produced packs that packed fine and
+// failed on open.
+void test_chunker_respects_the_client_chunk_ceiling() {
+    {
+        FastCdcConfig huge{};
+        huge.min_size = 1024;
+        huge.avg_size = 4096;
+        huge.max_size = 1u << 30; // 1 GiB, the old ceiling
+        FastCdcChunker chunker(huge);
+        check(chunker.config().max_size <= kMaxChunkRawBytes,
+              "max_size above kMaxChunkRawBytes must be clamped");
+    }
+    {
+        // And the clamp actually bounds the produced chunks, not just the stored config.
+        FastCdcConfig cfg{};
+        cfg.min_size = kMaxChunkRawBytes;
+        cfg.avg_size = kMaxChunkRawBytes;
+        cfg.max_size = kMaxChunkRawBytes;
+        FastCdcChunker chunker(cfg);
+        std::vector<uint8_t> data(static_cast<size_t>(kMaxChunkRawBytes) + 1u, 0x5A);
+        const auto spans = chunker.chunk_buffer(data.data(), data.size());
+        check(spans.size() >= 2, "a buffer one byte over the ceiling must split into two chunks");
+        for (const auto& sp : spans) {
+            check(sp.length <= kMaxChunkRawBytes, "a produced chunk exceeded kMaxChunkRawBytes");
+        }
+    }
+    std::cout << "[PASS] test_chunker_respects_the_client_chunk_ceiling\n";
+}
+
+// Copying a chunk out of an older pack volume trusts that the bytes there are the bytes the chunk id
+// names. A flipped bit in a sealed volume would otherwise be republished verbatim in a new release.
+void test_carried_chunk_hash_mismatch_is_refused() {
+    const fs::path dir = test_temp_root() / "casvfs_carry_hash";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("CarrySalt"), 9);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("CarryKey0"), 9);
+    const fs::path src = dir / "src";
+    const fs::path cdn = dir / "cdn";
+    std::vector<uint8_t> payload(16000);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 7);
+    write_file(src / "ab/a.bin", payload);
+
+    auto cfg_for = [&](uint32_t version) {
+        IngestOptions o{};
+        o.input_dir   = src.string();
+        o.output_dir  = cdn.string();
+        o.version     = version;
+        o.salt_id     = 1;
+        o.global_salt = salt;
+        o.envelope_keys[0] = key0;
+        o.auto_patch  = false;
+        return o;
+    };
+
+    IngestReport rep100{};
+    std::string err;
+    IngestOptions o100 = cfg_for(100);
+    check(run_ingest(o100, rep100, err), ("carry-hash fixture v100 failed: " + err).c_str());
+
+    // Flip one byte in the middle of the published volume. The size is unchanged, so every
+    // structural check (offsets within bounds, no truncation) still passes.
+    {
+        std::vector<uint8_t> pack = read_file(fsutf8::path_from_utf8(rep100.pack_path));
+        check(pack.size() > 100, "carry-hash fixture produced an implausibly small volume");
+        pack[pack.size() / 2] ^= 0xFF;
+        std::ofstream ofs(fsutf8::path_from_utf8(rep100.pack_path),
+                          std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(pack.data()),
+                  static_cast<std::streamsize>(pack.size()));
+        check(ofs.good(), "failed to write the tampered volume back");
+    }
+
+    // One new file, so the run has chunks to append: with nothing new the packer reuses the
+    // single unsealed tail volume untouched and never reads its bytes at all.
+    write_file(src / "ab/b.bin", std::vector<uint8_t>(5000, 0x77));
+
+    const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
+    IngestOptions o101 = cfg_for(101);
+    // Both halves are needed: expected_md5 says what the source should hash to, previous_md5 says
+    // what it hashed to last time, and carry-over only fires when the two agree.
+    o101.expected_md5["ab/a.bin"] = digest;
+    o101.previous_md5["ab/a.bin"] = digest;
+    check(load_previous_manifest_chain(rep100.manifest_path, o101.previous_manifests,
+                                       err, "", nullptr, PathLayout{}),
+          ("carry-hash fixture could not load v100: " + err).c_str());
+
+    IngestReport rep101{};
+    err.clear();
+    check(!run_ingest(o101, rep101, err),
+          "a carried chunk whose BLAKE3 no longer matches its id must abort the pack");
+    check(err.find("BLAKE3") != std::string::npos,
+          ("the failure must name the hash mismatch, got: " + err).c_str());
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_carried_chunk_hash_mismatch_is_refused\n";
+}
+
+// A previous manifest that is not the bytes its release index names makes every patch built against
+// it describe a chain that does not exist, and the manifest still parses, so nothing else notices.
+void test_previous_manifest_hash_mismatch_is_refused() {
+    const fs::path dir = test_temp_root() / "casvfs_prev_manifest_hash";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("PrevSalt"), 8);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("PrevKey0"), 8);
+    const fs::path src = dir / "src";
+    const fs::path cdn = dir / "cdn";
+    write_file(src / "ab/a.bin", std::vector<uint8_t>(9000, 0x11));
+
+    IngestOptions o{};
+    o.input_dir   = src.string();
+    o.output_dir  = cdn.string();
+    o.version     = 100;
+    o.salt_id     = 1;
+    o.global_salt = salt;
+    o.envelope_keys[0] = key0;
+    o.auto_patch  = false;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("prev-hash fixture pack failed: " + err).c_str());
+
+    // Change a field that does not affect the structure, so the file still deserializes and only
+    // the recorded hash can catch it: salt_id sits at a fixed offset after magic + fmt + version.
+    {
+        std::vector<uint8_t> man = read_file(fsutf8::path_from_utf8(rep.manifest_path));
+        check(man.size() > 20, "prev-hash fixture produced an implausibly small manifest");
+        constexpr size_t kSaltIdOffset = 4 + 4 + 4;
+        man[kSaltIdOffset] ^= 0x01;
+        check(man[kSaltIdOffset] != 1, "the tamper did not change salt_id");
+        std::ofstream ofs(fsutf8::path_from_utf8(rep.manifest_path),
+                          std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(man.data()),
+                  static_cast<std::streamsize>(man.size()));
+        check(ofs.good(), "failed to write the tampered manifest back");
+    }
+
+    std::vector<Manifest> chain;
+    err.clear();
+    check(!load_previous_manifest_chain(rep.manifest_path, chain, err, "", nullptr, PathLayout{}),
+          "a manifest that does not match its release index must be refused");
+    check(err.find("BLAKE3") != std::string::npos,
+          ("the failure must name the hash mismatch, got: " + err).c_str());
+    check(chain.empty(), "a refused manifest must not be added to the chain");
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_previous_manifest_hash_mismatch_is_refused\n";
+}
+
+// The carry-over path reused whatever tag order the previous manifest had, while the read path
+// sorted. Two runs over identical sources then produced different manifests depending on which
+// path each file took.
+void test_carry_over_tags_are_normalized() {
+    const fs::path dir = test_temp_root() / "casvfs_carry_tags";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("TagSalt"), 8);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("TagKey0"), 8);
+    const fs::path src = dir / "src";
+    const fs::path cdn = dir / "cdn";
+    std::vector<uint8_t> payload(9000, 0x22);
+    write_file(src / "ab/a.bin", payload);
+
+    auto cfg_for = [&](uint32_t version) {
+        IngestOptions o{};
+        o.input_dir   = src.string();
+        o.output_dir  = cdn.string();
+        o.version     = version;
+        o.salt_id     = 1;
+        o.global_salt = salt;
+        o.envelope_keys[0] = key0;
+        o.auto_patch  = false;
+        o.tag_resolver = [](const std::string&, std::vector<std::string>& out) {
+            // Deliberately unsorted, with a duplicate.
+            out = {"tag_zeta", "tag_alpha", "tag_zeta"};
+            return true;
+        };
+        return o;
+    };
+
+    IngestOptions o100 = cfg_for(100);
+    IngestReport rep100{};
+    std::string err;
+    check(run_ingest(o100, rep100, err), ("carry-tag fixture v100 failed: " + err).c_str());
+
+    // v101 with the same content carries the entry over instead of re-reading it.
+    const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
+    IngestOptions o101 = cfg_for(101);
+    o101.expected_md5["ab/a.bin"] = digest;
+    o101.previous_md5["ab/a.bin"] = digest;
+    check(load_previous_manifest_chain(rep100.manifest_path, o101.previous_manifests,
+                                       err, "", nullptr, PathLayout{}),
+          ("carry-tag fixture could not load v100: " + err).c_str());
+    IngestReport rep101{};
+    err.clear();
+    check(run_ingest(o101, rep101, err), ("carry-tag fixture v101 failed: " + err).c_str());
+    check(rep101.files_skipped == 1, "v101 should have carried the unchanged file over");
+
+    Manifest m101{};
+    check(load_manifest_file(rep101.manifest_path, m101), "carry-tag manifest unreadable");
+    check(m101.shards.size() == 1, "carry-tag manifest should hold one shard");
+    // Read back through the runtime decoder, which is what a client actually uses.
+    CompactEnvelopeData opened{};
+    check(open_envelope_compact(m101.shards[0], key0,
+                                shard_envelope_aad(m101.shards[0].shard_version,
+                                                  m101.shards[0].key_id),
+                                opened),
+          "carry-tag shard unreadable");
+    check(opened.files.size() == 1, "carry-tag shard should hold one file");
+    const auto got_tags = [&] {
+        std::vector<std::string> out;
+        for (uint16_t j = 0; j < opened.files[0].tag_count; ++j) {
+            out.push_back(opened.tag_names[opened.tag_indices[opened.files[0].tag_begin + j]]);
+        }
+        return out;
+    }();
+    check(got_tags.size() == 2, "the duplicate tag must be removed");
+    check(got_tags[0] == "tag_alpha" && got_tags[1] == "tag_zeta",
+          "carried tags must be sorted and de-duplicated, not kept in the previous order");
+
+    // An empty tag is a resolver bug and has to be named, not silently dropped.
+    {
+        IngestOptions bad = cfg_for(102);
+        bad.tag_resolver = [](const std::string&, std::vector<std::string>& out) {
+            out = {"tag_ok", ""};
+            return true;
+        };
+        IngestReport bad_rep{};
+        std::string bad_err;
+        check(!run_ingest(bad, bad_rep, bad_err), "an empty tag must fail the pack");
+        check(bad_err.find("Empty tag") != std::string::npos,
+              ("the failure must name the empty tag, got: " + bad_err).c_str());
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_carry_over_tags_are_normalized\n";
+}
+
+// Tag ids are 16-bit on the wire and every shard's table is folded into one store when a manifest
+// is mounted. The 65536th distinct tag used to wrap to id 0, silently becoming the first tag.
+void test_tag_store_refuses_overflow_instead_of_wrapping() {
+    CompactTagStore store;
+    CompactTagStore::Builder builder(store);
+
+    constexpr size_t kCap = static_cast<size_t>(
+        std::remove_reference_t<decltype(store)>::kMaxTagNames);
+    std::vector<uint16_t> ids;
+    ids.reserve(kCap);
+    for (size_t i = 0; i < kCap; ++i) {
+        uint16_t id = 0xFFFF;
+        const std::string tag = "tag_" + std::to_string(i);
+        check(store.intern_tag(tag, id), ("interning tag " + std::to_string(i) + " failed").c_str());
+        check(id != 0xFFFF || i == 0xFFFF, "an interned id must be the table slot");
+        ids.push_back(id);
+    }
+    check(ids.size() == kCap, "the store accepted fewer tags than its stated capacity");
+
+    // One past the cap must be refused rather than reusing an existing id.
+    {
+        uint16_t id = 0xFFFF;
+        check(!store.intern_tag("tag_one_too_many", id),
+              "interning past kMaxTagNames must fail instead of wrapping to 0");
+    }
+
+    // Re-interning an existing tag still succeeds and returns the same id: the cap is about
+    // distinct names, not about calls.
+    {
+        uint16_t again = 0xFFFF;
+        check(store.intern_tag("tag_0", again), "re-interning an existing tag must succeed");
+        check(again == ids[0], "re-interning must return the original id");
+    }
+
+    std::cout << "[PASS] test_tag_store_refuses_overflow_instead_of_wrapping\n";
+}
+
 void test_c_abi_activation_failures_explain_themselves() {
     const fs::path dir = test_temp_root() / "casvfs_abi_why";
     std::error_code ec;
@@ -16036,6 +16347,11 @@ int main() {
     test_mounted_version_after_patch_chain_and_same_base_no_rewrite();
     test_activate_target_persist_restart_gc_and_chaining();
     test_release_index_rejects_malformed_json();
+    test_chunker_respects_the_client_chunk_ceiling();
+    test_carried_chunk_hash_mismatch_is_refused();
+    test_previous_manifest_hash_mismatch_is_refused();
+    test_carry_over_tags_are_normalized();
+    test_tag_store_refuses_overflow_instead_of_wrapping();
     test_c_abi_activation_failures_explain_themselves();
     test_last_error_reports_why_for_c_callers();
     test_target_manifest_abi_contract_and_failure_preservation();

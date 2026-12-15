@@ -1,4 +1,5 @@
 #include "casvfs/fastcdc.hpp"
+#include "casvfs/types.hpp"
 #include "fs_utf8.hpp"
 #include <algorithm>
 #include <array>
@@ -55,7 +56,10 @@ FastCdcChunker::FastCdcChunker(const FastCdcConfig& cfg) : cfg_(cfg) {
     // Every step is clamped in 64-bit: `min_size * 2` wraps to zero for a large enough
     // minimum, and a zero max_size makes next_cut() return 0 forever - chunk_buffer() would
     // loop without progress and chunk_file() would silently report an empty chunking run.
-    constexpr uint32_t kCeil = 1u << 30; // 1 GiB: far beyond any real chunk, still safe.
+    // Capped at the client's own limit, not a generous round number. A chunk larger than
+    // kMaxChunkRawBytes cannot be read back: the reader rejects the whole shard that carries it,
+    // so a --max above this used to produce packs that pack fine and fail to open.
+    constexpr uint32_t kCeil = kMaxChunkRawBytes;
     if (cfg_.min_size == 0) cfg_.min_size = 32u * 1024u;
     cfg_.min_size = std::min(cfg_.min_size, kCeil);
     if (cfg_.avg_size < cfg_.min_size) {

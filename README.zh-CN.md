@@ -262,9 +262,9 @@ casvfs_target_destroy(t);                                                /* 销�
 ## 测试
 
 ```bash
-make test                              # 98 个用例 + assert-test
+make test                              # 105 个用例 + assert-test
 CASVFS_CLI_BIN=... make test           # 让 CLI 用例也跑起来
-cmake --build build/msvc-zstd          # MSVC 侧：96 个用例（2 个需要 CLI 二进制）+ ctest 3/3
+cmake --build build/msvc-zstd          # MSVC 侧：103 个用例（2 个需要 CLI 二进制）+ ctest 3/3
 ./build/make/casvfs_durability_tests   # POSIX 崩溃恢复（Linux/Android only）
 ```
 

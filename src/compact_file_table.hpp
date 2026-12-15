@@ -295,6 +295,9 @@ private:
 class CompactTagStore {
 public:
     static constexpr uint16_t kOverflowTagSet = 0xFFFFu;
+    // Distinct tag names a single mounted manifest may carry. The full 16-bit range is reachable
+    // (0 is a valid id), so the cap is 65536 and the check is on the count, not on the id.
+    static constexpr size_t kMaxTagNames = 65536u;
 
     void clear() {
         std::vector<std::string>().swap(tag_names_);
@@ -314,13 +317,23 @@ public:
         return tag_set_offsets_.empty() ? 0 : (tag_set_offsets_.size() - 1);
     }
 
-    uint16_t intern_tag(const std::string& tag) {
+    // Returns false when the table is full instead of wrapping to id 0.
+    //
+    // Tag ids are 16-bit on the wire and every shard's table is folded into this one when a
+    // manifest is mounted, so a release with 65536 distinct tags used to hand the 65536th file the
+    // id 0 - the same id as the first tag, with no error anywhere. The file's tags then silently
+    // became some other file's tags.
+    bool intern_tag(const std::string& tag, uint16_t& out_id) {
         auto it = tag_name_to_id_.find(tag);
-        if (it != tag_name_to_id_.end()) return it->second;
-        const uint16_t id = static_cast<uint16_t>(tag_names_.size());
+        if (it != tag_name_to_id_.end()) {
+            out_id = it->second;
+            return true;
+        }
+        if (tag_names_.size() >= kMaxTagNames) return false;
+        out_id = static_cast<uint16_t>(tag_names_.size());
         tag_names_.push_back(tag);
-        tag_name_to_id_.emplace(tag, id);
-        return id;
+        tag_name_to_id_.emplace(tag, out_id);
+        return true;
     }
 
     struct Builder {
@@ -343,9 +356,13 @@ public:
 
         // Registers a file's tag set (empty is normalized to {kDefaultTag}) and returns the
         // 16-bit tag_set_id (recording into overflow map if >= 65535 distinct sets exist).
-        uint16_t assign_file_tags(uint32_t file_idx, std::vector<uint16_t>& tag_ids) {
+        // False when the tag table is full; see intern_tag().
+        bool assign_file_tags(uint32_t file_idx, std::vector<uint16_t>& tag_ids,
+                              uint16_t& out_set_id) {
             if (tag_ids.empty()) {
-                tag_ids.push_back(store.intern_tag(kDefaultTag));
+                uint16_t default_id = 0;
+                if (!store.intern_tag(kDefaultTag, default_id)) return false;
+                tag_ids.push_back(default_id);
             } else if (tag_ids.size() > 1) {
                 std::sort(tag_ids.begin(), tag_ids.end());
                 tag_ids.erase(std::unique(tag_ids.begin(), tag_ids.end()), tag_ids.end());
@@ -361,10 +378,12 @@ public:
                 set_dedup.emplace(tag_ids, set_id);
             }
             if (set_id < kOverflowTagSet) {
-                return static_cast<uint16_t>(set_id);
+                out_set_id = static_cast<uint16_t>(set_id);
+                return true;
             }
             store.file_tag_set_overflow_[file_idx] = set_id;
-            return kOverflowTagSet;
+            out_set_id = kOverflowTagSet;
+            return true;
         }
     };
 

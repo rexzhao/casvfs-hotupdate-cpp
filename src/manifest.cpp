@@ -404,6 +404,14 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     // worse than a pack that fails while the release script can still name the file.
     std::unordered_set<std::string> paths;
     paths.reserve(entries.size());
+    // No tag-memory budget here on purpose.
+    //
+    // deserialize_file_entries() charges sizeof(std::string) per tag reference, but that is the
+    // legacy decoder: a shard published by seal_shard() is read at runtime by
+    // deserialize_file_entries_compact(), which keeps references as uint16_t indices (2 bytes,
+    // the wire size) and therefore cannot amplify memory at all. Mirroring the legacy budget here
+    // would reject manifests the runtime accepts perfectly well - a 400-file release with ten
+    // long shared tags is about 2% over it, and packs successfully today.
     for (const auto& fe : entries) {
         if (fe.tags.size() > 0xFFFFu) return false;
         // The reader rejects a path that is not a normalized relative name, so writing one would
@@ -424,6 +432,7 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
                 if (fe.tags[i] == fe.tags[j]) return false;
             }
         }
+        uint64_t raw_total = 0;
         for (const auto& c : fe.chunks) {
             // Only the compressed bit and the codec field are defined; the reader rejects a
             // reserved bit, so writing one would publish an unreadable image.
@@ -431,7 +440,15 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
                                                                     kChunkFlagCodecMask))) != 0) {
                 return false;
             }
+            // The reader's own limits. raw_len drives the decompressor's output buffer, and a
+            // chunk above kMaxChunkRawBytes makes the reader drop the entire shard that carries
+            // it - so a packer that accepts one publishes a release nobody can open.
+            if (c.raw_len == 0 || c.raw_len > kMaxChunkRawBytes) return false;
+            raw_total += c.raw_len;
         }
+        // The reader re-derives raw_offset by summing the chunk lengths and refuses a file whose
+        // total does not equal raw_size. Checking it here names the file instead of the shard.
+        if (raw_total != fe.raw_size) return false;
     }
     out.clear();
 
@@ -1031,11 +1048,17 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     m.shards.resize(shard_count);
     std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
     seen_keys.reserve(shard_count);
+    // Aggregate plaintext, not just per-shard. Each shard is already capped at
+    // kMaxEnvelopePlainBytes, but a manifest may declare a million of them, so the sum is what
+    // bounds how much a reader can be asked to inflate overall.
+    uint64_t plain_total = 0;
     for (uint32_t i = 0; i < shard_count; ++i) {
         if (!detail::read_envelope_shard(r, m.pack_table, m.shards[i])) return false;
         if (i > 0 && m.shards[i].key_id < m.shards[i - 1].key_id) return false;
         const ShardKey16 sk = compute_shard_key(m.shards[i], m.pack_table);
         if (!seen_keys.insert(sk).second) return false;
+        plain_total += m.shards[i].plain_raw_len;
+        if (plain_total > kMaxManifestPlainTotalBytes) return false;
     }
     if (!r.at_end()) return false;
     out = std::move(m);

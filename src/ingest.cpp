@@ -513,6 +513,70 @@ private:
 // public header stays free of them.
 } // namespace
 
+// Streams a file through BLAKE3. Releases and patches can be hundreds of megabytes, so the
+// integrity checks below cannot read one into a single vector just to hash it.
+bool blake3_of_file(const std::string& path, Hash32& out, std::string& out_error) {
+    std::ifstream in(fsutf8::path_from_utf8(path), std::ios::binary);
+    if (!in) {
+        out_error = "Cannot open for hashing: " + path;
+        return false;
+    }
+    Blake3Hasher hasher;
+    std::vector<char> buf(1u << 20);
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0) hasher.update(reinterpret_cast<const uint8_t*>(buf.data()),
+                                   static_cast<size_t>(got));
+    }
+    if (in.bad()) {
+        out_error = "Read error while hashing: " + path;
+        return false;
+    }
+    out = hasher.finalize();
+    return true;
+}
+
+// Names a chunk in an error message. The first 8 bytes are enough to find it in a pack, and a
+// full 64-character dump would dominate the line.
+std::string chunk_hex(const Hash32& h) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (size_t i = 0; i < 8; ++i) {
+        out[2 * i]     = kHex[h[i] >> 4];
+        out[2 * i + 1] = kHex[h[i] & 0x0Fu];
+    }
+    return out;
+}
+
+// Sorts, de-duplicates and validates one file's tag list.
+//
+// Both the normal read path and the carry-over path have to produce the same tag list for the same
+// input, or two runs over identical sources emit different manifests - and the carry-over path
+// used to skip this entirely, so a reused entry kept whatever order the previous manifest had
+// while a re-read entry was sorted.
+bool normalize_tags(std::vector<std::string>& tags, const std::string& vpath,
+                    std::string& out_error) {
+    for (const auto& tag : tags) {
+        if (tag.empty()) {
+            out_error = "Empty tag for " + vpath + " (tags must be non-empty strings)";
+            return false;
+        }
+        if (tag.find('\n') != std::string::npos || tag.find('\r') != std::string::npos ||
+            tag.find('\0') != std::string::npos) {
+            out_error = "Tag for " + vpath + " contains a newline or NUL";
+            return false;
+        }
+    }
+    std::sort(tags.begin(), tags.end());
+    tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+    if (tags.size() > 0xFFFFu) {
+        out_error = "Too many tags for " + vpath;
+        return false;
+    }
+    return true;
+}
+
 namespace {
 
 // Reads a whole file into memory; empty on failure (a manifest and a patch are both small).
@@ -899,6 +963,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
             FileEntry carried = have->second.entry;
             carried.tags      = std::move(read_tags[i]);
+            if (!normalize_tags(carried.tags, vpath, out_error)) return false;
             const uint64_t bytes = carried.raw_size;
 
             bool plan_ok = true;
@@ -941,18 +1006,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             const std::string& vpath = reads[fi].vpath;
             const fs::path& full_path = reads[fi].path;
             std::vector<std::string> tags = std::move(read_tags[fi]);
-            for (const auto& tag : tags) {
-                if (tag.empty()) {
-                    out_error = "Empty tag for " + vpath + " (tags must be non-empty strings)";
-                    return false;
-                }
-            }
-            std::sort(tags.begin(), tags.end());
-            tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
-            if (tags.size() > 0xFFFFu) {
-                out_error = "Too many tags for " + vpath;
-                return false;
-            }
+            if (!normalize_tags(tags, vpath, out_error)) return false;
 
             const EnvelopeRule* rule = match_rule(vpath, opts.rules);
             const uint32_t key_id = rule ? rule->key_id : 0u;
@@ -1289,6 +1343,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 }
                 cur_pos += item.comp_len;
             }
+            // The chunk id is BLAKE3 of the ciphertext, so it is also the integrity check on the
+            // bytes just read. Without it a flipped bit in an old pack volume is copied forward
+            // verbatim into a brand-new release, and every client that downloads it fails the
+            // AEAD check on a shard that the packer itself just blessed.
+            if (blake3_hash(copy_buf.data(), item.comp_len) != item.chunk_id) {
+                out_error = "Chunk " + chunk_hex(item.chunk_id) + " at offset " +
+                            std::to_string(item.remote_offset) + " of " + src_path +
+                            " does not match its BLAKE3: the previous pack volume is corrupt";
+                return false;
+            }
             size_t vol_idx = 0;
             uint64_t new_off = 0;
             if (!pack_writer.write_chunk(copy_buf.data(), item.comp_len, vol_idx, new_off, out_error)) {
@@ -1327,6 +1391,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                                     new_chunks_stage.stage_path;
                         return false;
                     }
+                }
+                // Same check on the staging round-trip: these bytes went through a temporary
+                // file, and a short write or a torn flush would otherwise enter the pack with an
+                // id that no longer describes them.
+                if (blake3_hash(copy_buf.data(), sc.comp_len) != sc.chunk_id) {
+                    out_error = "Staged chunk " + chunk_hex(sc.chunk_id) +
+                                " does not match its BLAKE3 after being read back from " +
+                                new_chunks_stage.stage_path;
+                    return false;
                 }
                 size_t vol_idx = 0;
                 uint64_t new_off = 0;
@@ -1832,6 +1905,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 const uint64_t disk_sz =
                     static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(p), sz_ec));
                 if (sz_ec || disk_sz == 0 || disk_sz != r.bytes) continue;
+                // The size agrees; the content still has to. A rollup patch is named by its
+                // BLAKE3, and inheriting one that was replaced by different bytes of the same
+                // length would publish a chain whose every digest points at file contents that no
+                // longer exist.
+                {
+                    Hash32 on_disk{};
+                    std::string hash_err;
+                    if (!blake3_of_file(p, on_disk, hash_err)) continue;
+                    if (on_disk != r.blake3) continue;
+                }
                 auto key = std::make_pair(r.from, r.to);
                 auto existing = sealed_map.find(key);
                 if (existing == sealed_map.end() || r.patch_id > existing->second.patch_id) {
@@ -2058,7 +2141,6 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
         const std::string dir = infer_root_from_manifest_path(layout, path_or_dir);
 
         const uint32_t self_version = self.version;
-        out_chain.push_back(std::move(self));
 
         std::vector<uint32_t> pending;
         std::vector<uint32_t> visited{self_version};
@@ -2067,9 +2149,29 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
             std::string ignored_err;
             if (detail::load_release_index_for_version(dir, meta_dir, layout, self_version,
                                                        self_idx, ignored_err)) {
+                // The release index names this manifest by BLAKE3. If the file on disk is not
+                // those bytes, every patch built against it describes a chain that does not
+                // exist - and nothing downstream would notice, because the manifest still
+                // parses. This is cheap (one pass over the file) and runs only for the tip.
+                Hash32 on_disk{};
+                std::string hash_err;
+                if (!blake3_of_file(path_or_dir, on_disk, hash_err)) {
+                    out_error = hash_err;
+                    return false;
+                }
+                if (on_disk != self_idx.manifest_blake3) {
+                    out_error = "Manifest " + path_or_dir +
+                                " does not match the BLAKE3 recorded in release_v" +
+                                std::to_string(self_version) +
+                                ".json; the file was replaced, or the index belongs to a "
+                                "different build";
+                    return false;
+                }
                 for (uint32_t v : self_idx.retained_versions) pending.push_back(v);
             }
         }
+
+        out_chain.push_back(std::move(self));
         while (!pending.empty()) {
             const uint32_t version = pending.back();
             pending.pop_back();

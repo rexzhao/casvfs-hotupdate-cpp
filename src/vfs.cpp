@@ -15,6 +15,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -628,7 +629,12 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         std::vector<uint16_t> remap;
         remap.reserve(env.tag_names.size());
         for (const auto& t : env.tag_names) {
-            remap.push_back(snap->tags.intern_tag(t));
+            uint16_t id = 0;
+            // Exhausting the 16-bit id space has to fail the mount. Wrapping here would give the
+            // next tag the id of an earlier one, so every later lookup would answer with the
+            // wrong file's tags - silently, because both ids are valid.
+            if (!snap->tags.intern_tag(t, id)) return nullptr;
+            remap.push_back(id);
         }
         env_tag_remaps.emplace(&env, std::move(remap));
     }
@@ -712,7 +718,11 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
                 tag_scratch.push_back(remap[env.tag_indices[rf.tag_begin + j]]);
             }
         }
-        out.tag_set_id = tag_builder.assign_file_tags(fi, tag_scratch);
+        {
+            uint16_t set_id = 0;
+            if (!tag_builder.assign_file_tags(fi, tag_scratch, set_id)) return nullptr;
+            out.tag_set_id = set_id;
+        }
 
         uint16_t meta = static_cast<uint16_t>(
             (static_cast<uint16_t>(kslot_field) << CompactFileRecord::kKeySlotShift) |
@@ -2136,7 +2146,31 @@ uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
             const uint32_t fi = table_->paths.find(virtual_path);
             if (fi == FrontCodedPaths::kNotFound) return 0;
 
-            std::vector<uint32_t> seen_missing;
+            // A file can reference the same missing chunk many times (a repeated block, or a
+            // deliberately duplicated one), and the linear scan this replaces was O(k^2) in the
+            // number of missing chunks: a 200k-chunk file whose chunks are all absent spent
+            // billions of comparisons inside a call whose whole job is to answer a byte count.
+            // The set is built lazily: most files are complete or miss one or two chunks, where a
+            // few inline comparisons are cheaper than allocating.
+            std::vector<uint32_t> seen_small;
+            std::unordered_set<uint32_t> seen_large;
+            constexpr size_t kLinearLimit = 16;
+            auto already_counted = [&](uint32_t key) {
+                if (seen_large.empty()) {
+                    if (std::find(seen_small.begin(), seen_small.end(), key) != seen_small.end()) {
+                        return true;
+                    }
+                    seen_small.push_back(key);
+                    if (seen_small.size() > kLinearLimit) {
+                        seen_large.reserve(kLinearLimit * 4);
+                        seen_large.insert(seen_small.begin(), seen_small.end());
+                        seen_small.clear();
+                        seen_small.shrink_to_fit();
+                    }
+                    return false;
+                }
+                return !seen_large.insert(key).second;
+            };
             for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
                 uint32_t loc_idx = 0, miss_clen = 0;
                 uint32_t clen = 0;
@@ -2149,12 +2183,7 @@ uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
                     clen = table_->chunk_locs[loc_idx].comp_len;
                 }
                 if (!is_miss) return;
-                // Deduplicate repeated chunk references within the same file.
-                if (std::find(seen_missing.begin(), seen_missing.end(), loc_or_miss) !=
-                    seen_missing.end()) {
-                    return;
-                }
-                seen_missing.push_back(loc_or_miss);
+                if (already_counted(loc_or_miss)) return;
                 missing += clen;
             });
             if (missing == 0) return 0;

@@ -40,6 +40,13 @@ private:
 constexpr uint32_t kMaxEnvelopePlainBytes = 256u * 1024u * 1024u;
 constexpr uint32_t kMinEnvelopePlainBytes = 6u;
 constexpr uint32_t kMaxManifestShards     = 1000000u;
+// Ceiling on the sum of plain_raw_len across every shard of one manifest.
+//
+// Per-shard, kMaxEnvelopePlainBytes already caps each decompression. That is not enough: a
+// manifest is allowed a million shards, so a small file can ask a reader to inflate up to 256 TB
+// in aggregate before anything notices. A real release is far below this - the current one is a
+// few tens of megabytes - so the ceiling never touches legitimate input.
+constexpr uint64_t kMaxManifestPlainTotalBytes = 1024ull * 1024ull * 1024ull;
 
 // Sorted-CDC deterministic envelope sharding parameters (zero-config, fixed across builds).
 // Within each key_id, FileEntries sorted strictly ascending by UTF-8 virtual_path are cut at
