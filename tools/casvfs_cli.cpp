@@ -3082,30 +3082,45 @@ int main(int argc, char** argv) {
     argc = static_cast<int>(expanded_storage.size());
     argv = expanded_argv.data();
 
+    // Every branch below records into `rc` instead of returning, so the streams can be flushed
+    // once on the way out.
+    //
+    // That flush is not decoration. The C and C++ runtimes flush their streams at exit, but a host
+    // reading this process's redirected output can observe the child gone and the file still short
+    // - which is what a lost capture looked like: an exit status of 0 paired with an empty or
+    // truncated file. Flushing here, before main returns, closes the window from this side.
     std::string cmd = argv[1];
-    if (cmd == "pack")          return cmd_pack(argc, argv);
-    if (cmd == "make-patch")    return cmd_make_patch(argc, argv);
-    if (cmd == "plan")          return cmd_plan(argc, argv);
-    if (cmd == "sync")          return cmd_sync(argc, argv);
-    if (cmd == "dump")          return cmd_dump(argc, argv);
-    if (cmd == "ls")            return cmd_ls(argc, argv);
-    if (cmd == "activate")      return cmd_activate(argc, argv);
+    int rc = 0;
+    if (cmd == "pack")               rc = cmd_pack(argc, argv);
+    else if (cmd == "make-patch")    rc = cmd_make_patch(argc, argv);
+    else if (cmd == "plan")          rc = cmd_plan(argc, argv);
+    else if (cmd == "sync")          rc = cmd_sync(argc, argv);
+    else if (cmd == "dump")          rc = cmd_dump(argc, argv);
+    else if (cmd == "ls")            rc = cmd_ls(argc, argv);
+    else if (cmd == "activate")      rc = cmd_activate(argc, argv);
     // Two different collectors, two different roots. `gc` reclaims dead chunks inside a client
     // store (vol_*.dat under --store); `retain` reclaims unreferenced CDN objects (pack/, manifest/,
     // patch/) rooted at release/*.json. They are not aliases: dispatching between them by sniffing
     // for --cdn would send `gc --apply` to the wrong tool and say nothing about it.
-    if (cmd == "gc")              return cmd_gc(argc, argv);
-    if (cmd == "rebuild-index") return cmd_rebuild_index(argc, argv);
-    if (cmd == "inspect")       return cmd_inspect(argc, argv);
-    if (cmd == "retain")        return cmd_retain(argc, argv);
-    if (cmd == "verify")        return cmd_verify(argc, argv);
-    if (cmd == "diff-dedup")    return cmd_diff_dedup(argc, argv);
-    if (cmd == "genkey" && argc >= 3) {
+    else if (cmd == "gc")              rc = cmd_gc(argc, argv);
+    else if (cmd == "rebuild-index") rc = cmd_rebuild_index(argc, argv);
+    else if (cmd == "inspect")       rc = cmd_inspect(argc, argv);
+    else if (cmd == "retain")        rc = cmd_retain(argc, argv);
+    else if (cmd == "verify")        rc = cmd_verify(argc, argv);
+    else if (cmd == "diff-dedup")    rc = cmd_diff_dedup(argc, argv);
+    else if (cmd == "genkey" && argc >= 3) {
         const auto h = casvfs::blake3_hash(
             reinterpret_cast<const uint8_t*>(argv[2]), std::strlen(argv[2]));
         std::cout << casvfs::to_hex(h) << "\n";
-        return 0;
+        rc = 0;
+    } else {
+        print_usage(argv[0]);
+        rc = 1;
     }
-    print_usage(argv[0]);
-    return 1;
+
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    return rc;
 }

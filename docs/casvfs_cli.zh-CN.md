@@ -13,10 +13,9 @@
 ```bash
 make                                   # 产物：build/make/casvfs_cli
 make test                              # 需要 CASVFS_CLI_BIN 指向 CLI
-ZSTD_DIR=$HOME/zstd-dev/pfx make       # zstd 装在非标准前缀时
 ```
 
-zstd 是硬依赖，没有它读不了任何当前的 pack。找不到 `zstd.h` 时构建直接报错，不会静默降级到别的编码。
+zstd 是硬依赖，但已内置在 `third_party/zstd`（官方单文件合并版 v1.5.7），因此构建前不需要安装任何东西。
 
 ### Windows（MSVC）
 

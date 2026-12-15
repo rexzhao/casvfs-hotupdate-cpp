@@ -3956,9 +3956,31 @@ int run_child_redirected(const std::string& exe, const std::vector<std::string>&
         return -1;
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
+    // Wait until the process has really exited, and check that it did.
+    //
+    // The version this replaces called WaitForSingleObject(INFINITE) and then trusted
+    // GetExitCodeProcess. When the wait returns without WAIT_OBJECT_0 - which WIndows permits for
+    // reasons other than the process ending - the exit code is still STILL_ACTIVE and closing the
+    // output handle truncates whatever the child had not flushed yet. That is what a lost capture
+    // actually was: not an empty pipe, but a parent reading a file whose writer was still running.
+    // It showed up as an occasional empty capture on large outputs (retain --verbose) and as a
+    // truncated one that also failed its status check (verify).
+    DWORD code = STILL_ACTIVE;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        const DWORD waited = WaitForSingleObject(pi.hProcess, 120000);
+        if (waited == WAIT_OBJECT_0) {
+            GetExitCodeProcess(pi.hProcess, &code);
+            break;
+        }
+        if (waited == WAIT_FAILED) break;
+        // WAIT_TIMEOUT (or WAIT_ABANDONED): the child is evidently still working. Keep waiting
+        // rather than reporting a status and a capture that are both meaningless.
+    }
+    if (code == STILL_ACTIVE) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        code = 1;
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
@@ -3977,6 +3999,14 @@ int run_child_redirected(const std::string& exe, const std::vector<std::string>&
 bool cli_command_is_read_only(const std::vector<std::string>& args) {
     if (args.empty()) return false;
     const std::string& verb = args[0];
+
+    // A --config file can set anything the command line can, including apply = 1. Its contents
+    // are not parsed here, so a command taking one is treated as mutating: guessing wrong would
+    // re-run a real deletion against the fixture.
+    for (const auto& a : args) {
+        if (a == "--config") return false;
+    }
+
     if (verb == "--version" || verb == "--help" || verb == "verify" || verb == "ls" ||
         verb == "inspect" || verb == "dump" || verb == "plan") {
         return true;

@@ -61,7 +61,6 @@ $CLI ls       --store ./store --key "0:$KEY"
 
 ```bash
 make all && make test                  # 产物：build/make/
-ZSTD_DIR=$HOME/zstd-dev/pfx make all   # zstd 装在非标准前缀时
 ```
 
 ### 各平台

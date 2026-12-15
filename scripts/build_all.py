@@ -325,10 +325,6 @@ def main():
     p.add_argument("--abis", default="arm64-v8a,armeabi-v7a,x86_64", help="Comma-separated Android ABIs")
     p.add_argument("--api-level", default="21", help="Android minSdkVersion (default: 21)")
     p.add_argument("--arch", default="x64", choices=["x64", "x86"], help="Windows target architecture")
-    # zstd is a hard dependency now (it is the only compression the wire format has), so there
-    # is nothing to switch. The flag is accepted and ignored so existing invocations keep
-    # working.
-    p.add_argument("--use-zstd", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
 
     dispatch = {

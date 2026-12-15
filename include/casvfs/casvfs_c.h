@@ -52,16 +52,31 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
  *
  * Threading contract, stated because it cannot be enforced without reference counting every handle
  * and is not worth that cost: casvfs_destroy() must be the last call on this engine. No other thread
- * may be inside casvfs_open / casvfs_plan_* / casvfs_end_update_session / casvfs_plan_destroy /
- * casvfs_run_gc / casvfs_activate_target* when it runs. This is the same rule a C library has for
+ * may be inside *any* call taking this engine, this engine's targets or this engine's plans when it
+ * runs - reads included (casvfs_open, casvfs_read_at, casvfs_is_file_ready, casvfs_run_gc,
+ * casvfs_add_key / casvfs_remove_key, casvfs_begin_update_session / casvfs_end_update_session,
+ * every casvfs_target_* and every casvfs_plan_*). This is the same rule a C library has for
  * free(): the handle is released, and anything still holding it is a caller bug.
  *
  * Plans created on the engine may be destroyed after it - their engine back-pointer is cleared
  * first, so casvfs_plan_destroy() sees a dead engine rather than freed memory - but they must not
  * be *used* after it, since a plan's chunk ids, ranges and impl all belong to the engine.
  *
- * Everything else in this header is safe to call concurrently from several threads, and the
- * update-session/plan interaction is serialized internally: see casvfs_end_update_session(). */
+ * On concurrency in general: calls on *different* objects may run at the same time, and the engine
+ * serializes what it shares (the mounted state, the store, the update session). What this library
+ * does not do is protect a target or a plan from concurrent use of that same object - a target or
+ * plan is a C struct, not a synchronized container. Concretely:
+ *
+ *   - one target: casvfs_target_add_patch() must not run while another thread is inside
+ *     casvfs_plan_create(), casvfs_target_manifest() or casvfs_target_add_patch() on it;
+ *   - one plan: the configuration calls (casvfs_plan_add_tag, casvfs_plan_exclude_tag, ...) must
+ *     finish before casvfs_plan_build(), and casvfs_plan_destroy() must not run while another
+ *     thread is inside any other call on that plan - including casvfs_plan_get_range(), which is
+ *     pure but reads memory the plan owns;
+ *   - casvfs_plan_commit_range() and casvfs_plan_flush() on the same plan are serialized against
+ *     each other and against session teardown, but see their own notes for what that does and does
+ *     not cover.
+ * The short version: share the engine between threads, not the target or the plan. */
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
 
 /* Reports the library version, for a host that logs what it loaded. */

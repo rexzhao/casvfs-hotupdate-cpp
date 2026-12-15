@@ -8,7 +8,7 @@ dist/
 *.a
 *.lib
 # ...except the bundled dependency libraries: these are meant to be committed so a clone
-# can build without fetching or installing anything (see third_party/msvc-zstd).
+# can build without fetching or installing anything (see third_party/zstd and third_party/cjson).
 !third_party/*/lib/*.lib
 *.exe
 .DS_Store

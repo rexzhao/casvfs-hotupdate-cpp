@@ -68,7 +68,6 @@ entry point).
 
 ```bash
 make all && make test                  # artifacts in build/make/
-ZSTD_DIR=$HOME/zstd-dev/pfx make all   # when zstd lives in a non-standard prefix
 ```
 
 ### Per platform
