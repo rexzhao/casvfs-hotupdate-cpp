@@ -46,16 +46,24 @@ namespace CasVfs
         }
 
         /// <summary>True when every chunk the file needs is already in the store.</summary>
+        /// <remarks>
+        /// This entry point answers with 1 for ready and 0 for not ready, not with CASVFS_OK.
+        /// Comparing against Native.OK inverted the answer for every caller.
+        /// </remarks>
         public static bool IsFileReady(IntPtr engine, string virtualPath)
         {
-            // Returns CASVFS_OK (0) only when the file is ready.
-            return Native.casvfs_is_file_ready(engine, Native.Utf8(virtualPath)) == Native.OK;
+            int rc = Native.casvfs_is_file_ready(engine, Native.Utf8(virtualPath));
+            if (rc < 0) throw new CasVfsException(rc, "casvfs_is_file_ready failed");
+            return rc == 1;
         }
 
         /// <summary>How many bytes this file is still missing, or 0 when it is complete.</summary>
         public static ulong MissingBytes(IntPtr engine, string virtualPath)
         {
-            Native.casvfs_file_missing_bytes(engine, Native.Utf8(virtualPath), out var missing);
+            int rc = Native.casvfs_file_missing_bytes(engine, Native.Utf8(virtualPath), out var missing);
+            // Without this the caller cannot tell "nothing missing" from "the call failed", and an
+            // out parameter left untouched by a failure reads as a complete file.
+            if (rc < 0) throw new CasVfsException(rc, "casvfs_file_missing_bytes failed");
             return missing;
         }
 

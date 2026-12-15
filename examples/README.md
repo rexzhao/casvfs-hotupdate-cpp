@@ -49,7 +49,8 @@ branch in the declarations covers that.
 Not compiled here — no .NET SDK in this repository's toolchain — but every declaration is checked
 against `casvfs_c.h` for name and return type.
 
-A minimal update loop looks like this:
+A minimal update loop looks like this (needs `using System.Net.Http;`,
+`using System.Net.Http.Headers;` and `using System.Runtime.InteropServices;`):
 
 ```csharp
 var engine = Native.casvfs_create(Native.Utf8(storeDir), 256UL << 20, (UIntPtr)(32UL << 20));
@@ -60,13 +61,24 @@ Native.casvfs_begin_update_session(engine);
 try
 {
     var plan = Native.casvfs_plan_create(engine, target);
-    Native.casvfs_plan_build(plan, out var ranges, out _);
+    // outRangeCount is a UIntPtr, so read it once into a loop-friendly type rather than comparing
+    // UIntPtr against ulong (which does not compile).
+    Native.casvfs_plan_build(plan, out var rangeCount, out _);
+    ulong ranges = (ulong)rangeCount;
     for (ulong i = 0; i < ranges; i++)
     {
         Native.casvfs_plan_get_range(plan, (UIntPtr)i, out var hashPtr, out var start, out var end);
-        var hash = Marshal.PtrToStringAnsi(hashPtr);            // 32 hex characters
-        var bytes = await HttpClient.GetByteArrayAsync(
-            $"{cdnRoot}/pack/{hash}.bin", start, end);          // your HTTP layer
+        var hash = Marshal.PtrToStringAnsi(hashPtr);            // 32 hex characters, ASCII
+        // HttpClient.GetByteArrayAsync(string) takes no range arguments, and there is no three-
+        // argument overload in .NET Standard 2.0. Ask for the range explicitly.
+        var request = new HttpRequestMessage(HttpMethod.Get, $"{cdnRoot}/pack/{hash}.bin");
+        request.Headers.Range = new RangeHeaderValue((long)start, (long)end);
+        byte[] bytes;
+        using (var response = await HttpClient.SendAsync(request))
+        {
+            response.EnsureSuccessStatusCode();
+            bytes = await response.Content.ReadAsByteArrayAsync();
+        }
         Native.ThrowIfFailed(
             Native.casvfs_plan_commit_range(engine, plan, (UIntPtr)i, bytes, (UIntPtr)bytes.Length),
             "commit_range");

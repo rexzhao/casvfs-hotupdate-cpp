@@ -51,9 +51,14 @@ ZSTD_LDFLAGS  := $(if $(ZSTD_DIR),-L$(ZSTD_DIR)/lib) -lzstd
 ZSTD_DEC_OBJ  =
 ZSTD_FULL_OBJ =
 else
-ZSTD_CPPFLAGS := -Ithird_party/zstd -Ithird_party/cjson
+ZSTD_CPPFLAGS := -Ithird_party/zstd
 ZSTD_LDFLAGS  :=
 endif
+
+# cJSON is vendored and unconditional, so its include path does not belong to either zstd branch.
+# It used to sit in the bundled branch only, which broke USE_SYSTEM_ZSTD=1: ingest.cpp, the CLI and
+# the tests all include <cJSON.h> to read release indexes, and none of them could find it.
+ZSTD_CPPFLAGS += -Ithird_party/cjson
 
 # The tools read the process command line with GetCommandLineW + CommandLineToArgvW
 # (tools/utf8_argv.hpp) so non-ANSI paths survive. MinGW links shell32 by default, but naming

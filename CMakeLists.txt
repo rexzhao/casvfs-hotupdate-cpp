@@ -95,7 +95,12 @@ if(CASVFS_USE_SYSTEM_ZSTD)
                 "-Dzstd_DIR at a prefix. Without the option the bundled copy is used and nothing "
                 "has to be installed.")
         endif()
-        list(APPEND CASVFS_EXTRA_LIBS ${ZSTD_LIB})
+        # Link by name, not by the absolute path find_library just returned. casvfs_static exports
+        # its link dependencies PUBLIC, so that path would be written into casvfsTargets.cmake and
+        # the installed package would resolve zstd only on the machine that built it. The bare name
+        # goes through the consumer's normal library search path - which is where a distro's
+        # libzstd lives, and the reason this fallback exists at all.
+        list(APPEND CASVFS_EXTRA_LIBS zstd)
         set(CASVFS_ZSTD_INCLUDES ${ZSTD_INC})
     endif()
     # A zstd from a foreign toolchain prefix brings that toolchain's C runtime headers with it.
@@ -391,6 +396,23 @@ if(_casvfs_exported_targets)
     )
 
     include(CMakePackageConfigHelpers)
+
+    # Written into the installed casvfsConfig.cmake as one line, or a comment when there is nothing
+    # to resolve. Only a package built with CASVFS_USE_SYSTEM_ZSTD=ON leaves zstd to the consumer;
+    # the default build compiles it in and must stay installable with nothing else present.
+    if(CASVFS_USE_SYSTEM_ZSTD)
+        set(CASVFS_ZSTD_CONFIG_DEPENDENCY
+"# This package was built with CASVFS_USE_SYSTEM_ZSTD=ON, so libzstd is a dependency of the
+# consumer. The bare -lzstd recorded in the export is enough for a distro package; resolving the
+# imported target here additionally makes an external prefix work.
+if(NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared)
+    find_package(zstd QUIET)
+endif()")
+    else()
+        set(CASVFS_ZSTD_CONFIG_DEPENDENCY
+"# zstd is compiled into this package from the bundled amalgamation: no external dependency.")
+    endif()
+
     configure_package_config_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/casvfsConfig.cmake.in
         ${CMAKE_CURRENT_BINARY_DIR}/casvfsConfig.cmake

@@ -14304,6 +14304,98 @@ void test_release_index_rejects_malformed_json() {
     std::cout << "[PASS] test_release_index_rejects_malformed_json\n";
 }
 
+// activate_target, activate_target_persist and plan_build all used to return a bare error code:
+// activate passed nullptr where the reason belongs, plan_build had the reason in hand and dropped
+// it. A caller then saw CASVFS_ERR_INVALID_ARG with nothing to distinguish a damaged envelope from
+// a bad argument.
+void test_c_abi_activation_failures_explain_themselves() {
+    const fs::path dir = test_temp_root() / "casvfs_abi_why";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("AbiWhySalt"), 11);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("AbiWhyKey0"), 11);
+    const fs::path src = dir / "src";
+    const fs::path cdn = dir / "cdn";
+    write_file(src / "ab/a.bin", std::vector<uint8_t>(8000, 0x42));
+    write_file(src / "ab/b.bin", std::vector<uint8_t>(8000, 0x43));
+
+    IngestOptions o{};
+    o.input_dir    = src.string();
+    o.output_dir   = cdn.string();
+    o.version      = 100;
+    o.salt_id      = 1;
+    o.global_salt  = salt;
+    o.envelope_keys[0] = key0;
+    o.auto_patch   = false;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("abi-why fixture pack failed: " + err).c_str());
+
+    auto manifest_bytes = read_file(casvfs::fsutf8::path_from_utf8(rep.manifest_path));
+    check(!manifest_bytes.empty(), "abi-why fixture manifest unreadable");
+
+    const auto why_is_set = [] {
+        const char* why = casvfs_last_error();
+        return why != nullptr && why[0] != '\0';
+    };
+
+    // An engine with no key for the envelope: activation has to refuse and say so.
+    {
+        casvfs_engine_t* e = casvfs_create((dir / "store_nokey").string().c_str(), 1u << 20, 4u << 20);
+        check(e != nullptr, "engine create failed");
+        casvfs_target_t* t = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+        check(t != nullptr, "target create failed");
+        check(casvfs_begin_update_session(e) == CASVFS_OK, "begin session failed");
+
+        // plan_build on a chain no key can open: the reason must survive the merge.
+        casvfs_plan_t* plan = casvfs_plan_create(e, t);
+        check(plan != nullptr, "plan create failed");
+        size_t n = 0;
+        uint64_t bytes = 0;
+        const int32_t rc = casvfs_plan_build(plan, &n, &bytes);
+        if (rc != CASVFS_OK) {
+            check(why_is_set(), "plan_build must record why it refused");
+        }
+        casvfs_plan_destroy(plan);
+
+        check(casvfs_activate_target(e, t) != CASVFS_OK,
+              "activating an envelope with no key must fail");
+        check(why_is_set(), "activate_target must record why it refused");
+        check(std::string(casvfs_last_error()).find("activate") == std::string::npos,
+              "activate_target must record the library's reason, not a generic placeholder");
+
+        check(casvfs_activate_target_persist(e, t) != CASVFS_OK,
+              "persisting an envelope with no key must fail");
+        check(why_is_set(), "activate_target_persist must record why it refused");
+
+        check(casvfs_end_update_session(e) == CASVFS_OK, "end session failed");
+        casvfs_target_destroy(t);
+        casvfs_destroy(e);
+    }
+
+    // With the key the same calls succeed, and success clears the reason again.
+    {
+        casvfs_engine_t* e = casvfs_create((dir / "store_key").string().c_str(), 1u << 20, 4u << 20);
+        check(e != nullptr, "engine create failed");
+        check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "add_key failed");
+        casvfs_target_t* t = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+        check(t != nullptr, "target create failed");
+
+        const int32_t activated = casvfs_activate_target(e, t);
+        check(activated == CASVFS_OK,
+              ("activate_target with the key must succeed, got a reason: " +
+               std::string(casvfs_last_error())).c_str());
+        check(!why_is_set(), "a successful call must clear the reason");
+
+        casvfs_target_destroy(t);
+        casvfs_destroy(e);
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_c_abi_activation_failures_explain_themselves\n";
+}
+
 void test_last_error_reports_why_for_c_callers() {
     const fs::path dir = test_temp_root() / "casvfs_last_error";
     std::error_code ec;
@@ -15944,6 +16036,7 @@ int main() {
     test_mounted_version_after_patch_chain_and_same_base_no_rewrite();
     test_activate_target_persist_restart_gc_and_chaining();
     test_release_index_rejects_malformed_json();
+    test_c_abi_activation_failures_explain_themselves();
     test_last_error_reports_why_for_c_callers();
     test_target_manifest_abi_contract_and_failure_preservation();
     test_shard_locked_reuse_replace_retire_and_envelope_migration();

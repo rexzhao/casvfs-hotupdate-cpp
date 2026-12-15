@@ -464,13 +464,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
     if (!engine || !engine->impl || target == nullptr)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or target is NULL");
     CASVFS_GUARD_BEGIN
-        if (target->cache_box) {
-            return engine->impl->activate_target_cached(
-                       *target->value, target->cache_box->resolved, target->cache_box->mu)
-                       ? CASVFS_OK
-                       : CASVFS_ERR_INVALID_ARG;
-        }
-        return engine->impl->activate_target(*target->value) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
+        std::string why;
+        const bool ok = target->cache_box
+            ? engine->impl->activate_target_cached(
+                  *target->value, target->cache_box->resolved, target->cache_box->mu, &why)
+            : engine->impl->activate_target(*target->value, &why);
+        if (ok) return CASVFS_OK;
+        return fail(CASVFS_ERR_INVALID_ARG,
+                    why.empty() ? "the target could not be activated" : why);
     CASVFS_GUARD_END
 }
 
@@ -481,15 +482,17 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
         return fail(CASVFS_ERR_INVALID_ARG, "engine or target is NULL");
     CASVFS_GUARD_BEGIN
         int32_t err_code = CASVFS_ERR_INTERNAL;
+        std::string why;
         const bool ok = target->cache_box
             ? engine->impl->activate_target_persist_cached(
-                  *target->value, target->cache_box->resolved, target->cache_box->mu, nullptr,
+                  *target->value, target->cache_box->resolved, target->cache_box->mu, &why,
                   &err_code)
-            : engine->impl->activate_target_persist(*target->value, nullptr, &err_code);
+            : engine->impl->activate_target_persist(*target->value, &why, &err_code);
         if (ok) {
             return CASVFS_OK;
         }
-        return err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG;
+        return fail(err_code != CASVFS_OK ? err_code : CASVFS_ERR_INVALID_ARG,
+                    why.empty() ? "the target could not be activated and persisted" : why);
     CASVFS_GUARD_END
 }
 
@@ -674,7 +677,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
             if (!impl->in_update_session())
                 return fail(CASVFS_ERR_INVALID_ARG,
                             "the update session ended while the plan was in use");
-            return plan->target->is_contiguous() ? CASVFS_ERR_CORRUPT : CASVFS_ERR_INVALID_ARG;
+            // `why` says which shard or pack did not join the chain; dropping it here left callers
+            // with a bare code and no way to tell a damaged image from a bad argument.
+            return fail(plan->target->is_contiguous() ? CASVFS_ERR_CORRUPT
+                                                      : CASVFS_ERR_INVALID_ARG,
+                        why);
         }
         plan->ranges = std::move(ranges);
         plan->pack_hex.clear();
@@ -933,7 +940,9 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
     }
     CASVFS_GUARD_BEGIN
         const int64_t n = engine->impl->read_at(*file->handle, pos, dst, len);
-        if (n >= 0) return static_cast<int32_t>(n);
+        // No downcast: the entry point is int64_t, and narrowing a >2 GiB read to int32_t would
+        // turn a success into a negative number that every caller reads as an error code.
+        if (n >= 0) return n;
         return fail(CASVFS_ERR_IO,
                     "read failed at offset " + std::to_string(pos) + " for " +
                         std::to_string(len) +

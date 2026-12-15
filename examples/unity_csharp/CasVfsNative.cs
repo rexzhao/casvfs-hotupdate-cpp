@@ -50,11 +50,32 @@ namespace CasVfs
             return bytes;
         }
 
+        /// <summary>Rejects a byte[] too short for a fixed-size native buffer.</summary>
+        internal static void RequireBytes(byte[] buf, int need, string name)
+        {
+            if (buf == null) throw new ArgumentNullException(name);
+            if (buf.Length < need) throw new ArgumentException($"must be at least {need} bytes", name);
+        }
+
         /// <summary>The reason the last call on this thread failed, or an empty string.</summary>
+        /// <remarks>
+        /// Read as UTF-8 rather than through Marshal.PtrToStringAnsi: that decodes with the process
+        /// ANSI code page, so a message naming a Chinese storage path arrives as mojibake - or as
+        /// U+FFFD - on any machine whose locale does not match the text. The library always emits
+        /// UTF-8, and .NET Standard 2.0 has no built-in UTF-8 marshalling to use instead.
+        /// </remarks>
         public static string LastError()
         {
-            var p = casvfs_last_error();
-            return p == IntPtr.Zero ? string.Empty : Marshal.PtrToStringAnsi(p) ?? string.Empty;
+            IntPtr p = casvfs_last_error();
+            if (p == IntPtr.Zero) return string.Empty;
+
+            int length = 0;
+            while (Marshal.ReadByte(p, length) != 0) length++;
+            if (length == 0) return string.Empty;
+
+            var bytes = new byte[length];
+            Marshal.Copy(p, bytes, 0, length);
+            return Encoding.UTF8.GetString(bytes);
         }
 
         public static void ThrowIfFailed(int rc, string what)
@@ -72,8 +93,17 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_destroy(IntPtr engine);
 
-        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_add_key(IntPtr engine, uint keyId, byte[] key32);
+        // Fixed-size byte[] arguments are checked before the call. The native side writes exactly
+        // the declared number of bytes, so a short array is not a clean failure at the boundary -
+        // it is an overwrite of whatever follows it in the GC heap.
+        public static int casvfs_add_key(IntPtr engine, uint keyId, byte[] key32)
+        {
+            RequireBytes(key32, 32, nameof(key32));
+            return casvfs_add_key_native(engine, keyId, key32);
+        }
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int casvfs_add_key_native(IntPtr engine, uint keyId, byte[] key32);
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_remove_key(IntPtr engine, uint keyId);
@@ -84,8 +114,14 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern uint casvfs_mounted_version(IntPtr engine);
 
+        public static int casvfs_current_content_hash(IntPtr engine, byte[] outHash32)
+        {
+            RequireBytes(outHash32, 32, nameof(outHash32));
+            return casvfs_current_content_hash_native(engine, outHash32);
+        }
+
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_current_content_hash(IntPtr engine, byte[] outHash32);
+        private static extern int casvfs_current_content_hash_native(IntPtr engine, byte[] outHash32);
 
         // ---- target ------------------------------------------------------------------------
 
@@ -174,7 +210,25 @@ namespace CasVfs
         public static extern int casvfs_file_missing_bytes(IntPtr engine, byte[] virtualPath, out ulong outMissing);
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int casvfs_blake3(byte[] data, UIntPtr len, byte[] outHash32);
+        public static int casvfs_blake3(byte[] data, UIntPtr len, byte[] outHash32)
+        {
+            RequireBytes(outHash32, 32, nameof(outHash32));
+            // `len` is the caller's claim about `data`; a claim longer than the array would read
+            // past its end, so the two are made to agree here.
+            ulong claim = (ulong)len;
+            if (data == null)
+            {
+                if (claim != 0) throw new ArgumentNullException(nameof(data));
+            }
+            else if (claim > (ulong)data.Length)
+            {
+                throw new ArgumentException("len exceeds data.Length", nameof(len));
+            }
+            return casvfs_blake3_native(data, len, outHash32);
+        }
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int casvfs_blake3_native(byte[] data, UIntPtr len, byte[] outHash32);
     }
 
     public sealed class CasVfsException : Exception

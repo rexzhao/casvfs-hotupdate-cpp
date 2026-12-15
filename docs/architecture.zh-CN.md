@@ -24,7 +24,7 @@
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁或认证失败的整片保活（只限该片，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
 | **无密钥分片 Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4：覆盖全部 `key_id` 的统一分片差量补丁，**构建、Roll-up 与客户端合并落盘均完全无需任何密钥**、零解密、零重加密、零明文墓碑（删除仅体现为新分片不再包含该条目）。以 16 B 内容身份 `ShardKey16` 索引复用未改动分片，合并时强制校验 `BLAKE3 == target_manifest_blake3`，产出与服务端全量 `CMNF` fmt 13 **逐字节一致**的清单。读/合并在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 49 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist` 与 4 参无密钥 `casvfs_target_manifest`）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 50 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist` 与 4 参无密钥 `casvfs_target_manifest`）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
 | **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
@@ -36,4 +36,4 @@
 | `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
 | `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 49 个入口，零个离线符号。
+客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 50 个入口，零个离线符号。

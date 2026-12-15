@@ -162,7 +162,19 @@ CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engi
 
 /* Leaves an update session. When the outermost session ends, pending runtime bindings are
  * synchronized and the local chunk hash index is unloaded. Returns CASVFS_ERR_INVALID_ARG if no
- * session is active. */
+ * session is active.
+ *
+ * Order matters with plans and downloads:
+ *   1. casvfs_plan_build() a plan, and keep it alive while its ranges are being downloaded.
+ *   2. casvfs_commit_chunks() with the bytes that came back. Committing is explicit - nothing is
+ *      buffered in memory waiting for the session to end, so a session that ends with downloaded
+ *      bytes never committed does not discard them silently: those chunks simply were never
+ *      stored, and the plan's ranges stay outstanding.
+ *   3. casvfs_plan_destroy() the plan.
+ *   4. casvfs_end_update_session().
+ * A plan that has not been built refuses to build after the session ends, returning
+ * CASVFS_ERR_INVALID_ARG with casvfs_last_error() naming the reason. A plan that was already built
+ * keeps serving its range list, which is plain data and stays valid until casvfs_plan_destroy(). */
 CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine);
 
 /* Publishes a target: its base becomes the mounted release and its patches become the runtime
