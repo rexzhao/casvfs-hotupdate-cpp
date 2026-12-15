@@ -502,7 +502,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engi
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
     CASVFS_GUARD_BEGIN
-        return engine->impl->begin_update_session() ? CASVFS_OK : CASVFS_ERR_IO;
+        if (engine->impl->begin_update_session()) return CASVFS_OK;
+        return fail(CASVFS_ERR_IO,
+                    "the update session could not be opened; the store could not be prepared for "
+                    "writing (see the earlier init() result)");
     CASVFS_GUARD_END
 }
 
@@ -510,23 +513,27 @@ CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
 
-    // Refuse while a plan still holds verified chunks that have not reached the store.
+    // Refuse while a plan still holds verified chunks that have not reached the store, and keep
+    // holding the locks until the session is actually gone.
     //
-    // commit_downloaded_chunks() refuses to run outside a session, so ending the session first
-    // makes those bytes unwritable - and casvfs_plan_destroy() could then only drop them. Up to
-    // CASVFS_PLAN_FLUSH_BYTES of downloads the host was told had been committed would vanish.
-    // Reporting it is much better than losing it: the host calls casvfs_plan_flush() and retries.
-    {
-        std::lock_guard<std::mutex> guard(engine->plans_mu);
-        for (casvfs_plan* plan : engine->plans) {
-            std::lock_guard<std::mutex> commit_guard(plan->commit_mu);
-            if (plan->pending_bytes == 0) continue;
-            return fail(CASVFS_ERR_BUSY,
-                        "a plan still holds " + std::to_string(plan->pending_bytes) +
-                            " verified byte(s) that have not been written to the store; call "
-                            "casvfs_plan_flush() (or casvfs_plan_destroy() while the session is "
-                            "active) before casvfs_end_update_session()");
-        }
+    // Checking and then unlocking before ending the session leaves a gap: commit_range() validates
+    // the session before it takes commit_mu, so a concurrent commit could append to a plan after
+    // the check and after the session ended - bytes nobody can write, which is the exact failure
+    // this guard exists to prevent. Holding plans_mu (no plan can be created or destroyed) and
+    // every plan's commit_mu (no commit can be in flight) across both the check and the teardown
+    // closes it. commit_range() re-checks the session under commit_mu, so it either lands before
+    // this point or is refused.
+    std::lock_guard<std::mutex> registry(engine->plans_mu);
+    std::vector<std::unique_lock<std::mutex>> commits;
+    commits.reserve(engine->plans.size());
+    for (casvfs_plan* plan : engine->plans) commits.emplace_back(plan->commit_mu);
+    for (casvfs_plan* plan : engine->plans) {
+        if (plan->pending_bytes == 0) continue;
+        return fail(CASVFS_ERR_BUSY,
+                    "a plan still holds " + std::to_string(plan->pending_bytes) +
+                        " verified byte(s) that have not been written to the store; call "
+                        "casvfs_plan_flush() (or casvfs_plan_destroy() while the session is "
+                        "active) before casvfs_end_update_session()");
     }
 
     CASVFS_GUARD_BEGIN
@@ -906,6 +913,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
         // visible to the caller: the same function either buffers or writes, and every committed
         // range is durable before the plan is destroyed.
         std::lock_guard<std::mutex> guard(plan->commit_mu);
+        // Re-checked here, not only above: the earlier check ran before this lock, and another
+        // thread may have ended the session in between. Buffering after that point would leave
+        // verified bytes that commit_downloaded_chunks() can never write.
+        if (!impl->in_update_session()) {
+            return fail(CASVFS_ERR_INVALID_ARG,
+                        "the update session ended while this range was being committed; its "
+                        "bytes were not stored and the range has to be planned again");
+        }
         plan->pending_bytes += batch_bytes;
         for (auto& c : batch) plan->pending.push_back(std::move(c));
         if (plan->pending_bytes < CASVFS_PLAN_FLUSH_BYTES &&
@@ -940,27 +955,27 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     ErrorScope scope;
     if (plan == nullptr) return;
-    // Deregister first, so a concurrent casvfs_end_update_session() stops treating this plan as
-    // holding data.
     casvfs_engine_t* engine = plan->engine;
     if (engine != nullptr) {
-        std::lock_guard<std::mutex> guard(engine->plans_mu);
-        engine->plans.erase(plan);
-    }
-    // Anything still buffered is written before the handle goes away, whenever that is still
-    // possible. casvfs_end_update_session() refuses to end while a registered plan is holding
-    // bytes, so reaching here with pending data and no session means the caller destroyed the
-    // engine first - in which case there is nothing left to write to.
-    try {
-        if (auto impl = plan->impl_weak.lock()) {
-            if (impl->in_update_session()) {
-                std::lock_guard<std::mutex> guard(plan->commit_mu);
-                flush_pending(*impl, *plan);
+        // Flushed while it is *still registered*, and under the same locks casvfs_end_update_session()
+        // takes.
+        //
+        // Deregistering first opened a window: a concurrent end_session() would no longer see this
+        // plan, would see no pending bytes anywhere, and would end the session - after which
+        // flush_pending() has nowhere to write and the buffer is dropped. Flushing first, inside
+        // plans_mu, means either that thread waits for this flush or this call finds the session
+        // already ended (in which case end_session() only got there because nothing was pending).
+        std::lock_guard<std::mutex> registry(engine->plans_mu);
+        try {
+            std::lock_guard<std::mutex> guard(plan->commit_mu);
+            if (auto impl = plan->impl_weak.lock()) {
+                if (impl->in_update_session()) flush_pending(*impl, *plan);
             }
+        } catch (...) {
+            // Deliberately swallowed: the return type is void and the handle is going away
+            // regardless. A caller that needs to know must call casvfs_plan_flush.
         }
-    } catch (...) {
-        // Deliberately swallowed: the return type is void, and the handle is going away
-        // regardless. A caller that needs to know must call casvfs_plan_flush.
+        engine->plans.erase(plan);
     }
     delete plan;
 }
@@ -1068,8 +1083,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
     if (!engine || !engine->impl || !virtual_path || !dest_path)
         return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or dest_path is NULL");
     CASVFS_GUARD_BEGIN
-        return engine->impl->extract_to_file(virtual_path, dest_path)
-            ? CASVFS_OK : CASVFS_ERR_IO;
+        if (engine->impl->extract_to_file(virtual_path, dest_path)) return CASVFS_OK;
+        return fail(CASVFS_ERR_IO,
+                    "extracting '" + std::string(virtual_path) + "' to '" + dest_path +
+                        "' failed; the file is missing, its chunks are not in the store, or the "
+                        "destination could not be written");
     CASVFS_GUARD_END
 }
 
@@ -1083,7 +1101,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
     CASVFS_GUARD_BEGIN
-        return engine->impl->revert_patch() ? CASVFS_OK : CASVFS_ERR_INTERNAL;
+        if (engine->impl->revert_patch()) return CASVFS_OK;
+        return fail(CASVFS_ERR_INTERNAL,
+                    "there is no applied patch to revert, or the base release could not be "
+                    "restored");
     CASVFS_GUARD_END
 }
 
@@ -1207,7 +1228,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
     CASVFS_GUARD_BEGIN
-        return engine->impl->rebuild_index() ? CASVFS_OK : CASVFS_ERR_IO;
+        if (engine->impl->rebuild_index()) return CASVFS_OK;
+        return fail(CASVFS_ERR_IO,
+                    "the chunk index could not be rebuilt; the store is unreadable, or an update "
+                    "session is still active");
     CASVFS_GUARD_END
 }
 

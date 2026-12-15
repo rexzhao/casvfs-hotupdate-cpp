@@ -317,9 +317,9 @@ Chinese translations: [`README.zh-CN.md`](README.zh-CN.md),
 ## Tests
 
 ```bash
-make test                              # 105 cases + assert-test
+make test                              # 108 cases + assert-test
 CASVFS_CLI_BIN=... make test           # also runs the CLI cases
-cmake --build build/msvc-zstd          # MSVC: 103 cases (two need the CLI binary) + ctest 3/3
+cmake --build build/msvc-zstd          # MSVC: 106 cases (two need the CLI binary) + ctest 3/3
 ./build/make/casvfs_durability_tests   # POSIX crash recovery (Linux/Android only)
 ```
 

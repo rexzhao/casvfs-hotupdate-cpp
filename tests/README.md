@@ -52,10 +52,25 @@ The tag suites:
   handle keeps them alive until released, and pins outrank a later release. There is no
   `subscriptions.bin` any more: the tag table lives inside the manifest.
 
-Managed read-bounds tests (no Unity/native plugin needed):
+## The Unity example sources
+
+`examples/unity_csharp/` is not compiled by any C++ target, and a broken P/Invoke declaration is
+invisible until something calls it: an `[DllImport]` left on a method that was given a body
+(CS0601), a private `extern` whose managed name is not the exported symbol
+(`EntryPointNotFoundException` at the first call), or a wrapper bound to `Lib` instead of
+`LibResolved` so the iOS `__Internal` branch never applies. Three of those shipped together once.
 
 ```sh
-dotnet run --project tests/unity/CasChunkStream.Tests.csproj -c Release
+make cs-check
 ```
 
-See [unity/README.md](unity/README.md) for requirements and coverage.
+Two passes:
+
+* A static one that always runs and always has to pass. It reads the sources and
+  `include/casvfs/casvfs_c.h` and fails on exactly those three shapes.
+* A real `netstandard2.0` compile when a usable .NET SDK is present
+  (`tests/unity/CasVfsExamples.CompileCheck.csproj`). Compiler diagnostics (`error CSxxxx`) fail
+  the check; an SDK that cannot start in the current shell is reported as a warning instead, since
+  that says nothing about the sources.
+
+It is not part of `all` or `test`: building the C++ library must not require .NET.

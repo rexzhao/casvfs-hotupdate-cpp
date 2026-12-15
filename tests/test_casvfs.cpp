@@ -3868,75 +3868,138 @@ std::string cli_bin() {
     return std::string(env);
 }
 
-std::string shell_quote(const std::string& s) {
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"' || c == '\\') out.push_back('\\');
-        out.push_back(c);
-    }
-    out.push_back('"');
+// Runs the CLI with the given argument list; returns the process exit status.
+// Runs the CLI with the given argument list; returns the process exit status, and the child's
+// combined stdout/stderr in *out_text.
+//
+// On Windows this uses CreateProcess with the standard handles pointed at a file, not _popen.
+// Two reasons, both learned the hard way:
+//
+//   - _popen goes through cmd.exe and can read the pipe before the child has written anything,
+//     silently returning an empty capture with exit status 0. The old workaround was to retry
+//     whenever the capture came back empty, but a retried "sync" then finds the chunks the first
+//     run already committed and reports "Ranges Fetched: 0" - a correct answer to the wrong
+//     question, which made test_cli_plan_follows_the_filter fail about one run in four.
+//   - std::system() has the same cmd.exe dependency, and fails outright where COMSPEC is not
+//     inherited (a bare make from a non-Windows shell), returning status 1 with no output.
+//
+// CreateProcess needs neither, so every command runs exactly once and the capture is complete.
+#if defined(_WIN32)
+std::wstring widen_arg(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(need), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), need);
     return out;
 }
 
-// Runs the CLI with the given argument list; returns the process exit status.
-// One launch, no retry. Kept separate so run_cli can retry a spawn that produced nothing.
-int run_cli_once(const std::string& exe, const std::vector<std::string>& args,
-                 std::string* out_text) {
-    std::string cmd = shell_quote(exe);
-    for (const auto& a : args) {
-        cmd.push_back(' ');
-        cmd.push_back('"');
-        for (char c : a) {
-            if (c == '"') cmd.push_back('\\');
-            cmd.push_back(c);
+// Same quoting rule the C runtime uses when it re-parses the command line.
+void append_quoted(std::wstring& out, const std::wstring& arg) {
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+            continue;
         }
-        cmd.push_back('"');
+        if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(c);
+            backslashes = 0;
+            continue;
+        }
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+        out.push_back(c);
     }
-    // Redirect stderr into the captured stream: the tests assert on exit codes, and the
-    // diagnostics are printed on both streams.
-#if defined(_WIN32)
-    // _popen runs through cmd.exe, which strips the outermost quote pair when the line
-    // starts with one. Wrapping the whole line keeps the executable path intact.
-    cmd = "\"" + cmd + " 2>&1\"";
-#else
-    cmd += " 2>&1";
-#endif
-#if defined(_WIN32)
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-    if (pipe == nullptr) return -1;
-    std::string captured;
-    char buf[4096];
-    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) captured += buf;
-    // A short read is distinguished from a clean end: fgets() returns nullptr for both, and under
-    // cmd.exe a pipe that is closed while the child is still writing truncates the capture instead
-    // of failing. Reporting it lets run_cli retry a turn that only half arrived.
-    if (std::ferror(pipe)) captured.clear();
-#if defined(_WIN32)
-    const int status = _pclose(pipe);
-#else
-    const int raw = pclose(pipe);
-    const int status = WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
-#endif
-    if (out_text != nullptr) *out_text = std::move(captured);
-    return status;
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
 }
 
-int run_cli(const std::string& exe, const std::vector<std::string>& args,
-            std::string* out_text = nullptr) {
-    std::string captured;
-    int status = run_cli_once(exe, args, &captured);
-    // Empty output means the read side never saw the child's stdout: _popen goes through cmd.exe on
-    // Windows, and a suite that spawns a few dozen of them in quick succession occasionally reads a
-    // pipe before the child has written anything (the exit status is then 0, which is why this
-    // checks the output rather than the status). Every command this harness runs prints at least one
-    // line on success or failure, so an empty capture is never a real answer.
-    if (captured.empty()) {
-        status = run_cli_once(exe, args, &captured);
+int run_child_redirected(const std::string& exe, const std::vector<std::string>& args,
+                         const fs::path& capture) {
+    std::wstring cmdline;
+    append_quoted(cmdline, widen_arg(exe));
+    for (const auto& a : args) {
+        cmdline.push_back(L' ');
+        append_quoted(cmdline, widen_arg(a));
     }
-    if (out_text != nullptr) *out_text = std::move(captured);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength        = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE out_file = CreateFileW(widen_arg(capture.string()).c_str(), GENERIC_WRITE,
+                                  FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out_file == INVALID_HANDLE_VALUE) return -1;
+
+    STARTUPINFOW si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESTDHANDLES;
+    si.hStdOutput  = out_file;
+    si.hStdError   = out_file;
+    si.hStdInput   = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0,
+                                        nullptr, nullptr, &si, &pi);
+    if (!started) {
+        CloseHandle(out_file);
+        return -1;
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(out_file);
+    return static_cast<int>(code);
+}
+#endif
+
+// `rerun_if_capture_is_empty` exists for commands of which a second run is the same question.
+//
+// Capture can still come back empty on a child that exited 0 (the CLI's output never reached the
+// file). Re-running a query is harmless and makes the suite robust. Re-running a mutation is not:
+// a second "sync" finds the chunks the first one committed and truthfully reports
+// "Ranges Fetched: 0", which is exactly how test_cli_plan_follows_the_filter used to fail. Those
+// call sites pass false, so a lost capture fails the test instead of corrupting it.
+int run_cli(const std::string& exe, const std::vector<std::string>& args,
+            std::string* out_text = nullptr, bool rerun_if_capture_is_empty = true) {
+    static std::atomic<unsigned> sequence{0};
+    const fs::path capture =
+        test_temp_root() / ("cli_capture_" + std::to_string(sequence.fetch_add(1)) + ".txt");
+    std::error_code rm_ec;
+    fs::remove(capture, rm_ec);
+
+    auto launch = [&]() {
+#if defined(_WIN32)
+        return run_child_redirected(exe, args, capture);
+#else
+        std::string cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += " > \"" + capture.string() + "\" 2>&1";
+        const int raw = std::system(cmd.c_str());
+        return WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
+#endif
+    };
+    auto read_capture = [&]() {
+        std::ifstream ifs(capture, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    };
+
+    int status = launch();
+    std::string text = read_capture();
+    if (text.empty() && status == 0 && rerun_if_capture_is_empty) {
+        // Retrying is only safe because the caller said a second run asks the same question.
+        status = launch();
+        text   = read_capture();
+    }
+
+    if (out_text != nullptr) *out_text = std::move(text);
+    fs::remove(capture, rm_ec);
     return status;
 }
 
@@ -3969,14 +4032,14 @@ void test_cli_filtered_sync_end_to_end() {
     std::string out;
     check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "12",
                         "--salt", salt_hex, "--key", "0:" + key_hex,
-                        "--file-list", (root / "files.txt").string()}, &out) == 0,
+                        "--file-list", (root / "files.txt").string()}, &out, false) == 0,
           ("cli pack failed: " + out).c_str());
     const std::string manifest = manifest_path_of(fs::path(cdn), 12).string();
 
     // 1. A filtered first install downloads its tag and stops there: mounting is all-or-nothing,
     //    so a sync that fetched one tag could not switch without lying about the rest.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--tag", "core"}, &out, false) == 0,
           ("cli sync --tag core failed: " + out).c_str());
     check(out.find("nothing is mounted yet") != std::string::npos,
           ("a filtered sync must report that it did not mount: " + out).c_str());
@@ -3990,7 +4053,7 @@ void test_cli_filtered_sync_end_to_end() {
     {
         const std::string auto_store = (root / "store_auto").string();
         check(run_cli(exe, {"sync", "--store", auto_store, "--cdn", cdn, "--manifest", manifest,
-                            "--key", "0:" + key_hex, "--tag", "core", "--activate"}, &out) == 0,
+                            "--key", "0:" + key_hex, "--tag", "core", "--activate"}, &out, false) == 0,
               ("sync --activate failed: " + out).c_str());
         check(out.find("downloaded and activated") != std::string::npos,
               ("sync --activate must say it mounted: " + out).c_str());
@@ -4003,7 +4066,7 @@ void test_cli_filtered_sync_end_to_end() {
         {
             const std::string quiet_store = (root / "store_quiet").string();
             check(run_cli(exe, {"sync", "--store", quiet_store, "--cdn", cdn, "--manifest",
-                                manifest, "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+                                manifest, "--key", "0:" + key_hex, "--tag", "core"}, &out, false) == 0,
                   ("quiet sync failed: " + out).c_str());
             check(out.find("Syncing") == std::string::npos,
                   "sync without --progress must not draw a progress line");
@@ -4011,7 +4074,7 @@ void test_cli_filtered_sync_end_to_end() {
             const std::string noisy_store = (root / "store_noisy").string();
             check(run_cli(exe, {"sync", "--store", noisy_store, "--cdn", cdn, "--manifest",
                                 manifest, "--key", "0:" + key_hex, "--tag", "core",
-                                "--progress"}, &out) == 0,
+                                "--progress"}, &out, false) == 0,
                   ("sync --progress failed: " + out).c_str());
             check(out.find("Syncing") != std::string::npos,
                   ("--progress must draw the transfer: " + out).c_str());
@@ -4031,10 +4094,10 @@ void test_cli_filtered_sync_end_to_end() {
     // 2. A --file sync fetches exactly that file, and activating with the same filter accepts it
     //    even though the other tag's chunks were never downloaded.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out, false) == 0,
           ("cli sync --file failed: " + out).c_str());
     check(run_cli(exe, {"activate", "--store", store, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--file", "ab/ch3.ab"}, &out, false) == 0,
           ("activate with the same filter should pass: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
@@ -4044,7 +4107,7 @@ void test_cli_filtered_sync_end_to_end() {
     // 3. The store keeps no notion of what it "owns", so a gc that is not told otherwise keeps
     //    only what the mounted manifest's visible files reference - and the file fetched by path
     //    is visible, so it survives. What does not survive is a file the filter excludes.
-    check(run_cli(exe, {"gc", "--store", store, "--threshold", "0"}, &out) == 0,
+    check(run_cli(exe, {"gc", "--store", store, "--threshold", "0"}, &out, false) == 0,
           ("cli gc failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", store, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
@@ -4056,22 +4119,22 @@ void test_cli_filtered_sync_end_to_end() {
     const std::string fresh = (root / "store_fresh").string();
     const int fresh_status = run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn,
                                            "--manifest", manifest, "--key", "0:" + key_hex,
-                                           "--file", "ab/ch3.ab"}, &out);
+                                           "--file", "ab/ch3.ab"}, &out, false);
     check(fresh_status == 0, ("filtered first install should not fail: " + out).c_str());
     check(out.find("hash mismatch") == std::string::npos,
           ("a filtered first install must not be reported as a commit failure: " + out).c_str());
     check(run_cli(exe, {"gc", "--store", fresh, "--threshold", "0",
-                        "--keep-manifest", manifest}, &out) == 0,
+                        "--keep-manifest", manifest}, &out, false) == 0,
           "fresh filtered gc failed");
     check(run_cli(exe, {"ls", "--store", fresh}, &out) == 0, "fresh filtered ls failed");
     check(out.find("indexed chunks=1") != std::string::npos,
           ("gc reclaimed the only chunk of a protected filtered install: " + out).c_str());
     // Completing the download, then mounting, are two calls: sync never mounts on its own.
     check(run_cli(exe, {"sync", "--store", fresh, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex}, &out) == 0,
+                        "--key", "0:" + key_hex}, &out, false) == 0,
           ("completing the filtered install failed: " + out).c_str());
     check(run_cli(exe, {"activate", "--store", fresh, "--manifest", manifest,
-                        "--key", "0:" + key_hex}, &out) == 0,
+                        "--key", "0:" + key_hex}, &out, false) == 0,
           ("activating the completed install failed: " + out).c_str());
     check(run_cli(exe, {"dump", "--store", fresh, "--file", "ab/ch3.ab",
                         "--key", "0:" + key_hex,
@@ -4086,10 +4149,10 @@ void test_cli_filtered_sync_end_to_end() {
     //    chunks - the refusal names the reason and leaves the store unmounted.
     const std::string forced = (root / "store_forced").string();
     check(run_cli(exe, {"sync", "--store", forced, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--tag", "core"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--tag", "core"}, &out, false) == 0,
           ("base install for the refusal case failed: " + out).c_str());
     check(run_cli(exe, {"activate", "--store", forced, "--manifest", manifest,
-                        "--key", "0:" + key_hex}, &out) != 0,
+                        "--key", "0:" + key_hex}, &out, false) != 0,
           "activate must refuse while a file is still missing");
     check(out.find("chunk(s) of the release are missing") != std::string::npos,
           ("the refusal must say what is missing: " + out).c_str());
@@ -4110,7 +4173,7 @@ void test_cli_filtered_sync_end_to_end() {
               "inspect accepted an old-format manifest");
         check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("inspect should name the version mismatch: " + out).c_str());
-        check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out) != 0,
+        check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out, false) != 0,
               "activate accepted an old-format manifest");
         check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("activate should name the version mismatch: " + out).c_str());
@@ -4447,7 +4510,7 @@ void test_cli_plan_follows_the_filter() {
     std::string out;
     check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "30",
                         "--salt", salt_hex, "--key", "0:" + key_hex,
-                        "--file-list", (root / "files.txt").string()}, &out) == 0,
+                        "--file-list", (root / "files.txt").string()}, &out, false) == 0,
           ("cli pack failed: " + out).c_str());
     const std::string manifest = manifest_path_of(fs::path(cdn), 30).string();
 
@@ -4501,7 +4564,7 @@ void test_cli_plan_follows_the_filter() {
 
     // 4. sync uses the same filter, and the store keeps nothing that could remember it.
     check(run_cli(exe, {"sync", "--store", store, "--cdn", cdn, "--manifest", manifest,
-                        "--key", "0:" + key_hex, "--tag", "main"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--tag", "main"}, &out, false) == 0,
           ("filtered sync failed: " + out).c_str());
     // One range and one chunk: the other two files stay unfetched. Asserted on the counts, not
     // on a byte total - the byte total depends on how FastCDC happens to cut a 48 KB file, which
@@ -4521,7 +4584,7 @@ void test_cli_plan_follows_the_filter() {
               "inspect accepted an old-format manifest");
         check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("inspect should name the version mismatch: " + out).c_str());
-        check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out) != 0,
+        check(run_cli(exe, {"activate", "--store", store, "--manifest", old.string()}, &out, false) != 0,
               "activate accepted an old-format manifest");
         check(out.find("Incompatible manifest format v99") != std::string::npos,
               ("activate should name the version mismatch: " + out).c_str());
@@ -6839,24 +6902,24 @@ void test_cli_retain_and_verify() {
     write_file(root / "src/ab/f0.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
-                  &out) == 0, ("base v100 failed: " + out).c_str());
+                  &out, false) == 0, ("base v100 failed: " + out).c_str());
     write_seed(2);
     write_file(root / "src/ab/f0.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "101",
                         "--prev-manifest", cdn,
-                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("delta v101 failed: " + out).c_str());
 
     write_seed(3);
     write_file(root / "src/ab/f1.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "200",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
-                  &out) == 0, ("base v200 failed: " + out).c_str());
+                  &out, false) == 0, ("base v200 failed: " + out).c_str());
     write_seed(4);
     write_file(root / "src/ab/f2.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "201",
                         "--prev-manifest", cdn,
-                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("delta v201 failed: " + out).c_str());
 
     auto first_pack_of = [&](uint32_t ver) {
@@ -6953,7 +7016,7 @@ void test_cli_retain_and_verify() {
         fs::create_directories(dir);
         check(run_cli(exe, {"pack", "--in", src, "--out", dir.string(), "--version", "10000",
                             "--salt", salt_hex,
-                            "--key", "0:" + key_hex}, &out) == 0,
+                            "--key", "0:" + key_hex}, &out, false) == 0,
               ("stray fixture pack failed: " + out).c_str());
         const std::string orphan = "pack/0123456789abcdef0123456789abcdef.bin";
         fs::create_directories(dir / "pack");
@@ -7376,7 +7439,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
                             "--meta-dir", meta.string(), "--version", "202",
                             "--prev-manifest", cdn.string(),
                             "--file-list", flist2.string(),
-                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
               ("CLI delta v202 with --meta-dir failed: " + out).c_str());
         check(out.find("md5/manifest_v0201.md5.zst") != std::string::npos,
               ("CLI pack must load .md5.zst from --meta-dir: " + out).c_str());
@@ -7386,7 +7449,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
         // make-patch outputs content-addressed patch/<32hex>.bin (same hash as auto-generated v200->v201).
         check(run_cli(exe, {"make-patch", "--from", manifest_path_of(cdn, 200, meta).string(),
                             "--to", manifest_path_of(cdn, 201, meta).string(),
-                            "--out", cdn.string(), "--patch", "1"}, &out) == 0,
+                            "--out", cdn.string(), "--patch", "1"}, &out, false) == 0,
               ("CLI make-patch failed: " + out).c_str());
         const fs::path p200_201 = patch_path_of(cdn, 201, 200, 201, meta);
         check(fs::is_regular_file(p200_201),
@@ -7786,13 +7849,13 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
     write_file(dir / "src" / "ab" / "f.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
-                  &out) == 0, ("base failed: " + out).c_str());
+                  &out, false) == 0, ("base failed: " + out).c_str());
     for (uint32_t v : {101u, 102u, 103u}) {
         seed(static_cast<uint8_t>(v - 99));
         write_file(dir / "src" / "ab" / "f.bin", block);
         check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
                             "--prev-manifest", cdn,
-                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
     const fs::path p100_101 = patch_path_of(dir / "cdn", 103, 100, 101);
@@ -7853,7 +7916,7 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
     write_file(dir / "src" / "ab" / "g.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "300",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
-                  &out) == 0, ("v300 failed: " + out).c_str());
+                  &out, false) == 0, ("v300 failed: " + out).c_str());
     const std::string p300 = first_pack_name(300);
     const fs::path m103_path = manifest_path_of(dir / "cdn", 103);
     const fs::path m300_path = manifest_path_of(dir / "cdn", 300);
@@ -7861,7 +7924,7 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
     // A standalone make-patch not listed in any live release JSON is treated as an unreferenced
     // orphan once release_v0103.json is removed.
     check(run_cli(exe, {"make-patch", "--from", m103_path.string(),
-                        "--to", m300_path.string(), "--out", cdn}, &out) == 0,
+                        "--to", m300_path.string(), "--out", cdn}, &out, false) == 0,
           ("make-patch 103->300 failed: " + out).c_str());
     check(fs::remove(dir / "cdn" / release_rel_path(103), ec) && !ec,
           "removing release_v0103.json failed");
@@ -7934,14 +7997,14 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
                         "--max-pack-size", "16384",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
-                  &out) == 0, ("base failed: " + out).c_str());
+                  &out, false) == 0, ("base failed: " + out).c_str());
 
     for (uint32_t v : {101u, 102u, 103u}) {
         blob[0] = static_cast<uint8_t>(blob[0] + v);
         write_file(dir / "src" / "ab" / "f_0000.bin", blob);
         check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
                             "--prev-manifest", cdn, "--max-pack-size", "16384",
-                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                            "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
 
@@ -8952,7 +9015,7 @@ void test_readonly_seed_overlay_lifecycle() {
 
         // gc/activate keep rejecting an empty tag even with --seed present.
         check(run_cli(cli, {"gc", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
-                            "--exclude-tag=", "--key", "0:" + key_hex}, &out) != 0,
+                            "--exclude-tag=", "--key", "0:" + key_hex}, &out, false) != 0,
               "gc with --seed must still refuse an empty tag");
         check(out.find("empty tag name") != std::string::npos,
               ("gc must explain the refusal: " + out).c_str());
@@ -8961,7 +9024,7 @@ void test_readonly_seed_overlay_lifecycle() {
         // parse, so the exit code is not asserted.
         (void)run_cli(cli, {"activate", "--store", (dir / "cli_seed").string(), "--seed", seed_str,
                             "--manifest", m200, "--tag=starter", "--key", "0:" + key_hex},
-                      &out);
+                      &out, false);
         check(out.find("Unknown option") == std::string::npos,
               ("activate must accept --seed and --tag=...: " + out).c_str());
     }
@@ -11528,7 +11591,7 @@ void test_cli_custom_path_layout_end_to_end() {
     }
     std::string out;
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
-                        "--meta-dir", meta_str, "--version", "100", "--max-pack-size", "32768", "--file-list", fl100.string()}, &out) == 0,
+                        "--meta-dir", meta_str, "--version", "100", "--max-pack-size", "32768", "--file-list", fl100.string()}, &out, false) == 0,
           ("custom layout pack v100 failed: " + out).c_str());
 
     const fs::path m100_path = manifest_path_of(cdn_dir, 100, meta_dir, custom_lay);
@@ -11575,7 +11638,7 @@ void test_cli_custom_path_layout_end_to_end() {
     }
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
                         "--meta-dir", meta_str, "--version", "101", "--prev-manifest", "100", "--max-pack-size", "32768",
-                        "--file-list", fl101.string()}, &out) == 0,
+                        "--file-list", fl101.string()}, &out, false) == 0,
           ("custom layout pack v101 failed: " + out).c_str());
     check(out.find("Previous digests: 2") != std::string::npos,
           ("v101 should load v100's custom-path md5 sidecar: " + out).c_str());
@@ -11592,7 +11655,7 @@ void test_cli_custom_path_layout_end_to_end() {
     const std::vector<uint8_t> c_v102 = make_bytes(16 * 1024, 5);
     write_file(root / "src" / "ab" / "c.bin", c_v102);
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
-                        "--meta-dir", meta_str, "--version", "102", "--prev-manifest", m101_path.string()}, &out) == 0,
+                        "--meta-dir", meta_str, "--version", "102", "--prev-manifest", m101_path.string()}, &out, false) == 0,
           ("custom layout pack v102 failed: " + out).c_str());
     const fs::path m102_path = manifest_path_of(cdn_dir, 102, meta_dir, custom_lay);
     check(fs::exists(m102_path), "v102 manifest missing");
@@ -11612,7 +11675,7 @@ void test_cli_custom_path_layout_end_to_end() {
     check(run_cli(exe, {"make-patch", "--config", cfg_str,
                         "--from", m100_path.string(),
                         "--to", m102_path.string(),
-                        "--patch", "7"}, &out) == 0,
+                        "--patch", "7"}, &out, false) == 0,
           ("make-patch without --out failed: " + out).c_str());
     check(out.find("patches/pt_") != std::string::npos,
           ("make-patch did not infer CDN root for custom CAS layout: " + out).c_str());
@@ -11660,7 +11723,7 @@ void test_cli_custom_path_layout_end_to_end() {
     check(run_cli(exe, {"sync", "--config", cfg_str, "--store", store_dir.string(),
                         "--cdn", cdn_str, "--meta-dir", meta_str,
                         "--manifest", "102",
-                        "--activate"}, &out) == 0,
+                        "--activate"}, &out, false) == 0,
           ("sync by bare version with custom layout failed: " + out).c_str());
     const fs::path dumped = root / "dumped_c.bin";
     check(run_cli(exe, {"dump", "--config", cfg_str, "--store", store_dir.string(),
@@ -11670,7 +11733,7 @@ void test_cli_custom_path_layout_end_to_end() {
 
     // CLI override: invalid --pack-path must fail cleanly.
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
-                        "--version", "103", "--pack-path", "../escape/<hash>.bin"}, &out) != 0,
+                        "--version", "103", "--pack-path", "../escape/<hash>.bin"}, &out, false) != 0,
           "invalid --pack-path override must be rejected");
 
     // NaN compares false against every bound, so a range check written as "reject the bad ends"
@@ -11679,11 +11742,11 @@ void test_cli_custom_path_layout_end_to_end() {
     for (const char* bad : {"nan", "NaN", "inf", "-inf"}) {
         check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
                             "--version", "104", "--patch-rollup-size-ratio", bad},
-                      &out) != 0,
+                      &out, false) != 0,
               (std::string("non-finite --patch-rollup-size-ratio must be rejected: ") + bad).c_str());
     }
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
-                        "--version", "104", "--patch-rollup-size-ratio", "1.0"}, &out) != 0,
+                        "--version", "104", "--patch-rollup-size-ratio", "1.0"}, &out, false) != 0,
           "a ratio of 1.0 must be rejected (it seals on every release)");
 
     fs::remove_all(root, ec);
@@ -13433,7 +13496,7 @@ void test_retain_mark_verify_sweep_and_determinism() {
           ("verify v3 after retain --apply failed: " + out).c_str());
     check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", cdn.string(),
                         "--meta-dir", meta.string(), "--manifest", "3",
-                        "--key", "0:" + key_hex, "--activate"}, &out) == 0,
+                        "--key", "0:" + key_hex, "--activate"}, &out, false) == 0,
           ("sync v3 after retain --apply failed: " + out).c_str());
     const fs::path dumped = root / "dumped_f1.bin";
     check(run_cli(exe, {"dump", "--store", store.string(), "--file", "a/f1.bin",
@@ -13489,14 +13552,14 @@ void test_retain_integrity_abort_deletes_nothing() {
     std::string out;
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
                         "--meta-dir", meta.string(), "--version", "1",
-                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("v1 pack failed: " + out).c_str());
 
     write_file(src / "d/f0.bin", make_incomp(1024, 999));
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
                         "--meta-dir", meta.string(), "--version", "2",
                         "--prev-manifest", "1",
-                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("v2 pack failed: " + out).c_str());
 
     // Plant deletable orphans across pack/, manifest/, patch/.
@@ -13602,7 +13665,7 @@ void test_release_upload_files_and_retain_json() {
     std::string out;
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
                         "--meta-dir", meta.string(), "--version", "1",
-                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out) == 0,
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("json test pack v1 failed: " + out).c_str());
     check(out.find("Upload Files:") != std::string::npos,
           ("CLI pack must print Upload Files section: " + out).c_str());
@@ -14619,6 +14682,159 @@ void test_tag_store_refuses_overflow_instead_of_wrapping() {
     std::cout << "[PASS] test_tag_store_refuses_overflow_instead_of_wrapping\n";
 }
 
+// The plan keeps verified chunks in memory until a batch is worth writing, which means a plan can
+// hold data after its last commit. Ending the update session first used to drop that buffer with no
+// error anywhere - commit_downloaded_chunks() refuses to run outside a session, so the bytes could
+// never be written afterwards.
+void test_plan_buffer_blocks_session_end_until_durable() {
+    const fs::path dir = test_temp_root() / "casvfs_plan_buffer";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("BufSalt"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("BufKey0"), 7);
+    const fs::path src = dir / "src";
+    const fs::path cdn = dir / "cdn";
+    write_file(src / "ab/a.bin", std::vector<uint8_t>(9000, 0x31));
+    write_file(src / "ab/b.bin", std::vector<uint8_t>(9000, 0x32));
+
+    IngestOptions o{};
+    o.input_dir    = src.string();
+    o.output_dir   = cdn.string();
+    o.version      = 100;
+    o.salt_id      = 1;
+    o.global_salt  = salt;
+    o.envelope_keys[0] = key0;
+    o.auto_patch   = false;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(o, rep, err), ("plan-buffer fixture pack failed: " + err).c_str());
+    const auto manifest_bytes = read_file(fsutf8::path_from_utf8(rep.manifest_path));
+    check(!manifest_bytes.empty(), "plan-buffer fixture manifest unreadable");
+
+    casvfs_engine_t* e = casvfs_create((dir / "store").string().c_str(), 1u << 20, 4u << 20);
+    check(e != nullptr, "engine create failed");
+    check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "add_key failed");
+    casvfs_target_t* t = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+    check(t != nullptr, "target create failed");
+    check(casvfs_begin_update_session(e) == CASVFS_OK, "begin session failed");
+
+    casvfs_plan_t* plan = casvfs_plan_create(e, t);
+    check(plan != nullptr, "plan create failed");
+    size_t ranges = 0;
+    uint64_t total = 0;
+    check(casvfs_plan_build(plan, &ranges, &total) == CASVFS_OK,
+          ("plan build failed: " + std::string(casvfs_last_error())).c_str());
+    check(ranges > 0, "plan should have at least one range");
+
+    // Hand one range back. It is small enough to stay buffered rather than trigger a write.
+    std::vector<uint8_t> range_bytes;
+    {
+        const char* hash_hex = nullptr;
+        uint64_t start = 0, end = 0;
+        check(casvfs_plan_get_range(plan, 0, &hash_hex, &start, &end) == CASVFS_OK,
+              "get_range failed");
+        check(hash_hex != nullptr, "range hash is NULL");
+        const fs::path pack_path = cdn / "pack" / (std::string(hash_hex) + ".bin");
+        std::vector<uint8_t> whole = read_file(pack_path);
+        check(whole.size() > end, "pack volume is shorter than the planned range");
+        range_bytes.assign(whole.begin() + static_cast<long>(start),
+                           whole.begin() + static_cast<long>(end) + 1);
+    }
+    const int32_t committed = casvfs_plan_commit_range(e, plan, 0, range_bytes.data(),
+                                                       range_bytes.size());
+    check(committed == CASVFS_OK,
+          ("commit_range failed: " + std::string(casvfs_last_error())).c_str());
+
+    // Ending the session now would strand those verified bytes.
+    check(casvfs_end_update_session(e) == CASVFS_ERR_BUSY,
+          "ending the session with buffered chunks must be refused");
+    check(casvfs_last_error() != nullptr && casvfs_last_error()[0] != '\0',
+          "the refusal must say why");
+
+    // Flushing makes it durable, and then the session ends normally.
+    check(casvfs_plan_flush(e, plan) == CASVFS_OK,
+          ("plan_flush failed: " + std::string(casvfs_last_error())).c_str());
+    check(casvfs_end_update_session(e) == CASVFS_OK,
+          ("ending the session after a flush must succeed: " +
+           std::string(casvfs_last_error())).c_str());
+
+    // The other documented order works too: destroy the plan while the session is still open, and
+    // the buffer is written on the way out.
+    check(casvfs_begin_update_session(e) == CASVFS_OK, "re-begin session failed");
+    const int32_t recommitted = casvfs_plan_commit_range(e, plan, 0, range_bytes.data(),
+                                                         range_bytes.size());
+    check(recommitted == CASVFS_OK || recommitted == CASVFS_ERR_INVALID_ARG,
+          "re-committing a released range must fail cleanly or succeed, not crash");
+    casvfs_plan_destroy(plan);
+    check(casvfs_end_update_session(e) == CASVFS_OK,
+          ("a destroyed plan cannot block the session: " +
+           std::string(casvfs_last_error())).c_str());
+
+    casvfs_target_destroy(t);
+    casvfs_destroy(e);
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_plan_buffer_blocks_session_end_until_durable\n";
+}
+
+// A failed init() used to come back as a bare null pointer. An unwritable storage directory is the
+// single most likely startup failure, and it is exactly when a host has nothing else to log.
+void test_create_failure_explains_itself() {
+    const fs::path dir = test_temp_root() / "casvfs_create_why";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    // A path whose parent is a regular file: no directory can be created under it.
+    const fs::path blocker = dir / "not_a_dir";
+    write_file(blocker, std::vector<uint8_t>(8, 0));
+    const std::string bad_dir = (blocker / "store").string();
+
+    casvfs_engine_t* e = casvfs_create(bad_dir.c_str(), 1u << 20, 4u << 20);
+    check(e == nullptr, "creating an engine under a file must fail");
+    check(casvfs_last_error() != nullptr && casvfs_last_error()[0] != '\0',
+          "a failed create must record why");
+
+    // A damaged current_manifest.bin is the other startup failure worth naming.
+    {
+        casvfs_engine_t* ok = casvfs_create((dir / "good").string().c_str(), 1u << 20, 4u << 20);
+        check(ok != nullptr, "engine create failed");
+        casvfs_destroy(ok);
+        write_file(dir / "good" / "current_manifest.bin", std::vector<uint8_t>{1, 2, 3, 4});
+        casvfs_engine_t* broken = casvfs_create((dir / "good").string().c_str(), 1u << 20, 4u << 20);
+        check(broken == nullptr, "a damaged current_manifest.bin must fail create");
+        check(casvfs_last_error() != nullptr && casvfs_last_error()[0] != '\0',
+              "a damaged manifest must be named");
+        check(std::string(casvfs_last_error()).find("manifest") != std::string::npos,
+              ("the reason must mention the manifest, got: " +
+               std::string(casvfs_last_error())).c_str());
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] test_create_failure_explains_itself\n";
+}
+
+// The aggregate plaintext ceiling is a reader-side safety bound; the writer enforces it too, so a
+// packer cannot publish a manifest every client then refuses.
+void test_manifest_aggregate_plaintext_budget_is_enforced() {
+    // Two shards whose individual plaintext is legal but whose sum is not.
+    const uint32_t each = kMaxEnvelopePlainBytes / 4;
+    std::vector<ManifestEnvelope> shards(5);
+    for (auto& sh : shards) sh.plain_raw_len = each;  // 5 * 64 MiB = 320 MiB
+    check(manifest_plain_total_within_budget(shards),
+          "320 MiB of aggregate plaintext must still be inside the budget");
+
+    // Push past 1 GiB.
+    std::vector<ManifestEnvelope> many(20);
+    for (auto& sh : many) sh.plain_raw_len = each;  // 20 * 64 MiB = 1280 MiB
+    check(!manifest_plain_total_within_budget(many),
+          "an aggregate over kMaxManifestPlainTotalBytes must be refused");
+    check(kMaxManifestPlainTotalBytes < static_cast<uint64_t>(each) * many.size(),
+          "the fixture must actually exceed the budget");
+
+    std::cout << "[PASS] test_manifest_aggregate_plaintext_budget_is_enforced\n";
+}
+
 void test_c_abi_activation_failures_explain_themselves() {
     const fs::path dir = test_temp_root() / "casvfs_abi_why";
     std::error_code ec;
@@ -15415,21 +15631,21 @@ void test_two_tier_retain_manifest_gc() {
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
                         "--version", "100", "--salt", salt_hex,
                         "--key", "0:" + key0_hex, "--key", "20101:" + keyE_hex,
-                        "--rule", "event/:20101"}, &out) == 0,
+                        "--rule", "event/:20101"}, &out, false) == 0,
           ("3tier pack v100 failed: " + out).c_str());
 
     write_file(src / "ab/pub.bin", std::vector<uint8_t>(20 * 1024, 0x33));
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
                         "--version", "101", "--prev-manifest", "100", "--salt", salt_hex,
                         "--key", "0:" + key0_hex, "--key", "20101:" + keyE_hex,
-                        "--rule", "event/:20101"}, &out) == 0,
+                        "--rule", "event/:20101"}, &out, false) == 0,
           ("3tier pack v101 failed: " + out).c_str());
 
     write_file(src / "event/ev.bin", std::vector<uint8_t>(20 * 1024, 0x44));
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
                         "--version", "102", "--prev-manifest", "101", "--salt", salt_hex,
                         "--key", "0:" + key0_hex, "--key", "20101:" + keyE_hex,
-                        "--rule", "event/:20101"}, &out) == 0,
+                        "--rule", "event/:20101"}, &out, false) == 0,
           ("3tier pack v102 failed: " + out).c_str());
 
     // Every release carries all shards inline in one CMNF fmt 13 manifest object.
@@ -15826,7 +16042,7 @@ void test_keyless_hotupdate_byte_isomorphism_and_locked_gc() {
         std::string out;
         check(run_cli(cli_bin(), {"make-patch", "--from", r1.manifest_path, "--to", r3.manifest_path,
                                   "--out", (root / "cli_patch_out").string(), "--patch", "3"},
-                      &out) == 0,
+                      &out, false) == 0,
               ("keyless CLI make-patch failed: " + out).c_str());
     }
 
@@ -16352,6 +16568,9 @@ int main() {
     test_previous_manifest_hash_mismatch_is_refused();
     test_carry_over_tags_are_normalized();
     test_tag_store_refuses_overflow_instead_of_wrapping();
+    test_plan_buffer_blocks_session_end_until_durable();
+    test_create_failure_explains_itself();
+    test_manifest_aggregate_plaintext_budget_is_enforced();
     test_c_abi_activation_failures_explain_themselves();
     test_last_error_reports_why_for_c_callers();
     test_target_manifest_abi_contract_and_failure_preservation();

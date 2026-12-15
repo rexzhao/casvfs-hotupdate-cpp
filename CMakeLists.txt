@@ -432,16 +432,22 @@ if(NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared)
             \"casvfs was built with CASVFS_USE_SYSTEM_ZSTD=ON and needs libzstd, which was not found. Install it, or use a build of casvfs that bundles zstd.\")
         return()
     endif()
-    get_filename_component(_casvfs_zstd_lib_dir \"\${CASVFS_ZSTD_LIBRARY}\" DIRECTORY)
-    foreach(_casvfs_tgt casvfs::casvfs_shared casvfs::casvfs_static)
-        if(TARGET \${_casvfs_tgt})
-            set_property(TARGET \${_casvfs_tgt} APPEND PROPERTY
-                INTERFACE_LINK_DIRECTORIES \"\${_casvfs_zstd_lib_dir}\")
-        endif()
-    endforeach()
-    unset(_casvfs_zstd_lib_dir)
-    unset(_casvfs_zstd_library)
-    unset(_casvfs_tgt)
+    # The export was written by a build that found zstd through its CMake package, so
+    # casvfsTargets.cmake names zstd::libzstd_static or zstd::libzstd_shared directly. A consumer
+    # with only the library and no package would then fail on an undefined imported target, and the
+    # error appears inside casvfsTargets.cmake rather than here. Stand the names up from the library
+    # that was actually found, so the export resolves either way.
+    if(NOT TARGET zstd::libzstd_static)
+        add_library(zstd::libzstd_static UNKNOWN IMPORTED)
+        set_target_properties(zstd::libzstd_static PROPERTIES
+            IMPORTED_LOCATION \"\${CASVFS_ZSTD_LIBRARY}\")
+    endif()
+    if(NOT TARGET zstd::libzstd_shared)
+        add_library(zstd::libzstd_shared UNKNOWN IMPORTED)
+        set_target_properties(zstd::libzstd_shared PROPERTIES
+            IMPORTED_LOCATION \"\${CASVFS_ZSTD_LIBRARY}\")
+    endif()
+    unset(CASVFS_ZSTD_LIBRARY)
 endif()")
     else()
         set(CASVFS_ZSTD_CONFIG_DEPENDENCY

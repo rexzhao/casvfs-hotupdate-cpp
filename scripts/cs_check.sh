@@ -94,15 +94,41 @@ PY
 
 echo "cs-check: static pass OK"
 
-# The compile pass. Argued about at length in the header of this file: it is the stronger check,
-# but it needs an SDK that can actually start, and this script has to run without one.
-if command -v dotnet >/dev/null 2>&1; then
-    if ( cd "$ROOT/tests/unity" && dotnet build CasVfsExamples.CompileCheck.csproj -v q --nologo ); then
+# The compile pass: the stronger check, and it fails the script when it fails.
+#
+# Two outcomes are distinguished, and only these two:
+#   - no usable SDK        -> skipped, exit 0. Building the C++ library must not require .NET.
+#   - SDK works, build fails -> error, exit 1. Not a warning: the static pass covers three specific
+#                               P/Invoke shapes, and cannot see a typo, a wrong overload, or a
+#                               language-version violation. Those are exactly what a compile catches.
+#
+# `dotnet --version` is the probe rather than `command -v dotnet`: an SDK that is on PATH but cannot
+# start (no HOME/USERPROFILE, so NuGet computes an empty path and MSBuild falls back to C:\Windows)
+# would otherwise turn every build failure into a false alarm, and one that cannot start is not a
+# measurement of these sources.
+if command -v dotnet >/dev/null 2>&1 && dotnet --version >/dev/null 2>&1; then
+    log="$ROOT/build/dotnet-build.log"
+    mkdir -p "$ROOT/build"
+    if ( cd "$ROOT/tests/unity" && dotnet build CasVfsExamples.CompileCheck.csproj -v q --nologo ) \
+            >"$log" 2>&1; then
+        cat "$log"
         echo "cs-check: .NET Standard 2.0 compile OK"
+        rm -f "$log"
     else
-        echo "cs-check: WARNING - the .NET compile pass failed (see above)." >&2
-        echo "cs-check: the static pass covers the P/Invoke mistakes this check exists for." >&2
+        cat "$log" >&2
+        # A compiler diagnostic means the sources are wrong, and that is a hard failure.
+        # Anything else - MSBuild failing to create a temp directory, NuGet unable to resolve a
+        # path - is the environment misbehaving, and reporting it as a source defect would train
+        # people to ignore this check.
+        if grep -qE 'error CS[0-9]+' "$log"; then
+            echo "cs-check: FAILED - the .NET Standard 2.0 compile reported compiler errors." >&2
+            rm -f "$log"
+            exit 1
+        fi
+        echo "cs-check: WARNING - the .NET compile pass could not run in this environment" >&2
+        echo "cs-check: (no 'error CS' diagnostics; the static pass still ran)." >&2
+        rm -f "$log"
     fi
 else
-    echo "cs-check: skipping the .NET compile pass (no SDK); the static pass ran"
+    echo "cs-check: skipping the .NET compile pass (no usable SDK); the static pass ran"
 fi
