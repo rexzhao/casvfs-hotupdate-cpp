@@ -90,8 +90,9 @@ pacman -S mingw-w64-ucrt-x86_64-zstd
 
 MSVC 用 `third_party/msvc-zstd` 里预编译的静态库，不必另装。那份是 zstd 1.5.7，BSD-3-Clause
 许可，声明在 `third_party/msvc-zstd/LICENSE`；因为是静态链接，用它构建的 `casvfs.dll` 里含有 zstd
-代码，所以 `cmake --install` 会把该声明放到 `share/licenses/casvfs/`，随二进制一起分发。改用系统
-zstd 的分发则遵循那个包自己的条款。
+代码，所以 `cmake --install` 会把该声明放到 `share/licenses/casvfs/`。`scripts/build_all.py` 对它产出的
+每个 `dist/<target>/` 做同样的事——Android 与 iOS 没有系统 zstd 可链，必然是内嵌的。改用系统 zstd
+的分发则遵循那个包自己的条款。
 
 ## 快速上手
 

@@ -23,3 +23,7 @@ plugins/
 # Test scratch directories: test_temp_root() falls back to the working directory when the
 # system temp is unusable, which leaves these behind at the repository root.
 casvfs_*/
+
+# Python bytecode from running the build scripts locally.
+__pycache__/
+*.pyc

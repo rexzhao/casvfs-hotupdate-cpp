@@ -33,6 +33,35 @@ def copy_headers(dist_dir: Path):
     shutil.copytree(ROOT / "include" / "casvfs", inc_dst)
 
 
+def copy_licenses(dist_dir: Path):
+    """Third-party notices that have to travel with the binaries in this directory.
+
+    zstd is linked either statically (the bundled MSVC copy, and anything on Android or iOS where
+    no system package exists) or dynamically (a distro package). This notice ships either way:
+    omitting it in the static case is a licence violation, and carrying an extra file in the
+    dynamic case costs nothing but a paragraph of explanation.
+
+    Deliberately not the project's own LICENSE - these are obligations someone else's code imposes,
+    which is a separate question from the terms casvfs itself is offered under.
+    """
+    lic_dir = dist_dir / "licenses"
+    lic_dir.mkdir(parents=True, exist_ok=True)
+
+    lines = ["casvfs - third-party notices", "=" * 34, ""]
+    zstd_license = ROOT / "third_party" / "msvc-zstd" / "LICENSE"
+    if zstd_license.exists():
+        lines += [
+            "zstd (BSD-3-Clause)",
+            "-" * 20,
+            "Applies when this build links zstd statically. A build that links a system or external",
+            "zstd instead follows that package's own terms.",
+            "",
+            zstd_license.read_text(encoding="utf-8").rstrip(),
+            "",
+        ]
+    (lic_dir / "third-party-notices.txt").write_text("\n".join(lines), encoding="utf-8")
+
+
 def build_linux(args):
     build_dir = ROOT / "build" / "linux"
     dist_dir = ROOT / "dist" / "linux"
@@ -54,6 +83,7 @@ def build_linux(args):
             if src.exists():
                 shutil.copy2(src, dist_dir / f)
     copy_headers(dist_dir)
+    copy_licenses(dist_dir)
     print(f"Linux artifacts ready in: {dist_dir}")
 
 
@@ -89,6 +119,7 @@ def build_android(args):
         shutil.copy2(build_dir / "libcasvfs.so", out_abi / "libcasvfs.so")
 
     copy_headers(dist_dir)
+    copy_licenses(dist_dir)
     print(f"Android .so libraries ready in: {dist_dir / 'jniLibs'}")
 
 
@@ -125,6 +156,7 @@ def build_windows(args):
         if p.exists():
             shutil.copy2(p, dist_dir / p.name)
     copy_headers(dist_dir)
+    copy_licenses(dist_dir)
     print(f"Windows artifacts ready in: {dist_dir}")
 
 
@@ -143,6 +175,7 @@ def build_macos(args):
         if src.exists():
             shutil.copy2(src, dist_dir / f)
     copy_headers(dist_dir)
+    copy_licenses(dist_dir)
     print(f"macOS universal artifacts ready in: {dist_dir}")
 
 
@@ -177,6 +210,7 @@ def build_ios(args):
     run(["cmake", "--build", str(sim_dir), "--parallel"])
 
     copy_headers(dist_dir)
+    copy_licenses(dist_dir)
     xcfw = dist_dir / "casvfs.xcframework"
     if xcfw.exists():
         shutil.rmtree(xcfw)
