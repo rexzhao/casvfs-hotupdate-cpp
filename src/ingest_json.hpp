@@ -90,9 +90,9 @@ inline bool parse_hex_hash32(const std::string& hex, Hash32& out) {
 //   rollup_patches   the anchor-based shortcuts
 //
 // Everything a packer or CI needs but a client does not is deliberately absent: salt_id lives in
-// the manifest, the rollup anchor is derivable from rollup_patches, and the set of previous
-// versions is whatever release/ contains. Publishing statistics (pack volume counts, compaction
-// numbers, the upload list) belong to the build log, not to a file every client downloads.
+// the manifest, and publishing statistics (pack volume counts, compaction numbers, the upload list,
+// the publish timestamp) belong to the build log rather than to a file every client downloads.
+// The two packer fields that remain are listed below, next to ReleaseIndexData.
 inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report) {
     std::ostringstream js;

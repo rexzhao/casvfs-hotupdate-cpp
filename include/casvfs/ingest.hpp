@@ -56,7 +56,7 @@ struct IngestOptions {
     // exists in multiple directories, later directories override earlier ones.
     std::vector<std::string> input_dirs;
     std::string output_dir;
-    // Directory for CI-side metadata (release_vNNNN.json, build_vNNNN.conf, manifest_vNNNN.bin.md5.zst).
+    // Directory for CI-side metadata (release_vNNNN.json, md5/manifest_vNNNN.md5.zst).
     // Empty defaults to output_dir so co-located layouts keep working out of the box.
     std::string meta_dir;
     // Directory holding historical pack/<hash>.bin volumes for tail carry-over and local compact.
@@ -184,9 +184,9 @@ struct IngestOptions {
     // re-pack - the name is its bytes - so the previous attempt's sealed volumes are still valid
     // and its unsealed tail is still the tail to roll forward.
     //
-    // Only the reuse sources see it: build_vNNNN.conf, auto_patch predecessor selection,
-    // base_version and retained_versions keep excluding `version` itself, so a development repack
-    // never claims to descend from itself.
+    // Only the reuse sources see it: auto_patch predecessor selection, base_version and
+    // retained_versions keep excluding `version` itself, so a development repack never claims to
+    // descend from itself.
     //
     // Off by default because the released meaning of "re-pack version N" is "as if the previous
     // attempt never existed"; a caller that wants checkpoint reuse asks for it.
@@ -267,7 +267,8 @@ struct IngestReport {
     casvfs::Hash32                 rollup_patch_hash{};
 
     // Relative paths (under output_dir) of every CDN object written by this run (new packs,
-    // manifest, single-step patch, roll-up patch), recorded in release_vNNNN.json `upload_files`.
+    // manifest, single-step patch, roll-up patch). Printed by the CLI as the `Upload Files` list;
+    // deliberately not written into release_vNNNN.json, which is the client's update contract.
     std::vector<std::string>       upload_files;
 
     // Aggregate bytes emitted by this run (newly written + carried tail + compacted volumes).

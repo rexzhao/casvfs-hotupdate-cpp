@@ -118,8 +118,7 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
   - 版本清单：`manifest/<32位小写hex>.bin`（`CMNF` fmt 13，含规范排序的 `pack_table[]` 与全部 `key_id` 的 Sorted-CDC 分片信封 `shards[]`；与客户端 `<store>/current_manifest.bin` 100% 字节同构）
   - 增量补丁：`patch/<32位小写hex>.bin`（`CPAT` fmt 4，覆盖全部 `key_id` 的无密钥分片差量补丁，含单步补丁与 epoch roll-up 补丁，零明文墓碑，强制校验 `target_manifest_blake3`）
 - CI 元数据目录（`--meta-dir`，未指定时默认等于 `--out`）：
-  - 发布入口 / GC Root：`release/release_v0100.json`（唯一带版本号的入口指针，记录 `manifest` / `patches` / `rollup_patches` 的 `blake3` 与本次新增的 `upload_files`）
-  - 构建记录：`build/build_v0100.conf`（每个版本都写，脱敏后的生效配置）
+  - 发布入口 / GC Root：`release/release_v0100.json`（唯一带版本号的入口指针，记录 `manifest` / `patches` / `rollup_patches` 的 `blake3`；不含打包统计、上传清单或时间戳）
   - 增量加速侧车：`md5/manifest_v0100.md5.zst`（按版本号独立命名，zstd 压缩存储，便于 `retain` 按存量版本同步回收）
 
 **自定义输出路径布局（`@layout.args`）**
@@ -148,75 +147,48 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
 
 **`release_vNNNN.json` —— 客户端版本入口**
 
-面向两类读者，它们想要的东西不同：
+这个文件只服务一个问题：客户端要不要更新、走哪条路线。所以它只带回答这个问题需要的东西。
 
-- **客户端**通过 `release_vNNNN.json` 回答三个问题：拉哪份清单（用 `manifest.blake3` 前 32 位 hex 套 `manifest-path` 模板，默认 `manifest/<32hex>.bin`）、怎么补到当前版本（用 `patches[].blake3` / `rollup_patches[].blake3` 前 32 位 hex 套 `patch-path` 模板，默认 `patch/<32hex>.bin`）、补完应该是什么内容。数据分卷则向引擎要 Range，由客户端按 `pack-path` 模板拼 URL。
-- **运维 / CI / GC** 通过 `upload_files` 直接拿到本次 `pack` 新产出的全部 CDN 对象相对路径（无需 `find` 扫盘），并把 `release_v*.json` 作为 `retain` 垃圾回收的唯一 GC Root。
+- **客户端**用它回答三个问题：拉哪份清单（用 `manifest.blake3` 前 32 位 hex 套 `manifest-path` 模板，默认 `manifest/<32hex>.bin`）、怎么补到当前版本（用 `patches[].blake3` / `rollup_patches[].blake3` 前 32 位 hex 套 `patch-path` 模板，默认 `patch/<32hex>.bin`）、补完应该是什么内容。数据分卷则向引擎要 Range，由客户端按 `pack-path` 模板拼 URL。
+- **retain** 把 `release_v*.json` 当作垃圾回收的唯一 GC Root。
+
+打包统计、上传清单、发布时间戳**不在里面**：它们属于构建日志，不属于每个客户端都要下载的文件。
 
 ```json
 {
   "version": 103,
-  "base_version": 100,
-  "salt_id": 1,
-  "published_at": "2026-12-04T09:15:30Z",
   "manifest": { "bytes": 28823100, "blake3": "a1b2..." },
   "content_hash": "d4e5...",
-  "packs": {
-    "bytes": 8123456,
-    "chunks": 1289,
-    "volume_count": 1,
-    "sealed_pack_count": 0,
-    "has_unsealed_tail": true,
-    "tail_carried_chunks": 0,
-    "tail_carried_bytes": 0,
-    "compacted_volumes": 0,
-    "compacted_chunks": 0,
-    "compacted_bytes": 0
-  },
-  "envelope_content_hashes": { "0": "112233...", "9": "445566..." },
   "patches": [
     { "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
     { "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
     { "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
   ],
-  "patch_anchor": 100,
   "rollup_patches": [
     { "from": 100, "to": 103, "patch_id": 1, "bytes": 62400,  "blake3": "1122aa...", "sealed": false }
   ],
-  "retained_versions": [100, 101, 102],
-  "upload_files": [
-    "pack/0123456789abcdef0123456789abcdef.bin",
-    "manifest/a1b2....bin",
-    "patch/ddeeff....bin",
-    "patch/1122aa....bin"
-  ]
+  "patch_anchor": 100,
+  "retained_versions": [100, 101, 102]
 }
 ```
 
 `patches` 是**保证连续**的尾链：每一项的 `to` 等于下一项的 `from`，最后一项的 `to` 等于
 `version`。中间某版用了 `--no-patch` 时，链会**截短**而不是留下空洞——客户端可以无脑顺序应用。
 
-**`base_version` 与 `retained_versions` 是两个不同的问题**，名字刻意分开：
+**`patch_anchor` 与 `retained_versions` 是打包端状态**，也是仅剩的两个非客户端字段，两者都
+不可从客户端字段推导：
 
-| 字段 | 含义 | 读者 |
+| 字段 | 含义 | 为何不能推导 |
 |---|---|---|
-| `base_version` | 这一版是**针对哪个版本打的 delta** | 打包侧 |
-| `retained_versions` | 本版清单**仍引用**哪些历史清单（后续 delta 可复用其块） | 打包侧 / 保留策略 |
+| `patch_anchor` | 累积补丁的起点 | 它在「本版不产累积补丁」的版本里也必须存活，那时 `rollup_patches` 是空的 |
+| `retained_versions` | 要加载哪些历史清单来复用块 | 推导它意味着扫 `release/` 并加载目录下每一份清单 |
 
 两者**都不是客户端契约**：客户端拿自己的版本去 `patches[].from` 里找起点，找不到就下整份清单。
 
 `retained_versions` **每个 release 都输出**，base 模式为空数组——这样读取方永远不需要判断键是否存在。
-早期的 `base_versions` 因此改名：它和 `base_version` 只差一个字母却回答不同问题，是歧义来源。
-读取端两者都认，所以用旧版本打过包的目录仍然可用。
 
-**`published_at`**
-
-ISO 8601 UTC（`YYYY-MM-DDTHH:MM:SSZ`）。灰度、回滚判断、缓存过期都用它。
-默认取打包时的墙上时间；需要可重现构建（同样的输入产出同样的 JSON）时用 `--published-at` 固定：
-
-```bash
-casvfs_cli pack ... --published-at 2026-12-04T09:15:30Z
-```
+打包是**字节确定性**的：索引里没有任何时间戳，同样的输入每次产出同样的字节。没有 `--published-at`
+需要传。
 
 **校验下载到的清单与 patch**
 
@@ -258,7 +230,7 @@ casvfs_cli pack ... --patch-id 7
 | `--version == max_ver` 且带 `--reuse-same-version` | 开发期 Checkpoint 重打：未变文件走 `.md5.zst` carry-over，已冻结满卷直接复用，未满尾卷照常滚存；零改动重打产出 0 字节 |
 | `--version < max_ver` | **直接拒绝**（即便带 `--reuse-same-version`）：禁止回退或插队，避免破坏下游补丁与保留链 |
 
-因为 `pack/`、`manifest/`、`patch/` 全部采用内容寻址 `<32hex>.bin`，带 `--reuse-same-version` 重打最新版本**永远不会覆盖或删除**上一次构建的 CDN 对象——只有 `release_vNNNN.json`（及 `build_vNNNN.conf`、`md5/manifest_vNNNN.md5.zst`）原子更新为指向最新一次构建。`auto_patch`、`base_version`、`retained_versions` 与 `build_vNNNN.conf` 始终**排除当前版本号自身**，不会产生自引用。
+因为 `pack/`、`manifest/`、`patch/` 全部采用内容寻址 `<32hex>.bin`，带 `--reuse-same-version` 重打最新版本**永远不会覆盖或删除**上一次构建的 CDN 对象——只有 `release_vNNNN.json`（及 `md5/manifest_vNNNN.md5.zst`）原子更新为指向最新一次构建。`auto_patch`、`base_version` 与 `retained_versions` 始终**排除当前版本号自身**，不会产生自引用。
 
 ```bash
 # 开发期：固定 v100，改几个文件反复重打
@@ -472,7 +444,7 @@ casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--js
 以 `--meta-dir`（缺省 `--cdn`）下所有通道现存的 `release/release_vNNNN.json` 及 `release/<channel>/release_vNNNN.json` 作为联合 **Multi-Root GC Root**（`retain` 禁止传入 `--channel`，防止单通道误删其他通道仍在引用的共享 `pack/`），执行严格三段式 **Mark → Verify → Sweep**，**完全不依赖文件 mtime 或系统时钟**（同一磁盘状态多次运行结果 100% 一致）：
 
 1. **Mark（多通道联合两层标活）**：解析全部通道的 `release/release_vNNNN.json` 与 `release/<channel>/release_vNNNN.json`（任一通道 JSON 损坏、版本号冲突、或目录为空无任何 release 时立即失败中止）：
-   - 保活该通道该版本的 `manifest/<hash>.bin`（`CMNF` fmt 13）、`build/[<ch>/]build_vNNNN.conf`、`md5/[<ch>/]manifest_vNNNN.md5.zst`；
+   - 保活该通道该版本的 `manifest/<hash>.bin`（`CMNF` fmt 13）、`md5/[<ch>/]manifest_vNNNN.md5.zst`；
    - 保活该版本声明的全部 `patches[]` 与 `rollup_patches[]` 对应的 `patch/<hash>.bin`（`CPAT` fmt 4）；
    - 反序列化上述 `Manifest` 与 `PatchManifest`，保活 `m.pack_table` 与 `pm.target_pack_table` 引用的全部 `pack/<hash>.bin`。
 2. **Verify（验活）**：对全部保活对象校验磁盘文件存在且大小完全匹配（`pack` 匹配 `byte_size`、`manifest`/`patch` 匹配对应声明字节数）；传入 `--verify-hash` 时额外流式复算所有保活 `manifest`、`patch`、`pack` 的 BLAKE3（前两种校验完整 32 字节，`pack` 校验前 16 字节与文件名一致）。**只要任一在役版本或任一被引用对象缺失、截断或哈希不符，立即返回非零并中止，绝不删除任何文件。**
@@ -499,7 +471,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 | `cdn` | `--cdn` 下的 `pack/`、`manifest/`、`patch/` | 可以 |
 | `meta` | `--meta-dir` 下的 `build/`、`md5/` | 通常不能，这些是构建机本地元数据 |
 
-`--meta-dir` 和 `--cdn` 分开放时（元数据留本地、只有 `--cdn` 同步到 OSS/S3），CI 脚本要按 `scope == "cdn"` 过滤，否则会把 `build/build_vNNNN.conf` 这类路径也发给对象存储。
+`--meta-dir` 和 `--cdn` 分开放时（元数据留本地、只有 `--cdn` 同步到 OSS/S3），CI 脚本要按 `scope == "cdn"` 过滤，否则会把 `md5/manifest_vNNNN.md5.zst` 这类路径也发给对象存储。
 
 `deletable_bytes` 是待删总量，`reclaimed_bytes` 是 dry-run 下恒为 0、`--apply` 下为实际成功删除的字节数。
 
@@ -700,8 +672,8 @@ casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn
 
 **CDN 全对象不可变，以 `release_vNNNN.json` 为唯一发布与回收入口。**
 
-每次 `pack` 纯追加产出新的 `<32hex>.bin` 对象并在 `release_vNNNN.json` 中输出 `upload_files` 清单：
-- **上传顺序是有意的**：`upload_files` 只列出本次写入的不可变对象（`pack/`、`manifest/`、`patch/`），**不含** `release_vNNNN.json` 自己。先按清单上传全部对象，最后才上传 `release_vNNNN.json`——反过来会让客户端在对象就位之前就发现新版本入口，读到悬空引用。
+每次 `pack` 纯追加产出新的 `<32hex>.bin` 对象，并把它们作为 `Upload Files` 清单打印出来：
+- **上传顺序是有意的**：清单只列出本次写入的不可变对象（`pack/`、`manifest/`、`patch/`），**不含** `release_vNNNN.json` 自己。先按清单上传全部对象，最后才上传 `release_vNNNN.json`——反过来会让客户端在对象就位之前就发现新版本入口，读到悬空引用。
 - 不会覆盖任何旧对象，不存在新旧版本并发读冲突。
 - 客户端总是从 `release_v<latest>.json` 读取 `manifest.blake3` / `patches[].blake3` / `rollup_patches[].blake3` 并用 `casvfs_blake3()` 校验。
 - 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`manifest/`、`patch/`、`build/`、`md5/`。

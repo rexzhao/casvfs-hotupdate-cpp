@@ -142,8 +142,7 @@ the only GC root:
     `target_manifest_blake3` check on merge.
 - CI metadata directory (`--meta-dir`, defaults to `--out`):
   - release entry / GC root: `release/release_v0100.json` — the only versioned pointer, naming the
-    `blake3` of `manifest` / `patches` / `rollup_patches` plus the `upload_files` this run wrote.
-  - build record: `build/build_v0100.conf` — written for every release, with secrets redacted.
+    `blake3` of `manifest` / `patches` / `rollup_patches`.
   - digest sidecar: `md5/manifest_v0100.md5.zst` — named by version rather than by content, so
     `retain` can reclaim it alongside the release it belongs to.
 
@@ -192,78 +191,50 @@ Two kinds of reader want different things from it:
   (`patches[].blake3` / `rollup_patches[].blake3` through `patch-path`), and what the result should
   be. Data volumes are requested from the engine as ranges, and the client renders their URLs from
   `pack-path` itself.
-- **Operations / CI / GC** take `upload_files` as the exact list of objects this run produced (no
-  `find` needed) and use `release_v*.json` as the only root for `retain`.
+- **Operations / CI** take the `Upload Files` list `pack` prints as the exact set of objects this
+  run produced (no `find` needed), and use `release_v*.json` as the only root for `retain`.
 
 ```json
 {
   "version": 103,
-  "base_version": 100,
-  "salt_id": 1,
-  "published_at": "2026-12-04T09:15:30Z",
   "manifest": { "bytes": 28823100, "blake3": "a1b2..." },
   "content_hash": "d4e5...",
-  "packs": {
-    "bytes": 8123456,
-    "chunks": 1289,
-    "volume_count": 1,
-    "sealed_pack_count": 0,
-    "has_unsealed_tail": true,
-    "tail_carried_chunks": 0,
-    "tail_carried_bytes": 0,
-    "compacted_volumes": 0,
-    "compacted_chunks": 0,
-    "compacted_bytes": 0
-  },
-  "envelope_content_hashes": { "0": "112233...", "9": "445566..." },
   "patches": [
     { "from": 100, "to": 101, "patch_id": 1, "bytes": 42180,  "blake3": "778899..." },
     { "from": 101, "to": 102, "patch_id": 1, "bytes": 18920,  "blake3": "aabbcc..." },
     { "from": 102, "to": 103, "patch_id": 1, "bytes": 31040,  "blake3": "ddeeff..." }
   ],
-  "patch_anchor": 100,
   "rollup_patches": [
     { "from": 100, "to": 103, "patch_id": 1, "bytes": 62400,  "blake3": "1122aa...", "sealed": false }
   ],
-  "retained_versions": [100, 101, 102],
-  "upload_files": [
-    "pack/0123456789abcdef0123456789abcdef.bin",
-    "manifest/a1b2....bin",
-    "patch/ddeeff....bin",
-    "patch/1122aa....bin"
-  ]
+  "patch_anchor": 100,
+  "retained_versions": [100, 101, 102]
 }
 ```
+
+A host reads this file to answer one question - do I need to update, and by which route - and it
+carries exactly what that answer needs. Pack statistics, the upload list and a publish timestamp are
+deliberately absent; they belong to the build log, not to a file every client downloads.
 
 `patches` is a **guaranteed-contiguous** tail chain: each entry's `to` equals the next entry's
 `from`, and the last one ends at `version`. When a release in between used `--no-patch`, the chain is
 **truncated** rather than left with a hole, so a client can apply it blindly in order.
 
-**`base_version` and `retained_versions` answer different questions**, and are named apart on
-purpose:
+**`patch_anchor` and `retained_versions` are packer state**, the only two such fields left:
 
-| Field | Meaning | Reader |
+| Field | Meaning | Why it is not derivable |
 |---|---|---|
-| `base_version` | which version this release was packed against as a delta | packer |
-| `retained_versions` | which historical manifests this manifest still references (their chunks may be reused) | packer / retention policy |
+| `patch_anchor` | where the roll-up accumulator starts | survives versions that emit no roll-up at all, where `rollup_patches` is empty |
+| `retained_versions` | which historical manifests to load for chunk reuse | deriving it means scanning `release/` and loading every manifest beside the current one |
 
 Neither is a client contract: a client looks its own version up in `patches[].from` and falls back
 to downloading the whole manifest when it is not there.
 
-`retained_versions` is emitted for every release, empty for a base — a reader should never have to
-test for the key's presence. It was renamed from `base_versions` because that differed from
-`base_version` by one letter while meaning something else, and readers accept both names so a
-directory packed by an older build still resolves.
+`retained_versions` is emitted for every release, empty for a base - a reader should never have to
+test for the key's presence.
 
-**`published_at`**
-
-ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`), used for staged rollout, rollback decisions and cache
-expiry. It defaults to the wall clock at pack time; pin it with `--published-at` when you need a
-reproducible build (same input, same JSON):
-
-```bash
-casvfs_cli pack ... --published-at 2026-12-04T09:15:30Z
-```
+A pack is deterministic by construction: the index carries no timestamp, so the same inputs produce
+the same bytes on every run. There is no `--published-at` to pin.
 
 **Verifying a downloaded manifest or patch**
 
@@ -317,9 +288,9 @@ for this channel:
 
 Because `pack/`, `manifest/` and `patch/` are all content-addressed `<32hex>.bin`, re-packing the
 newest version with `--reuse-same-version` **never overwrites or deletes** the previous build's CDN
-objects. Only `release_vNNNN.json` (plus `build_vNNNN.conf` and `md5/manifest_vNNNN.md5.zst`) is
-atomically replaced to point at the latest attempt. `auto_patch`, `base_version`, `retained_versions`,
-and `build_vNNNN.conf` always **exclude the version itself**, so a release never descends from
+objects. Only `release_vNNNN.json` (plus `md5/manifest_vNNNN.md5.zst`) is
+atomically replaced to point at the latest attempt. `auto_patch`, `base_version` and
+`retained_versions` always **exclude the version itself**, so a release never descends from
 itself.
 
 ```bash
@@ -596,7 +567,7 @@ mtime and no system clock is consulted** — the same directory yields the same 
 1. **Mark (Multi-Root, two tiers)** — parse every `release/release_vNNNN.json` and
    `release/<channel>/release_vNNNN.json` (a corrupt JSON in any channel, a version conflict, or an
    empty root set aborts immediately):
-   - mark that channel version's `manifest/<hash>.bin` (`CMNF` fmt 13), `build/[<ch>/]build_vNNNN.conf`
+   - mark that channel version's `manifest/<hash>.bin` (`CMNF` fmt 13)
      and `md5/[<ch>/]manifest_vNNNN.md5.zst`;
    - mark every `patch/<hash>.bin` (`CPAT` fmt 4) named by `patches[]` and `rollup_patches[]`;
    - deserialize those manifests and patches and mark every `pack/<hash>.bin` referenced by
@@ -633,8 +604,8 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 | `meta` | `build/`, `md5/` under `--meta-dir` | usually not — these are build-machine metadata |
 
 When `--meta-dir` and `--cdn` are separated (metadata local, only `--cdn` synced to OSS/S3), a CI
-script must filter on `scope == "cdn"`, or it will send `build/build_vNNNN.conf`-style paths to the
-bucket as well.
+script must filter on `scope == "cdn"`, or it will send `md5/manifest_vNNNN.md5.zst`-style paths to
+the bucket as well.
 
 `deletable_bytes` is the pending total; `reclaimed_bytes` is always 0 in dry-run and the bytes
 actually deleted under `--apply`.
@@ -852,10 +823,9 @@ the seed is read-only and mounted, so a copy in the writable layer is pure dupli
 **Every CDN object is immutable; `release_vNNNN.json` is the only publishing and collection entry
 point.**
 
-Each `pack` appends new `<32hex>.bin` objects and lists them in `release_vNNNN.json` under
-`upload_files`:
+Each `pack` appends new `<32hex>.bin` objects and prints them as an `Upload Files` list:
 
-- **The upload order is deliberate**: `upload_files` lists only the immutable objects this run wrote
+- **The upload order is deliberate**: the list holds only the immutable objects this run wrote
   (`pack/`, `manifest/`, `patch/`) and **not** `release_vNNNN.json` itself. Upload every listed
   object first, then upload `release_vNNNN.json` last — the other order lets a client discover the
   new version entry point before the objects it names exist.

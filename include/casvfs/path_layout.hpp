@@ -11,15 +11,14 @@
 //   manifest    manifest/<hash>.bin                          (CDN object, immutable CMNF v13)
 //   patch       patch/<hash>.bin                             (CDN object, immutable CPAT v4)
 //   release     release/<channel>/release_v<version>.json    (versioned entry pointer & sole GC root)
-//   build       build/<channel>/build_v<version>.conf        (CI metadata, per version)
 //   md5         md5/<channel>/manifest_v<version>.md5.zst    (CI digest sidecar, per version)
 //
 // Placeholders:
 //   <hash>     content-addressed object hash (32 lowercase hex chars, no width specifier)
 //              required and sole placeholder for pack, manifest, patch
 //   <version>  release version (default min width 4, e.g. 0100, 261029)
-//              required placeholder for release, build, md5
-//   <channel>  optional channel name ([A-Za-z0-9._-], neither "." nor "..") for release, build, md5.
+//              required placeholder for release, md5
+//   <channel>  optional channel name ([A-Za-z0-9._-], neither "." nor "..") for release, md5.
 //              When no channel is specified (empty), a standalone `<channel>` directory segment
 //              collapses cleanly (e.g. `release/<channel>/release_v<version>.json` ->
 //              `release/release_v<version>.json`). Templates without `<channel>` never have a

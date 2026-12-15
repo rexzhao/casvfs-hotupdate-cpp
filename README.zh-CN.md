@@ -113,14 +113,15 @@ $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
           --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest/<32hex>.bin (CMNF fmt 13，含全部 key_id 的 Sorted-CDC 分片)
 #         + pack/<32hex>.bin（达阈值即冻结，未满作为尾卷）
-# ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 manifest 与 upload_files）
-#         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
+# ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 manifest 与补丁/累积补丁路线）
+#         + md5/manifest_v0100.md5.zst
 
 # 2b. 增量发布：自动发现本通道历史版本，复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
 $CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
           --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest/<32hex>.bin + 新内容哈希 pack/<32hex>.bin + patch/<32hex>.bin（CPAT fmt 4 无密钥分片补丁）
-# ./meta: release/release_v0101.json（记录 manifest/patches/rollup_patches 的完整 blake3 与 upload_files）
+# ./meta: release/release_v0101.json（纯内容契约：manifest、patches、rollup_patches）
+#         + md5/manifest_v0101.md5.zst；要上传哪些对象由 pack 自己打印
 # 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
 
 # 2c. 多通道共享 CAS 池（如 Android 与 iOS 共享同一个 --out ./cdn）：

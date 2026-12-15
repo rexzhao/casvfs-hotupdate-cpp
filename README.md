@@ -126,8 +126,8 @@ $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
 # ./cdn:  manifest/<32hex>.bin (CMNF fmt 13, Sorted-CDC shards for every key_id)
 #         + pack/<32hex>.bin (sealed once a volume reaches the threshold; the rest is the tail)
 # ./meta: release/release_v0100.json (the only version entry point and GC root; names the
-#         manifest and carries upload_files)
-#         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
+#         manifest, its patches and the rollup routes)
+#         + md5/manifest_v0100.md5.zst
 
 # 2b. Incremental release: same-channel history is auto-discovered from --meta-dir / --out;
 #     sealed volumes are reused, the tail is Copy-on-Append, and old sealed volumes with a high
@@ -136,8 +136,8 @@ $CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
           --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest/<32hex>.bin + new content-addressed pack/<32hex>.bin
 #         + patch/<32hex>.bin (CPAT fmt 4 keyless shard patch)
-# ./meta: release/release_v0101.json (full blake3 for manifest/patches/rollup_patches,
-#         plus upload_files)
+# ./meta: release/release_v0101.json (content contract only: manifest, patches, rollup_patches)
+#         plus md5/manifest_v0101.md5.zst; the objects to upload are printed by pack itself
 # Pass --no-patch to skip patch generation; clients then download the whole manifest.
 
 # 2c. Multi-channel shared CAS pool (e.g. Android + iOS sharing one --out ./cdn):

@@ -262,16 +262,32 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
         # LZ4's static-only API lives behind this; the vendored .c files expect it.
         set_source_files_properties(${CASVFS_CODEC_DIR}/lz4.c ${CASVFS_CODEC_DIR}/lz4hc.c
             PROPERTIES COMPILE_DEFINITIONS "FLAG_STATIC_LINKING_ONLY")
-        # Vendored C is not written to this project's warning standard.
+        # Vendored C is not written to this project's warning standard, and it is C: the compiler
+        # is chosen by the C language, not the C++ one.
         set_source_files_properties(${CASVFS_CODEC_DIR}/lz4.c ${CASVFS_CODEC_DIR}/lz4hc.c
             ${CASVFS_CODEC_DIR}/LzmaDec.c PROPERTIES COMPILE_OPTIONS
-            "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>")
-        # No "lib" prefix: casvfs_cli looks for casvfs_transform.dll next to itself.
-        set_target_properties(casvfs_transform PROPERTIES PREFIX "")
-        if(MSVC)
-            target_compile_options(casvfs_transform PRIVATE /W4)
+            "$<$<C_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
+
+        # The file name has to be what transform_library_name() looks for, which is platform
+        # specific: casvfs_transform.dll, libcasvfs_transform.dylib, libcasvfs_transform.so.
+        # MODULE libraries get no "lib" prefix on Unix and their suffix is ".so" even on Apple, so
+        # both have to be set rather than assumed.
+        if(WIN32)
+            set_target_properties(casvfs_transform PROPERTIES PREFIX "")
+        elseif(APPLE)
+            set_target_properties(casvfs_transform PROPERTIES PREFIX "lib" SUFFIX ".dylib")
         else()
-            target_compile_options(casvfs_transform PRIVATE -Wall -Wextra)
+            set_target_properties(casvfs_transform PROPERTIES PREFIX "lib")
+        endif()
+
+        # Warning flags are per language: the vendored .c files are already /W0 by their own source
+        # properties, and setting /W4 on the target makes MSVC emit D9025 (overriding '/W4' with
+        # '/W0') for each of them.
+        if(MSVC)
+            target_compile_options(casvfs_transform PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+        else()
+            target_compile_options(casvfs_transform PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-Wall$<SEMICOLON>-Wextra>)
             set_target_properties(casvfs_transform PROPERTIES
                 CXX_VISIBILITY_PRESET hidden
                 VISIBILITY_INLINES_HIDDEN ON)
