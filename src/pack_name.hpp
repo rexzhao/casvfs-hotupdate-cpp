@@ -133,6 +133,124 @@ inline bool scan_layout_files(const std::string& root_dir, const std::string& tm
     return detail::scan_layout_dir_rec(root, {}, segs, 0, out, out_error);
 }
 
+struct ChannelScannedFile {
+    std::string channel; // empty for the default/root channel, otherwise the 1-level channel dir
+    std::string rel;     // normalized '/'-separated relative path from root_dir
+    std::string full;    // native full path
+};
+
+namespace detail {
+
+inline bool scan_layout_dir_with_channels_rec(const std::filesystem::path& cur_dir,
+                                              const std::string& rel_prefix,
+                                              const std::vector<std::string>& dir_segs,
+                                              size_t depth,
+                                              std::vector<ChannelScannedFile>& out,
+                                              std::string& out_error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (depth == dir_segs.size()) {
+        fs::directory_iterator it(cur_dir, ec), end;
+        if (ec) {
+            out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+            return false;
+        }
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+                return false;
+            }
+            std::error_code stat_ec;
+            if (it->is_regular_file(stat_ec) && !stat_ec) {
+                const std::string fname = fsutf8::utf8_from_path(it->path().filename());
+                const std::string rel = rel_prefix.empty() ? fname : (rel_prefix + "/" + fname);
+                out.push_back(ChannelScannedFile{{}, rel, fsutf8::utf8_from_path(it->path())});
+                continue;
+            }
+            stat_ec.clear();
+            if (it->is_directory(stat_ec) && !stat_ec) {
+                const std::string ch = fsutf8::utf8_from_path(it->path().filename());
+                if (!is_valid_channel_name(ch)) continue;
+                const std::string ch_prefix = rel_prefix.empty() ? ch : (rel_prefix + "/" + ch);
+                std::error_code sub_ec;
+                fs::directory_iterator sub_it(it->path(), sub_ec), sub_end;
+                if (sub_ec) {
+                    out_error = "Cannot scan " + fsutf8::utf8_from_path(it->path()) + ": " +
+                                sub_ec.message();
+                    return false;
+                }
+                for (; sub_it != sub_end; sub_it.increment(sub_ec)) {
+                    if (sub_ec) {
+                        out_error = "Cannot scan " + fsutf8::utf8_from_path(it->path()) + ": " +
+                                    sub_ec.message();
+                        return false;
+                    }
+                    std::error_code f_ec;
+                    if (!sub_it->is_regular_file(f_ec) || f_ec) continue;
+                    const std::string fname = fsutf8::utf8_from_path(sub_it->path().filename());
+                    out.push_back(ChannelScannedFile{
+                        ch, ch_prefix + "/" + fname, fsutf8::utf8_from_path(sub_it->path())});
+                }
+            }
+        }
+        return true;
+    }
+
+    const std::string& seg = dir_segs[depth];
+    if (seg.find('<') == std::string::npos) {
+        const fs::path next_dir = cur_dir / fsutf8::path_from_utf8(seg);
+        if (!fs::is_directory(next_dir, ec) || ec) return true;
+        const std::string next_prefix = rel_prefix.empty() ? seg : (rel_prefix + "/" + seg);
+        return scan_layout_dir_with_channels_rec(next_dir, next_prefix, dir_segs, depth + 1, out,
+                                                 out_error);
+    }
+
+    fs::directory_iterator it(cur_dir, ec), end;
+    if (ec) {
+        out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+        return false;
+    }
+    std::vector<std::pair<std::string, std::string>> scratch_fields;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            out_error = "Cannot scan " + fsutf8::utf8_from_path(cur_dir) + ": " + ec.message();
+            return false;
+        }
+        std::error_code stat_ec;
+        if (!it->is_directory(stat_ec) || stat_ec) continue;
+        const std::string dname = fsutf8::utf8_from_path(it->path().filename());
+        if (!match_path_template(seg, dname, scratch_fields)) continue;
+        const std::string next_prefix = rel_prefix.empty() ? dname : (rel_prefix + "/" + dname);
+        if (!scan_layout_dir_with_channels_rec(it->path(), next_prefix, dir_segs, depth + 1, out,
+                                               out_error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Scans `root_dir` at the directory depth implied by `base_tmpl` (the root channel) PLUS one-level
+// channel subdirectories directly beneath that directory (e.g. `release/` and `release/<ch>/`).
+// Used by Multi-Root `retain` and cross-channel shared pool discovery.
+inline bool scan_layout_files_with_channels(const std::string& root_dir,
+                                            const std::string& base_tmpl,
+                                            std::vector<ChannelScannedFile>& out,
+                                            std::string& out_error) {
+    namespace fs = std::filesystem;
+    out.clear();
+    if (root_dir.empty()) return true;
+    const fs::path root = fsutf8::path_from_utf8(root_dir);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec) return true;
+
+    std::vector<std::string> segs = detail::split_template_segments(base_tmpl);
+    if (segs.empty()) return true;
+    segs.pop_back();
+    return detail::scan_layout_dir_with_channels_rec(root, {}, segs, 0, out, out_error);
+}
+
 // Infers the CDN root directory from a manifest file path according to `layout.manifest`.
 // For example, with layout.manifest = "v<version>/manifest.bin", "/cdn/v0100/manifest.bin"
 // yields "/cdn". Falls back to manifest_path's parent directory if the path does not match the

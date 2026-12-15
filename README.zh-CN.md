@@ -116,12 +116,24 @@ $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
 # ./meta: release/release_v0100.json（唯一版本入口 + GC Root，含 manifest 与 upload_files）
 #         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
 
-# 2b. 增量发布：自动复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
+# 2b. 增量发布：自动发现本通道历史版本，复用已冻结满卷、尾卷 Copy-on-Append，并对高死块老满卷局部 Compact
 $CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
-          --prev-manifest 100 --salt "$SALT" --key "0:$PUB"
+          --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest/<32hex>.bin + 新内容哈希 pack/<32hex>.bin + patch/<32hex>.bin（CPAT fmt 4 无密钥分片补丁）
 # ./meta: release/release_v0101.json（记录 manifest/patches/rollup_patches 的完整 blake3 与 upload_files）
 # 不想生成补丁就加 --no-patch；客户端则改为下载整份清单
+
+# 2c. 多通道共享 CAS 池（如 Android 与 iOS 共享同一个 --out ./cdn）：
+#     可重复 --in 按顺序叠加目录（后者覆盖前者）；--channel 仅隔离 release/<ch>/、build/<ch>/、
+#     md5/<ch>/，而 pack/、manifest/、patch/ 全局共享并自动跨通道零拷贝去重。
+$CLI pack --channel android --in ./assets/common --in ./assets/android \
+          --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$PUB"
+$CLI pack --channel ios     --in ./assets/common --in ./assets/ios \
+          --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$PUB"
+# iOS 对 ./assets/common 中的资源 100% 零拷贝复用 Android 的分卷，零重复上传。
+# verify/plan/sync/activate 解析版本号时支持 --channel；retain 始终全局联合扫描所有通道，保护共享分卷。
+$CLI verify --cdn ./cdn --meta-dir ./meta --channel ios --manifest 100
+$CLI retain --cdn ./cdn --meta-dir ./meta --verify-hash
 
 # 3. 客户端：看缺什么 → 下载 → 检查 → 挂载（--manifest 可直接传版本号，通过 release_vNNNN.json 解析）
 $CLI plan     --store ./store --manifest 100 --cdn ./cdn --meta-dir ./meta

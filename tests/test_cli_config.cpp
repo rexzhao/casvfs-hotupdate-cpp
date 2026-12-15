@@ -279,12 +279,11 @@ int main() {
         write_file(conf,
                    "[pack]\n"
                    "in = ../assets\n"
+                   "in = ../assets_overlay\n"
                    "out = ./cdn\n"
                    "delta-out = /absolute/cdn\n"
                    "file-list = ../files.txt\n"
-                   "prev-manifest = ./history\n"
-                   "prev-manifest = /abs/history\n"
-                   "prev-manifest = 261119\n"
+                   "channel = android\n"
                    "\n"
                    "[sync]\n"
                    "store = ../client\n"
@@ -300,8 +299,15 @@ int main() {
         std::string err;
         check(expand_args({"casvfs_cli", "pack", "--config", conf.string()}, out, trace, err),
               (std::string("path rebasing failed: ") + err).c_str());
-        check(find_token_value(out, "--in") == under(conf, "../assets"),
-              "in should resolve against the config file");
+        std::vector<std::string> ins;
+        for (size_t i = 0; i + 1 < out.size(); ++i) {
+            if (out[i] == "--in") ins.push_back(out[i + 1]);
+        }
+        check(ins.size() == 2, "every repeatable 'in' entry should expand");
+        check(ins[0] == under(conf, "../assets"),
+              "first in should resolve against the config file");
+        check(ins[1] == under(conf, "../assets_overlay"),
+              "second in should resolve against the config file");
         check(find_token_value(out, "--out") == under(conf, "./cdn"),
               "out should resolve against the config file");
         // An absolute value is passed through untouched.
@@ -309,19 +315,8 @@ int main() {
               "an absolute path must not be rebased");
         check(find_token_value(out, "--file-list") == under(conf, "../files.txt"),
               "file-list should resolve against the config file");
-
-        std::vector<std::string> prevs;
-        for (size_t i = 0; i + 1 < out.size(); ++i) {
-            if (out[i] == "--prev-manifest") prevs.push_back(out[i + 1]);
-        }
-        check(prevs.size() == 3, "every prev-manifest entry should expand");
-        check(prevs[0] == under(conf, "./history"), "a relative prev-manifest must be rebased");
-        check(prevs[1] == "/abs/history", "an absolute prev-manifest must stay as written");
-        // A bare version is not a path. Rebasing it against the config file would turn it into
-        // "<conf dir>/261119", a file that does not exist, and the version lookup would fail
-        // with a message about a path nobody typed.
-        check(prevs[2] == "261119",
-              ("a bare prev-manifest version must not be rebased, got: " + prevs[2]).c_str());
+        check(find_token_value(out, "--channel") == "android",
+              "channel is an identifier and must not be rebased against the config file");
 
         // A virtual asset path is not a filesystem path.
         std::vector<std::string> sync_out, dump_out, sync_trace, dump_trace;
@@ -790,6 +785,36 @@ int main() {
         check(last_token_value(pout, "--manifest") ==
                   under(conf, "../cdn/manifest/manifest_v0201.bin"),
               "relative path manifest must still rebase against the conf directory");
+    }
+
+    // 12. `prev-manifest` has been removed from CLI config; `channel` reaches version-resolving
+    //     commands without rebasing and is skipped for global `retain` / `ls`.
+    {
+        const fs::path removed = root / "deploy/removed_prev.conf";
+        write_file(removed, "[pack]\nprev-manifest = 100\n");
+        std::vector<std::string> out, trace;
+        std::string err;
+        check(!expand_args({"casvfs_cli", "pack", "--config", removed.string()}, out, trace, err),
+              "removed option 'prev-manifest' must be rejected");
+        check(err.find("unknown option") != std::string::npos,
+              ("expected unknown option error for prev-manifest, got: " + err).c_str());
+
+        const fs::path ch_conf = root / "deploy/channel.conf";
+        write_file(ch_conf, "channel = android\n");
+        for (const char* cmd : {"pack", "verify", "plan", "sync", "activate"}) {
+            out.clear(); trace.clear(); err.clear();
+            check(expand_args({"casvfs_cli", cmd, "--config", ch_conf.string()}, out, trace, err),
+                  (std::string("channel expansion failed for ") + cmd + ": " + err).c_str());
+            check(last_token_value(out, "--channel") == "android",
+                  (std::string("channel must reach ") + cmd + " verbatim").c_str());
+        }
+        for (const char* cmd : {"retain", "ls"}) {
+            out.clear(); trace.clear(); err.clear();
+            check(expand_args({"casvfs_cli", cmd, "--config", ch_conf.string()}, out, trace, err),
+                  (std::string("shared channel.conf should skip channel cleanly for ") + cmd).c_str());
+            check(!has_token(out, "--channel"),
+                  (std::string("channel from shared config must not leak into ") + cmd).c_str());
+        }
     }
 
     fs::remove_all(root);

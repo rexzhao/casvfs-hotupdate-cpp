@@ -48,9 +48,9 @@ inline const std::vector<OptionSpec>& all_options() {
         {"max-compact-volumes", true}, {"force-compact-all", false},
         {"pack-path", true},       {"manifest-path", true},
         {"release-path", true},    {"build-path", true},      {"patch-path", true},
-        {"md5-path", true},
+        {"md5-path", true},        {"channel", true},
         {"key", true},
-        {"rule", true},            {"domain-rule", true},     {"prev-manifest", true},
+        {"rule", true},            {"domain-rule", true},
         {"file-list", true},       {"tag", true},             {"tags", true},
         {"tag-prefix", true},      {"exclude-tags", true},    {"status", false},
         {"min", true},             {"avg", true},             {"max", true},
@@ -79,10 +79,11 @@ inline const std::vector<OptionSpec>& all_options() {
 // hand-written parsers in casvfs_cli.cpp; an unknown command means "no filter".
 inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> pack = {
-        "in", "out", "delta-out", "meta-dir", "prev-pack-dir", "version", "salt", "salt-id",
+        "in", "out", "delta-out", "meta-dir", "prev-pack-dir", "version", "channel",
+        "salt", "salt-id",
         "max-pack-size", "compact-dead-ratio", "max-compact-volumes", "force-compact-all",
         "allow-salt-change", "key", "rule", "domain-rule",
-        "prev-manifest", "file-list", "tags", "tag-prefix", "exclude-tags",
+        "file-list", "tags", "tag-prefix", "exclude-tags",
         "min", "avg", "max", "level", "read-threads",
         "assume-transform-unchanged", "no-patch", "patch-id", "reuse-same-version",
         "no-patch-rollup", "patch-rollup-max-steps", "patch-rollup-size-ratio",
@@ -99,13 +100,13 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> plan = {
         "store", "manifest", "max-gap", "max-range", "verbose", "json", "tag", "exclude-tag",
         "file", "key", "locked-key-id", "seed",
-        // --cdn / --meta-dir resolve bare version numbers in --manifest via release json.
-        "cdn", "meta-dir", "patch",
+        // --cdn / --meta-dir / --channel resolve bare version numbers in --manifest via release json.
+        "cdn", "meta-dir", "channel", "patch",
         "pack-path", "manifest-path", "release-path", "build-path",
         "patch-path", "md5-path",
     };
     static const std::vector<std::string> sync = {
-        "store", "cdn", "meta-dir", "manifest", "key",
+        "store", "cdn", "meta-dir", "channel", "manifest", "key",
         "max-gap", "max-range", "max-vol", "delay", "tag", "exclude-tag", "file", "patch",
         "locked-key-id", "seed", "activate", "progress",
         "pack-path", "manifest-path", "release-path", "build-path",
@@ -114,10 +115,10 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
     static const std::vector<std::string> dump = {"store", "file", "out", "key"};
     static const std::vector<std::string> ls = {"store", "key", "tag", "exclude-tag", "status",
                                                 "seed"};
-    // activate takes the manifest by path (or bare version via --cdn/--meta-dir) and the filter.
+    // activate takes the manifest by path (or bare version via --cdn/--meta-dir/--channel) and the filter.
     static const std::vector<std::string> activate = {"store", "manifest", "cdn", "out", "meta-dir",
-                                                      "tag", "exclude-tag", "file", "key", "seed",
-                                                      "pack-path", "manifest-path",
+                                                      "channel", "tag", "exclude-tag", "file", "key",
+                                                      "seed", "pack-path", "manifest-path",
                                                       "release-path",
                                                       "build-path", "patch-path", "md5-path"};
     static const std::vector<std::string> gc = {
@@ -138,7 +139,7 @@ inline const std::vector<std::string>* flags_for(const std::string& command) {
         "patch-path", "md5-path",
     };
     static const std::vector<std::string> verify = {
-        "manifest", "cdn", "out", "meta-dir",
+        "manifest", "cdn", "out", "meta-dir", "channel",
         "pack-path", "manifest-path", "release-path", "build-path",
         "patch-path", "md5-path",
     };
@@ -359,7 +360,7 @@ inline bool is_path_option(const std::string& command, const std::string& key) {
     if (command == "pack") {
         // delta-out is the older spelling of out and names the same directory.
         return key == "in" || key == "out" || key == "delta-out" || key == "meta-dir" ||
-               key == "prev-pack-dir" || key == "file-list" || key == "prev-manifest";
+               key == "prev-pack-dir" || key == "file-list";
     }
     // A path written in a config file is relative to that file, so every option that names one has
     // to be listed here or the value silently stays relative to the caller's working directory.
@@ -501,10 +502,10 @@ inline bool tokens_for(const std::string& command, const Entry& entry,
             // cwd-relative meaning. --file-list is included here, and --file (a virtual
             // asset path) is not.
             //
-            // --prev-manifest and --manifest are the exceptions: both also accept a bare version
-            // number, and rebasing "261119" against the config file would turn it into a file name
-            // that does not exist, silently defeating the layout lookup.
-            if ((entry.key == "prev-manifest" || entry.key == "manifest") && !value.empty() &&
+            // --manifest is the exception: it also accepts a bare version number, and rebasing
+            // "261119" against the config file would turn it into a file name that does not exist,
+            // silently defeating the layout lookup.
+            if (entry.key == "manifest" && !value.empty() &&
                 value.find_first_not_of("0123456789") == std::string::npos) {
                 rendered = "--" + entry.key + " " + value;
             } else {

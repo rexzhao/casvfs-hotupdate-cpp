@@ -99,9 +99,9 @@ That is all of it. No subscription file, no pending list, no rollback copy.
 ### 3.1 `pack` — build one release
 
 ```bash
-casvfs_cli pack --in <dir> --out <dir> --version N --salt <64hex> --key 0:<64hex> \
-                [--meta-dir <dir>] [--prev-pack-dir <dir>] \
-                [--max-pack-size <bytes>] [--prev-manifest <path>...] \
+casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex> --key 0:<64hex> \
+                [--channel <name>] [--meta-dir <dir>] [--prev-pack-dir <dir>] \
+                [--max-pack-size <bytes>] [--reuse-same-version] \
                 [--compact-dead-ratio R] [--max-compact-volumes N] [--force-compact-all] \
                 [--no-patch] [--no-patch-rollup] \
                 [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R] \
@@ -284,74 +284,27 @@ zero-change patch would only make clients download bytes for nothing. `pack` bui
 chain from the previous `release_v<prev>.json` alone and never scans `patch/`; unreferenced patches
 in that directory are left to `retain --apply`.
 
-**`--prev-manifest` takes three shapes**
+**Automatic history discovery, monotonic version gate, and `--reuse-same-version`**
 
-```bash
---prev-manifest ./cdn                            # a directory: resolve every live release_v*.json
---prev-manifest ./cdn/manifest/<32hex>.bin       # a single file, plus its ancestor chain
---prev-manifest 261119                           # a bare version: read release_v261119.json
-```
+`pack` automatically scans this channel's existing `release_v*.json` files (`--meta-dir` first,
+then `--out`) and loads the latest version plus its full transitive `retained_versions` ancestor
+chain — there is no `--prev-manifest` flag. Let `max_ver` be the highest version already present
+for this channel:
 
-A bare version resolves through `release_v<version>.json` in `--meta-dir` (falling back to `--out`)
-to `manifest/<32hex>.bin`. If that release index has been taken down by `retain`, the error says so
-explicitly. An existing path wins, so a directory literally named `261119` still works.
-
-Inside a config file a bare version number is **not** rebased against the `.conf` directory — that
-would turn it into `<conf dir>/261119`, a path nobody wrote.
-
-**Name only the immediate predecessor; history recurses**
-
-Releases form a build chain, and `prev-manifest` only needs to point at the previous link:
-
-```
-prev-manifest = 261128      # the only such line in 261204's config
-```
-
-The packer reads `retained_versions` from `release_v261128.json`, pulls in 261123 and 261119, then
-expands their `retained_versions` in turn. Reuse sources therefore equal "all the history the
-previous release could see", without listing it and without editing anything when that history is
-pruned.
-
-Measured: `100 → 101 → 102`, where a file deleted in v101 came back unchanged in v102. v102's
-config named only `prev-manifest = 101` and still reused a chunk that existed only in v100.
-
-**Branches need more than one line**
-
-The chain is a tree, not a line. Once two branches diverge, each head only sees its own path:
-
-```
-        101 ─┬─ 102  (a_only)
-             └─ 1021 (b_only)
-```
-
-Packing 1021 with only `prev-manifest = 1021` cannot see 102's chunks; list the other head as well:
-
-```
-prev-manifest = 1021
-prev-manifest = 102
-```
-
-Measured on the same sources: naming only its own head reused 3 chunks, naming both reused 4.
-
-**Re-packing a version during development (append-only, zero overwrite)**
-
-Because `pack/`, `manifest/` and `patch/` are all content-addressed `<32hex>.bin`, re-packing a
-version **never overwrites or deletes** the previous build's CDN objects. Only
-`release_vNNNN.json` (plus `build_vNNNN.conf` and `md5/manifest_vNNNN.md5.zst`) is atomically
-replaced to point at the latest attempt. Pack as often as you like during development, then run one
-`casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply` to reclaim every object no live
-`release_v*.json` references. Two reuse semantics exist:
-
-| Mode | Behaviour |
+| Condition | Behaviour |
 |---|---|
-| default | as if **this version's previous attempt never happened**: that manifest is not a reuse source |
-| `--reuse-same-version` | treat the previous attempt as a read-only checkpoint: unchanged files carry over through `.md5.zst` (no read, no chunking, no compression, no encryption), sealed volumes are reused as-is, the unsealed tail rolls as usual; a re-pack with nothing changed emits zero bytes |
+| no prior release | first baseline build for this channel |
+| `--version > max_ver` | incremental build: auto-loads `max_ver` (and its ancestor chain) and `md5/manifest_v<max_ver>.md5.zst` |
+| `--version == max_ver` (default) | **rejected**: pass `--reuse-same-version` to repack as a development checkpoint, or bump `--version` |
+| `--version == max_ver` with `--reuse-same-version` | development checkpoint repack: unchanged files carry over via `.md5.zst`, sealed volumes are reused as-is, and the unsealed tail rolls forward; a zero-change repack emits zero pack bytes |
+| `--version < max_ver` | **rejected** outright (even with `--reuse-same-version`): rolling back or inserting an older version would invalidate downstream patches and retention chains |
 
-Both modes **exclude the version itself** in three places, so a release never descends from itself:
-
-- `prev-manifest` in `build_vNNNN.conf`
-- `auto_patch`'s predecessor choice (it still writes `v99 -> v100`, never `v100 -> v100`)
-- `base_version` and `retained_versions` in `release_vNNNN.json`
+Because `pack/`, `manifest/` and `patch/` are all content-addressed `<32hex>.bin`, re-packing the
+newest version with `--reuse-same-version` **never overwrites or deletes** the previous build's CDN
+objects. Only `release_vNNNN.json` (plus `build_vNNNN.conf` and `md5/manifest_vNNNN.md5.zst`) is
+atomically replaced to point at the latest attempt. `auto_patch`, `base_version`, `retained_versions`,
+and `build_vNNNN.conf` always **exclude the version itself**, so a release never descends from
+itself.
 
 ```bash
 # Development: hold v100 and re-pack as you edit
@@ -360,22 +313,43 @@ casvfs_cli pack --config ./deploy/v100.conf --reuse-same-version
 casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 ```
 
-With `--reuse-same-version`, an existing `release_v0100.json` is added to the reuse sources
-automatically (no need to also write `--prev-manifest 100`); without one, behaviour matches a first
-pack.
+**Repeatable `--in <dir>` directory overlay**
 
-**Only the newest version may be re-packed.** If `release/` under `--meta-dir` or `--out` already
-holds a higher version, re-packing an older one is refused outright:
+Pass `--in <dir>` multiple times (or repeat `in = ...` in a `.conf` file) to merge several trees
+into one deterministic virtual filesystem. Directories are scanned in order; when the same virtual
+path appears in multiple `--in` directories, **later directories override earlier ones** (and the
+summary prints `Overridden Files` when non-zero).
 
+**Multi-channel shared CAS pool (`--channel <name>`)**
+
+Multiple platforms or release tracks can share a single `--out ./cdn` object pool by passing
+`--channel <name>` (valid characters: `[A-Za-z0-9._-]`, neither `.` nor `..`; omit for the default
+root channel):
+
+- **Shared object pools** (`pack/`, `manifest/`, `patch/`) are content-addressed and globally shared
+  across all channels without path changes.
+- **Channel-isolated version records** (`release/`, `build/`, `md5/`) automatically insert `<ch>/`
+  after their parent directory (unless explicitly overridden via `--release-path` / `--build-path` /
+  `--md5-path`):
+  - `release/<ch>/release_v<version>.json`
+  - `build/<ch>/build_v<version>.conf`
+  - `md5/<ch>/manifest_v<version>.md5.zst`
+- **Cross-channel zero-copy deduplication**: `pack` automatically discovers the latest live release
+  of every *other* channel under `--meta-dir` / `--out`, verifies each `manifest_blake3`, and indexes
+  its plaintext `download_plan` headers into a read-only dedup pool (no keys from other channels
+  required). Any matching chunk is referenced directly in the existing `pack/<32hex>.bin` with zero
+  bytes written and zero duplicate entries in `upload_files`. Other channels never affect this
+  channel's version numbers, `base_version`, patches, roll-ups, or carry-over state.
+
+```bash
+# Multi-platform workflow sharing one CDN pool
+casvfs_cli pack --channel android --in ./build/common --in ./build/android \
+                --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$PUB"
+casvfs_cli pack --channel ios     --in ./build/common --in ./build/ios \
+                --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$PUB"
+# Verify / plan / sync / activate accept --channel when resolving bare versions:
+casvfs_cli verify --cdn ./cdn --meta-dir ./meta --channel ios --manifest 100
 ```
-Cannot pack v100: v101 already exists in ./cdn and is newer.
-```
-
-Publishing is append-only: the `v100 -> v101` patch was computed against v100 as it was, and
-`retained_versions` promises v101 that those bytes are still there. Replacing v100's manifest
-afterwards leaves a client holding that patch assembling two different v100 releases — silently,
-because every individual file still matches its own digest. To change history, re-pack the whole
-chain; normal publishing only moves forward.
 
 **Shipping in tag-scoped pieces**
 
@@ -396,9 +370,10 @@ file.
 ab/ui/lobby.ab = core @aabcf4bf0dc1484b69137c949f82fa6b
 ```
 
-Combined with `--prev-manifest`, a matching digest means `pack` **does not read the file at all** —
-chunking, compression and encryption are all skipped and the entry is carried over from the previous
-manifest. An unchanged file costs one stat instead of a full read.
+On incremental builds (when this channel has a previous release), a matching digest means `pack`
+**does not read the file at all** — chunking, compression and encryption are all skipped and the
+entry is carried over from the previous manifest. An unchanged file costs one stat instead of a full
+read.
 
 Those digests come from the sidecar `pack` itself writes into `--meta-dir` (default `--out`), at the
 path the `md5-path` template names:
@@ -597,14 +572,17 @@ casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--js
 `retain` collects the CDN and `gc` collects a client store; they are not aliases. Treating
 `gc --apply` as CDN collection would read it as the wrong tool, so the dispatch heuristic is gone.
 
-Every existing `release/release_vNNNN.json` under `--meta-dir` (default `--cdn`) is a **GC root**,
-and the three phases are strict. **No file mtime and no system clock is consulted** — the same
-directory yields the same verdict every time:
+Every existing `release/release_vNNNN.json` and `release/<channel>/release_vNNNN.json` under
+`--meta-dir` (default `--cdn`) across **all channels** forms the joint **Multi-Root GC set**
+(`--channel` is intentionally rejected on `retain` so a single-channel sweep can never delete a
+shared `pack/` still referenced by another channel). The three phases are strict, and **no file
+mtime and no system clock is consulted** — the same directory yields the same verdict every time:
 
-1. **Mark (two tiers)** — parse every `release/release_vNNNN.json` (a corrupt JSON, a version
-   conflict, or an empty directory aborts immediately):
-   - mark that release's `manifest/<hash>.bin` (`CMNF` fmt 13), `build/build_vNNNN.conf` and
-     `md5/manifest_vNNNN.md5.zst`;
+1. **Mark (Multi-Root, two tiers)** — parse every `release/release_vNNNN.json` and
+   `release/<channel>/release_vNNNN.json` (a corrupt JSON in any channel, a version conflict, or an
+   empty root set aborts immediately):
+   - mark that channel version's `manifest/<hash>.bin` (`CMNF` fmt 13), `build/[<ch>/]build_vNNNN.conf`
+     and `md5/[<ch>/]manifest_vNNNN.md5.zst`;
    - mark every `patch/<hash>.bin` (`CPAT` fmt 4) named by `patches[]` and `rollup_patches[]`;
    - deserialize those manifests and patches and mark every `pack/<hash>.bin` referenced by
      `m.pack_table` and `pm.target_pack_table`.
@@ -613,9 +591,10 @@ directory yields the same verdict every time:
    `manifest`, `patch` and `pack` is re-hashed streaming: the first two against their full 32-byte
    digest, `pack` against the 16 bytes encoded in its filename. **A missing, truncated or
    hash-mismatched live object returns non-zero and deletes nothing.**
-3. **Sweep** — scan only files under `pack/`, `manifest/`, `patch/`, `build/` and `md5/` that match
-   their template and are not marked (`release/` and non-template files are never touched). Dry-run
-   by default; `--apply` performs the deletions.
+3. **Sweep** — scan only files under `pack/`, `manifest/`, `patch/`, `build/[<ch>/]` and
+   `md5/[<ch>/]` that match their template and are not marked (`release/` and non-template files are
+   never touched). Shared packs still referenced by any live channel are preserved. Dry-run by
+   default; `--apply` performs the deletions.
 
 **Retiring an old release**:
 
@@ -648,7 +627,7 @@ actually deleted under `--apply`.
 ### 3.10 `verify` — check CDN completeness
 
 ```bash
-casvfs_cli verify --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>]
+casvfs_cli verify --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>] [--channel <name>]
 ```
 
 For every `(pack_hash, remote_offset, comp_len)` in the manifest, checks that the content-addressed

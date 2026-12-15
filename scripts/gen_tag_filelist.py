@@ -39,7 +39,7 @@ Output defaults to `path = tag` lines, which is what `pack --file-list` reads (u
 --emit path for bare paths, --emit tags for the tag names).
 
 Every manifest file carries its digest as `path = tag @<md5>`. That digest is what lets
-`pack --prev-manifest` skip a file entirely when its content did not change: without it the
+incremental `pack` runs skip a file entirely when its content did not change: without it the
 packer must read, chunk, compress and encrypt every file just to discover the result is the
 same as last time. Files from the download list have no digest (the list publishes only a
 size) and are written without one; the packer treats that as "compare the content" and

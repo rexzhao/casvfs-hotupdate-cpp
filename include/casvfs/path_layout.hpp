@@ -94,6 +94,44 @@ struct PathLayout {
     std::string md5      = "md5/manifest_v<version>.md5.zst";
 };
 
+// Tracks which template fields the caller explicitly overrode so apply_channel_to_layout() only
+// inserts `<channel>/` into non-overridden versioned record templates (release, build, md5).
+struct PathLayoutOverrides {
+    bool pack     = false;
+    bool manifest = false;
+    bool release  = false;
+    bool build    = false;
+    bool patch    = false;
+    bool md5      = false;
+};
+
+// Validates a non-empty channel name: only [A-Za-z0-9._-] and neither "." nor "..".
+inline bool validate_channel_name(const std::string& channel, std::string& err) {
+    if (channel.empty()) {
+        err = "channel name must not be empty";
+        return false;
+    }
+    if (channel == "." || channel == "..") {
+        err = "channel name must not be '.' or '..': " + channel;
+        return false;
+    }
+    for (unsigned char c : channel) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            err = "invalid channel name '" + channel +
+                  "' (only [A-Za-z0-9._-] allowed, and neither '.' nor '..')";
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_valid_channel_name(const std::string& channel) {
+    std::string ignored;
+    return validate_channel_name(channel, ignored);
+}
+
 namespace detail {
 
 struct PathToken {
@@ -116,6 +154,17 @@ inline std::string normalize_template_slashes(const std::string& tmpl) {
         if (c == '\\') c = '/';
     }
     return norm;
+}
+
+inline std::string insert_channel_into_template(const std::string& raw_tmpl,
+                                                const std::string& channel) {
+    if (channel.empty()) return raw_tmpl;
+    const std::string norm = normalize_template_slashes(raw_tmpl);
+    const size_t slash = norm.rfind('/');
+    if (slash == std::string::npos) {
+        return channel + "/" + norm;
+    }
+    return norm.substr(0, slash + 1) + channel + "/" + norm.substr(slash + 1);
 }
 
 inline bool tokenize_path_template(const std::string& raw_tmpl, std::vector<PathToken>& out,
@@ -434,6 +483,35 @@ inline bool validate_hash_path_template(const std::string& tmpl, const char* opt
 
 inline bool validate_pack_path_template(const std::string& tmpl, std::string& err) {
     return validate_hash_path_template(tmpl, "pack-path", err);
+}
+
+// Applies `channel` to versioned record templates (release, build, md5) unless explicitly
+// overridden. Content-addressed object pools (pack, manifest, patch) are always shared globally
+// across channels and never modified. Empty `channel` is a no-op returning true.
+inline bool apply_channel_to_layout(PathLayout& layout,
+                                    const std::string& channel,
+                                    std::string& err,
+                                    const PathLayoutOverrides& overrides = PathLayoutOverrides{}) {
+    if (channel.empty()) return true;
+    if (!validate_channel_name(channel, err)) return false;
+    if (!overrides.release) {
+        layout.release = detail::insert_channel_into_template(layout.release, channel);
+    }
+    if (!overrides.build) {
+        layout.build = detail::insert_channel_into_template(layout.build, channel);
+    }
+    if (!overrides.md5) {
+        layout.md5 = detail::insert_channel_into_template(layout.md5, channel);
+    }
+    return true;
+}
+
+// Convenience overload returning a channel-scoped copy of `base` (empty channel returns `base`).
+inline PathLayout apply_channel_to_layout(const PathLayout& base, const std::string& channel) {
+    PathLayout out = base;
+    std::string ignored;
+    (void)apply_channel_to_layout(out, channel, ignored);
+    return out;
 }
 
 inline bool validate_layout(const PathLayout& layout, std::string& err) {

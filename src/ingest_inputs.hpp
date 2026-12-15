@@ -13,8 +13,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,14 @@ namespace casvfs {
 namespace detail {
 
 namespace fs = std::filesystem;
+
+// Effective ordered input directories: `input_dirs` takes precedence when non-empty; otherwise
+// falls back to single `input_dir` for backward compatibility.
+inline std::vector<std::string> effective_input_dirs(const IngestOptions& opts) {
+    if (!opts.input_dirs.empty()) return opts.input_dirs;
+    if (!opts.input_dir.empty()) return {opts.input_dir};
+    return {};
+}
 
 // UTF-8, '/'-separated, no leading separator - the only shape a virtual path takes.
 //
@@ -50,19 +60,30 @@ struct InputSet {
     std::vector<InputFile> files;
     // Sum of `bytes`, 0 when no sizes were supplied.
     uint64_t total_bytes = 0;
+    // Number of distinct virtual paths overridden by a later input directory.
+    uint64_t overridden_files = 0;
     // True when the caller supplied a size for every file, i.e. the byte total is meaningful.
     bool     have_sizes = false;
 };
 
 // Derives the file list from `opts.include_files` (a whitelist, validated as written) or, when it
-// is empty, from a recursive walk of `opts.input_dir`. Both paths produce virtual paths relative to
-// the input root; anything that would escape it is refused rather than normalized into something
+// is empty, from a recursive walk of the ordered input directories (later directories override
+// earlier ones on identical virtual paths). Both paths produce virtual paths relative to the input
+// root; anything that would escape it is refused rather than normalized into something
 // harmless-looking.
 //
 // The result is sorted by virtual path so two runs over the same tree publish identical bytes,
 // and `opts.input_sizes` is carried along with its file through that sort.
 inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string& out_error) {
+    out = InputSet{};
+    const std::vector<std::string> dirs = effective_input_dirs(opts);
+    if (dirs.empty()) {
+        out_error = "No input directory specified";
+        return false;
+    }
+
     std::vector<InputFile> files;
+    uint64_t overridden_files = 0;
 
     if (!opts.include_files.empty()) {
         std::set<std::string> seen;
@@ -103,30 +124,40 @@ inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string
                 out_error = "Whitelist lists the same path twice: " + vpath;
                 return false;
             }
-            // No stat here on purpose. The source is often a user-mode file system where every
-            // stat is a round trip, and the chunk pass has to open the file anyway.
-            files.push_back(InputFile{vpath, fsutf8::path_from_utf8(opts.input_dir) / normalized_path, 0});
+            if (dirs.size() == 1) {
+                // No stat here on purpose. The source is often a user-mode file system where every
+                // stat is a round trip, and the chunk pass has to open the file anyway.
+                files.push_back(InputFile{vpath, fsutf8::path_from_utf8(dirs[0]) / normalized_path, 0});
+            } else {
+                // Overlay order: later directories override earlier ones.
+                fs::path chosen = fsutf8::path_from_utf8(dirs.back()) / normalized_path;
+                size_t found_count = 0;
+                for (size_t di = dirs.size(); di > 0; --di) {
+                    const fs::path cand = fsutf8::path_from_utf8(dirs[di - 1]) / normalized_path;
+                    std::error_code ex_ec;
+                    if (fs::exists(cand, ex_ec) && !ex_ec) {
+                        if (found_count == 0) chosen = cand;
+                        ++found_count;
+                    }
+                }
+                if (found_count > 1) ++overridden_files;
+                files.push_back(InputFile{vpath, std::move(chosen), 0});
+            }
         }
-    } else {
-        // The input root, normalized lexically (no filesystem access). fs::relative() resolves
-        // volume information, which fails on a WinFsp/FUSE-style mount with
-        // ERROR_UNRECOGNIZED_VOLUME and made every scanned file drop out; the virtual path only
-        // needs component arithmetic.
+    } else if (dirs.size() == 1) {
+        // Single-directory fast path: preserves exact scan ordering for opts.input_sizes.
         std::error_code ec;
-        fs::path root = fsutf8::path_from_utf8(opts.input_dir).lexically_normal();
+        fs::path root = fsutf8::path_from_utf8(dirs[0]).lexically_normal();
         if (root.filename().empty()) root = root.parent_path();
 
-        // Every step checked. A virtual or network filesystem can fail mid-enumeration, and the
-        // range-for form would either throw or, when the error is ignored, quietly produce zero
-        // files: the pack then succeeds with an empty release that only shows up as "Files: 0".
-        fs::recursive_directory_iterator it(fsutf8::path_from_utf8(opts.input_dir), ec), end;
+        fs::recursive_directory_iterator it(fsutf8::path_from_utf8(dirs[0]), ec), end;
         if (ec) {
-            out_error = "Cannot scan input directory " + opts.input_dir + ": " + ec.message();
+            out_error = "Cannot scan input directory " + dirs[0] + ": " + ec.message();
             return false;
         }
         for (; it != end; it.increment(ec)) {
             if (ec) {
-                out_error = "Cannot scan input directory " + opts.input_dir + ": " + ec.message();
+                out_error = "Cannot scan input directory " + dirs[0] + ": " + ec.message();
                 return false;
             }
             const auto& entry = *it;
@@ -148,12 +179,66 @@ inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string
             }
             files.push_back(InputFile{normalize_vpath(rel), entry.path(), 0});
         }
+    } else {
+        // Multi-directory overlay: scan in order; later directories override earlier ones on
+        // identical virtual paths. Output is deterministically sorted by normalized virtual path.
+        std::map<std::string, InputFile> by_vpath;
+        std::unordered_set<std::string> overridden_vpaths;
+        for (const std::string& dir : dirs) {
+            std::error_code ec;
+            fs::path root = fsutf8::path_from_utf8(dir).lexically_normal();
+            if (root.filename().empty()) root = root.parent_path();
+
+            fs::recursive_directory_iterator it(fsutf8::path_from_utf8(dir), ec), end;
+            if (ec) {
+                out_error = "Cannot scan input directory " + dir + ": " + ec.message();
+                return false;
+            }
+            for (; it != end; it.increment(ec)) {
+                if (ec) {
+                    out_error = "Cannot scan input directory " + dir + ": " + ec.message();
+                    return false;
+                }
+                const auto& entry = *it;
+                std::error_code stat_ec;
+                if (!entry.is_regular_file(stat_ec)) {
+                    if (stat_ec) {
+                        out_error = "Cannot stat " + fsutf8::utf8_from_path(entry.path()) + ": " +
+                                    stat_ec.message();
+                        return false;
+                    }
+                    continue;
+                }
+                fs::path rel = entry.path().lexically_normal().lexically_relative(root);
+                if (rel.empty() || *rel.begin() == "..") {
+                    out_error = "Cannot derive a virtual path for " +
+                                fsutf8::utf8_from_path(entry.path()) + " under " +
+                                fsutf8::utf8_from_path(root);
+                    return false;
+                }
+                const std::string vpath = normalize_vpath(rel);
+                auto existing = by_vpath.find(vpath);
+                if (existing != by_vpath.end()) {
+                    existing->second.path = entry.path();
+                    overridden_vpaths.insert(vpath);
+                } else {
+                    by_vpath.emplace(vpath, InputFile{vpath, entry.path(), 0});
+                }
+            }
+        }
+        overridden_files = overridden_vpaths.size();
+        files.reserve(by_vpath.size());
+        for (auto& kv : by_vpath) {
+            files.push_back(std::move(kv.second));
+        }
     }
 
     // An empty candidate set almost always means the input path is wrong or the enumeration
     // silently failed; publishing a release with no files is worse than stopping.
     if (files.empty()) {
-        out_error = "No files found under " + opts.input_dir +
+        std::string dir_desc = dirs[0];
+        for (size_t i = 1; i < dirs.size(); ++i) dir_desc += ", " + dirs[i];
+        out_error = "No files found under " + dir_desc +
                     " (check the path, the --file-list contents, and any filters)";
         return false;
     }
@@ -172,6 +257,7 @@ inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string
     if (out.have_sizes) {
         for (const auto& f : files) out.total_bytes += f.bytes;
     }
+    out.overridden_files = overridden_files;
     out.files = std::move(files);
     return true;
 }

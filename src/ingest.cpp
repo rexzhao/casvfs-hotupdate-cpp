@@ -654,9 +654,17 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "IngestOptions::default_tag must not be empty";
         return false;
     }
-    if (!fs::exists(fsutf8::path_from_utf8(opts.input_dir), ec) || !fs::is_directory(fsutf8::path_from_utf8(opts.input_dir), ec)) {
-        out_error = "Input directory does not exist: " + opts.input_dir;
+    const std::vector<std::string> input_dirs = detail::effective_input_dirs(opts);
+    if (input_dirs.empty()) {
+        out_error = "Input directory does not exist: (empty)";
         return false;
+    }
+    for (const std::string& in_dir : input_dirs) {
+        if (!fs::exists(fsutf8::path_from_utf8(in_dir), ec) ||
+            !fs::is_directory(fsutf8::path_from_utf8(in_dir), ec)) {
+            out_error = "Input directory does not exist: " + in_dir;
+            return false;
+        }
     }
     fs::create_directories(fsutf8::path_from_utf8(opts.output_dir), ec);
     if (ec) {
@@ -787,6 +795,71 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
+    // Read-only cross-channel CAS dedup pool from opts.shared_pool_manifests.
+    // Strictly isolated from previous_manifests: only provides zero-copy chunk locations in packs
+    // verified on disk under output_dir. Never participates in base_version, patches, roll-ups,
+    // version checks, carry-over, tail rolling, or compaction.
+    std::unordered_map<Hash32, KnownChunkLoc, Hash32Hash> shared_pool_chunks;
+    std::unordered_map<PackHash16, PackVolumeEntry, PackHash16Hash> shared_pack_info;
+    if (!opts.shared_pool_manifests.empty()) {
+        struct PackDiskCheck {
+            bool     ok        = false;
+            uint64_t file_size = 0;
+        };
+        std::unordered_map<PackHash16, PackDiskCheck, PackHash16Hash> disk_cache;
+        auto check_pack_on_disk = [&](const PackVolumeEntry& pv) -> const PackDiskCheck& {
+            auto it = disk_cache.find(pv.pack_hash);
+            if (it != disk_cache.end()) return it->second;
+            PackDiskCheck res{};
+            const std::string p =
+                join_layout_path(opts.output_dir, pack_rel_path(opts.path_layout, pv.pack_hash));
+            std::error_code sec;
+            if (fs::is_regular_file(fsutf8::path_from_utf8(p), sec) && !sec) {
+                const uint64_t fsz =
+                    static_cast<uint64_t>(fs::file_size(fsutf8::path_from_utf8(p), sec));
+                if (!sec && (pv.byte_size == 0 || fsz == pv.byte_size)) {
+                    res.ok        = true;
+                    res.file_size = fsz;
+                }
+            }
+            return disk_cache.emplace(pv.pack_hash, res).first->second;
+        };
+
+        for (const auto& sm : opts.shared_pool_manifests) {
+            if (sm.salt_id != 0 && sm.salt_id != opts.salt_id) continue;
+            for (const auto& sh : sm.shards) {
+                for (const auto& dp : sh.download_plan) {
+                    if (dp.remote_pack_idx >= sm.pack_table.size()) continue;
+                    if (known_chunks.find(dp.chunk_id) != known_chunks.end()) continue;
+                    if (shared_pool_chunks.find(dp.chunk_id) != shared_pool_chunks.end()) continue;
+                    const auto& pv = sm.pack_table[dp.remote_pack_idx];
+                    const auto& chk = check_pack_on_disk(pv);
+                    if (!chk.ok) continue;
+                    if (dp.comp_len > chk.file_size ||
+                        dp.remote_offset > chk.file_size - dp.comp_len) {
+                        continue;
+                    }
+                    if (pv.byte_size > 0 &&
+                        (dp.comp_len > pv.byte_size ||
+                         dp.remote_offset > pv.byte_size - dp.comp_len)) {
+                        continue;
+                    }
+                    shared_pool_chunks.emplace(
+                        dp.chunk_id, KnownChunkLoc{pv.pack_hash, dp.remote_offset, dp.comp_len});
+                    if (shared_pack_info.find(pv.pack_hash) == shared_pack_info.end()) {
+                        PackVolumeEntry borrowed = pv;
+                        if (borrowed.byte_size == 0) borrowed.byte_size = chk.file_size;
+                        // Mark borrowed packs as sealed in this channel's pack_table so this
+                        // channel never confuses another channel's tail volume with its own
+                        // mutable tail on subsequent builds.
+                        borrowed.flags |= kPackFlagSealed;
+                        shared_pack_info.emplace(pv.pack_hash, borrowed);
+                    }
+                }
+            }
+        }
+    }
+
     // Previous-release shard reuse cache: (BLAKE3(plaintext_bytes), plaintext_size, plan_meta_hash)
     // -> pointer into newest_prev->shards. When a newly partitioned Sorted-CDC shard matches an
     // existing shard of the same key_id and salt_id, we reuse shard_version + cipher_blob verbatim
@@ -835,6 +908,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     detail::InputSet input{};
     if (!detail::collect_inputs(opts, input, out_error)) return false;
+    out_report.overridden_files = input.overridden_files;
     const std::vector<detail::InputFile>& files = input.files;
     const uint64_t bytes_total = input.total_bytes;
 
@@ -1052,6 +1126,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     out_report.reused_chunks++;
                     return true;
                 }
+                if (shared_pool_chunks.find(mle.chunk_id) != shared_pool_chunks.end()) {
+                    out_report.reused_chunks++;
+                    out_report.shared_pool_reused_chunks++;
+                    return true;
+                }
 
                 // Brand-new chunk: append ciphertext to Stage 1 staging file.
                 if (!new_chunks_ofs.is_open()) {
@@ -1257,12 +1336,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     for (const Hash32& cid : live_chunks) {
         const auto kit = known_chunks.find(cid);
-        if (kit == known_chunks.end()) continue;
-        if (rewrite_set.find(kit->second.pack_hash) != rewrite_set.end()) {
-            rewrite_items[kit->second.pack_hash].push_back(
-                RewriteChunkItem{cid, kit->second.remote_offset, kit->second.comp_len});
-        } else {
-            final_chunk_loc[cid] = kit->second;
+        if (kit != known_chunks.end()) {
+            if (rewrite_set.find(kit->second.pack_hash) != rewrite_set.end()) {
+                rewrite_items[kit->second.pack_hash].push_back(
+                    RewriteChunkItem{cid, kit->second.remote_offset, kit->second.comp_len});
+            } else {
+                final_chunk_loc[cid] = kit->second;
+            }
+            continue;
+        }
+        const auto sit = shared_pool_chunks.find(cid);
+        if (sit != shared_pool_chunks.end()) {
+            final_chunk_loc[cid] = sit->second;
         }
     }
 
@@ -1443,13 +1528,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             auto eit = emitted_pack_info.find(ph);
             if (eit != emitted_pack_info.end()) {
                 live_pack_map[ph] = eit->second;
-            } else {
-                auto hit = hist_pack_info.find(ph);
-                if (hit == hist_pack_info.end()) {
-                    out_error = "Internal error: referenced historical pack missing metadata";
-                    return false;
-                }
+            } else if (auto hit = hist_pack_info.find(ph); hit != hist_pack_info.end()) {
                 live_pack_map[ph] = hit->second;
+            } else if (auto sit = shared_pack_info.find(ph); sit != shared_pack_info.end()) {
+                live_pack_map[ph] = sit->second;
+            } else {
+                out_error = "Internal error: referenced historical pack missing metadata";
+                return false;
             }
         }
     }

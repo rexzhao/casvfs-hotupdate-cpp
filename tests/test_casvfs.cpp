@@ -6962,7 +6962,7 @@ void test_cli_retain_and_verify() {
     };
 
     std::string out;
-    // v100 base, v101 delta, v200 a new base, v201 a delta on top of it.
+    // v100 base, v101 delta (auto-discovered), then retire v100/v101 and publish fresh v200 base + v201 delta.
     write_seed(1);
     write_file(root / "src/ab/f0.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "100",
@@ -6971,21 +6971,8 @@ void test_cli_retain_and_verify() {
     write_seed(2);
     write_file(root / "src/ab/f0.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "101",
-                        "--prev-manifest", cdn,
                         "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("delta v101 failed: " + out).c_str());
-
-    write_seed(3);
-    write_file(root / "src/ab/f1.bin", block);
-    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "200",
-                        "--salt", salt_hex, "--key", "0:" + key_hex},
-                  &out, false) == 0, ("base v200 failed: " + out).c_str());
-    write_seed(4);
-    write_file(root / "src/ab/f2.bin", block);
-    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "201",
-                        "--prev-manifest", cdn,
-                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
-          ("delta v201 failed: " + out).c_str());
 
     auto first_pack_of = [&](uint32_t ver) {
         Manifest m{};
@@ -6997,12 +6984,9 @@ void test_cli_retain_and_verify() {
     };
     const std::string p100 = first_pack_of(100);
     const std::string p101 = first_pack_of(101);
-    const std::string p200 = first_pack_of(200);
-    const std::string p201 = first_pack_of(201);
-    const fs::path m200_path = manifest_path_of(fs::path(cdn), 200);
-    const fs::path m201_path = manifest_path_of(fs::path(cdn), 201);
 
-    // Retire v100 and v101 by deleting their GC roots (release_v0100.json / release_v0101.json).
+    // Retire v100 and v101 by deleting their GC roots (release_v0100.json / release_v0101.json)
+    // before publishing standalone baseline v200 + delta v201.
     {
         std::error_code ec;
         check(fs::remove(fs::path(cdn) / release_rel_path(100), ec) && !ec,
@@ -7010,6 +6994,22 @@ void test_cli_retain_and_verify() {
         check(fs::remove(fs::path(cdn) / release_rel_path(101), ec) && !ec,
               "deleting release_v0101.json failed");
     }
+
+    write_seed(3);
+    write_file(root / "src/ab/f1.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "200",
+                        "--salt", salt_hex, "--key", "0:" + key_hex},
+                  &out, false) == 0, ("base v200 failed: " + out).c_str());
+    write_seed(4);
+    write_file(root / "src/ab/f2.bin", block);
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "201",
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
+          ("delta v201 failed: " + out).c_str());
+
+    const std::string p200 = first_pack_of(200);
+    const std::string p201 = first_pack_of(201);
+    const fs::path m200_path = manifest_path_of(fs::path(cdn), 200);
+    const fs::path m201_path = manifest_path_of(fs::path(cdn), 201);
 
     // retain (dry-run): pre-v200 packs/manifests/meta are unreachable, v200/v201 are kept.
     check(run_cli(exe, {"retain", "--cdn", cdn, "--verbose"}, &out) == 0,
@@ -7502,7 +7502,6 @@ void test_meta_dir_and_compressed_md5_sidecar() {
         std::string out;
         check(run_cli(exe, {"pack", "--in", src_v2.string(), "--out", cdn.string(),
                             "--meta-dir", meta.string(), "--version", "202",
-                            "--prev-manifest", cdn.string(),
                             "--file-list", flist2.string(),
                             "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
               ("CLI delta v202 with --meta-dir failed: " + out).c_str());
@@ -7919,7 +7918,6 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
         seed(static_cast<uint8_t>(v - 99));
         write_file(dir / "src" / "ab" / "f.bin", block);
         check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
-                            "--prev-manifest", cdn,
                             "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
@@ -7976,14 +7974,16 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
           ("retain must report MISSING live patch: " + out).c_str());
     write_file(p101_102, saved_mid);
 
-    // Publish standalone v300 (no --prev-manifest) and retire v103: now only v300 is live.
+    // Retire v103 before publishing standalone baseline v300: now only v300 is live.
+    const fs::path m103_path = manifest_path_of(dir / "cdn", 103);
+    check(fs::remove(dir / "cdn" / release_rel_path(103), ec) && !ec,
+          "removing release_v0103.json failed");
     seed(9);
     write_file(dir / "src" / "ab" / "g.bin", block);
     check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "300",
                         "--salt", salt_hex, "--key", "0:" + key_hex},
                   &out, false) == 0, ("v300 failed: " + out).c_str());
     const std::string p300 = first_pack_name(300);
-    const fs::path m103_path = manifest_path_of(dir / "cdn", 103);
     const fs::path m300_path = manifest_path_of(dir / "cdn", 300);
 
     // A standalone make-patch not listed in any live release JSON is treated as an unreferenced
@@ -7991,8 +7991,6 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
     check(run_cli(exe, {"make-patch", "--from", m103_path.string(),
                         "--to", m300_path.string(), "--out", cdn}, &out, false) == 0,
           ("make-patch 103->300 failed: " + out).c_str());
-    check(fs::remove(dir / "cdn" / release_rel_path(103), ec) && !ec,
-          "removing release_v0103.json failed");
 
     check(run_cli(exe, {"retain", "--cdn", cdn, "--verbose"}, &out) == 0,
           ("retain with only v300 live failed: " + out).c_str());
@@ -8068,7 +8066,7 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
         blob[0] = static_cast<uint8_t>(blob[0] + v);
         write_file(dir / "src" / "ab" / "f_0000.bin", blob);
         check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", std::to_string(v),
-                            "--prev-manifest", cdn, "--max-pack-size", "16384",
+                            "--max-pack-size", "16384",
                             "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
@@ -11691,7 +11689,7 @@ void test_cli_custom_path_layout_end_to_end() {
         }
     }
 
-    // v101 (bare --prev-manifest 100, a.bin unchanged so MD5 sidecar carries it over,
+    // v101 (auto-discovers v100, a.bin unchanged so MD5 sidecar carries it over,
     // b.bin updated with large payload to produce multiple volumes).
     const std::vector<uint8_t> b_v101 = make_bytes(64 * 1024, 3);
     write_file(root / "src" / "ab" / "b.bin", b_v101);
@@ -11702,7 +11700,7 @@ void test_cli_custom_path_layout_end_to_end() {
             << "ab/b.bin = core @33333333333333333333333333333333\n";
     }
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
-                        "--meta-dir", meta_str, "--version", "101", "--prev-manifest", "100", "--max-pack-size", "32768",
+                        "--meta-dir", meta_str, "--version", "101", "--max-pack-size", "32768",
                         "--file-list", fl101.string()}, &out, false) == 0,
           ("custom layout pack v101 failed: " + out).c_str());
     check(out.find("Previous digests: 2") != std::string::npos,
@@ -11715,12 +11713,11 @@ void test_cli_custom_path_layout_end_to_end() {
               fs::exists(meta_dir / "v101" / "digests.md5.zst"),
           "v100 and v101 md5 sidecars must coexist without overwriting");
 
-    // v102 (passing explicit custom CAS manifest path to --prev-manifest to test root
-    // inference and ancestor chain loading).
+    // v102 (auto-discovers v101 and its ancestor chain via custom PathLayout).
     const std::vector<uint8_t> c_v102 = make_bytes(16 * 1024, 5);
     write_file(root / "src" / "ab" / "c.bin", c_v102);
     check(run_cli(exe, {"pack", "--config", cfg_str, "--in", src_str, "--out", cdn_str,
-                        "--meta-dir", meta_str, "--version", "102", "--prev-manifest", m101_path.string()}, &out, false) == 0,
+                        "--meta-dir", meta_str, "--version", "102"}, &out, false) == 0,
           ("custom layout pack v102 failed: " + out).c_str());
     const fs::path m102_path = manifest_path_of(cdn_dir, 102, meta_dir, custom_lay);
     check(fs::exists(m102_path), "v102 manifest missing");
@@ -13362,16 +13359,12 @@ void test_full_cas_pure_append_and_zero_overwrite() {
                    make_incomp(1024, static_cast<uint32_t>(10 + i)));
     }
 
-    auto cli_pack = [&](uint32_t ver, const std::string& prev_arg, bool reuse_same) {
+    auto cli_pack = [&](uint32_t ver, bool reuse_same) {
         std::vector<std::string> args = {
             "pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
             "--version", std::to_string(ver), "--max-pack-size", "32768",
             "--salt", salt_hex, "--key", "0:" + key_hex
         };
-        if (!prev_arg.empty()) {
-            args.push_back("--prev-manifest");
-            args.push_back(prev_arg);
-        }
         if (reuse_same) args.push_back("--reuse-same-version");
         std::string out;
         check(run_cli(exe, args, &out) == 0,
@@ -13380,18 +13373,18 @@ void test_full_cas_pure_append_and_zero_overwrite() {
     };
 
     // v1 -> v2 -> v3
-    cli_pack(1, "", false);
+    cli_pack(1, false);
     auto snap1 = snapshot_cas_objects(cdn);
     check(!assert_all_cas_hex_files(cdn / "pack", "v1 pack").empty(), "v1 pack empty");
     check(assert_all_cas_hex_files(cdn / "manifest", "v1 manifest").size() == 1, "v1 manifest count");
 
     write_file(src / "base/f0.bin", make_incomp(2048, 201));
-    cli_pack(2, "1", false);
+    cli_pack(2, false);
     auto snap2 = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap1, snap2, "v2");
 
     write_file(src / "base/f1.bin", make_incomp(2048, 301));
-    cli_pack(3, "2", false);
+    cli_pack(3, false);
     auto snap3a = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap2, snap3a, "v3a");
     const fs::path m3a = manifest_path_of(cdn, 3, meta);
@@ -13399,7 +13392,7 @@ void test_full_cas_pure_append_and_zero_overwrite() {
 
     // Re-pack v3 twice with --reuse-same-version and changing content.
     write_file(src / "base/f2.bin", make_incomp(4096, 302));
-    cli_pack(3, "2", true);
+    cli_pack(3, true);
     auto snap3b = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap3a, snap3b, "v3b");
     const fs::path m3b = manifest_path_of(cdn, 3, meta);
@@ -13409,7 +13402,7 @@ void test_full_cas_pure_append_and_zero_overwrite() {
     check(fs::exists(m3a) && fs::exists(p23a), "v3a manifest & patch must remain untouched on disk");
 
     write_file(src / "base/f3.bin", make_incomp(4096, 303));
-    cli_pack(3, "2", true);
+    cli_pack(3, true);
     auto snap3c = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap3b, snap3c, "v3c");
     const fs::path m3c = manifest_path_of(cdn, 3, meta);
@@ -13478,7 +13471,7 @@ void test_retain_mark_verify_sweep_and_determinism() {
         write_file(src / "b" / name, make_incomp(128, static_cast<uint32_t>(1000 + i)));
     }
 
-    auto cli_pack = [&](uint32_t ver, const std::string& prev_arg, bool reuse_same,
+    auto cli_pack = [&](uint32_t ver, bool reuse_same,
                         uint32_t rollup_steps = 2) {
         std::vector<std::string> args = {
             "pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
@@ -13487,10 +13480,6 @@ void test_retain_mark_verify_sweep_and_determinism() {
             "--patch-rollup-size-ratio", "0.90",
             "--salt", salt_hex, "--key", "0:" + key_hex
         };
-        if (!prev_arg.empty()) {
-            args.push_back("--prev-manifest");
-            args.push_back(prev_arg);
-        }
         if (reuse_same) args.push_back("--reuse-same-version");
         std::string out;
         check(run_cli(exe, args, &out) == 0,
@@ -13498,16 +13487,16 @@ void test_retain_mark_verify_sweep_and_determinism() {
     };
 
     // v1 -> v2 -> v3 (v3 seals rollup v1->v3 since rollup_steps=2), plus abandoned v3 repack!
-    cli_pack(1, "", false);
+    cli_pack(1, false);
     const fs::path m1 = manifest_path_of(cdn, 1, meta);
 
     write_file(src / "a/f0.bin", make_incomp(2048, 200));
-    cli_pack(2, "1", false);
+    cli_pack(2, false);
     const fs::path m2 = manifest_path_of(cdn, 2, meta);
 
     // Abandoned v3 attempt 1 with exclusive data (f_abandoned.bin)
     write_file(src / "a/f_abandoned.bin", make_incomp(40000, 300));
-    cli_pack(3, "2", false);
+    cli_pack(3, false);
     const fs::path m3_abandoned = manifest_path_of(cdn, 3, meta);
     const fs::path p23_abandoned = patch_path_of(cdn, 3, 2, 3, meta);
 
@@ -13515,7 +13504,7 @@ void test_retain_mark_verify_sweep_and_determinism() {
     fs::remove(src / "a/f_abandoned.bin", ec);
     const auto final_f1 = make_incomp(2048, 301);
     write_file(src / "a/f1.bin", final_f1);
-    cli_pack(3, "2", false);
+    cli_pack(3, true);
     const fs::path m3_live = manifest_path_of(cdn, 3, meta);
     const auto idx3 = test_release_index_of(cdn, 3, meta);
     check(idx3.rollup_patches.size() == 1 && idx3.rollup_patches[0].sealed,
@@ -13623,7 +13612,6 @@ void test_retain_integrity_abort_deletes_nothing() {
     write_file(src / "d/f0.bin", make_incomp(1024, 999));
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
                         "--meta-dir", meta.string(), "--version", "2",
-                        "--prev-manifest", "1",
                         "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
           ("v2 pack failed: " + out).c_str());
 
@@ -13842,7 +13830,7 @@ void test_repack_sealed_volumes_and_retain_reachability() {
         return b;
     };
 
-    auto cli_pack = [&](uint32_t ver, const std::string& prev_arg, bool reuse_same,
+    auto cli_pack = [&](uint32_t ver, bool reuse_same,
                         const std::string& compact_ratio = "0.99",
                         const std::string& max_compact = "0") {
         std::vector<std::string> args = {
@@ -13853,10 +13841,6 @@ void test_repack_sealed_volumes_and_retain_reachability() {
             "--max-compact-volumes", max_compact,
             "--salt", salt_hex, "--key", "0:" + key_hex
         };
-        if (!prev_arg.empty()) {
-            args.push_back("--prev-manifest");
-            args.push_back(prev_arg);
-        }
         if (reuse_same) args.push_back("--reuse-same-version");
         std::string out;
         check(run_cli(exe, args, &out) == 0,
@@ -13869,7 +13853,7 @@ void test_repack_sealed_volumes_and_retain_reachability() {
     write_file(src / "a/00_tiny_keep.bin", make_incomp(12 * 1024, 1));
     write_file(src / "a/01_big_drop.bin", make_incomp(56 * 1024, 2));
     write_file(src / "a/02_tail_a.bin", make_incomp(16 * 1024, 3));
-    cli_pack(100, "", false);
+    cli_pack(100, false);
     auto snap1 = snapshot_cas_objects(cdn);
 
     Manifest m100a{};
@@ -13889,7 +13873,7 @@ void test_repack_sealed_volumes_and_retain_reachability() {
     //    Adds abandoned_big (72 KiB) + tail_b (16 KiB) -> produces NEW sealed volume S_abandoned + new tail T2.
     write_file(src / "a/03_abandoned_big.bin", make_incomp(72 * 1024, 4));
     write_file(src / "a/04_tail_b.bin", make_incomp(16 * 1024, 5));
-    cli_pack(100, "", true);
+    cli_pack(100, true);
     auto snap2 = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap1, snap2, "v100 attempt 2");
 
@@ -13912,7 +13896,7 @@ void test_repack_sealed_volumes_and_retain_reachability() {
     fs::remove(src / "a/02_tail_a.bin", ec);
     fs::remove(src / "a/03_abandoned_big.bin", ec);
     write_file(src / "a/04_tail_b.bin", make_incomp(20 * 1024, 6));
-    cli_pack(100, "", true, "0.99", "0");
+    cli_pack(100, true, "0.99", "0");
     auto snap3 = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap2, snap3, "v100 attempt 3");
 
@@ -13974,7 +13958,7 @@ void test_repack_sealed_volumes_and_retain_reachability() {
     // 6. Compact high-dead-ratio sealed_shared when packing v101 (--compact-dead-ratio 0.30):
     //    v101 rewrites live chunks of sealed_shared into a new compact hash volume, and once v100
     //    is retired (release_v0100.json removed), retain --apply reclaims old sealed_shared!
-    cli_pack(101, "100", false, "0.30", "4");
+    cli_pack(101, false, "0.30", "4");
     Manifest m101{};
     check(load_manifest_file(manifest_path_of(cdn, 101, meta).string(), m101), "load m101");
     for (const auto& pv : all_pack_entries(m101)) {
@@ -15701,14 +15685,14 @@ void test_two_tier_retain_manifest_gc() {
 
     write_file(src / "ab/pub.bin", std::vector<uint8_t>(20 * 1024, 0x33));
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
-                        "--version", "101", "--prev-manifest", "100", "--salt", salt_hex,
+                        "--version", "101", "--salt", salt_hex,
                         "--key", "0:" + key0_hex, "--key", "20101:" + keyE_hex,
                         "--rule", "event/:20101"}, &out, false) == 0,
           ("3tier pack v101 failed: " + out).c_str());
 
     write_file(src / "event/ev.bin", std::vector<uint8_t>(20 * 1024, 0x44));
     check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
-                        "--version", "102", "--prev-manifest", "101", "--salt", salt_hex,
+                        "--version", "102", "--salt", salt_hex,
                         "--key", "0:" + key0_hex, "--key", "20101:" + keyE_hex,
                         "--rule", "event/:20101"}, &out, false) == 0,
           ("3tier pack v102 failed: " + out).c_str());
@@ -16533,6 +16517,659 @@ void test_shard_anti_tamper_duplicate_path_and_compaction() {
     std::cout << "[PASS] test_shard_anti_tamper_duplicate_path_and_compaction\n";
 }
 
+// ---------------------------------------------------------------------------
+// Multi-channel shared CAS pool, repeatable --in overlay, monotonic version gate,
+// and Multi-Root retain regression tests.
+// ---------------------------------------------------------------------------
+void test_channel_path_layout_validation_and_isolation() {
+    std::string err;
+    for (const char* good : {"android", "ios", "pc_win64", "v1.0-beta", "A9._-"}) {
+        check(validate_channel_name(good, err),
+              (std::string("valid channel rejected: ") + good + " (" + err + ")").c_str());
+        check(is_valid_channel_name(good), "is_valid_channel_name must accept valid names");
+    }
+    for (const char* bad : {"", ".", "..", "../evil", "a/b", "a\\b", "has space", "ch:1", "ch*"}) {
+        check(!validate_channel_name(bad, err),
+              (std::string("invalid channel accepted: ") + bad).c_str());
+        check(!is_valid_channel_name(bad), "is_valid_channel_name must reject invalid names");
+    }
+
+    // Default layout + channel isolates release/build/md5 while keeping pack/manifest/patch shared.
+    PathLayout lay{};
+    check(apply_channel_to_layout(lay, "android", err), ("apply_channel failed: " + err).c_str());
+    check(validate_layout(lay, err), ("channel layout invalid: " + err).c_str());
+    check(lay.pack == "pack/<hash>.bin", "pack pool must remain globally shared");
+    check(lay.manifest == "manifest/<hash>.bin", "manifest pool must remain globally shared");
+    check(lay.patch == "patch/<hash>.bin", "patch pool must remain globally shared");
+    check(lay.release == "release/android/release_v<version>.json",
+          ("unexpected release template: " + lay.release).c_str());
+    check(lay.build == "build/android/build_v<version>.conf",
+          ("unexpected build template: " + lay.build).c_str());
+    check(lay.md5 == "md5/android/manifest_v<version>.md5.zst",
+          ("unexpected md5 template: " + lay.md5).c_str());
+    check(release_rel_path(lay, 100) == "release/android/release_v0100.json",
+          "release_rel_path with channel mismatch");
+    check(build_record_rel_path(lay, 100) == "build/android/build_v0100.conf",
+          "build_record_rel_path with channel mismatch");
+    check(md5_sidecar_rel_path(lay, 100) == "md5/android/manifest_v0100.md5.zst",
+          "md5_sidecar_rel_path with channel mismatch");
+    uint32_t parsed_ver = 0;
+    check(parse_release_rel_path(lay, "release/android/release_v0100.json", parsed_ver) &&
+              parsed_ver == 100,
+          "parse_release_rel_path must parse channel-qualified release");
+    check(!parse_release_rel_path(lay, "release/ios/release_v0100.json", parsed_ver),
+          "channel layout must not match a different channel");
+    check(!parse_release_rel_path(lay, "release/release_v0100.json", parsed_ver),
+          "channel layout must not match root channel");
+
+    // Empty channel is a no-op (100% backward compatible).
+    PathLayout noop{};
+    check(apply_channel_to_layout(noop, "", err), "empty channel must be a no-op");
+    check(noop.release == "release/release_v<version>.json" &&
+              noop.build == "build/build_v<version>.conf" &&
+              noop.md5 == "md5/manifest_v<version>.md5.zst",
+          "empty channel must leave default templates unchanged");
+
+    // Explicit overrides are preserved while non-overridden fields receive `<channel>/`.
+    PathLayout custom{};
+    custom.release = "custom_rel/r_<version>.json";
+    PathLayoutOverrides ov{};
+    ov.release = true;
+    check(apply_channel_to_layout(custom, "ios", err, ov),
+          ("apply_channel with override failed: " + err).c_str());
+    check(custom.release == "custom_rel/r_<version>.json",
+          "explicitly overridden release-path must not be rewritten by --channel");
+    check(custom.build == "build/ios/build_v<version>.conf",
+          "non-overridden build-path must still receive channel segment");
+    check(custom.md5 == "md5/ios/manifest_v<version>.md5.zst",
+          "non-overridden md5-path must still receive channel segment");
+
+    std::cout << "[PASS] test_channel_path_layout_validation_and_isolation\n";
+}
+
+void test_multi_input_directory_overlay_and_determinism() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_multi_input_directory_overlay_and_determinism (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_multi_in_overlay";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path d_common  = root / "common";
+    const fs::path d_layer1  = root / "layer1";
+    const fs::path d_layer2  = root / "layer2";
+    const fs::path cdn1      = root / "cdn1";
+    const fs::path cdn2      = root / "cdn2";
+    const fs::path store     = root / "store";
+
+    auto make_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> b(n);
+        uint64_t x = 0x123456789ABCDEF0ULL ^ (static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+            b[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return b;
+    };
+
+    const auto only_common    = make_bytes(4096, 1);
+    const auto overridden_v0  = make_bytes(4096, 2);
+    const auto overridden_v1  = make_bytes(4096, 3);
+    const auto overridden_v2  = make_bytes(4096, 4);
+    const auto only_layer1    = make_bytes(4096, 5);
+    const auto only_layer2    = make_bytes(4096, 6);
+
+    write_file(d_common / "shared/only_common.bin", only_common);
+    write_file(d_common / "cfg/platform.bin", overridden_v0);
+    write_file(d_common / "cfg/shader.bin", overridden_v0);
+    write_file(d_layer1 / "cfg/platform.bin", overridden_v1);
+    write_file(d_layer1 / "cfg/shader.bin", overridden_v1);
+    write_file(d_layer1 / "plat/l1.bin", only_layer1);
+    write_file(d_layer2 / "cfg/platform.bin", overridden_v2);
+    write_file(d_layer2 / "plat/l2.bin", only_layer2);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("OvSalt"), 6));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("OvKey0"), 6));
+
+    // Pack twice into two clean CDN directories with fixed --published-at to confirm 100% determinism.
+    std::string out1, out2;
+    check(run_cli(exe, {"pack",
+                        "--in", d_common.string(),
+                        "--in", d_layer1.string(),
+                        "--in", d_layer2.string(),
+                        "--out", cdn1.string(),
+                        "--version", "10",
+                        "--published-at", "2026-01-01T00:00:00Z",
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out1, false) == 0,
+          ("multi --in pack 1 failed: " + out1).c_str());
+    check(out1.find("Overridden Files:2") != std::string::npos,
+          ("expected 2 overridden files reported: " + out1).c_str());
+
+    check(run_cli(exe, {"pack",
+                        "--in", d_common.string(),
+                        "--in", d_layer1.string(),
+                        "--in", d_layer2.string(),
+                        "--out", cdn2.string(),
+                        "--version", "10",
+                        "--published-at", "2026-01-01T00:00:00Z",
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out2, false) == 0,
+          ("multi --in pack 2 failed: " + out2).c_str());
+
+    const auto idx1 = test_release_index_of(cdn1, 10);
+    const auto idx2 = test_release_index_of(cdn2, 10);
+    check(idx1.manifest_blake3 == idx2.manifest_blake3,
+          "multi --in overlay must produce byte-identical manifests across runs");
+
+    // Sync + activate + verify exact overridden contents.
+    std::string sout;
+    check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", cdn1.string(),
+                        "--manifest", "10", "--key", "0:" + key_hex, "--activate"},
+                  &sout, false) == 0,
+          ("sync multi --in release failed: " + sout).c_str());
+
+    VfsConfig vcfg{};
+    vcfg.storage_dir = store.string();
+    CasVfs vfs(vcfg);
+    check(vfs.init(), "vfs init failed");
+    Key32 k0{};
+    check(from_hex(key_hex, k0), "from_hex failed");
+    vfs.add_key(0, k0);
+
+    const auto listed = vfs.list_files();
+    check(listed.size() == 5, ("expected 5 merged files, got " + std::to_string(listed.size())).c_str());
+    auto check_file = [&](const std::string& vpath, const std::vector<uint8_t>& want) {
+        auto h = vfs.open(vpath);
+        check(h != nullptr, ("missing virtual file: " + vpath).c_str());
+        std::vector<uint8_t> got(static_cast<size_t>(h->entry->raw_size));
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()),
+              ("read_at failed: " + vpath).c_str());
+        check(got == want, ("content mismatch for " + vpath).c_str());
+    };
+    check_file("shared/only_common.bin", only_common);
+    check_file("cfg/platform.bin", overridden_v2); // layer2 overrides layer1 and common
+    check_file("cfg/shader.bin", overridden_v1);   // layer1 overrides common
+    check_file("plat/l1.bin", only_layer1);
+    check_file("plat/l2.bin", only_layer2);
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_multi_input_directory_overlay_and_determinism\n";
+}
+
+void test_multi_channel_shared_cas_dedup_end_to_end() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_multi_channel_shared_cas_dedup_end_to_end (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_multi_channel_dedup";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path common_dir  = root / "common";
+    const fs::path android_dir = root / "android_only";
+    const fs::path ios_dir     = root / "ios_only";
+    const fs::path cdn         = root / "cdn";
+    const fs::path meta        = root / "meta";
+    const fs::path store_and   = root / "store_android";
+    const fs::path store_ios   = root / "store_ios";
+
+    auto make_incomp = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> b(n);
+        uint64_t x = 0x55AA33CC11223344ULL ^ (static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+            b[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return b;
+    };
+
+    // Large shared payload (~180 KiB) + small platform-specific deltas (~12 KiB each).
+    const auto common_a = make_incomp(90 * 1024, 101);
+    const auto common_b = make_incomp(90 * 1024, 102);
+    const auto common_cfg = make_incomp(8 * 1024, 103);
+    const auto and_only = make_incomp(12 * 1024, 201);
+    const auto and_cfg  = make_incomp(8 * 1024, 202);
+    const auto ios_only = make_incomp(12 * 1024, 301);
+    const auto ios_cfg  = make_incomp(8 * 1024, 302);
+    const auto and_secret = make_incomp(10 * 1024, 401);
+
+    write_file(common_dir / "ab/common_a.bin", common_a);
+    write_file(common_dir / "ab/common_b.bin", common_b);
+    write_file(common_dir / "cfg/platform.bin", common_cfg);
+    write_file(android_dir / "ab/android_only.bin", and_only);
+    write_file(android_dir / "cfg/platform.bin", and_cfg);
+    write_file(android_dir / "locked/and_secret.bin", and_secret);
+    write_file(ios_dir / "ab/ios_only.bin", ios_only);
+    write_file(ios_dir / "cfg/platform.bin", ios_cfg);
+
+    const std::string salt_hex   = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ChSalt"), 6));
+    const std::string key0_hex   = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("ChKey0"), 6));
+    const std::string key_and_ev = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("AndOnlyKey"), 10));
+
+    // 1. Pack Android v100 (includes an Android-only locked envelope key_id=501).
+    std::string out_and;
+    check(run_cli(exe, {"pack",
+                        "--channel", "android",
+                        "--in", common_dir.string(),
+                        "--in", android_dir.string(),
+                        "--out", cdn.string(),
+                        "--meta-dir", meta.string(),
+                        "--version", "100",
+                        "--max-pack-size", "65536",
+                        "--salt", salt_hex,
+                        "--key", "0:" + key0_hex,
+                        "--key", "501:" + key_and_ev,
+                        "--rule", "locked/:501"}, &out_and, false) == 0,
+          ("android v100 pack failed: " + out_and).c_str());
+
+    const PathLayout lay_and = apply_channel_to_layout(PathLayout{}, "android");
+    const PathLayout lay_ios = apply_channel_to_layout(PathLayout{}, "ios");
+    check(fs::is_regular_file(meta / release_rel_path(lay_and, 100)),
+          "release/android/release_v0100.json missing");
+    check(fs::is_regular_file(meta / build_record_rel_path(lay_and, 100)),
+          "build/android/build_v0100.conf missing");
+    check(fs::is_regular_file(meta / md5_sidecar_rel_path(lay_and, 100)),
+          "md5/android/manifest_v0100.md5.zst missing");
+
+    const auto idx_and = test_release_index_of(cdn, 100, meta, lay_and);
+    std::set<std::string> and_packs;
+    for (const auto& uf : idx_and.upload_files) {
+        if (uf.rfind("pack/", 0) == 0) and_packs.insert(uf);
+    }
+    check(!and_packs.empty(), "android v100 must emit packs");
+
+    // 2. Pack iOS v100 into the SAME --out ./cdn WITHOUT Android's key_id=501 (proving keyless
+    //    shared pool discovery).
+    std::string out_ios;
+    check(run_cli(exe, {"pack",
+                        "--channel", "ios",
+                        "--in", common_dir.string(),
+                        "--in", ios_dir.string(),
+                        "--out", cdn.string(),
+                        "--meta-dir", meta.string(),
+                        "--version", "100",
+                        "--max-pack-size", "65536",
+                        "--salt", salt_hex,
+                        "--key", "0:" + key0_hex}, &out_ios, false) == 0,
+          ("ios v100 pack failed: " + out_ios).c_str());
+
+    check(fs::is_regular_file(meta / release_rel_path(lay_ios, 100)),
+          "release/ios/release_v0100.json missing");
+    check(fs::is_regular_file(meta / build_record_rel_path(lay_ios, 100)),
+          "build/ios/build_v0100.conf missing");
+    check(fs::is_regular_file(meta / md5_sidecar_rel_path(lay_ios, 100)),
+          "md5/ios/manifest_v0100.md5.zst missing");
+    check(fs::is_regular_file(meta / release_rel_path(lay_and, 100)),
+          "android release json must remain untouched");
+
+    // Verify iOS reused common chunks from Android via shared pool with minimal new pack bytes.
+    check(out_ios.find("Shared Pool:") != std::string::npos,
+          ("iOS v100 must report shared pool chunk reuse: " + out_ios).c_str());
+    const auto idx_ios = test_release_index_of(cdn, 100, meta, lay_ios);
+    check(idx_ios.base_version == 100, "iOS v100 must have base_version=100 (isolated from Android)");
+    check(idx_ios.patches.empty(), "iOS v100 must have no patches (isolated from Android)");
+    check(idx_ios.retained_versions.empty(),
+          "iOS v100 must have empty retained_versions (no cross-channel contamination)");
+
+    // Measure exact new pack bytes uploaded by iOS v100: must be only ios_only + ios_cfg (~20 KiB),
+    // far smaller than the ~180 KiB common payload!
+    uint64_t ios_uploaded_pack_bytes = 0;
+    for (const auto& uf : idx_ios.upload_files) {
+        if (uf.rfind("pack/", 0) == 0) {
+            check(and_packs.count(uf) == 0,
+                  ("iOS upload_files must not re-list Android's shared pack: " + uf).c_str());
+            ios_uploaded_pack_bytes += static_cast<uint64_t>(fs::file_size(cdn / uf, ec));
+        }
+    }
+    check(ios_uploaded_pack_bytes > 0 && ios_uploaded_pack_bytes < 32 * 1024,
+          ("iOS v100 new pack bytes should cover only ios_only + ios_cfg (~20 KiB), got " +
+           std::to_string(ios_uploaded_pack_bytes)).c_str());
+
+    // 3. Verify & sync both channels independently using --channel + bare version "100".
+    std::string out;
+    check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--channel", "android", "--manifest", "100"}, &out) == 0,
+          ("verify android v100 failed: " + out).c_str());
+    check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--channel", "ios", "--manifest", "100"}, &out) == 0,
+          ("verify ios v100 failed: " + out).c_str());
+
+    check(run_cli(exe, {"plan", "--store", store_ios.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "ios", "--manifest", "100"},
+                  &out) == 0,
+          ("plan ios v100 failed: " + out).c_str());
+
+    check(run_cli(exe, {"sync", "--store", store_and.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "android", "--manifest", "100",
+                        "--key", "0:" + key0_hex, "--key", "501:" + key_and_ev},
+                  &out, false) == 0,
+          ("sync android v100 failed: " + out).c_str());
+    check(run_cli(exe, {"activate", "--store", store_and.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "android", "--manifest", "100",
+                        "--key", "0:" + key0_hex, "--key", "501:" + key_and_ev},
+                  &out, false) == 0,
+          ("activate android v100 failed: " + out).c_str());
+
+    check(run_cli(exe, {"sync", "--store", store_ios.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "ios", "--manifest", "100",
+                        "--key", "0:" + key0_hex, "--activate"},
+                  &out, false) == 0,
+          ("sync ios v100 failed: " + out).c_str());
+
+    // Validate exact file visibility and byte-for-byte decryption on both clients.
+    Key32 k0{}, k_and{};
+    check(from_hex(key0_hex, k0) && from_hex(key_and_ev, k_and), "from_hex failed");
+    auto verify_store = [&](const fs::path& sdir, bool is_android) {
+        VfsConfig vc{};
+        vc.storage_dir = sdir.string();
+        CasVfs vfs(vc);
+        check(vfs.init(), "client vfs init failed");
+        vfs.add_key(0, k0);
+        if (is_android) vfs.add_key(501, k_and);
+        auto check_read = [&](const std::string& p, const std::vector<uint8_t>& want) {
+            auto h = vfs.open(p);
+            check(h != nullptr, ("expected file missing: " + p).c_str());
+            std::vector<uint8_t> got(static_cast<size_t>(h->entry->raw_size));
+            check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()),
+                  ("read failed: " + p).c_str());
+            check(got == want, ("bytes mismatch: " + p).c_str());
+        };
+        check_read("ab/common_a.bin", common_a);
+        check_read("ab/common_b.bin", common_b);
+        if (is_android) {
+            check_read("ab/android_only.bin", and_only);
+            check_read("cfg/platform.bin", and_cfg);
+            check_read("locked/and_secret.bin", and_secret);
+            check(vfs.open("ab/ios_only.bin") == nullptr, "android client must not see ios_only.bin");
+        } else {
+            check_read("ab/ios_only.bin", ios_only);
+            check_read("cfg/platform.bin", ios_cfg);
+            check(vfs.open("ab/android_only.bin") == nullptr,
+                  "ios client must not see android_only.bin");
+            check(vfs.open("locked/and_secret.bin") == nullptr,
+                  "ios client must not see android locked file");
+        }
+    };
+    verify_store(store_and, true);
+    verify_store(store_ios, false);
+
+    // 4. Pack iOS v101 with a tiny iOS-only change: must keep reusing Android's shared packs
+    //    without copying ~180 KiB of common chunks!
+    const auto ios_only_v101 = make_incomp(12 * 1024, 399);
+    write_file(ios_dir / "ab/ios_only.bin", ios_only_v101);
+    std::string out_ios101;
+    check(run_cli(exe, {"pack",
+                        "--channel", "ios",
+                        "--in", common_dir.string(),
+                        "--in", ios_dir.string(),
+                        "--out", cdn.string(),
+                        "--meta-dir", meta.string(),
+                        "--version", "101",
+                        "--max-pack-size", "65536",
+                        "--salt", salt_hex,
+                        "--key", "0:" + key0_hex}, &out_ios101, false) == 0,
+          ("ios v101 pack failed: " + out_ios101).c_str());
+    const auto idx_ios101 = test_release_index_of(cdn, 101, meta, lay_ios);
+    check(idx_ios101.base_version == 100 && idx_ios101.patches.size() == 1 &&
+              idx_ios101.patches[0].from == 100 && idx_ios101.patches[0].to == 101,
+          "iOS v101 must chain onto iOS v100");
+    uint64_t ios101_pack_bytes = 0;
+    for (const auto& uf : idx_ios101.upload_files) {
+        if (uf.rfind("pack/", 0) == 0) {
+            ios101_pack_bytes += static_cast<uint64_t>(fs::file_size(cdn / uf, ec));
+        }
+    }
+    check(ios101_pack_bytes < 40 * 1024,
+          ("iOS v101 must not re-copy ~180 KiB shared packs, got " +
+           std::to_string(ios101_pack_bytes)).c_str());
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_multi_channel_shared_cas_dedup_end_to_end\n";
+}
+
+void test_channel_monotonic_version_gate_and_isolation() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_channel_monotonic_version_gate_and_isolation (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_channel_version_gate";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path src  = root / "src";
+    const fs::path cdn  = root / "cdn";
+    const fs::path meta = root / "meta";
+    write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x42));
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("GateSalt"), 8));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("GateKey0"), 8));
+
+    auto run_pack = [&](const std::string& ch, const std::string& ver, bool reuse_same,
+                        std::string& out) {
+        std::vector<std::string> args = {
+            "pack", "--channel", ch, "--in", src.string(), "--out", cdn.string(),
+            "--meta-dir", meta.string(), "--version", ver,
+            "--salt", salt_hex, "--key", "0:" + key_hex
+        };
+        if (reuse_same) args.push_back("--reuse-same-version");
+        return run_cli(exe, args, &out, false);
+    };
+
+    std::string out;
+    // Android v100 -> v101 succeeds.
+    check(run_pack("android", "100", false, out) == 0, ("android v100 failed: " + out).c_str());
+    write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x43));
+    check(run_pack("android", "101", false, out) == 0, ("android v101 failed: " + out).c_str());
+
+    // Android v100 (< max_ver 101) MUST be rejected, even with --reuse-same-version.
+    check(run_pack("android", "100", false, out) != 0,
+          "android v100 must be rejected when v101 exists");
+    check(out.find("v101") != std::string::npos,
+          ("rejection must name max_ver v101: " + out).c_str());
+    check(run_pack("android", "100", true, out) != 0,
+          "android v100 with --reuse-same-version must still be rejected when v101 exists");
+
+    // Android v101 (== max_ver) without --reuse-same-version MUST be rejected.
+    check(run_pack("android", "101", false, out) != 0,
+          "repacking android v101 without --reuse-same-version must be rejected");
+    check(out.find("--reuse-same-version") != std::string::npos,
+          ("rejection must mention --reuse-same-version: " + out).c_str());
+
+    // Android v101 WITH --reuse-same-version MUST succeed.
+    write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x44));
+    check(run_pack("android", "101", true, out) == 0,
+          ("repacking android v101 with --reuse-same-version failed: " + out).c_str());
+
+    // Meanwhile, iOS is completely independent and can still pack v100 -> v101!
+    check(run_pack("ios", "100", false, out) == 0,
+          ("ios v100 must succeed independently of android v101: " + out).c_str());
+    write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x45));
+    check(run_pack("ios", "101", false, out) == 0,
+          ("ios v101 must succeed independently: " + out).c_str());
+
+    // Removed --prev-manifest must be rejected on CLI.
+    check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn.string(),
+                        "--version", "102", "--prev-manifest", "101",
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) != 0,
+          "removed --prev-manifest CLI flag must be rejected");
+
+    // Invalid channel names (path traversal) must be rejected.
+    for (const char* bad_ch : {"../escape", "..", ".", "a/b"}) {
+        check(run_pack(bad_ch, "100", false, out) != 0,
+              (std::string("invalid --channel must be rejected: ") + bad_ch).c_str());
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_channel_monotonic_version_gate_and_isolation\n";
+}
+
+void test_multi_root_retain_shared_pack_safety() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_multi_root_retain_shared_pack_safety (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_multi_root_retain";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path common_dir  = root / "common";
+    const fs::path android_dir = root / "android_only";
+    const fs::path ios_dir     = root / "ios_only";
+    const fs::path cdn         = root / "cdn";
+    const fs::path meta        = root / "meta";
+    const fs::path store_ios   = root / "store_ios";
+
+    auto make_incomp = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> b(n);
+        uint64_t x = 0xCAFEBABE11223344ULL ^ (static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+            b[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return b;
+    };
+
+    // Place 00_common.bin first so it seals into its own pack volume(s) (~80 KiB with max 32 KiB),
+    // and zz_android_only.bin (~40 KiB) lands in an Android-exclusive volume!
+    const auto common_blob  = make_incomp(80 * 1024, 11);
+    const auto android_blob = make_incomp(40 * 1024, 22);
+    const auto ios_blob     = make_incomp(20 * 1024, 33);
+    write_file(common_dir / "00_common.bin", common_blob);
+    write_file(android_dir / "zz_android_only.bin", android_blob);
+    write_file(ios_dir / "zz_ios_only.bin", ios_blob);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RetChSalt"), 9));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("RetChKey0"), 9));
+
+    std::string out;
+    check(run_cli(exe, {"pack", "--channel", "android",
+                        "--in", common_dir.string(), "--in", android_dir.string(),
+                        "--out", cdn.string(), "--meta-dir", meta.string(),
+                        "--version", "100", "--max-pack-size", "32768",
+                        "--min", "4096", "--avg", "8192", "--max", "16384",
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
+          ("android v100 pack failed: " + out).c_str());
+
+    check(run_cli(exe, {"pack", "--channel", "ios",
+                        "--in", common_dir.string(), "--in", ios_dir.string(),
+                        "--out", cdn.string(), "--meta-dir", meta.string(),
+                        "--version", "100", "--max-pack-size", "32768",
+                        "--min", "4096", "--avg", "8192", "--max", "16384",
+                        "--salt", salt_hex, "--key", "0:" + key_hex}, &out, false) == 0,
+          ("ios v100 pack failed: " + out).c_str());
+
+    const PathLayout lay_and = apply_channel_to_layout(PathLayout{}, "android");
+    const PathLayout lay_ios = apply_channel_to_layout(PathLayout{}, "ios");
+
+    const fs::path m_and_path = manifest_path_of(cdn, 100, meta, lay_and);
+    const fs::path m_ios_path = manifest_path_of(cdn, 100, meta, lay_ios);
+    Manifest m_and{}, m_ios{};
+    check(load_manifest_file(m_and_path.string(), m_and), "load android manifest failed");
+    check(load_manifest_file(m_ios_path.string(), m_ios), "load ios manifest failed");
+
+    std::set<PackHash16> and_pack_set, ios_pack_set, shared_packs, and_exclusive_packs;
+    for (const auto& pv : all_pack_entries(m_and)) and_pack_set.insert(pv.pack_hash);
+    for (const auto& pv : all_pack_entries(m_ios)) ios_pack_set.insert(pv.pack_hash);
+    for (const auto& h : and_pack_set) {
+        if (ios_pack_set.count(h) != 0) shared_packs.insert(h);
+        else and_exclusive_packs.insert(h);
+    }
+    check(!shared_packs.empty(), "android and ios must share at least one pack volume");
+    check(!and_exclusive_packs.empty(), "android must have at least one exclusive pack volume");
+
+    // Passing --channel to retain MUST be rejected.
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--channel", "android"}, &out) != 0,
+          "retain must reject --channel");
+
+    // Corrupt release JSON in any channel MUST abort retain without deleting anything.
+    const fs::path and_rel = meta / release_rel_path(lay_and, 100);
+    const auto saved_and_rel = read_file(and_rel);
+    write_file(and_rel, std::vector<uint8_t>{'{', 'b', 'a', 'd'});
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--apply"}, &out, false) != 0,
+          "corrupt channel release JSON must abort retain");
+    check(fs::exists(m_and_path) && fs::exists(m_ios_path),
+          "aborted retain must not delete any manifest");
+    write_file(and_rel, saved_and_rel);
+
+    // Delete Android v100 release JSON while keeping iOS v100 live, then run retain --apply.
+    check(fs::remove(and_rel, ec) && !ec, "removing android release_v0100.json failed");
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--apply", "--verify-hash", "--verbose"}, &out, false) == 0,
+          ("multi-root retain --apply failed: " + out).c_str());
+
+    // Android v100 exclusive artifacts & metadata must be deleted.
+    check(!fs::exists(m_and_path), "retired android manifest must be deleted");
+    for (const auto& h : and_exclusive_packs) {
+        check(!fs::exists(cdn / pack_rel_path(h)),
+              ("android exclusive pack must be deleted: " + pack_rel_path(h)).c_str());
+    }
+    check(!fs::exists(meta / build_record_rel_path(lay_and, 100)),
+          "retired android build record must be deleted");
+    check(!fs::exists(meta / md5_sidecar_rel_path(lay_and, 100)),
+          "retired android md5 sidecar must be deleted");
+
+    // Shared packs + iOS v100 manifest & metadata must ALL survive!
+    check(fs::exists(m_ios_path), "live ios manifest must survive");
+    check(fs::exists(meta / build_record_rel_path(lay_ios, 100)),
+          "live ios build record must survive even though android v100 was retired");
+    check(fs::exists(meta / md5_sidecar_rel_path(lay_ios, 100)),
+          "live ios md5 sidecar must survive even though android v100 was retired");
+    for (const auto& h : shared_packs) {
+        check(fs::exists(cdn / pack_rel_path(h)),
+              ("cross-channel shared pack still used by ios MUST survive: " +
+               pack_rel_path(h)).c_str());
+    }
+
+    // Verify + sync + full read-back of iOS v100 succeeds completely after sweep!
+    check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--channel", "ios", "--manifest", "100"}, &out) == 0,
+          ("verify ios v100 after multi-root retain failed: " + out).c_str());
+    check(run_cli(exe, {"sync", "--store", store_ios.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "ios", "--manifest", "100",
+                        "--key", "0:" + key_hex, "--activate"}, &out, false) == 0,
+          ("sync ios v100 after multi-root retain failed: " + out).c_str());
+
+    VfsConfig vc{};
+    vc.storage_dir = store_ios.string();
+    CasVfs vfs(vc);
+    check(vfs.init(), "ios vfs init failed");
+    Key32 k0{};
+    check(from_hex(key_hex, k0), "from_hex failed");
+    vfs.add_key(0, k0);
+    auto h_common = vfs.open("00_common.bin");
+    auto h_ios    = vfs.open("zz_ios_only.bin");
+    check(h_common != nullptr && h_ios != nullptr, "ios files missing after multi-root retain");
+    std::vector<uint8_t> got_common(static_cast<size_t>(h_common->entry->raw_size));
+    std::vector<uint8_t> got_ios(static_cast<size_t>(h_ios->entry->raw_size));
+    check(vfs.read_at(*h_common, 0, got_common.data(), got_common.size()) ==
+              static_cast<int64_t>(got_common.size()) &&
+              got_common == common_blob,
+          "ios common_blob mismatch after multi-root retain");
+    check(vfs.read_at(*h_ios, 0, got_ios.data(), got_ios.size()) ==
+              static_cast<int64_t>(got_ios.size()) &&
+              got_ios == ios_blob,
+          "ios ios_blob mismatch after multi-root retain");
+
+    // Second retain run must report 0 deletables (idempotent).
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string()}, &out) == 0,
+          ("second multi-root retain failed: " + out).c_str());
+    check(out.find("Deletable unreferenced files (0, 0 B)") != std::string::npos,
+          ("second retain must have 0 deletables: " + out).c_str());
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_multi_root_retain_shared_pack_safety\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -16644,6 +17281,11 @@ int main() {
     test_sorted_cdc_sharding_stability_and_locality();
     test_keyless_hotupdate_byte_isomorphism_and_locked_gc();
     test_shard_anti_tamper_duplicate_path_and_compaction();
+    test_channel_path_layout_validation_and_isolation();
+    test_multi_input_directory_overlay_and_determinism();
+    test_multi_channel_shared_cas_dedup_end_to_end();
+    test_channel_monotonic_version_gate_and_isolation();
+    test_multi_root_retain_shared_pack_safety();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

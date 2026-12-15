@@ -129,15 +129,30 @@ $CLI pack --in ./assets_v100 --out ./cdn --meta-dir ./meta --version 100 \
 #         manifest and carries upload_files)
 #         + build/build_v0100.conf + md5/manifest_v0100.md5.zst
 
-# 2b. Incremental release: sealed volumes are reused, the tail is Copy-on-Append, and old sealed
-#     volumes with a high dead ratio are compacted locally
+# 2b. Incremental release: same-channel history is auto-discovered from --meta-dir / --out;
+#     sealed volumes are reused, the tail is Copy-on-Append, and old sealed volumes with a high
+#     dead ratio are compacted locally
 $CLI pack --in ./assets_v101 --out ./cdn --meta-dir ./meta --version 101 \
-          --prev-manifest 100 --salt "$SALT" --key "0:$PUB"
+          --salt "$SALT" --key "0:$PUB"
 # ./cdn:  manifest/<32hex>.bin + new content-addressed pack/<32hex>.bin
 #         + patch/<32hex>.bin (CPAT fmt 4 keyless shard patch)
 # ./meta: release/release_v0101.json (full blake3 for manifest/patches/rollup_patches,
 #         plus upload_files)
 # Pass --no-patch to skip patch generation; clients then download the whole manifest.
+
+# 2c. Multi-channel shared CAS pool (e.g. Android + iOS sharing one --out ./cdn):
+#     repeatable --in overlays directories in order (later overrides earlier); --channel isolates
+#     release/<ch>/, build/<ch>/ and md5/<ch>/ while pack/, manifest/ and patch/ are shared
+#     globally with zero-copy cross-channel deduplication.
+$CLI pack --channel android --in ./assets/common --in ./assets/android \
+          --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$PUB"
+$CLI pack --channel ios     --in ./assets/common --in ./assets/ios \
+          --out ./cdn --meta-dir ./meta --version 100 --salt "$SALT" --key "0:$PUB"
+# iOS reuses 100% of ./assets/common chunks straight from Android's packs (zero duplicate upload).
+# Client commands accept --channel when resolving bare version numbers; retain always scans all
+# channels globally as joint GC roots so shared packs stay safe.
+$CLI verify --cdn ./cdn --meta-dir ./meta --channel ios --manifest 100
+$CLI retain --cdn ./cdn --meta-dir ./meta --verify-hash
 
 # 3. Client: see what is missing, download it, check it, mount it (--manifest takes a bare version
 #    number, resolved through release_vNNNN.json)

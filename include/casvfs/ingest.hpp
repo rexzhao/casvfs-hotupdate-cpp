@@ -51,6 +51,10 @@ struct IngestProgress {
 
 struct IngestOptions {
     std::string input_dir;
+    // Optional ordered list of input directories to overlay into a single virtual tree.
+    // When non-empty, `input_dirs` takes precedence over `input_dir`; if the same virtual path
+    // exists in multiple directories, later directories override earlier ones.
+    std::vector<std::string> input_dirs;
     std::string output_dir;
     // Directory for CI-side metadata (release_vNNNN.json, build_vNNNN.conf, manifest_vNNNN.bin.md5.zst).
     // Empty defaults to output_dir so co-located layouts keep working out of the box.
@@ -74,8 +78,14 @@ struct IngestOptions {
     std::vector<EnvelopeRule> rules;
     FastCdcConfig cdc_config{};
     int         compression_level = 3;
-    // Optional previous manifests for deduplication against historical CDN packs
+    // Optional previous manifests for deduplication against historical CDN packs of THIS channel.
     std::vector<Manifest> previous_manifests;
+    // Optional read-only manifests from OTHER channels sharing the same CDN pack pool.
+    // Strictly separated from `previous_manifests`: only used to index reusable
+    // (chunk_id -> pack_hash, remote_offset, comp_len) for packs verified on disk under output_dir.
+    // Never participates in base_version, patch chains, roll-ups, version checks, carry-over,
+    // tail rolling, or compaction.
+    std::vector<Manifest> shared_pool_manifests;
     // A previous manifest with a different salt_id can never share chunks, so the
     // pack would silently publish a full baseline. Require an explicit opt-in.
     bool        allow_salt_change = false;
@@ -197,6 +207,8 @@ struct IngestReport {
     uint64_t total_raw_bytes    = 0;
     uint64_t total_chunks       = 0;
     uint64_t reused_chunks      = 0;
+    uint64_t shared_pool_reused_chunks = 0;
+    uint64_t overridden_files   = 0;
     // What this run physically wrote into its own pack. A Base pack carries every chunk of
     // the version; a Delta pack carries only the ones no earlier version published.
     uint64_t new_unique_chunks  = 0;
