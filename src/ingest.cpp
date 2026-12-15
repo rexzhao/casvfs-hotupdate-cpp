@@ -1821,6 +1821,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (prev_tip == nullptr || !opts.auto_patch) {
         out_report.patch_anchor = opts.version;
     } else {
+        // The anchor the next run continues from. It survives versions that emit no roll-up at all,
+        // so it is not derivable from rollup_patches - see ReleaseIndexData.
         uint32_t anchor = have_prev_tip_release ? prev_tip_idx.patch_anchor : 0u;
         if (anchor == 0 || anchor > prev_tip->version) {
             anchor = prev_tip->version;

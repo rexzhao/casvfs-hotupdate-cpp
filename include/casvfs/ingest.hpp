@@ -194,10 +194,6 @@ struct IngestOptions {
     // Patch counter to use. 0 defaults to 1u: patches are content-addressed (<32hex>.bin), so
     // identical (from, to) content hashes to the exact same filename instead of bumping a counter.
     uint32_t patch_id = 0;
-    // ISO 8601 UTC timestamp recorded as `published_at` in release_vNNNN.json. Empty means "use
-    // the wall clock at publish time". A build system that needs byte-identical output from the
-    // same inputs sets it explicitly, because a wall clock makes every re-run differ.
-    std::string published_at;
     // Output path templates under output_dir (pack/manifest/patch) and meta_dir (release/build/md5).
     PathLayout  path_layout{};
 };

@@ -59,20 +59,6 @@ inline std::string json_escape(const std::string& in) {
     return out;
 }
 
-inline std::string published_at_or_now(const IngestOptions& opts) {
-    if (!opts.published_at.empty()) return opts.published_at;
-    const std::time_t now = std::time(nullptr);
-    std::tm tm_utc{};
-#if defined(_WIN32)
-    gmtime_s(&tm_utc, &now);
-#else
-    gmtime_r(&now, &tm_utc);
-#endif
-    char buf[32];
-    const size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
-    return std::string(buf, n);
-}
-
 inline bool parse_hex_hash32(const std::string& hex, Hash32& out) {
     if (hex.size() != 64) return false;
     auto nibble = [](char c) -> int {
@@ -93,42 +79,30 @@ inline bool parse_hex_hash32(const std::string& hex, Hash32& out) {
 }
 
 // Emits release/release_v<version>.json.
+//
+// This file is the client's update contract and nothing else. A host reads it to answer one
+// question - "do I need to update, and by which route" - so it carries only what that answer needs:
+//
+//   version          compared against casvfs_mounted_version()
+//   content_hash     compared against casvfs_current_content_hash()
+//   manifest        which manifest to download, and how big it is (the route cost ceiling)
+//   patches          the linear single-step chain
+//   rollup_patches   the anchor-based shortcuts
+//
+// Everything a packer or CI needs but a client does not is deliberately absent: salt_id lives in
+// the manifest, the rollup anchor is derivable from rollup_patches, and the set of previous
+// versions is whatever release/ contains. Publishing statistics (pack volume counts, compaction
+// numbers, the upload list) belong to the build log, not to a file every client downloads.
 inline std::string build_release_index(const IngestOptions& opts,
                                        const IngestReport& report) {
     std::ostringstream js;
     js << "{\n"
        << "  \"version\": " << opts.version << ",\n"
-       << "  \"base_version\": " << report.base_version << ",\n"
-       << "  \"salt_id\": " << opts.salt_id << ",\n"
-       << "  \"published_at\": \""
-       << json_escape(published_at_or_now(opts)) << "\",\n"
        << "  \"manifest\": {\n"
        << "    \"bytes\": " << report.manifest_bytes << ",\n"
        << "    \"blake3\": \"" << to_hex(report.manifest_hash) << "\"\n"
        << "  },\n"
        << "  \"content_hash\": \"" << to_hex(report.content_hash) << "\",\n"
-       << "  \"packs\": {\n"
-       << "    \"bytes\": " << report.published_pack_bytes << ",\n"
-       << "    \"chunks\": " << report.new_unique_chunks << ",\n"
-       << "    \"volume_count\": " << report.pack_paths.size() << ",\n"
-       << "    \"sealed_pack_count\": " << report.sealed_pack_count << ",\n"
-       << "    \"has_unsealed_tail\": " << (report.has_unsealed_tail ? "true" : "false") << ",\n"
-       << "    \"tail_carried_chunks\": " << report.tail_carried_chunks << ",\n"
-       << "    \"tail_carried_bytes\": " << report.tail_carried_bytes << ",\n"
-       << "    \"compacted_volumes\": " << report.compacted_volumes << ",\n"
-       << "    \"compacted_chunks\": " << report.compacted_chunks << ",\n"
-       << "    \"compacted_bytes\": " << report.compacted_bytes << "\n"
-       << "  },\n"
-       << "  \"envelope_content_hashes\": {";
-    {
-        bool first_hash = true;
-        for (const auto& kv : report.envelope_content_hashes) {
-            if (!first_hash) js << ", ";
-            first_hash = false;
-            js << "\"" << kv.first << "\": \"" << to_hex(kv.second) << "\"";
-        }
-    }
-    js << "},\n"
        << "  \"patches\": [";
     for (size_t i = 0; i < report.release_patches.size(); ++i) {
         const auto& p = report.release_patches[i];
@@ -138,7 +112,6 @@ inline std::string build_release_index(const IngestOptions& opts,
            << ", \"blake3\": \"" << to_hex(p.blake3) << "\" }";
     }
     js << (report.release_patches.empty() ? "]" : "\n  ]") << ",\n"
-       << "  \"patch_anchor\": " << report.patch_anchor << ",\n"
        << "  \"rollup_patches\": [";
     for (size_t i = 0; i < report.rollup_patches.size(); ++i) {
         const auto& r = report.rollup_patches[i];
@@ -149,8 +122,10 @@ inline std::string build_release_index(const IngestOptions& opts,
            << ", \"sealed\": " << (r.sealed ? "true" : "false") << " }";
     }
     js << (report.rollup_patches.empty() ? "]" : "\n  ]") << ",\n"
+       << "  \"patch_anchor\": " << report.patch_anchor << ",\n"
        << "  \"retained_versions\": [";
     {
+        // Ancestors a packer needs. Not part of the client contract - see ReleaseIndexData.
         bool first_base = true;
         std::set<uint32_t> emitted_versions;
         for (const auto& pm : opts.previous_manifests) {
@@ -161,28 +136,32 @@ inline std::string build_release_index(const IngestOptions& opts,
             js << pm.version;
         }
     }
-    js << "],\n"
-       << "  \"upload_files\": [";
-    for (size_t i = 0; i < report.upload_files.size(); ++i) {
-        js << (i == 0 ? "\n" : ",\n")
-           << "    \"" << json_escape(report.upload_files[i]) << "\"";
-    }
-    js << (report.upload_files.empty() ? "]" : "\n  ]") << "\n}\n";
+    js << "]\n}\n";
     return js.str();
 }
 
-// Parsed contents of release/release_v<version>.json.
+// Parsed contents of release/release_v<version>.json - the client's update contract.
+//
+// Client fields: version, manifest, content_hash, patches, rollup_patches.
+//
+// `retained_versions` and `patch_anchor` are the two exceptions, kept here deliberately. Both are
+// packer state that cannot be derived from the client fields:
+//
+//   retained_versions  which ancestors to load for chunk reuse. Deriving it means scanning release/
+//                      and loading every manifest beside the current one - tens of megabytes per
+//                      version, on every pack.
+//   patch_anchor       where the roll-up accumulator starts. It survives versions that emit no
+//                      roll-up at all, so it is not recoverable from rollup_patches.
+//
+// Each is a small number, only written because a packer asked, and read by no client.
 struct ReleaseIndexData {
     uint32_t                                     version        = 0;
-    uint32_t                                     base_version   = 0;
-    uint32_t                                     salt_id        = 0;
     uint64_t                                     manifest_bytes = 0;
     Hash32                                       manifest_blake3{};
     uint32_t                                     patch_anchor   = 0;
     std::vector<IngestReport::ReleasePatchEntry> patches;
     std::vector<IngestReport::ReleasePatchEntry> rollup_patches;
     std::vector<uint32_t>                        retained_versions;
-    std::vector<std::string>                     upload_files;
 };
 
 // Strict accessors over cJSON.
@@ -407,18 +386,6 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
                             (perr.empty() ? std::string(": must be non-zero") : ": " + perr));
             }
             have_version = true;
-        } else if (key == "base_version") {
-            if (!json_detail::as_u32(item, data.base_version, "'base_version'", perr)) {
-                return fail("invalid 'base_version' in " + index_path + ": " + perr);
-            }
-        } else if (key == "salt_id") {
-            if (!json_detail::as_u32(item, data.salt_id, "'salt_id'", perr)) {
-                return fail("invalid 'salt_id' in " + index_path + ": " + perr);
-            }
-        } else if (key == "patch_anchor") {
-            if (!json_detail::as_u32(item, data.patch_anchor, "'patch_anchor'", perr)) {
-                return fail("invalid 'patch_anchor' in " + index_path + ": " + perr);
-            }
         } else if (key == "manifest") {
             if (!cJSON_IsObject(item)) {
                 return fail("'manifest' must be an object in " + index_path);
@@ -453,6 +420,10 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
                 }
                 target.push_back(e);
             }
+        } else if (key == "patch_anchor") {
+            if (!json_detail::as_u32(item, data.patch_anchor, "'patch_anchor'", perr)) {
+                return fail("invalid 'patch_anchor' in " + index_path + ": " + perr);
+            }
         } else if (key == "retained_versions") {
             if (!cJSON_IsArray(item)) {
                 return fail("'retained_versions' must be an array in " + index_path);
@@ -466,16 +437,8 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
                 data.retained_versions.push_back(v);
             }
         } else if (key == "upload_files") {
-            if (!cJSON_IsArray(item)) {
-                return fail("'upload_files' must be an array in " + index_path);
-            }
-            for (const cJSON* ue = item->child; ue != nullptr; ue = ue->next) {
-                const char* u = nullptr;
-                if (!json_detail::as_string(ue, u, "upload_files entry", perr)) {
-                    return fail("invalid entry in 'upload_files' of " + index_path);
-                }
-                data.upload_files.emplace_back(u);
-            }
+            // Tolerated but unused: an index written before this field was removed still parses.
+            // The client contract does not carry it, and nothing reads it back.
         }
         // Unknown keys are ignored: a release index written by a newer packer must still be
         // readable by an older tool, and every field above has a defined absence.

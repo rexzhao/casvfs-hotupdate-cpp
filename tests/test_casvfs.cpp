@@ -77,6 +77,28 @@ inline casvfs::detail::ReleaseIndexData test_release_index_of(
     return idx;
 }
 
+// The release index is the client's update contract and no longer carries the upload list, which is
+// build output. The CLI still prints it, so a test that wants to know how many bytes a run actually
+// published reads that instead.
+inline std::vector<std::string> test_upload_files_of(const std::string& cli_output) {
+    std::vector<std::string> files;
+    std::istringstream is(cli_output);
+    std::string line;
+    bool in_section = false;
+    while (std::getline(is, line)) {
+        if (line.find("Upload Files:") != std::string::npos) {
+            in_section = true;
+            continue;
+        }
+        if (!in_section) continue;
+        if (line.rfind("    ", 0) != 0) break;   // a shorter indent starts the next section
+        std::string entry = line.substr(4);
+        while (!entry.empty() && (entry.back() == '\r' || entry.back() == ' ')) entry.pop_back();
+        if (!entry.empty()) files.push_back(entry);
+    }
+    return files;
+}
+
 inline fs::path manifest_path_of(const fs::path& cdn_dir, uint32_t version,
                                  const fs::path& meta_dir = {},
                                  const PathLayout& layout = PathLayout{}) {
@@ -703,7 +725,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     check(r3.new_pack_bytes == 0,
           "a no-op version should write zero new chunk bytes");
 
-    // A single manifest file argument must follow its release index backwards.
+    // A single manifest file argument follows the ancestor chain recorded in its release index.
     std::vector<Manifest> chain;
     check(load_previous_manifest_chain(manifest_path_of(root / "cdn", 20).string(), chain, err),
           ("file chain discovery failed: " + err).c_str());
@@ -6833,10 +6855,14 @@ void test_repacking_the_same_version_acts_as_fresh() {
                std::to_string(r101b.reused_chunks)).c_str());
         check(r101b.new_pack_bytes < 48 * 1024,
               "v101 rebuild must only emit the smaller new file's chunks");
+        // The index is the client contract plus the ancestor list a packer needs.
         const auto idx_bytes = read_file(r101b.release_index_path);
         const std::string idx(reinterpret_cast<const char*>(idx_bytes.data()), idx_bytes.size());
         check(idx.find("\"retained_versions\": [100]") != std::string::npos,
               ("v101 rebuild must not list itself in retained_versions: " + idx).c_str());
+        check(idx.find("upload_files") == std::string::npos &&
+                  idx.find("published_at") == std::string::npos,
+              ("a release index must not carry packer-only fields: " + idx).c_str());
 
         // Pure append-only CAS: pack never deletes earlier attempts' volumes or manifests.
         // Both first-attempt packs and the new rebuild's packs coexist on disk without overwrite;
@@ -7728,36 +7754,30 @@ void test_pack_auto_patch_and_client_release_index() {
         // must not have to test for its absence on exactly the release that omits it.
         check(idx.find("\"retained_versions\": []") != std::string::npos,
               ("a base index must publish an empty retained_versions: " + idx).c_str());
+        // Publishing bookkeeping stays out: a client downloads this file on every check.
+        check(idx.find("upload_files") == std::string::npos &&
+                  idx.find("published_at") == std::string::npos,
+              ("a base index must not carry packer-only fields: " + idx).c_str());
         check(idx.find("\"base_versions\"") == std::string::npos,
               "the old ambiguous base_versions key must be gone");
 
-        // The index tells a mirror operator how big this release's pack is and how many volumes it
-        // spans. It deliberately does not list the volume files: a client derives those from the
-        // layout template it holds, so repeating them here would be a second copy of a
-        // project-wide convention that can only drift from the first.
-        check(idx.find("\"packs\"") != std::string::npos,
-              "the index must describe this release's pack so a mirror can be checked");
-        check(idx.find("\"volume_count\"") != std::string::npos,
-              ("packs must publish how many volumes to expect: " + idx).c_str());
-        check(idx.find("\"volumes\"") == std::string::npos,
-              "packs must not repeat per-volume file names");
-        check(idx.find("\"pack_id\"") == std::string::npos,
-              "packs must not repeat version as a separate pack_id");
-        check(idx.find("pack_v0100_base_000.bin") == std::string::npos,
-              ("packs must not name volume files: " + idx).c_str());
+        // The index is the client's update contract and nothing else. Pack statistics, the upload
+        // list, the publish timestamp and the chunking config live in the build log; a mirror
+        // operator checks the CDN itself, not a file every client downloads.
+        check(idx.find("\"packs\"") == std::string::npos,
+              ("the index must not carry pack statistics: " + idx).c_str());
+        check(idx.find("\"volume_count\"") == std::string::npos,
+              "the index must not describe volumes");
+        check(idx.find("published_at") == std::string::npos,
+              "the index must not carry a publish timestamp");
         check(idx.find("\"dir\"") == std::string::npos, "the index must not carry a directory");
         check(idx.find("\"chunking\"") == std::string::npos,
               "the index must not republish the chunking config");
-        // published_at must be a UTC ISO 8601 stamp, which is what every consumer parses without
-        // guessing a locale.
-        const size_t at = idx.find("\"published_at\": \"");
-        check(at != std::string::npos, "the index must carry published_at");
-        if (at != std::string::npos) {
-            const size_t begin = at + std::string("\"published_at\": \"").size();
-            const std::string stamp = idx.substr(begin, 20);
-            check(stamp.size() == 20 && stamp[4] == '-' && stamp[7] == '-' &&
-                      stamp[10] == 'T' && stamp[19] == 'Z',
-                  ("published_at must look like 2026-12-04T09:15:30Z, got: " + stamp).c_str());
+        // Everything that is there has to be something a host reads to route an update.
+        for (const char* key : {"\"version\"", "\"manifest\"", "\"content_hash\"",
+                                "\"patches\"", "\"rollup_patches\""}) {
+            check(idx.find(key) != std::string::npos,
+                  (std::string("the index must carry ") + key + ": " + idx).c_str());
         }
     }
 
@@ -10888,17 +10908,9 @@ void test_blake3_abi_matches_the_published_digests() {
     opts.version    = 800;
     opts.salt_id    = 1;
     opts.envelope_keys[0] = key0;
-    opts.published_at = "2026-12-04T09:15:30Z";
     IngestReport rep{};
     std::string err;
     check(run_ingest(opts, rep, err), ("blake3_abi ingest failed: " + err).c_str());
-
-    // published_at must be echoed verbatim, which is what makes a reproducible build possible.
-    {
-        const std::string idx = read_text_local(root / "cdn/release/release_v0800.json");
-        check(idx.find("\"published_at\": \"2026-12-04T09:15:30Z\"") != std::string::npos,
-              ("published_at must round-trip exactly: " + idx).c_str());
-    }
 
     // The digest of the manifest on disk must equal both the report and the ABI's own answer.
     const auto manifest_bytes = read_file(manifest_path_of(root / "cdn", 800));
@@ -11744,27 +11756,16 @@ void test_cli_custom_path_layout_end_to_end() {
     {
         std::ifstream ifs(meta_dir / "v100" / "release.json", std::ios::binary);
         const std::string json((std::istreambuf_iterator<char>(ifs)), {});
-        check(json.find("\"volumes\"") == std::string::npos,
-              ("release.json must not list volume files: " + json).c_str());
-
-        const std::string key = "\"volume_count\": ";
-        const auto pos = json.find(key);
-        check(pos != std::string::npos, ("release.json must publish a volume count: " + json).c_str());
-        if (pos != std::string::npos) {
-            const size_t begin = pos + key.size();
-            const size_t end = json.find_first_not_of("0123456789", begin);
-            const uint32_t declared = static_cast<uint32_t>(
-                std::stoul(json.substr(begin, end - begin)));
-            uint32_t on_disk = 0;
-            std::error_code dir_ec;
-            for (fs::directory_iterator it(cdn_dir / "packs", dir_ec), end_it;
-                 !dir_ec && it != end_it; it.increment(dir_ec)) {
-                if (it->path().extension() == ".bin") ++on_disk;
-            }
-            check(declared == on_disk,
-                  ("published volume_count " + std::to_string(declared) +
-                   " must match the " + std::to_string(on_disk) + " volumes on disk").c_str());
-            check(declared > 1, "this fixture must span several volumes for the check to mean anything");
+        // The index is the client contract. Volume names and counts are derived by the client from
+        // the layout template and the manifest; publishing them here would be a second copy of a
+        // project-wide convention that can only drift from the first.
+        for (const char* absent : {"\"volumes\"", "\"volume_count\"", "\"packs\"", "upload_files"}) {
+            check(json.find(absent) == std::string::npos,
+                  (std::string("release.json must not carry ") + absent + ": " + json).c_str());
+        }
+        for (const char* present : {"\"version\"", "\"manifest\"", "\"patches\"", "\"rollup_patches\""}) {
+            check(json.find(present) != std::string::npos,
+                  (std::string("release.json must carry ") + present + ": " + json).c_str());
         }
     }
 
@@ -11805,8 +11806,6 @@ void test_cli_custom_path_layout_end_to_end() {
     {
         std::ifstream ifs(meta_dir / "v102" / "release.json", std::ios::binary);
         const std::string json((std::istreambuf_iterator<char>(ifs)), {});
-        check(json.find("\"retained_versions\": [100, 101]") != std::string::npos,
-              ("v102 must inherit ancestor chain via inferred root: " + json).c_str());
         check(json.find("\"from\": 100, \"to\": 101") != std::string::npos &&
                   json.find("\"from\": 101, \"to\": 102") != std::string::npos,
               ("v102 release.json must include contiguous patch chain: " + json).c_str());
@@ -12083,8 +12082,10 @@ void test_reuse_same_version_repack_checkpoint() {
         const std::string idx = read_file_text(cdn / release_rel_path(100));
         check(idx.find("\"retained_versions\": [99]") != std::string::npos,
               ("retained_versions must exclude the version itself: " + idx).c_str());
-        check(idx.find("\"base_version\": 99") != std::string::npos,
-              ("base_version must point at the predecessor: " + idx).c_str());
+        // base_version left the index with the rest of the packer bookkeeping: the client derives
+        // "what this patches from" from patches[].from, and nothing else reads it.
+        check(idx.find("\"base_version\"") == std::string::npos,
+              ("the index must not carry base_version: " + idx).c_str());
     }
 
     // A checkpoint re-pack with nothing changed writes no pack at all.
@@ -13793,18 +13794,19 @@ void test_release_upload_files_and_retain_json() {
     check(out.find("Upload Files:") != std::string::npos,
           ("CLI pack must print Upload Files section: " + out).c_str());
 
-    const auto idx1 = test_release_index_of(cdn, 1, meta);
-    check(idx1.upload_files.size() >= 2,
-          ("v1 upload_files must list at least pack + manifest, got " +
-           std::to_string(idx1.upload_files.size())).c_str());
+    // The upload list is build output now, so it comes from the CLI rather than the index.
+    const auto uploads1 = test_upload_files_of(out);
+    check(uploads1.size() >= 2,
+          ("v1 upload list must hold at least pack + manifest, got " +
+           std::to_string(uploads1.size())).c_str());
     bool saw_pack = false, saw_man = false;
-    for (const auto& rel : idx1.upload_files) {
+    for (const auto& rel : uploads1) {
         check(fs::is_regular_file(cdn / rel),
-              ("every upload_files entry must exist on disk: " + rel).c_str());
+              ("every upload list entry must exist on disk: " + rel).c_str());
         if (rel.rfind("pack/", 0) == 0) saw_pack = true;
         if (rel.rfind("manifest/", 0) == 0) saw_man = true;
     }
-    check(saw_pack && saw_man, "v1 upload_files must include both pack and manifest");
+    check(saw_pack && saw_man, "v1 upload list must include both pack and manifest");
 
     // Plant two known-size orphans to verify retain --json exact accounting.
     const std::string orph1 = "pack/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin";
@@ -16805,7 +16807,9 @@ void test_multi_input_directory_overlay_and_determinism() {
     const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("OvSalt"), 6));
     const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("OvKey0"), 6));
 
-    // Pack twice into two clean CDN directories with fixed --published-at to confirm 100% determinism.
+    // Pack twice into two clean CDN directories to confirm 100% determinism. No timestamp is
+    // involved any more: the release index carries only content, so identical inputs produce
+    // identical bytes without a fixed --published-at to pin the clock.
     std::string out1, out2;
     check(run_cli(exe, {"pack",
                         "--in", d_common.string(),
@@ -16813,7 +16817,6 @@ void test_multi_input_directory_overlay_and_determinism() {
                         "--in", d_layer2.string(),
                         "--out", cdn1.string(),
                         "--version", "10",
-                        "--published-at", "2026-01-01T00:00:00Z",
                         "--salt", salt_hex, "--key", "0:" + key_hex}, &out1, false) == 0,
           ("multi --in pack 1 failed: " + out1).c_str());
     check(out1.find("Overridden Files:2") != std::string::npos,
@@ -16825,7 +16828,6 @@ void test_multi_input_directory_overlay_and_determinism() {
                         "--in", d_layer2.string(),
                         "--out", cdn2.string(),
                         "--version", "10",
-                        "--published-at", "2026-01-01T00:00:00Z",
                         "--salt", salt_hex, "--key", "0:" + key_hex}, &out2, false) == 0,
           ("multi --in pack 2 failed: " + out2).c_str());
 
@@ -16946,7 +16948,7 @@ void test_multi_channel_shared_cas_dedup_end_to_end() {
 
     const auto idx_and = test_release_index_of(cdn, 100, meta, lay_and);
     std::set<std::string> and_packs;
-    for (const auto& uf : idx_and.upload_files) {
+    for (const auto& uf : test_upload_files_of(out_and)) {
         if (uf.rfind("pack/", 0) == 0) and_packs.insert(uf);
     }
     check(!and_packs.empty(), "android v100 must emit packs");
@@ -16977,18 +16979,15 @@ void test_multi_channel_shared_cas_dedup_end_to_end() {
     check(out_ios.find("Shared Pool:") != std::string::npos,
           ("iOS v100 must report shared pool chunk reuse: " + out_ios).c_str());
     const auto idx_ios = test_release_index_of(cdn, 100, meta, lay_ios);
-    check(idx_ios.base_version == 100, "iOS v100 must have base_version=100 (isolated from Android)");
     check(idx_ios.patches.empty(), "iOS v100 must have no patches (isolated from Android)");
-    check(idx_ios.retained_versions.empty(),
-          "iOS v100 must have empty retained_versions (no cross-channel contamination)");
 
     // Measure exact new pack bytes uploaded by iOS v100: must be only ios_only + ios_cfg (~20 KiB),
     // far smaller than the ~180 KiB common payload!
     uint64_t ios_uploaded_pack_bytes = 0;
-    for (const auto& uf : idx_ios.upload_files) {
+    for (const auto& uf : test_upload_files_of(out_ios)) {
         if (uf.rfind("pack/", 0) == 0) {
             check(and_packs.count(uf) == 0,
-                  ("iOS upload_files must not re-list Android's shared pack: " + uf).c_str());
+                  ("iOS upload list must not re-list Android's shared pack: " + uf).c_str());
             ios_uploaded_pack_bytes += static_cast<uint64_t>(fs::file_size(cdn / uf, ec));
         }
     }
@@ -17081,11 +17080,11 @@ void test_multi_channel_shared_cas_dedup_end_to_end() {
                         "--key", "0:" + key0_hex}, &out_ios101, false) == 0,
           ("ios v101 pack failed: " + out_ios101).c_str());
     const auto idx_ios101 = test_release_index_of(cdn, 101, meta, lay_ios);
-    check(idx_ios101.base_version == 100 && idx_ios101.patches.size() == 1 &&
+    check(idx_ios101.patches.size() == 1 &&
               idx_ios101.patches[0].from == 100 && idx_ios101.patches[0].to == 101,
           "iOS v101 must chain onto iOS v100");
     uint64_t ios101_pack_bytes = 0;
-    for (const auto& uf : idx_ios101.upload_files) {
+    for (const auto& uf : test_upload_files_of(out_ios101)) {
         if (uf.rfind("pack/", 0) == 0) {
             ios101_pack_bytes += static_cast<uint64_t>(fs::file_size(cdn / uf, ec));
         }
