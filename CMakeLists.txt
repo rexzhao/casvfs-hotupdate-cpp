@@ -3,6 +3,13 @@ project(casvfs VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Source files are UTF-8; without this MSVC reads them as the system code page (CP936 here) and
+# emits C4819 on every file containing a non-ASCII comment. That is a warning, not an error, but it
+# also means the compiler is interpreting those bytes differently than the editor wrote them.
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 # The vendored zstd and cJSON are C. Hidden visibility keeps their symbols out of the shared
 # library's export table, which is what lets check_export_table prove nothing leaked.
@@ -13,6 +20,10 @@ option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
 option(CASVFS_BUILD_STATIC "Build static library (.a / .lib)" ON)
 option(CASVFS_BUILD_TOOLS  "Build the offline casvfs_cli tool" ON)
 option(CASVFS_BUILD_TESTS  "Build unit and end-to-end tests" ON)
+# The reference content-transform plugin (plugins/unity_transform). On by default because a CLI
+# without it silently packs the wrappers instead of decrypting them; a project with different
+# wrappers turns this off and ships its own.
+option(CASVFS_BUILD_PLUGIN "Build the reference content-transform plugin" ON)
 # zstd is the wire default: the packer writes zstd chunks and zstd sub-manifest images, and a
 # reader without it cannot even open an envelope. So it is ON unless asked off - the old OFF
 # default produced clients that failed on every current pack with a message about shard
@@ -211,6 +222,64 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
         # CommandLineToArgvW (tools/utf8_argv.hpp): the tools read the command line as
         # UTF-16 so paths the ANSI code page cannot represent still arrive intact.
         target_link_libraries(casvfs_cli PRIVATE shell32)
+    endif()
+
+    # The reference content-transform plugin, built from the same sources as plugins/unity_transform.
+    #
+    # It has to be a CMake target and not just the Makefile one: casvfs_cli loads it at run time,
+    # and a plugin built by another toolchain is a different ABI. An MSVC CLI loading a MinGW DLL
+    # fails at the first vtable, which reads like a plugin bug. Building both here means whoever
+    # builds the CLI also gets a matching plugin.
+    #
+    # MODULE, not SHARED: this is dlopen/LoadLibrary material, never something to link against.
+    if(CASVFS_BUILD_PLUGIN)
+        set(CASVFS_PLUGIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/plugins/unity_transform)
+        set(CASVFS_CODEC_DIR ${CASVFS_PLUGIN_DIR}/unityfs-codecs)
+        add_library(casvfs_transform MODULE
+            ${CASVFS_PLUGIN_DIR}/unity_transform.cpp
+            ${CASVFS_PLUGIN_DIR}/unity_decrypt.cpp
+            ${CASVFS_PLUGIN_DIR}/ab_bundle.cpp
+            ${CASVFS_PLUGIN_DIR}/ab_rewrite.cpp
+            ${CASVFS_PLUGIN_DIR}/blowfish.cpp
+            ${CASVFS_PLUGIN_DIR}/xxtea.cpp
+            ${CASVFS_CODEC_DIR}/lz4.c
+            ${CASVFS_CODEC_DIR}/lz4hc.c
+            ${CASVFS_CODEC_DIR}/LzmaDec.c
+        )
+        target_include_directories(casvfs_transform PRIVATE
+            ${CASVFS_PLUGIN_DIR}
+            ${CASVFS_CODEC_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        # Declares the entry point exported; without it the module builds and exports nothing, and
+        # every load reports "missing export".
+        target_compile_definitions(casvfs_transform PRIVATE CASVFS_TRANSFORM_BUILD)
+        if(MSVC)
+            # strncpy in the fixed-width key handling predates this build system; the buffers are
+            # sized by the same constants the copy uses. Suppress rather than rewrite working code.
+            target_compile_definitions(casvfs_transform PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+        # LZ4's static-only API lives behind this; the vendored .c files expect it.
+        set_source_files_properties(${CASVFS_CODEC_DIR}/lz4.c ${CASVFS_CODEC_DIR}/lz4hc.c
+            PROPERTIES COMPILE_DEFINITIONS "FLAG_STATIC_LINKING_ONLY")
+        # Vendored C is not written to this project's warning standard.
+        set_source_files_properties(${CASVFS_CODEC_DIR}/lz4.c ${CASVFS_CODEC_DIR}/lz4hc.c
+            ${CASVFS_CODEC_DIR}/LzmaDec.c PROPERTIES COMPILE_OPTIONS
+            "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>")
+        # No "lib" prefix: casvfs_cli looks for casvfs_transform.dll next to itself.
+        set_target_properties(casvfs_transform PROPERTIES PREFIX "")
+        if(MSVC)
+            target_compile_options(casvfs_transform PRIVATE /W4)
+        else()
+            target_compile_options(casvfs_transform PRIVATE -Wall -Wextra)
+            set_target_properties(casvfs_transform PROPERTIES
+                CXX_VISIBILITY_PRESET hidden
+                VISIBILITY_INLINES_HIDDEN ON)
+        endif()
+        # Drop it beside the CLI so a build tree works without any copying.
+        add_custom_command(TARGET casvfs_transform POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:casvfs_transform> $<TARGET_FILE_DIR:casvfs_cli>)
     endif()
 endif()
 
