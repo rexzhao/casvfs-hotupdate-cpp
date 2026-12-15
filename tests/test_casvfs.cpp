@@ -7510,10 +7510,8 @@ void test_meta_dir_and_compressed_md5_sidecar() {
               ("CDN dir must not contain metadata files, found: " + name).c_str());
     }
 
-    // Meta dir must hold the build record, release_v0200.json, and md5/manifest_v0200.md5.zst.
+    // Meta dir must hold release_v0200.json and md5/manifest_v0200.md5.zst.
     const fs::path sidecar_zst = meta / md5_sidecar_rel_path(200);
-    check(fs::is_regular_file(meta / "build/build_v0200.conf"),
-          "meta_dir must hold the build record for the release");
     check(fs::is_regular_file(meta / "release/release_v0200.json"), "meta_dir must hold release_v0200.json");
     check(fs::is_regular_file(sidecar_zst), "meta_dir must hold md5/manifest_v0200.md5.zst");
 
@@ -11515,8 +11513,6 @@ void test_path_layout_templates_and_validation() {
               "default patch path mismatch");
         check(release_rel_path(def, 100) == "release/release_v0100.json",
               "default release path mismatch");
-        check(build_record_rel_path(def, 100) == "build/build_v0100.conf",
-              "default build path mismatch");
         check(md5_sidecar_rel_path(def, 100) == "md5/manifest_v0100.md5.zst",
               "default md5 sidecar path mismatch");
     }
@@ -11529,7 +11525,6 @@ void test_path_layout_templates_and_validation() {
         lay.manifest = "manifests\\m_<hash>.bin";
         lay.patch    = "patches\\pt_<hash>.bin";
         lay.release  = "meta/v<version:0>/release_v<version:6>.json";
-        lay.build    = "meta/v<version:0>/build.conf";
         lay.md5      = "meta/digests/v<version:6>.md5.zst";
 
         std::string err;
@@ -11677,7 +11672,6 @@ void test_cli_custom_path_layout_end_to_end() {
     custom_lay.manifest = "manifests/m_<hash>.bin";
     custom_lay.patch    = "patches/pt_<hash>.bin";
     custom_lay.release  = "v<version:0>/release.json";
-    custom_lay.build    = "v<version:0>/build.conf";
     custom_lay.md5      = "v<version:0>/digests.md5.zst";
 
     const fs::path key_file = root / "conf" / "key0.txt";
@@ -11694,7 +11688,6 @@ void test_cli_custom_path_layout_end_to_end() {
             << "--manifest-path " << custom_lay.manifest << "\n"
             << "--patch-path    " << custom_lay.patch << "\n"
             << "--release-path  " << custom_lay.release << "\n"
-            << "--build-path    " << custom_lay.build << "\n"
             << "--md5-path      " << custom_lay.md5 << "\n"
             << "\n"
             << "[pack, plan, sync, dump]\n"
@@ -11747,7 +11740,6 @@ void test_cli_custom_path_layout_end_to_end() {
     const fs::path m100_path = manifest_path_of(cdn_dir, 100, meta_dir, custom_lay);
     check(fs::exists(m100_path), "v100 manifest missing at custom CAS path");
     check(fs::exists(meta_dir / "v100" / "release.json"), "v100 release.json missing");
-    check(fs::exists(meta_dir / "v100" / "build.conf"), "v100 build.conf missing");
     check(fs::exists(meta_dir / "v100" / "digests.md5.zst"), "v100 md5 sidecar missing");
     {
         std::ifstream ifs(meta_dir / "v100" / "release.json", std::ios::binary);
@@ -12088,12 +12080,6 @@ void test_reuse_same_version_repack_checkpoint() {
 
     // Release metadata still treats the version as its own release: no self-reference anywhere.
     {
-        const std::string conf = read_file_text(cdn / build_record_rel_path(100));
-        check(conf.find("prev-manifest = 100") == std::string::npos,
-              ("build record must not name itself: " + conf).c_str());
-        check(conf.find("prev-manifest = 99") != std::string::npos,
-              ("build record must still name the real predecessor: " + conf).c_str());
-
         const std::string idx = read_file_text(cdn / release_rel_path(100));
         check(idx.find("\"retained_versions\": [99]") != std::string::npos,
               ("retained_versions must exclude the version itself: " + idx).c_str());
@@ -13617,18 +13603,15 @@ void test_retain_mark_verify_sweep_and_determinism() {
                         "--apply", "--verify-hash"}, &out) == 0,
           ("retain --apply --verify-hash failed: " + out).c_str());
 
-    // Retired v1/v2 manifests, builds, and abandoned v3 repack artifacts must be gone.
+    // Retired v1/v2 manifests and abandoned v3 repack artifacts must be gone.
     check(!fs::exists(m1), "v1 manifest must be reclaimed");
     check(!fs::exists(m2), "v2 manifest must be reclaimed");
     check(!fs::exists(m3_abandoned), "abandoned v3 manifest must be reclaimed");
     check(!fs::exists(p23_abandoned), "abandoned v3 patch must be reclaimed");
-    check(!fs::exists(meta / build_record_rel_path(1)), "v1 build.conf must be reclaimed");
-    check(!fs::exists(meta / build_record_rel_path(2)), "v2 build.conf must be reclaimed");
 
-    // Live v3 manifest, patches, sealed rollup, build, and all packs must be 100% preserved.
+    // Live v3 manifest, patches, sealed rollup, and all packs must be 100% preserved.
     check(fs::exists(m3_live), "live v3 manifest must survive");
     check(fs::exists(rollup_1_3), "live v3 sealed rollup must survive");
-    check(fs::exists(meta / build_record_rel_path(3)), "live v3 build.conf must survive");
     check(fs::exists(meta / release_rel_path(3)), "live release_v0003.json must survive");
 
     // Verify + sync + dump v3 succeeds completely after sweep!
@@ -13830,7 +13813,7 @@ void test_release_upload_files_and_retain_json() {
     write_file(cdn / orph2, std::vector<uint8_t>(250, 0x22));
     // An orphan on the meta side too: --meta-dir can live somewhere else entirely, and a CI
     // script must be able to tell the two apart before it sends anything to a bucket.
-    write_file(meta / "build/build_v9999.conf", std::vector<uint8_t>(50, 0x33));
+    write_file(meta / "md5/manifest_v9999.md5.zst", std::vector<uint8_t>(50, 0x33));
 
     // Dry-run JSON: applied=false, deletable_bytes=350, reclaimed_bytes=0.
     check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(), "--json"},
@@ -16625,8 +16608,6 @@ void test_channel_path_layout_validation_and_isolation() {
     PathLayout def{};
     check(def.release == "release/<channel>/release_v<version>.json",
           ("unexpected default release template: " + def.release).c_str());
-    check(def.build == "build/<channel>/build_v<version>.conf",
-          ("unexpected default build template: " + def.build).c_str());
     check(def.md5 == "md5/<channel>/manifest_v<version>.md5.zst",
           ("unexpected default md5 template: " + def.md5).c_str());
     check(validate_layout(def, err), ("default layout invalid: " + err).c_str());
@@ -16640,14 +16621,10 @@ void test_channel_path_layout_validation_and_isolation() {
     check(lay.patch == "patch/<hash>.bin", "patch pool must remain globally shared");
     check(lay.release == "release/android/release_v<version>.json",
           ("unexpected release template: " + lay.release).c_str());
-    check(lay.build == "build/android/build_v<version>.conf",
-          ("unexpected build template: " + lay.build).c_str());
     check(lay.md5 == "md5/android/manifest_v<version>.md5.zst",
           ("unexpected md5 template: " + lay.md5).c_str());
     check(release_rel_path(lay, 100) == "release/android/release_v0100.json",
           "release_rel_path with channel mismatch");
-    check(build_record_rel_path(lay, 100) == "build/android/build_v0100.conf",
-          "build_record_rel_path with channel mismatch");
     check(md5_sidecar_rel_path(lay, 100) == "md5/android/manifest_v0100.md5.zst",
           "md5_sidecar_rel_path with channel mismatch");
     uint32_t parsed_ver = 0;
@@ -16663,7 +16640,6 @@ void test_channel_path_layout_validation_and_isolation() {
     PathLayout noop{};
     check(apply_channel_to_layout(noop, "", err), "empty channel must succeed");
     check(noop.release == "release/release_v<version>.json" &&
-              noop.build == "build/build_v<version>.conf" &&
               noop.md5 == "md5/manifest_v<version>.md5.zst",
           "empty channel must collapse standalone <channel> directory segments");
     check(release_rel_path(def, 100) == "release/release_v0100.json",
@@ -16674,34 +16650,26 @@ void test_channel_path_layout_validation_and_isolation() {
     // Templates without `<channel>` are NEVER rewritten by `--channel` (no forced insertion).
     PathLayout no_ch{};
     no_ch.release = "custom_rel/r_<version>.json";
-    no_ch.build   = "custom_bld/b_<version>.conf";
     no_ch.md5     = "custom_md5/m_<version>.md5.zst";
     check(validate_layout(no_ch, err), ("channel-less custom layout must be valid: " + err).c_str());
     check(apply_channel_to_layout(no_ch, "ios", err),
           ("apply_channel on channel-less layout failed: " + err).c_str());
     check(no_ch.release == "custom_rel/r_<version>.json",
           "release-path without <channel> must not have channel forcibly inserted");
-    check(no_ch.build == "custom_bld/b_<version>.conf",
-          "build-path without <channel> must not have channel forcibly inserted");
     check(no_ch.md5 == "custom_md5/m_<version>.md5.zst",
           "md5-path without <channel> must not have channel forcibly inserted");
 
     // Custom `<channel>` placement (leading directory or inline in filename) obeys the exact same rule.
     PathLayout custom_ch{};
     custom_ch.release = "<channel>/v<version:0>/release.json";
-    custom_ch.build   = "meta/build_<channel>_v<version>.conf";
     custom_ch.md5     = "<channel>/digests/v<version>.md5.zst";
     check(validate_layout(custom_ch, err), ("custom <channel> layout invalid: " + err).c_str());
     const PathLayout custom_and = apply_channel_to_layout(custom_ch, "android");
     check(release_rel_path(custom_and, 7) == "android/v7/release.json",
           "leading <channel> must substitute cleanly");
-    check(build_record_rel_path(custom_and, 7) == "meta/build_android_v0007.conf",
-          "inline <channel> must substitute cleanly");
     const PathLayout custom_empty = apply_channel_to_layout(custom_ch, "");
     check(release_rel_path(custom_empty, 7) == "v7/release.json",
           "leading <channel> with empty channel must collapse cleanly");
-    check(build_record_rel_path(custom_empty, 7) == "meta/build__v0007.conf",
-          "inline <channel> with empty channel must substitute to empty");
 
     // Invalid `<channel>` usages must be rejected by validate_layout.
     {
@@ -16738,7 +16706,6 @@ void test_channel_path_layout_validation_and_isolation() {
         {
             std::ofstream ofs(conf_a, std::ios::binary | std::ios::trunc);
             ofs << "--release-path <channel>/rel/v<version>.json\n"
-                << "--build-path   <channel>/bld/v<version>.conf\n"
                 << "--md5-path     <channel>/md5/v<version>.md5.zst\n";
         }
         check(run_cli(exe, {"pack", "@" + conf_a.string(), "--channel", "android",
@@ -16769,7 +16736,6 @@ void test_channel_path_layout_validation_and_isolation() {
         {
             std::ofstream ofs(conf_b, std::ios::binary | std::ios::trunc);
             ofs << "--release-path flat_rel/r_<version>.json\n"
-                << "--build-path   flat_bld/b_<version>.conf\n"
                 << "--md5-path     flat_md5/m_<version>.md5.zst\n";
         }
         check(run_cli(exe, {"pack", "@" + conf_b.string(), "--channel", "ios",
@@ -16975,8 +16941,6 @@ void test_multi_channel_shared_cas_dedup_end_to_end() {
     const PathLayout lay_ios = apply_channel_to_layout(PathLayout{}, "ios");
     check(fs::is_regular_file(meta / release_rel_path(lay_and, 100)),
           "release/android/release_v0100.json missing");
-    check(fs::is_regular_file(meta / build_record_rel_path(lay_and, 100)),
-          "build/android/build_v0100.conf missing");
     check(fs::is_regular_file(meta / md5_sidecar_rel_path(lay_and, 100)),
           "md5/android/manifest_v0100.md5.zst missing");
 
@@ -17004,8 +16968,6 @@ void test_multi_channel_shared_cas_dedup_end_to_end() {
 
     check(fs::is_regular_file(meta / release_rel_path(lay_ios, 100)),
           "release/ios/release_v0100.json missing");
-    check(fs::is_regular_file(meta / build_record_rel_path(lay_ios, 100)),
-          "build/ios/build_v0100.conf missing");
     check(fs::is_regular_file(meta / md5_sidecar_rel_path(lay_ios, 100)),
           "md5/ios/manifest_v0100.md5.zst missing");
     check(fs::is_regular_file(meta / release_rel_path(lay_and, 100)),
@@ -17318,15 +17280,11 @@ void test_multi_root_retain_shared_pack_safety() {
         check(!fs::exists(cdn / pack_rel_path(h)),
               ("android exclusive pack must be deleted: " + pack_rel_path(h)).c_str());
     }
-    check(!fs::exists(meta / build_record_rel_path(lay_and, 100)),
-          "retired android build record must be deleted");
     check(!fs::exists(meta / md5_sidecar_rel_path(lay_and, 100)),
           "retired android md5 sidecar must be deleted");
 
     // Shared packs + iOS v100 manifest & metadata must ALL survive!
     check(fs::exists(m_ios_path), "live ios manifest must survive");
-    check(fs::exists(meta / build_record_rel_path(lay_ios, 100)),
-          "live ios build record must survive even though android v100 was retired");
     check(fs::exists(meta / md5_sidecar_rel_path(lay_ios, 100)),
           "live ios md5 sidecar must survive even though android v100 was retired");
     for (const auto& h : shared_packs) {

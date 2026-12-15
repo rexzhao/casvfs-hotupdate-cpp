@@ -49,6 +49,12 @@ duplicated option table. Later flags override earlier ones.
 on the command line or inside `@file` — in production pass them that way so plaintext secrets never
 reach shell history or a process listing.
 
+`file:<path>` is resolved against the **process working directory**, not against the `@file` that
+mentions it. Nested `@other.args` resolve relative to the referencing file, but secrets do not: they
+are resolved later, by each subcommand's own flag parser. So with `deploy/prod.args` containing
+`--key 0:file:key.hex`, run from the repository root, the path is `./key.hex` and will not be found.
+Use a path relative to where you run the CLI (`--key 0:file:deploy/key.hex`) or an absolute path.
+
 `pack` follows symlinks while walking `--in` and while processing `--file-list` (so a build pipeline
 can assemble one tree from several), which means the input directory must be controlled and trusted.
 
@@ -154,7 +160,6 @@ template flags into a shared `@layout.args` file, or pass them directly on the c
 --manifest-path manifest/<hash>.bin
 --patch-path    patch/<hash>.bin
 --release-path  release/<channel>/release_v<version>.json
---build-path    build/<channel>/build_v<version>.conf
 --md5-path      md5/<channel>/manifest_v<version>.md5.zst
 ```
 
@@ -163,9 +168,9 @@ template flags into a shared `@layout.args` file, or pass them directly on the c
     **`pack-path`, `manifest-path` and `patch-path` must use `<hash>` and nothing else** — no
     `<version>`, no `<channel>`, no width suffix. The directory prefix, separators and extension are free.
   - `<version>`: at least 4 digits (`0100`; values wider than 4 print as they are, e.g. `261029`).
-    Required in `release-path`, `build-path` and `md5-path`.
+    Required in `release-path` and `md5-path`.
   - `<channel>`: optional channel name (`[A-Za-z0-9._-]`, neither `.` nor `..`), allowed in
-    `release-path`, `build-path` and `md5-path`. When `--channel` is omitted, a standalone `<channel>`
+    `release-path` and `md5-path`. When `--channel` is omitted, a standalone `<channel>`
     directory segment collapses cleanly (e.g. `release/<channel>/release_v<version>.json` ->
     `release/release_v<version>.json`). Templates that omit `<channel>` never have a channel forcibly
     inserted.
@@ -339,12 +344,11 @@ root channel):
 
 - **Shared object pools** (`pack/`, `manifest/`, `patch/`) are content-addressed and globally shared
   across all channels without path changes.
-- **Channel-isolated version records** (`release-path`, `build-path`, `md5-path`) substitute the
-  `<channel>` placeholder in the template (built-in defaults already include `<channel>`:
-  `release/<channel>/release_v<version>.json`, `build/<channel>/build_v<version>.conf`,
-  `md5/<channel>/manifest_v<version>.md5.zst`). Omitting `--channel` collapses the standalone
-  `<channel>` directory segment; templates without `<channel>` are left untouched without forced
-  channel insertion.
+- **Channel-isolated version records** (`release-path`, `md5-path`) substitute the `<channel>`
+  placeholder in the template (built-in defaults already include `<channel>`:
+  `release/<channel>/release_v<version>.json`, `md5/<channel>/manifest_v<version>.md5.zst`).
+  Omitting `--channel` collapses the standalone `<channel>` directory segment; templates without
+  `<channel>` are left untouched without forced channel insertion.
 - **Cross-channel zero-copy deduplication**: `pack` automatically discovers the latest live release
   of every *other* channel under `--meta-dir` / `--out`, verifies each `manifest_blake3`, and indexes
   its plaintext `download_plan` headers into a read-only dedup pool (no keys from other channels

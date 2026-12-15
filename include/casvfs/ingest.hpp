@@ -223,7 +223,6 @@ struct IngestReport {
     std::string pack_path;          // first pack volume emitted by this run (if any)
     std::vector<std::string> pack_paths; // pack/<hash>.bin paths emitted by this run
     std::string release_index_path;
-    std::string build_config_path;   // build_vNNNN.conf: the settings this run used
 
     // Canonical content digests, computed from the same entry groups that get sealed. Written to
     // the release index so a client (or a build machine) can ask "is this what I already have?"

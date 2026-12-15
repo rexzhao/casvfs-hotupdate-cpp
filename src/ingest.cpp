@@ -1727,34 +1727,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     record_upload_file(
         manifest_rel_path(opts.path_layout, hash32_to_pack_hash16(out_report.manifest_hash)));
 
-    // The settings this release was built with, side-loaded next to it.
-    {
-        std::ostringstream sc;
-        sc << "# Written by the packer for v" << opts.version
-           << ": the settings this release was built with.\n"
-           << "# Inputs live in a build tree that may not exist any more; this does.\n"
-           << "version   = " << opts.version << "\n"
-           << "salt-id   = " << opts.salt_id << "\n"
-           << "min = " << opts.cdc_config.min_size << "\n"
-           << "avg = " << opts.cdc_config.avg_size << "\n"
-           << "max = " << opts.cdc_config.max_size << "\n";
-        for (const auto& pm : opts.previous_manifests) {
-            if (pm.version == opts.version) continue;
-            sc << "prev-manifest = " << pm.version << "\n";
-        }
-        const std::string snapshot_path =
-            join_layout_path(meta_dir, build_record_rel_path(opts.path_layout, opts.version));
-        if (!ensure_parent_dir(snapshot_path, out_error)) return false;
-        const std::string body = sc.str();
-        if (!VolumeStore::atomic_write_file(snapshot_path,
-                                            reinterpret_cast<const uint8_t*>(body.data()),
-                                            body.size())) {
-            out_error = "Failed to write the build record: " + snapshot_path;
-            return false;
-        }
-        out_report.build_config_path = snapshot_path;
-    }
-
     // ---------------------------------------------------------------------------------------
     // Manifest patch from the newest previous release, then the chain the client will walk.
     // ---------------------------------------------------------------------------------------

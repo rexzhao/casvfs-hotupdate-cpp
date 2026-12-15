@@ -168,7 +168,6 @@ ArgOutcome consume_layout_option(int argc, char** argv, int& i, casvfs::PathLayo
     if (a == "--pack-path")          dst = &layout.pack;
     else if (a == "--manifest-path") dst = &layout.manifest;
     else if (a == "--release-path")  dst = &layout.release;
-    else if (a == "--build-path")    dst = &layout.build;
     else if (a == "--patch-path")    dst = &layout.patch;
     else if (a == "--md5-path")      dst = &layout.md5;
     else return ArgOutcome::not_mine;
@@ -919,8 +918,7 @@ int cmd_pack(int argc, char** argv) {
     if (!channel.empty()) {
         std::cout << "  Channel:         " << channel << "\n";
     }
-    std::cout << "  Release Index:   " << rep.release_index_path << "\n"
-              << "  Build Record:    " << rep.build_config_path << "\n";
+    std::cout << "  Release Index:   " << rep.release_index_path << "\n";
     std::cout << "  Manifest:        " << rep.manifest_path << "\n"
               << "  Pack Volumes:    " << rep.pack_paths.size()
               << " (sealed=" << rep.sealed_pack_count
@@ -1239,8 +1237,11 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         uint32_t kid = 0;
         casvfs::Key32 k{};
-        if (!parse_key_arg(v, kid, k)) {
-            std::cerr << "Invalid --key (expected id:64hex)\n";
+        std::string sec_err;
+        if (!parse_key_arg(v, kid, k, &sec_err)) {
+            std::cerr << "Invalid --key ("
+                      << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                      << ")\n";
             return ArgOutcome::bad_value;
         }
         out.keys.emplace_back(kid, k);
@@ -1872,7 +1873,13 @@ int cmd_dump(int argc, char** argv) {
         } else if (a == "--key") {
             const char* v = need_val(); if (!v) return 1;
             uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(v, kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            std::string sec_err;
+            if (!parse_key_arg(v, kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
+                return 1;
+            }
             keys.emplace_back(kid, k);
         } else {
             std::cerr << "Unknown option: " << a << "\n";
@@ -1957,7 +1964,13 @@ int cmd_ls(int argc, char** argv) {
         else if (a == "--status") show_status = true;
         else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            std::string sec_err;
+            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
+                return 1;
+            }
             keys.emplace_back(kid, k);
         } else {
             std::cerr << "Unknown option for ls: " << a << "\n";
@@ -2026,8 +2039,11 @@ int cmd_activate(int argc, char** argv) {
         else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0;
             casvfs::Key32 k{};
-            if (!parse_key_arg(argv[++i], kid, k)) {
-                std::cerr << "Invalid --key (expected id:64hex)\n";
+            std::string sec_err;
+            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
                 return 1;
             }
             keys.emplace_back(kid, k);
@@ -2164,8 +2180,11 @@ int cmd_gc(int argc, char** argv) {
         } else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0;
             casvfs::Key32 k{};
-            if (!parse_key_arg(argv[++i], kid, k)) {
-                std::cerr << "Invalid --key (expected id:64hex)\n";
+            std::string sec_err;
+            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
                 return 1;
             }
             keys.emplace_back(kid, k);
@@ -2273,7 +2292,13 @@ int cmd_inspect(int argc, char** argv) {
         if (a == "--manifest" && i + 1 < argc) mpath = argv[++i];
         else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0; casvfs::Key32 k{};
-            if (!parse_key_arg(argv[++i], kid, k)) { std::cerr << "Invalid --key\n"; return 1; }
+            std::string sec_err;
+            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
+                return 1;
+            }
             kr.set_key(kid, k);
         } else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
                    lo != ArgOutcome::not_mine) {
@@ -2847,7 +2872,6 @@ int cmd_retain(int argc, char** argv) {
             casvfs::parse_manifest_rel_path(layout, rel, h) ||
             casvfs::parse_patch_rel_path(layout, rel, h) ||
             casvfs::parse_release_rel_path(layout, rel, v) ||
-            casvfs::parse_build_record_rel_path(layout, rel, v) ||
             casvfs::parse_md5_sidecar_rel_path(layout, rel, v)) {
             return true;
         }
@@ -2855,7 +2879,6 @@ int cmd_retain(int argc, char** argv) {
             if (ch.empty()) continue;
             const casvfs::PathLayout ch_layout = casvfs::apply_channel_to_layout(layout, ch);
             if (casvfs::parse_release_rel_path(ch_layout, rel, v) ||
-                casvfs::parse_build_record_rel_path(ch_layout, rel, v) ||
                 casvfs::parse_md5_sidecar_rel_path(ch_layout, rel, v)) {
                 return true;
             }
@@ -2983,29 +3006,7 @@ int cmd_retain(int argc, char** argv) {
         }
     }
 
-    // 3d. Orphaned build records under effective_meta_dir (root + all channel subdirs).
-    {
-        std::vector<casvfs::ChannelScannedFile> entries;
-        std::string scan_err;
-        if (!casvfs::scan_layout_files_with_channels(effective_meta_dir, layout.build, entries,
-                                                     scan_err)) {
-            std::cerr << scan_err << "; refusing to delete anything\n";
-            return 1;
-        }
-        for (const auto& entry : entries) {
-            const casvfs::PathLayout ch_layout =
-                casvfs::apply_channel_to_layout(layout, entry.channel);
-            uint32_t ver = 0;
-            if (!casvfs::parse_build_record_rel_path(ch_layout, entry.rel, ver)) continue;
-            if (live_channel_versions.count(ChannelVersion{entry.channel, ver}) != 0) continue;
-            if (!seen_deletable_full.insert(entry.full).second) continue;
-            const std::string reason = casvfs::release_rel_path(ch_layout, ver) + " absent";
-            deletable.push_back(
-                SweepEntry{entry.rel, entry.full, stat_bytes(entry.full), reason, "meta"});
-        }
-    }
-
-    // 3e. Orphaned md5 sidecars under effective_meta_dir (root + all channel subdirs).
+    // 3d. Orphaned md5 sidecars under effective_meta_dir (root + all channel subdirs).
     {
         std::vector<casvfs::ChannelScannedFile> entries;
         std::string scan_err;

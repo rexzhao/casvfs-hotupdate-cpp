@@ -46,6 +46,8 @@ cmake --build build\msvc-zstd --config Release
 
 参数文件里直接写普通的 CLI flag（类似 gcc/clang/curl 的 `@file`），空格或换行分隔，`#` 注释，单双引号保护空格与 `#`，文件内嵌套 `@other` 相对当前文件解析，后出现的参数覆盖先出现的。支持可选的 `[cmd]` / `[cmd1, cmd2]` / `[global]` 分段（文件顶部默认全局生效），可以把所有命令的特定 flag 和公共 flag 写在同一份文件里，无需维护重复的选项表。`--salt`、`--key <id>:<secret>`、`--domain-rule` 均直接支持 `file:<path>` 和 `env:<NAME>`——生产环境应优先使用这两种间接引用，避免明文密钥出现在命令行历史或进程列表中。
 
+`file:<path>` 是相对**进程当前工作目录**解析的，不是相对提到它的那个 `@file`。嵌套的 `@other.args` 以引用者为基准，密钥不是：密钥是后续各子命令解析自己的 flag 时才读的。所以在仓库根执行 `casvfs_cli pack @deploy/prod.args`、而 `deploy/prod.args` 里写 `--key 0:file:key.hex` 时，它找的是 `./key.hex`，不是 `deploy/key.hex`。按执行目录写相对路径（`--key 0:file:deploy/key.hex`）或用绝对路径。
+
 `pack` 遍历 `--in` 目录及处理 `--file-list` 时会跟随符号链接（便于构建流水线拼装资源树），因此打包输入目录应为受控可信目录。
 
 ```
@@ -130,7 +132,6 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
 --manifest-path manifest/<hash>.bin
 --patch-path    patch/<hash>.bin
 --release-path  release/<channel>/release_v<version>.json
---build-path    build/<channel>/build_v<version>.conf
 --md5-path      md5/<channel>/manifest_v<version>.md5.zst
 ```
 
@@ -138,8 +139,8 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
 
 - **可用占位符与默认最小补零宽度**：
   - `<hash>`：内容寻址哈希（32 位小写十六进制，BLAKE3 前 16 字节）。**`pack-path`、`manifest-path`、`patch-path` 必须且只能使用 `<hash>`**，不可混用 `<version>` / `<channel>` 等其它占位符，不可带宽度说明；目录前缀、分隔符、扩展名均可自定。
-  - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），`release-path`、`build-path`、`md5-path` 必填。
-  - `<channel>`：可选通道名占位符（允许 `[A-Za-z0-9._-]` 且非 `.`/`..`），可用于 `release-path`、`build-path`、`md5-path`。未传 `--channel` 时，独立目录段 `<channel>` 自动折叠（如 `release/<channel>/release_v<version>.json` -> `release/release_v<version>.json`）；若模板本身未写 `<channel>`，则永远不会强制插入通道目录。
+  - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），`release-path`、`md5-path` 必填。
+  - `<channel>`：可选通道名占位符（允许 `[A-Za-z0-9._-]` 且非 `.`/`..`），可用于 `release-path`、`md5-path`。未传 `--channel` 时，独立目录段 `<channel>` 自动折叠（如 `release/<channel>/release_v<version>.json` -> `release/release_v<version>.json`）；若模板本身未写 `<channel>`，则永远不会强制插入通道目录。
 - **自定义补零宽度**：支持 `<version:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零。
 - **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），六个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
 
@@ -275,7 +276,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 多个平台或发布通道可以通过 `--channel <name>`（仅允许 `[A-Za-z0-9._-]` 且非 `.` / `..`；省略则使用默认根目录）共享同一个 `--out ./cdn` 对象池：
 
 - **对象池全局共享**：`pack/`、`manifest/`、`patch/` 均为内容寻址不可变对象，跨通道共享同一目录。
-- **版本记录按模板 `<channel>` 占位符隔离**：默认模板自带 `<channel>`（`release/<channel>/release_v<version>.json`、`build/<channel>/build_v<version>.conf`、`md5/<channel>/manifest_v<version>.md5.zst`）；传入 `--channel` 时替换占位符，未传 `--channel` 时独立 `<channel>` 目录段自动折叠；若用户在模板中省略 `<channel>`，也不会被强制插入通道段。
+- **版本记录按模板 `<channel>` 占位符隔离**：默认模板自带 `<channel>`（`release/<channel>/release_v<version>.json`、`md5/<channel>/manifest_v<version>.md5.zst`）；传入 `--channel` 时替换占位符，未传 `--channel` 时独立 `<channel>` 目录段自动折叠；若用户在模板中省略 `<channel>`，也不会被强制插入通道段。
 - **跨通道零拷贝去重**：`pack` 自动扫描 `--meta-dir` / `--out` 下其他所有通道的最新存活 `release_v*.json`，校验 `manifest_blake3` 后直接读取明文 `download_plan` 建立只读共享去重池（**完全不需要其他通道密钥**）。命中的 chunk 直接引用已有 `pack/<32hex>.bin`，不写入新分卷也不重复进入 `upload_files`，且绝不污染本通道的版本号、补丁链、rollup 或 carry-over 状态。
 
 ```bash

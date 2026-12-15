@@ -3,8 +3,8 @@
 //
 // Any CLI argument starting with `@` (other than a bare `"@"`) is replaced in-place by the
 // whitespace-separated flag tokens read from that file — the same model as gcc/clang/curl `@file`.
-// There is no separate config schema, no section syntax, and no duplicated option table: every
-// token inside an `@file` flows straight into the normal CLI flag parsers.
+// There is no separate config schema and no duplicated option table: every token inside an `@file`
+// flows straight into the normal CLI flag parsers.
 //
 // File syntax:
 //   - Plain CLI flags and values separated by spaces, tabs, or newlines (UTF-8; optional BOM).
@@ -19,6 +19,12 @@
 //     and `\\` unescape to `"` and `\`; other backslashes stay literal so Windows paths work as-is.
 //   - Nested `@other.args` tokens are supported (relative paths resolve next to the referencing file)
 //     with cycle and depth guards. Each nested file starts in global scope.
+//
+// `file:PATH` secrets (`--key 0:file:key.hex`) are resolved later, by each subcommand's own flag
+// parser, so PATH is relative to the process working directory - NOT to the `@file` that mentions
+// it. Expand-time rewriting cannot fix this without coupling secret resolution to response-file
+// expansion, so it is documented instead: put next to your args file and pass `@deploy/prod.args`
+// with `--key 0:file:deploy/key.hex`, or use an absolute path.
 //
 // Header-only so the CLI and its unit test share one implementation.
 #include "../src/fs_utf8.hpp"

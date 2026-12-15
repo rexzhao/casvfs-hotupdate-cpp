@@ -94,7 +94,6 @@ struct PathLayout {
     std::string pack     = "pack/<hash>.bin";
     std::string manifest = "manifest/<hash>.bin";
     std::string release  = "release/<channel>/release_v<version>.json";
-    std::string build    = "build/<channel>/build_v<version>.conf";
     std::string patch    = "patch/<hash>.bin";
     std::string md5      = "md5/<channel>/manifest_v<version>.md5.zst";
 };
@@ -518,11 +517,6 @@ inline std::string release_rel_path(const PathLayout& layout, uint32_t version) 
                                         {{"version", version}});
 }
 
-inline std::string build_record_rel_path(const PathLayout& layout, uint32_t version) {
-    return detail::render_path_template(detail::resolve_channel_in_template(layout.build, {}),
-                                        {{"version", version}});
-}
-
 inline std::string md5_sidecar_rel_path(const PathLayout& layout, uint32_t version) {
     return detail::render_path_template(detail::resolve_channel_in_template(layout.md5, {}),
                                         {{"version", version}});
@@ -576,7 +570,6 @@ inline bool apply_channel_to_layout(PathLayout& layout,
                                     std::string& err) {
     if (!channel.empty() && !validate_channel_name(channel, err)) return false;
     layout.release = detail::resolve_channel_in_template(layout.release, channel);
-    layout.build   = detail::resolve_channel_in_template(layout.build, channel);
     layout.md5     = detail::resolve_channel_in_template(layout.md5, channel);
     return true;
 }
@@ -602,9 +595,6 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
     if (!validate_version_path_template(layout.release, "release-path", err)) {
         return false;
     }
-    if (!validate_version_path_template(layout.build, "build-path", err)) {
-        return false;
-    }
     if (!validate_version_path_template(layout.md5, "md5-path", err)) {
         return false;
     }
@@ -619,7 +609,6 @@ inline bool validate_layout(const PathLayout& layout, std::string& err) {
             {"manifest-path", manifest_rel_path(resolved, sample_hash)},
             {"patch-path",    patch_rel_path(resolved, sample_hash)},
             {"release-path",  release_rel_path(resolved, 100)},
-            {"build-path",    build_record_rel_path(resolved, 100)},
             {"md5-path",      md5_sidecar_rel_path(resolved, 100)},
         };
         for (size_t i = 0; i < samples.size(); ++i) {
@@ -651,10 +640,6 @@ inline std::string patch_rel_path(const PackHash16& hash) {
 inline std::string release_rel_path(uint32_t version) {
     static const PathLayout layout{};
     return release_rel_path(layout, version);
-}
-inline std::string build_record_rel_path(uint32_t version) {
-    static const PathLayout layout{};
-    return build_record_rel_path(layout, version);
 }
 inline std::string md5_sidecar_rel_path(uint32_t version) {
     static const PathLayout layout{};
@@ -813,15 +798,6 @@ inline bool parse_release_rel_path(const PathLayout& layout, const std::string& 
 inline bool parse_release_rel_path(const std::string& path, uint32_t& out_version) {
     static const PathLayout layout{};
     return parse_release_rel_path(layout, path, out_version);
-}
-
-inline bool parse_build_record_rel_path(const PathLayout& layout, const std::string& path,
-                                        uint32_t& out_version) {
-    return detail::parse_single_version_template(layout.build, path, out_version);
-}
-inline bool parse_build_record_rel_path(const std::string& path, uint32_t& out_version) {
-    static const PathLayout layout{};
-    return parse_build_record_rel_path(layout, path, out_version);
 }
 
 inline bool parse_md5_sidecar_rel_path(const PathLayout& layout, const std::string& path,
