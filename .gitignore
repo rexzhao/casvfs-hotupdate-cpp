@@ -27,3 +27,8 @@ casvfs_*/
 # Python bytecode from running the build scripts locally.
 __pycache__/
 *.pyc
+
+# Build output of the C# compile check (tests/unity).
+tests/unity/bin/
+tests/unity/obj/
+tests/unity/NuGet/

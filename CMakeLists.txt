@@ -95,13 +95,19 @@ if(CASVFS_USE_SYSTEM_ZSTD)
                 "-Dzstd_DIR at a prefix. Without the option the bundled copy is used and nothing "
                 "has to be installed.")
         endif()
-        # Link by name, not by the absolute path find_library just returned. casvfs_static exports
+        # Link by name, not by the absolute path find_library just returned: casvfs_static exports
         # its link dependencies PUBLIC, so that path would be written into casvfsTargets.cmake and
         # the installed package would resolve zstd only on the machine that built it. The bare name
-        # goes through the consumer's normal library search path - which is where a distro's
-        # libzstd lives, and the reason this fallback exists at all.
+        # goes through the normal library search path - which is where a distro's libzstd lives,
+        # and the reason this fallback exists at all.
         list(APPEND CASVFS_EXTRA_LIBS zstd)
         set(CASVFS_ZSTD_INCLUDES ${ZSTD_INC})
+        # The bare name only resolves if its directory is searched, and a zstd in a prefix the
+        # compiler does not look at by default would otherwise fail to link this build itself.
+        # PRIVATE on purpose: a link directory added to the export would reintroduce exactly the
+        # machine-specific path the paragraph above avoids.
+        get_filename_component(CASVFS_ZSTD_LIB_DIR "${ZSTD_LIB}" DIRECTORY)
+        set(CASVFS_ZSTD_LINK_DIRS ${CASVFS_ZSTD_LIB_DIR})
     endif()
     # A zstd from a foreign toolchain prefix brings that toolchain's C runtime headers with it.
     # MSVC then takes stdint.h / corecrt.h from there and dies inside vcruntime.h with
@@ -182,6 +188,9 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
             ${CASVFS_ZSTD_INCLUDES}
     )
     target_compile_definitions(casvfs_shared PRIVATE CASVFS_EXPORTS ${CASVFS_EXTRA_DEFS})
+    if(CASVFS_ZSTD_LINK_DIRS)
+        target_link_directories(casvfs_shared PRIVATE ${CASVFS_ZSTD_LINK_DIRS})
+    endif()
     target_link_libraries(casvfs_shared PRIVATE ${CASVFS_EXTRA_LIBS})
     # No optimisation flag here: -O2 /O2 hardcoded in the target overrides whatever the
     # build type chose, so a Debug build silently came out optimised and a RelWithDebInfo
@@ -224,6 +233,9 @@ if(CASVFS_BUILD_STATIC)
     # CASVFS_EXTRA_DEFS is PUBLIC, not PRIVATE: a consumer that compiles a header without the
     # flags it was built with disagrees with the library it links.
     target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC ${CASVFS_EXTRA_DEFS})
+    if(CASVFS_ZSTD_LINK_DIRS)
+        target_link_directories(casvfs_static PRIVATE ${CASVFS_ZSTD_LINK_DIRS})
+    endif()
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
     # PRIVATE: CMake folds an OBJECT library's objects into this archive, so a consumer of
     # libcasvfs.a already has zstd and cJSON inside it and needs nothing else. PUBLIC would put
@@ -403,10 +415,33 @@ if(_casvfs_exported_targets)
     if(CASVFS_USE_SYSTEM_ZSTD)
         set(CASVFS_ZSTD_CONFIG_DEPENDENCY
 "# This package was built with CASVFS_USE_SYSTEM_ZSTD=ON, so libzstd is a dependency of the
-# consumer. The bare -lzstd recorded in the export is enough for a distro package; resolving the
-# imported target here additionally makes an external prefix work.
+# consumer and has to be present, not merely look present.
+#
+# The export may name zstd::libzstd_static / zstd::libzstd_shared, in which case the imported
+# target has to exist before casvfsTargets.cmake is included - otherwise CMake fails inside that
+# file with an error about an undefined target, which points at the wrong place. When the export
+# instead names the bare library, the linker resolves it through its normal search paths.
 if(NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared)
     find_package(zstd QUIET)
+endif()
+if(NOT TARGET zstd::libzstd_static AND NOT TARGET zstd::libzstd_shared)
+    find_library(CASVFS_ZSTD_LIBRARY NAMES zstd libzstd)
+    if(NOT CASVFS_ZSTD_LIBRARY)
+        set(casvfs_FOUND FALSE)
+        set(casvfs_NOT_FOUND_MESSAGE
+            \"casvfs was built with CASVFS_USE_SYSTEM_ZSTD=ON and needs libzstd, which was not found. Install it, or use a build of casvfs that bundles zstd.\")
+        return()
+    endif()
+    get_filename_component(_casvfs_zstd_lib_dir \"\${CASVFS_ZSTD_LIBRARY}\" DIRECTORY)
+    foreach(_casvfs_tgt casvfs::casvfs_shared casvfs::casvfs_static)
+        if(TARGET \${_casvfs_tgt})
+            set_property(TARGET \${_casvfs_tgt} APPEND PROPERTY
+                INTERFACE_LINK_DIRECTORIES \"\${_casvfs_zstd_lib_dir}\")
+        endif()
+    endforeach()
+    unset(_casvfs_zstd_lib_dir)
+    unset(_casvfs_zstd_library)
+    unset(_casvfs_tgt)
 endif()")
     else()
         set(CASVFS_ZSTD_CONFIG_DEPENDENCY

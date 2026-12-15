@@ -168,7 +168,10 @@ public:
     // on-disk state exists but cannot be read: starting empty would let GC reclaim everything the
     // file still references. Keys are not on disk and never were, so init() knows nothing about
     // them - the host calls add_key() before activating.
-    bool init();
+    // Opens the store and adopts whatever release is already present. `why`, when given, receives a
+    // specific reason on failure - the C ABI surfaces it through casvfs_last_error(), and a host
+    // that gets a null engine back with an empty reason has nothing to log or to act on.
+    bool init(std::string* why = nullptr);
 
     // Keyring, memory only. There is no keyring file: a host that wants keys back after a restart
     // writes them where it already keeps secrets, and one that must not (an event key) simply

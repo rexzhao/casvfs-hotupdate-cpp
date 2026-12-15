@@ -11,6 +11,19 @@
 - **磁盘只有一个真值。** `current_manifest.bin`（`CMNF` fmt 13）是客户端唯一的版本持久化文件，与 CDN 发布的 `manifest/<32hex>.bin` 采用 **100% 相同的字节格式**。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 通过完全无密钥的分片合并把 `base + patches` 合成标准 `CMNF` fmt 13（强制校验 `BLAKE3 == target_manifest_blake3`，与服务端全量打包结果逐字节完全一致）并原子写回 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
 - **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
 
+### 两套解码器，以及它们分歧的地方
+
+一个 shard 的明文有两种解法。`deserialize_file_entries()` 产出 `FileEntry`，每个 tag 引用占一个
+`std::string`；`deserialize_file_entries_compact()` 把引用存成 shard 自身 tag 表里的 `uint16_t`
+下标。运行时——挂载、计划、读取——一律走 compact 版，这也是 25 万文件的版本能只占 15 MB 的原因。
+legacy 版服务于打包器、`open_shard()` / `load_release_snapshot()`，以及那些想直接拿到 `FileEntry`
+来断言的测试。
+
+legacy 版每个 tag 引用都要分配一个字符串，因此它带一个 tag 内存预算（`4 × payload + 64 KiB`），
+而 compact 版不需要、也不施加这个预算。**打包器刻意不镜像这个预算**：一个带很多长且广泛共享 tag
+的版本可以超出它两个百分点，运行时照样读得好好的。镜像它就会拒绝客户端接受的 manifest。这个后果
+直说而不遮掩：那些公共入口会拒绝运行时可用的版本。它们是给工具和检查用的，不在服务路径上。
+
 ## 模块
 
 | 模块 | 实现文件 | 设计要点 |

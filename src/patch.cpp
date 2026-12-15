@@ -161,6 +161,11 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
             return false;
         }
     }
+    // A patch carries shards of its own, and those never pass through the CMNF reader - so this is
+    // the only place a bound on their aggregate plaintext can be applied before a merge composes
+    // them with the base. Without it a small CPAT can name a large amount of compressed data and
+    // have it inflated during activation.
+    if (!manifest_plain_total_within_budget(p.new_shards)) return false;
     if (!r.at_end()) return false;
     if (!validate_patch_structure(p)) return false;
 

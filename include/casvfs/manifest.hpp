@@ -48,6 +48,14 @@ constexpr uint32_t kMaxManifestShards     = 1000000u;
 // few tens of megabytes - so the ceiling never touches legitimate input.
 constexpr uint64_t kMaxManifestPlainTotalBytes = 1024ull * 1024ull * 1024ull;
 
+// Whether a set of shards stays inside the aggregate plaintext budget.
+//
+// Shared by the CMNF reader, the CMNF writer, the CPAT reader and the activation path on purpose:
+// the bound is a security boundary, and a boundary enforced in only one of the four places is a
+// boundary an attacker chooses the other three to cross. Declared here rather than duplicated so
+// the four cannot drift apart.
+bool manifest_plain_total_within_budget(const std::vector<ManifestEnvelope>& shards);
+
 // Sorted-CDC deterministic envelope sharding parameters (zero-config, fixed across builds).
 // Within each key_id, FileEntries sorted strictly ascending by UTF-8 virtual_path are cut at
 // index i when:

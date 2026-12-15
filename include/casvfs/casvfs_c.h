@@ -166,12 +166,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engi
  *
  * Order matters with plans and downloads:
  *   1. casvfs_plan_build() a plan, and keep it alive while its ranges are being downloaded.
- *   2. casvfs_commit_chunks() with the bytes that came back. Committing is explicit - nothing is
- *      buffered in memory waiting for the session to end, so a session that ends with downloaded
- *      bytes never committed does not discard them silently: those chunks simply were never
- *      stored, and the plan's ranges stay outstanding.
- *   3. casvfs_plan_destroy() the plan.
- *   4. casvfs_end_update_session().
+ *   2. casvfs_plan_commit_range() for each range whose bytes came back.
+ *   3. casvfs_plan_flush() to push the buffered chunks to the store.
+ *   4. casvfs_plan_destroy().
+ *   5. casvfs_end_update_session().
+ *
+ * Steps 3 and 4 overlap by design. casvfs_plan_commit_range() verifies each chunk's hash and keeps
+ * the verified bytes in the plan, writing them to the store once about CASVFS_PLAN_FLUSH_BYTES has
+ * accumulated or the caller asks. That buffering is what makes a burst of small ranges cost one
+ * write instead of thousands - but it means a plan can hold data after the last commit.
+ *
+ * casvfs_plan_destroy() writes whatever is still buffered, and this function refuses to end the
+ * session while any live plan still holds unwritten bytes (CASVFS_ERR_BUSY, with
+ * casvfs_last_error() naming the count). So destroying the plan before ending the session is safe,
+ * and ending the session first is reported rather than silently losing downloads.
+ *
  * A plan that has not been built refuses to build after the session ends, returning
  * CASVFS_ERR_INVALID_ARG with casvfs_last_error() naming the reason. A plan that was already built
  * keeps serving its range list, which is plain data and stays valid until casvfs_plan_destroy(). */
@@ -374,7 +383,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
  * far from the cause. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan);
 
-/* Releases the handle, writing anything still buffered first. Never throws. */
+/* Releases the handle, writing anything still buffered first. Never throws.
+ *
+ * Safe to call before casvfs_end_update_session() and is the recommended order: the session must
+ * still be active for the buffered chunks to be writable. If the engine was destroyed already,
+ * there is nothing left to write to and the buffer is dropped silently - so call this first. */
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 
 /* Error codes */

@@ -339,15 +339,19 @@ bool CasVfs::load_current_manifest_locked(Manifest& out) const {
     return load_manifest_file(current_manifest_source_path_, out);
 }
 
-bool CasVfs::init() {
-    bool store_ok = store_.init();
+bool CasVfs::init(std::string* why) {
+    const bool store_ok = store_.init();
 
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    auto fail = [this]() {
+    auto fail = [this, why](std::string reason) {
         init_failed_ = true;
+        if (why != nullptr) *why = std::move(reason);
         return false;
     };
-    if (!store_ok) return fail();
+    if (!store_ok) {
+        return fail("cannot open the storage directory '" + cfg_.storage_dir +
+                    "' for writing; check that it exists and is writable");
+    }
 
     Manifest next_release{};
     Hash32 next_hash{};
@@ -357,7 +361,11 @@ bool CasVfs::init() {
     {
         const std::string p = current_manifest_path(cfg_.storage_dir);
         const ManifestLoad st = read_manifest_file_with_hash(p, next_release, next_hash);
-        if (st == ManifestLoad::Unreadable) return fail();
+        if (st == ManifestLoad::Unreadable) {
+            return fail("'" + p +
+                        "' is present but cannot be read as a manifest; it is damaged or was "
+                        "written by an incompatible build");
+        }
         if (st == ManifestLoad::Loaded) {
             has_next_release = true;
             next_source_path = p;
@@ -369,7 +377,11 @@ bool CasVfs::init() {
         Hash32 seed_hash{};
         const std::string seed_p = current_manifest_path(cfg_.seed_dir);
         const ManifestLoad seed_st = read_manifest_file_with_hash(seed_p, seed_release, seed_hash);
-        if (seed_st == ManifestLoad::Unreadable) return fail();
+        if (seed_st == ManifestLoad::Unreadable) {
+            return fail("'" + seed_p +
+                        "' is present but cannot be read as a manifest; the seed directory is "
+                        "damaged or was written by an incompatible build");
+        }
 
         bool adopt_seed = false;
         if (seed_st == ManifestLoad::Loaded) {
@@ -999,6 +1011,15 @@ bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
     CompactOpenedManifest opened{};
     size_t shards_seen   = 0;
     size_t shards_opened = 0;
+
+    // The merge composes shards from the base manifest and from every patch in the chain, and the
+    // per-manifest bounds each of those passed do not bound the sum. This is the last point before
+    // the shards are inflated, so it is where the composite budget has to be applied.
+    if (!manifest_plain_total_within_budget(merged.shards)) {
+        return fail("the merged target declares more than " +
+                    std::to_string(kMaxManifestPlainTotalBytes / (1024ull * 1024ull)) +
+                    " MiB of plaintext across its shards");
+    }
 
     for (const auto& sh : merged.shards) {
         ++shards_seen;

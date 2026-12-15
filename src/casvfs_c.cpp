@@ -9,9 +9,19 @@
 #include <sstream>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
+
+struct casvfs_plan; // defined below; the engine only holds pointers
 
 struct casvfs_engine {
     std::shared_ptr<casvfs::CasVfs> impl;
+
+    // Plans created on this engine, so casvfs_end_update_session() can refuse while one of them
+    // still holds verified chunks that have not reached the store. Without this a host that ends
+    // the session before destroying its plans loses up to CASVFS_PLAN_FLUSH_BYTES of downloads it
+    // was told had been committed.
+    std::mutex                              plans_mu;
+    std::unordered_set<casvfs_plan*>        plans;
 };
 
 struct casvfs_file {
@@ -235,11 +245,22 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
 
         auto engine = std::make_unique<casvfs_engine>();
         engine->impl = std::make_shared<casvfs::CasVfs>(cfg);
-        if (!engine->impl->init()) {
+        std::string why;
+        if (!engine->impl->init(&why)) {
+            // A host that gets a null engine with no reason has nothing to log, and an
+            // unwritable storage directory is exactly when the reason matters most.
+            note_failure(why.empty() ? "the engine could not be initialised" : why);
             return nullptr;
         }
         return engine.release();
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory while creating the engine");
+        return nullptr;
+    } catch (const std::exception& e) {
+        note_failure(std::string("creating the engine failed: ") + e.what());
+        return nullptr;
     } catch (...) {
+        note_failure("creating the engine failed for an unknown reason");
         return nullptr;
     }
 }
@@ -263,17 +284,38 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
 
         auto engine = std::make_unique<casvfs_engine>();
         engine->impl = std::make_shared<casvfs::CasVfs>(cfg);
-        if (!engine->impl->init()) {
+        std::string why;
+        if (!engine->impl->init(&why)) {
+            // A host that gets a null engine with no reason has nothing to log, and an
+            // unwritable storage directory is exactly when the reason matters most.
+            note_failure(why.empty() ? "the engine could not be initialised" : why);
             return nullptr;
         }
         return engine.release();
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory while creating the engine");
+        return nullptr;
+    } catch (const std::exception& e) {
+        note_failure(std::string("creating the engine failed: ") + e.what());
+        return nullptr;
     } catch (...) {
+        note_failure("creating the engine failed for an unknown reason");
         return nullptr;
     }
 }
 
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine) {
     ErrorScope scope;
+    if (engine == nullptr) return;
+    // Plans may outlive the engine - the header documents destroying the engine first as
+    // acceptable - so their back-pointer has to be cleared before the engine goes away.
+    // casvfs_plan_destroy() and casvfs_end_update_session() both read it, and a plan that kept
+    // pointing at the freed engine would write into it.
+    {
+        std::lock_guard<std::mutex> guard(engine->plans_mu);
+        for (casvfs_plan* plan : engine->plans) plan->engine = nullptr;
+        engine->plans.clear();
+    }
     delete engine;
 }
 
@@ -343,7 +385,14 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* mani
         // tell a re-pack of the same version from the release it replaced.
         t->value->base_digest = casvfs::blake3_hash(manifest_bytes, manifest_len);
         return t;
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory while parsing the manifest");
+        return nullptr;
+    } catch (const std::exception& e) {
+        note_failure(std::string("parsing the manifest failed: ") + e.what());
+        return nullptr;
     } catch (...) {
+        note_failure("parsing the manifest failed for an unknown reason");
         return nullptr;
     }
 }
@@ -369,7 +418,14 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine
         }
         *t->value = std::move(mounted);
         return t;
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory while adopting the mounted release");
+        return nullptr;
+    } catch (const std::exception& e) {
+        note_failure(std::string("reading the mounted release failed: ") + e.what());
+        return nullptr;
     } catch (...) {
+        note_failure("reading the mounted release failed for an unknown reason");
         return nullptr;
     }
 }
@@ -453,6 +509,26 @@ CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engi
 CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
+
+    // Refuse while a plan still holds verified chunks that have not reached the store.
+    //
+    // commit_downloaded_chunks() refuses to run outside a session, so ending the session first
+    // makes those bytes unwritable - and casvfs_plan_destroy() could then only drop them. Up to
+    // CASVFS_PLAN_FLUSH_BYTES of downloads the host was told had been committed would vanish.
+    // Reporting it is much better than losing it: the host calls casvfs_plan_flush() and retries.
+    {
+        std::lock_guard<std::mutex> guard(engine->plans_mu);
+        for (casvfs_plan* plan : engine->plans) {
+            std::lock_guard<std::mutex> commit_guard(plan->commit_mu);
+            if (plan->pending_bytes == 0) continue;
+            return fail(CASVFS_ERR_BUSY,
+                        "a plan still holds " + std::to_string(plan->pending_bytes) +
+                            " verified byte(s) that have not been written to the store; call "
+                            "casvfs_plan_flush() (or casvfs_plan_destroy() while the session is "
+                            "active) before casvfs_end_update_session()");
+        }
+    }
+
     CASVFS_GUARD_BEGIN
         return engine->impl->end_update_session(true) ? CASVFS_OK : CASVFS_ERR_INVALID_ARG;
     CASVFS_GUARD_END
@@ -561,8 +637,19 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
         plan->target_cache = target->cache_box;
         plan->filter       = casvfs::SyncFilter{};
         plan->opts         = casvfs::SyncPlanOptions{};
+        {
+            std::lock_guard<std::mutex> guard(engine->plans_mu);
+            engine->plans.insert(plan.get());
+        }
         return plan.release();
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory while creating the plan");
+        return nullptr;
+    } catch (const std::exception& e) {
+        note_failure(std::string("creating the plan failed: ") + e.what());
+        return nullptr;
     } catch (...) {
+        note_failure("creating the plan failed for an unknown reason");
         return nullptr;
     }
 }
@@ -853,8 +940,17 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     ErrorScope scope;
     if (plan == nullptr) return;
-    // Anything still buffered is written before the handle goes away if the engine is still alive
-    // and inside an active update session. Session lifetime belongs to the caller.
+    // Deregister first, so a concurrent casvfs_end_update_session() stops treating this plan as
+    // holding data.
+    casvfs_engine_t* engine = plan->engine;
+    if (engine != nullptr) {
+        std::lock_guard<std::mutex> guard(engine->plans_mu);
+        engine->plans.erase(plan);
+    }
+    // Anything still buffered is written before the handle goes away, whenever that is still
+    // possible. casvfs_end_update_session() refuses to end while a registered plan is holding
+    // bytes, so reaching here with pending data and no session means the caller destroyed the
+    // engine first - in which case there is nothing left to write to.
     try {
         if (auto impl = plan->impl_weak.lock()) {
             if (impl->in_update_session()) {
@@ -863,7 +959,7 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
             }
         }
     } catch (...) {
-        // Deliberately swallowed: there is no way to report it and the handle is going away
+        // Deliberately swallowed: the return type is void, and the handle is going away
         // regardless. A caller that needs to know must call casvfs_plan_flush.
     }
     delete plan;
@@ -889,7 +985,15 @@ CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
         f->owner     = engine;
         f->impl_weak = engine->impl;
         return f.release();
+    } catch (const std::bad_alloc&) {
+        note_failure("out of memory while opening '" + std::string(virtual_path) + "'");
+        return nullptr;
+    } catch (const std::exception& e) {
+        note_failure("opening '" + std::string(virtual_path) + "' failed: " + e.what());
+        return nullptr;
     } catch (...) {
+        note_failure("opening '" + std::string(virtual_path) +
+                     "' failed for an unknown reason");
         return nullptr;
     }
 }

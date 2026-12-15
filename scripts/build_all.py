@@ -223,8 +223,10 @@ def build_windows(args):
         rel = build_dir
 
     produced = []
+    # MinGW prefixes archives with "lib" and appends ".a", so the static library arrives as
+    # libcasvfs_static.a - a name MSVC never produces and the list below would have missed.
     for name in ["casvfs.dll", "libcasvfs.dll", "casvfs.lib", "casvfs_static.lib",
-                 "libcasvfs.dll.a", "libcasvfs.a", "casvfs_cli.exe"]:
+                 "libcasvfs_static.a", "libcasvfs.dll.a", "libcasvfs.a", "casvfs_cli.exe"]:
         p = rel / name
         if p.exists():
             shutil.copy2(p, dist_dir / p.name)
@@ -234,7 +236,8 @@ def build_windows(args):
     # Both the import library and the static one: a consumer may want either, and shipping only
     # the DLL leaves anyone building against the static library stuck.
     have_import = any(n in produced for n in ("casvfs.lib", "libcasvfs.dll.a"))
-    have_static = any(n in produced for n in ("casvfs_static.lib", "libcasvfs.a"))
+    have_static = any(n in produced for n in ("casvfs_static.lib", "libcasvfs_static.a",
+                                              "libcasvfs.a"))
     if not have_import:
         sys.exit(f"Error: {dist_dir} has no import library (casvfs.lib / libcasvfs.dll.a).")
     if not have_static:

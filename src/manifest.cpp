@@ -975,6 +975,10 @@ std::vector<uint8_t> serialize_manifest_internal(const Manifest& m,
     if (out_shard_keys) out_shard_keys->clear();
     if (m.shards.size() > kMaxManifestShards) return {};
     if (!validate_pack_table(m.pack_table)) return {};
+    // The writer enforces the reader's aggregate budget. Without this the packer could publish a
+    // manifest that packs cleanly and is refused by every client - the failure surfaces after
+    // release, on machines that had nothing to do with producing it.
+    if (!manifest_plain_total_within_budget(m.shards)) return {};
 
     if (verify_unique_keys || out_shard_keys != nullptr) {
         std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
@@ -1025,6 +1029,15 @@ std::vector<uint8_t> serialize_manifest(const Manifest& m) {
     return detail::serialize_manifest_internal(m, nullptr, true);
 }
 
+bool manifest_plain_total_within_budget(const std::vector<ManifestEnvelope>& shards) {
+    uint64_t total = 0;
+    for (const auto& sh : shards) {
+        total += sh.plain_raw_len;
+        if (total > kMaxManifestPlainTotalBytes) return false;
+    }
+    return true;
+}
+
 bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
@@ -1048,18 +1061,16 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     m.shards.resize(shard_count);
     std::unordered_set<ShardKey16, ShardKey16Hash> seen_keys;
     seen_keys.reserve(shard_count);
-    // Aggregate plaintext, not just per-shard. Each shard is already capped at
-    // kMaxEnvelopePlainBytes, but a manifest may declare a million of them, so the sum is what
-    // bounds how much a reader can be asked to inflate overall.
-    uint64_t plain_total = 0;
     for (uint32_t i = 0; i < shard_count; ++i) {
         if (!detail::read_envelope_shard(r, m.pack_table, m.shards[i])) return false;
         if (i > 0 && m.shards[i].key_id < m.shards[i - 1].key_id) return false;
         const ShardKey16 sk = compute_shard_key(m.shards[i], m.pack_table);
         if (!seen_keys.insert(sk).second) return false;
-        plain_total += m.shards[i].plain_raw_len;
-        if (plain_total > kMaxManifestPlainTotalBytes) return false;
     }
+    // Aggregate plaintext, not just per-shard. Each shard is already capped at
+    // kMaxEnvelopePlainBytes, but a manifest may declare a million of them, so the sum is what
+    // bounds how much a reader can be asked to inflate overall.
+    if (!manifest_plain_total_within_budget(m.shards)) return false;
     if (!r.at_end()) return false;
     out = std::move(m);
     return true;

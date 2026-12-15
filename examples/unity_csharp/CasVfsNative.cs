@@ -102,7 +102,10 @@ namespace CasVfs
             return casvfs_add_key_native(engine, keyId, key32);
         }
 
-        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        // EntryPoint is required, not optional: P/Invoke looks up the managed method name by
+        // default, and the C ABI exports casvfs_add_key, not casvfs_add_key_native.
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl,
+            EntryPoint = "casvfs_add_key")]
         private static extern int casvfs_add_key_native(IntPtr engine, uint keyId, byte[] key32);
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
@@ -120,7 +123,8 @@ namespace CasVfs
             return casvfs_current_content_hash_native(engine, outHash32);
         }
 
-        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl,
+            EntryPoint = "casvfs_current_content_hash")]
         private static extern int casvfs_current_content_hash_native(IntPtr engine, byte[] outHash32);
 
         // ---- target ------------------------------------------------------------------------
@@ -209,7 +213,6 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_file_missing_bytes(IntPtr engine, byte[] virtualPath, out ulong outMissing);
 
-        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static int casvfs_blake3(byte[] data, UIntPtr len, byte[] outHash32)
         {
             RequireBytes(outHash32, 32, nameof(outHash32));
@@ -227,7 +230,8 @@ namespace CasVfs
             return casvfs_blake3_native(data, len, outHash32);
         }
 
-        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl,
+            EntryPoint = "casvfs_blake3")]
         private static extern int casvfs_blake3_native(byte[] data, UIntPtr len, byte[] outHash32);
     }
 

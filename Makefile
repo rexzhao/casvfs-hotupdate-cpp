@@ -160,7 +160,7 @@ endif
 CXX_BINDIR := $(patsubst %/,%,$(dir $(shell command -v $(CXX) 2>/dev/null)))
 RUN_ENV = $(if $(CXX_BINDIR),PATH="$(CXX_BINDIR):$$PATH" ,)
 
-.PHONY: all test clean measure
+.PHONY: all test clean measure cs-check
 
 all: $(SHARED_LIB) $(STATIC_LIB) $(CLI_BIN) $(TEST_BINS)
 
@@ -301,6 +301,19 @@ measure: $(MEASURE_BIN)
 # Rebuilds the library sources with _GLIBCXX_ASSERTIONS, so it cannot reuse libcasvfs.a. The
 # vendored C objects are prebuilt instead: they are C, unaffected by the C++ assertion flag, and
 # compiling zstd.c with $(CXX) would feed C to a C++ front end.
+# Compiles the Unity example sources against .NET Standard 2.0.
+#
+# Deliberately not part of `all` or `test`: it needs the .NET SDK, which a machine building the C++
+# library has no reason to have. Run it when touching examples/unity_csharp - a bad P/Invoke
+# declaration compiles in the editor and fails at runtime, which is how a CS0601 and three missing
+# EntryPoint names got through review.
+# Compiles the Unity example sources against .NET Standard 2.0. Deliberately not part of `all` or
+# `test`: it needs the .NET SDK, which a machine building the C++ library has no reason to have.
+# The work happens in scripts/cs_check.sh so the SDK's TEMP/HOME/NUGET_PACKAGES environment is set
+# in one place instead of through make's shell.
+cs-check:
+	@sh scripts/cs_check.sh
+
 assert-test: $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o
 	@mkdir -p $(BUILD_DIR)/tmp
 	$(CXX) $(CXXFLAGS) $(ASSERT_FLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC -o $(ASSERT_BIN) \

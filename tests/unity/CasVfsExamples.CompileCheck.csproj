@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Compiles the Unity example sources against .NET Standard 2.0.
+
+    This exists because a broken P/Invoke declaration is invisible until someone tries to call it:
+    an [DllImport] on a method with a body (CS0601), a private extern whose name does not match an
+    exported symbol, or a wrapper that resolves in the editor but not on iOS. None of those are
+    caught by the C++ tests, and Unity itself is never run here, so compiling is the only cheap
+    gate that covers them.
+
+    Run with `make cs-check` (needs the .NET SDK; skipped silently otherwise).
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <!-- The examples are copied into Unity projects, which still default to C# 7.3. -->
+    <LangVersion>7.3</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>CasVfsExamples.CompileCheck</AssemblyName>
+    <RootNamespace>CasVfs</RootNamespace>
+    <!--
+      NuGet derives both of these from HOME/USERPROFILE, and a POSIX shell that starts make does not
+      always carry them: the SDK then computes an empty path and restore dies with "Value cannot be
+      null. (Parameter 'path1')" before compiling anything. Naming them explicitly makes the check
+      independent of how the shell was started.
+    -->
+    <RestorePackagesPath>$(MSBuildThisFileDirectory)../../build/dotnet-home/packages</RestorePackagesPath>
+    <RestoreRootConfigDirectory>$(MSBuildThisFileDirectory)</RestoreRootConfigDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../examples/unity_csharp/CasVfsNative.cs" Link="CasVfsNative.cs" />
+    <Compile Include="../../examples/unity_csharp/CasVfsStream.cs" Link="CasVfsStream.cs" />
+  </ItemGroup>
+</Project>

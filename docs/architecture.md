@@ -21,6 +21,22 @@ code, the code wins; the format details live in [casvfs_patch_design.md](casvfs_
 - **One filter condition, one implementation.** `CompiledFilter` answers plan, activate and gc
   alike; three copies of that logic means fixing one and leaving two wrong.
 
+### Two decoders, and where they disagree
+
+A shard's payload can be decoded two ways. `deserialize_file_entries()` produces `FileEntry`
+objects with a `std::string` per tag reference; `deserialize_file_entries_compact()` keeps the
+references as `uint16_t` indices into the shard's own tag table. The runtime — mounting, planning,
+reading — always uses the compact one, which is why it can hold a 250k-file release in 15 MB. The
+legacy decoder exists for the packer, for `open_shard()` / `load_release_snapshot()`, and for tests
+that want `FileEntry`s to inspect.
+
+Because the legacy decoder allocates a string per tag reference, it enforces a tag-memory budget
+(`4 × payload + 64 KiB`) that the compact decoder does not need and does not apply. The packer
+deliberately does **not** mirror that budget: a release with many long, widely shared tags can sit a
+couple of percent over it and be perfectly readable at runtime. Mirroring it would reject manifests
+clients accept. The consequence is stated plainly rather than hidden: those public entry points can
+refuse a release the runtime serves. They are for tooling and inspection, not for the serve path.
+
 ## Modules
 
 | Module | Files | Notes |
