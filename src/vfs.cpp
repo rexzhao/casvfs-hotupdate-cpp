@@ -1,6 +1,7 @@
 #include "casvfs/vfs.hpp"
 #include "casvfs/casvfs_c.h"
 #include "compact_file_table.hpp"
+#include "external_store.hpp"
 #include "manifest_internal.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
@@ -148,6 +149,98 @@ bool get_file_chunk_slot(const FileTableSnapshot& snap, uint32_t file_idx, uint3
     out_loc_or_missing = snap.multi_chunks[begin + chunk_pos].loc_or_missing;
     return true;
 }
+
+struct MountedExtChunkSource {
+    std::string os_path;
+    uint64_t    raw_offset = 0;
+    uint32_t    raw_len    = 0;
+};
+
+using MountedExtChunkMap = std::unordered_map<Hash32, MountedExtChunkSource, Hash32Hash>;
+
+MountedExtChunkMap collect_mounted_ext_chunks(const std::shared_ptr<FileTableSnapshot>& table) {
+    MountedExtChunkMap out;
+    if (!table || table->external_files.empty()) return out;
+    for (const auto& kv : table->external_files) {
+        const auto& meta = kv.second;
+        for (const auto& c : meta.chunks) {
+            out.emplace(c.chunk_id, MountedExtChunkSource{meta.os_path, c.raw_offset, c.raw_len});
+        }
+    }
+    return out;
+}
+
+std::unordered_set<uint64_t> build_ready_size_set(const extstore::ExtDirSnapshot& snap) {
+    std::unordered_set<uint64_t> sizes;
+    sizes.reserve(snap.writable_ready.size() + snap.seed_ready.size());
+    for (const auto& kv : snap.writable_ready) {
+        sizes.insert(kv.second.file_size);
+    }
+    for (const auto& kv : snap.seed_ready) {
+        sizes.insert(kv.second.file_size);
+    }
+    return sizes;
+}
+
+std::vector<ChunkRef> build_compact_file_chunks(const CompactEnvelopeData& env,
+                                                const CompactEnvelopeData::RawFile& rf) {
+    std::vector<ChunkRef> chunks;
+    chunks.reserve(rf.chunk_count);
+    if (env.download_plan == nullptr) return chunks;
+    const auto& plan = *env.download_plan;
+    uint64_t raw_off = 0;
+    for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+        const auto& rc = env.chunks[rf.chunk_begin + j];
+        const auto& dp = plan[rc.plan_pos];
+        ChunkRef cref{};
+        cref.chunk_id   = dp.chunk_id;
+        cref.raw_offset = raw_off;
+        cref.raw_len    = rc.raw_len;
+        cref.comp_len   = dp.comp_len;
+        cref.flags      = rc.flags;
+        chunks.push_back(cref);
+        raw_off += rc.raw_len;
+    }
+    return chunks;
+}
+
+bool decrypt_and_decompress_chunk(const Key32& content_key,
+                                  const uint8_t* cipher_data,
+                                  size_t cipher_len,
+                                  uint8_t flags,
+                                  uint32_t expected_raw_len,
+                                  std::vector<uint8_t>& out_raw) {
+    std::vector<uint8_t> payload;
+    if (!mle_decrypt_chunk(content_key, cipher_data, cipher_len, payload)) {
+        return false;
+    }
+    return smart_decompress(payload.data(), payload.size(), flags, expected_raw_len,
+                            out_raw, kMaxChunkRawBytes);
+}
+
+struct ExtFileTarget {
+    uint32_t              key_id = 0;
+    Key32                 content_key{};
+    std::string           virtual_path;
+    uint64_t              raw_size = 0;
+    extstore::FileFp16    fp16{};
+    std::string           ext_name;
+    std::vector<ChunkRef> chunks;
+
+    ~ExtFileTarget() {
+        secure_zero(content_key.data(), content_key.size());
+    }
+};
+
+struct PromotedExtFile {
+    std::string           virtual_path;
+    uint64_t              raw_size = 0;
+    uint32_t              key_id   = 0;
+    bool                  is_seed  = false;
+    std::string           ext_name;
+    std::string           os_path;
+    std::vector<ChunkRef> chunks;
+};
 
 } // namespace
 
@@ -543,6 +636,7 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
     std::string* out_dup_path) const {
     auto snap = std::make_shared<FileTableSnapshot>();
     snap->bound_commit_epoch = store_.commit_epoch();
+    snap->bound_ext_epoch    = ext_commit_epoch_.load(std::memory_order_acquire);
 
     if (shards.empty()) return snap;
 
@@ -673,6 +767,11 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
     std::unordered_map<Hash32, uint32_t, Hash32Hash> chunk_bind_map;
     chunk_bind_map.reserve(est_total_plan);
 
+    const extstore::ExtDirSnapshot ext_snap =
+        extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+    const std::unordered_set<uint64_t> ready_ext_sizes =
+        ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
+
     auto bind_chunk = [&](const DownloadPlanEntry& dp) -> uint32_t {
         auto it = chunk_bind_map.find(dp.chunk_id);
         if (it != chunk_bind_map.end()) return it->second;
@@ -761,6 +860,21 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         }
         out.meta = meta;
         snap->files[fi] = out;
+
+        if (ext_snap.has_any_ready() &&
+            ready_ext_sizes.find(rf.raw_size) != ready_ext_sizes.end()) {
+            const extstore::FileFp16 fp16 = extstore::compute_file_fp16_compact(env, rf);
+            const std::string ext_name =
+                extstore::make_external_filename(env.key_id, fp16, env.file_path(rf));
+            if (const auto* re = ext_snap.find_ready(ext_name, rf.raw_size)) {
+                FileTableSnapshot::ExternalFileMeta emeta{};
+                emeta.ext_name = ext_name;
+                emeta.os_path  = re->os_path;
+                emeta.is_seed  = re->is_seed;
+                emeta.chunks   = build_compact_file_chunks(env, rf);
+                snap->external_files.emplace(fi, std::move(emeta));
+            }
+        }
     }
     snap->multi_spans.push_back(static_cast<uint32_t>(snap->multi_chunks.size()));
 
@@ -773,7 +887,8 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
     snap->envelope_key_ids.shrink_to_fit();
     snap->tags.shrink_to_fit();
 
-    snap->bound_commit_epoch = store_.commit_epoch();
+    // Keep bound_commit_epoch and bound_ext_epoch captured BEFORE scanning volumes/ext/ so any
+    // concurrent commit or external promotion during snapshot construction stays observable.
     return snap;
 }
 
@@ -841,7 +956,10 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         if (!has_current_release_ || !table_ || !table_->has_missing_chunks) return false;
-        if (store_.commit_epoch() == table_->bound_commit_epoch) return false;
+        if (store_.commit_epoch() == table_->bound_commit_epoch &&
+            ext_commit_epoch_.load(std::memory_order_acquire) == table_->bound_ext_epoch) {
+            return false;
+        }
         expected_gen      = table_->table_generation;
         snap_version      = current_version_;
         snap_base_version = current_base_version_;
@@ -977,6 +1095,54 @@ bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     if (!exclude.empty() && tag_present(exclude)) return false;
     if (!tags.empty()) return tag_present(tags);
     return exclude_only;
+}
+
+CasVfs::CompiledFilter::EnvelopeMask CasVfs::CompiledFilter::compile_for_envelope(
+    const std::vector<std::string>& env_tag_names) const {
+    EnvelopeMask m{};
+    m.all          = all;
+    m.exclude_only = exclude_only;
+    m.has_paths    = !paths.empty();
+    m.has_tags     = !tags.empty();
+    if (all) return m;
+
+    m.default_inc = tags.find(kDefaultTag) != tags.end();
+    m.default_exc = exclude.find(kDefaultTag) != exclude.end();
+    m.tag_inc.assign(env_tag_names.size(), 0u);
+    m.tag_exc.assign(env_tag_names.size(), 0u);
+    for (size_t tid = 0; tid < env_tag_names.size(); ++tid) {
+        if (tags.find(env_tag_names[tid]) != tags.end()) m.tag_inc[tid] = 1u;
+        if (exclude.find(env_tag_names[tid]) != exclude.end()) m.tag_exc[tid] = 1u;
+    }
+    return m;
+}
+
+bool CasVfs::CompiledFilter::matches_compact(const EnvelopeMask& mask,
+                                             const std::string& virtual_path,
+                                             const CompactEnvelopeData& env,
+                                             uint32_t file_idx) const {
+    if (mask.all) return true;
+    if (mask.has_paths && paths.find(virtual_path) != paths.end()) return true;
+
+    const auto& rf = env.files[file_idx];
+    bool excluded = false;
+    bool included = false;
+    if (rf.tag_count == 0) {
+        excluded = mask.default_exc;
+        included = mask.default_inc;
+    } else {
+        for (uint16_t j = 0; j < rf.tag_count; ++j) {
+            const uint16_t tid = env.tag_indices[rf.tag_begin + j];
+            if (mask.tag_exc[tid]) {
+                excluded = true;
+                break;
+            }
+            if (mask.tag_inc[tid]) included = true;
+        }
+    }
+    if (excluded) return false;
+    if (mask.has_tags) return included;
+    return mask.exclude_only;
 }
 
 bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
@@ -1334,9 +1500,138 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
     return true;
 }
 
+void CasVfs::set_default_external_rule(const ExternalRule& rule) {
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    cfg_.default_external_rule = rule;
+}
+
+ExternalRule CasVfs::default_external_rule() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return cfg_.default_external_rule;
+}
+
+ExternalRule CasVfs::effective_external_rule_locked(const ExternalRule& rule) const {
+    return rule.empty() ? cfg_.default_external_rule : rule;
+}
+
+std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    std::string* why) const {
+    auto fail = [&](std::string msg) -> std::shared_ptr<TargetPlanCache> {
+        if (why) *why = std::move(msg);
+        return nullptr;
+    };
+    if (!patches_version_contiguous(target.base, target.patches, why)) return nullptr;
+
+    std::set<uint32_t> target_key_ids;
+    for (const auto& sh : target.base.shards) target_key_ids.insert(sh.key_id);
+    for (const auto& p : target.patches) {
+        for (const auto& sh : p.new_shards) target_key_ids.insert(sh.key_id);
+    }
+    Hash32 keyring_digest{};
+    {
+        Blake3Hasher h;
+        for (uint32_t kid : target_key_ids) {
+            const uint8_t le[4] = {
+                static_cast<uint8_t>(kid & 0xFFu),
+                static_cast<uint8_t>((kid >> 8) & 0xFFu),
+                static_cast<uint8_t>((kid >> 16) & 0xFFu),
+                static_cast<uint8_t>((kid >> 24) & 0xFFu),
+            };
+            h.update(le, sizeof(le));
+            Key32 k{};
+            if (keyring_.get_key(kid, k)) {
+                const uint8_t one = 1;
+                h.update(&one, 1);
+                h.update(k.data(), k.size());
+                secure_zero(k.data(), k.size());
+            } else {
+                const uint8_t zero = 0;
+                h.update(&zero, 1);
+            }
+        }
+        keyring_digest = h.finalize();
+    }
+
+    const uint32_t tip_ver = target.tip_version();
+    {
+        std::lock_guard<std::mutex> cg(cache_mu);
+        if (cache_slot &&
+            cache_slot->base_version == target.base.version &&
+            cache_slot->tip_version == tip_ver &&
+            cache_slot->shard_count == target.base.shards.size() &&
+            cache_slot->patch_count == target.patches.size() &&
+            cache_slot->keyring_digest == keyring_digest) {
+            return cache_slot;
+        }
+    }
+
+    std::shared_ptr<const ResolvedTargetCache> resolved;
+    if (!resolve_target_cached(target, false, resolved_slot, cache_mu, resolved, why)) {
+        return nullptr;
+    }
+
+    auto built = std::make_shared<TargetPlanCache>();
+    built->base_version   = target.base.version;
+    built->tip_version    = tip_ver;
+    built->shard_count    = target.base.shards.size();
+    built->patch_count    = target.patches.size();
+    built->keyring_digest = keyring_digest;
+    built->resolved       = std::move(resolved);
+
+    const Manifest& merged_m = built->merged_manifest();
+    built->envelopes.reserve(merged_m.shards.size());
+    for (const auto& sh : merged_m.shards) {
+        Key32 k{};
+        if (!keyring_.get_key(sh.key_id, k)) continue;
+        CompactEnvelopeData data;
+        const bool ok = open_shard_compact(sh, merged_m.pack_table, k, data);
+        secure_zero(k.data(), k.size());
+        if (!ok) {
+            return fail("shard for key_id=" + std::to_string(sh.key_id) +
+                        " failed to authenticate");
+        }
+        built->envelopes.push_back(std::move(data));
+    }
+
+    size_t total_files = 0;
+    for (const auto& env : built->envelopes) total_files += env.files.size();
+    built->sorted_files.reserve(total_files);
+    for (uint32_t ei = 0; ei < static_cast<uint32_t>(built->envelopes.size()); ++ei) {
+        const uint32_t n = static_cast<uint32_t>(built->envelopes[ei].files.size());
+        for (uint32_t fi = 0; fi < n; ++fi) {
+            built->sorted_files.push_back(TargetPlanCache::MergedEntry{ei, fi});
+        }
+    }
+
+    std::sort(built->sorted_files.begin(), built->sorted_files.end(),
+              [&](const TargetPlanCache::MergedEntry& a, const TargetPlanCache::MergedEntry& b) {
+                  return built->entry_path(a) < built->entry_path(b);
+              });
+
+    for (size_t i = 1; i < built->sorted_files.size(); ++i) {
+        if (built->entry_path(built->sorted_files[i - 1]) ==
+            built->entry_path(built->sorted_files[i])) {
+            const std::string_view dup = built->entry_path(built->sorted_files[i]);
+            return fail("manifest contains duplicate virtual_path across shards: " +
+                        std::string(dup.data(), dup.size()));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> cg(cache_mu);
+        cache_slot = built;
+    }
+    return built;
+}
+
 std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
     const ReleaseTarget& target,
     const SyncFilter& filter,
+    const ExternalRule& external_rule,
     std::string* why) const {
     std::vector<LocatedMissingChunk> missing;
     if (!in_update_session()) {
@@ -1347,13 +1642,24 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
     Manifest merged{};
     if (!target.resolve_merged(merged, why)) return missing;
 
-    std::unordered_set<Hash32, Hash32Hash> seen;
+    // Missing chunk IDs already scheduled for download. Important: chunks skipped for an external
+    // file (via .part.meta or old ext/ reuse) are NOT inserted here, so a normal/locked file that
+    // shares the same chunk still schedules it for vol_XXXX.dat.
+    std::unordered_set<Hash32, Hash32Hash> missing_seen;
     const bool has_selector = filter.has_selector();
     const CompiledFilter compiled(filter);
     std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
                                                filter.locked_key_ids.end());
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
+    const ExternalRule eff_rule = effective_external_rule_locked(external_rule);
+    const extstore::ExtDirSnapshot ext_snap =
+        extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+    const std::unordered_set<uint64_t> ready_ext_sizes =
+        ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
+    const MountedExtChunkMap mounted_ext_chunks =
+        eff_rule.empty() ? MountedExtChunkMap{} : collect_mounted_ext_chunks(table_);
+
     const bool can_record_hints =
         has_current_release_ && table_ && table_->has_missing_chunks &&
         target.base.version == current_base_version_ &&
@@ -1370,9 +1676,10 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
                 !has_selector || locked_wanted.find(sh.key_id) != locked_wanted.end();
             if (!take_locked) continue;
             for (const auto& dp : sh.download_plan) {
-                if (!seen.insert(dp.chunk_id).second) continue;
                 if (dp.remote_pack_idx >= merged.pack_table.size()) continue;
+                if (missing_seen.find(dp.chunk_id) != missing_seen.end()) continue;
                 if (!store_.has_chunk(dp.chunk_id)) {
+                    missing_seen.insert(dp.chunk_id);
                     missing.push_back(
                         LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
                 }
@@ -1381,7 +1688,9 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
         }
 
         CompactEnvelopeData data;
-        if (!open_shard_compact(sh, merged.pack_table, key, data)) {
+        const bool ok = open_shard_compact(sh, merged.pack_table, key, data);
+        secure_zero(key.data(), key.size());
+        if (!ok) {
             if (why) {
                 *why = "shard for key_id=" + std::to_string(sh.key_id) +
                        " failed to authenticate";
@@ -1390,27 +1699,18 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
             return missing;
         }
 
-        std::vector<uint8_t> tag_inc;
-        std::vector<uint8_t> tag_exc;
-        const bool default_inc =
-            has_selector && compiled.tags.find(kDefaultTag) != compiled.tags.end();
-        const bool default_exc =
-            has_selector && compiled.exclude.find(kDefaultTag) != compiled.exclude.end();
-        if (has_selector && !compiled.all) {
-            tag_inc.assign(data.tag_names.size(), 0u);
-            tag_exc.assign(data.tag_names.size(), 0u);
-            for (size_t tid = 0; tid < data.tag_names.size(); ++tid) {
-                if (compiled.tags.find(data.tag_names[tid]) != compiled.tags.end()) {
-                    tag_inc[tid] = 1u;
-                }
-                if (compiled.exclude.find(data.tag_names[tid]) != compiled.exclude.end()) {
-                    tag_exc[tid] = 1u;
-                }
-            }
-        }
+        const CompiledFilter::EnvelopeMask filter_mask =
+            (has_selector && !compiled.all) ? compiled.compile_for_envelope(data.tag_names)
+                                            : CompiledFilter::EnvelopeMask{};
+
+        const extstore::EnvelopeExternalMatcher ext_matcher =
+            eff_rule.empty()
+                ? extstore::EnvelopeExternalMatcher{}
+                : extstore::EnvelopeExternalMatcher::compile(eff_rule, data.tag_names);
 
         std::string path_probe;
-        for (const auto& rf : data.files) {
+        for (uint32_t fi_in_env = 0; fi_in_env < static_cast<uint32_t>(data.files.size()); ++fi_in_env) {
+            const auto& rf = data.files[fi_in_env];
             const std::string_view psv = data.file_path(rf);
             path_probe.assign(psv.data(), psv.size());
             if (!seen_paths.insert(path_probe).second) {
@@ -1419,46 +1719,54 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
                 return missing;
             }
 
-            if (has_selector && !compiled.all) {
-                bool matched = false;
-                if (!compiled.paths.empty() &&
-                    compiled.paths.find(path_probe) != compiled.paths.end()) {
-                    matched = true;
+            if (has_selector && !compiled.all &&
+                !compiled.matches_compact(filter_mask, path_probe, data, fi_in_env)) {
+                continue;
+            }
+
+            const bool is_ext_rule = !eff_rule.empty() && ext_matcher.matches(eff_rule, psv, data, rf);
+            const bool might_be_ready_ext =
+                ext_snap.has_any_ready() &&
+                ready_ext_sizes.find(rf.raw_size) != ready_ext_sizes.end();
+
+            bool has_part_meta = false;
+            extstore::PartMeta part_meta{};
+            if (is_ext_rule || might_be_ready_ext) {
+                const extstore::FileFp16 fp16 = extstore::compute_file_fp16_compact(data, rf);
+                const std::string ext_name =
+                    extstore::make_external_filename(data.key_id, fp16, psv);
+                if (ext_snap.find_ready(ext_name, rf.raw_size) != nullptr) {
+                    // Already completely materialized under ext/ (or seed_dir/ext/).
+                    continue;
                 }
-                if (!matched) {
-                    bool excluded = false;
-                    bool included = false;
-                    if (rf.tag_count == 0) {
-                        excluded = default_exc;
-                        included = default_inc;
-                    } else {
-                        for (uint16_t j = 0; j < rf.tag_count; ++j) {
-                            const uint16_t tid = data.tag_indices[rf.tag_begin + j];
-                            if (tag_exc[tid]) {
-                                excluded = true;
-                                break;
-                            }
-                            if (tag_inc[tid]) included = true;
-                        }
-                    }
-                    if (excluded) continue;
-                    if (!compiled.tags.empty()) {
-                        if (!included) continue;
-                    } else if (!compiled.exclude_only) {
-                        continue;
-                    }
+                if (is_ext_rule && ext_snap.part_meta_names.find(ext_name) != ext_snap.part_meta_names.end()) {
+                    has_part_meta = extstore::load_validated_part_meta_compact(
+                        cfg_.storage_dir, ext_name, data, rf, fp16, part_meta);
                 }
             }
 
             uint32_t fi = FrontCodedPaths::kNotFound;
-            if (can_record_hints) fi = table_->paths.find(psv);
+            if (can_record_hints && !is_ext_rule) fi = table_->paths.find(psv);
 
             for (uint32_t j = 0; j < rf.chunk_count; ++j) {
                 const auto& rc = data.chunks[rf.chunk_begin + j];
                 const auto& dp = sh.download_plan[rc.plan_pos];
-                if (!seen.insert(dp.chunk_id).second) continue;
                 if (dp.remote_pack_idx >= merged.pack_table.size()) continue;
-                if (!store_.has_chunk(dp.chunk_id)) {
+                if (missing_seen.find(dp.chunk_id) != missing_seen.end()) continue;
+
+                if (is_ext_rule) {
+                    if (has_part_meta && part_meta.has_chunk(j)) continue;
+                    if (store_.has_chunk(dp.chunk_id)) continue;
+                    const auto mit = mounted_ext_chunks.find(dp.chunk_id);
+                    if (mit != mounted_ext_chunks.end() && mit->second.raw_len == rc.raw_len) {
+                        continue;
+                    }
+                    missing_seen.insert(dp.chunk_id);
+                    missing.push_back(
+                        LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
+                } else {
+                    if (store_.has_chunk(dp.chunk_id)) continue;
+                    missing_seen.insert(dp.chunk_id);
                     missing.push_back(
                         LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
                     if (fi != FrontCodedPaths::kNotFound) {
@@ -1490,7 +1798,15 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const ReleaseTarget& target,
                                                               const SyncFilter& filter,
                                                               std::string* why) const {
-    auto located = compute_missing_located_chunks(target, filter, why);
+    return compute_missing_chunks_with_external_rule(target, filter, ExternalRule{}, why);
+}
+
+std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks_with_external_rule(
+    const ReleaseTarget& target,
+    const SyncFilter& filter,
+    const ExternalRule& external_rule,
+    std::string* why) const {
+    auto located = compute_missing_located_chunks(target, filter, external_rule, why);
     std::vector<DownloadPlanEntry> out;
     out.reserve(located.size());
     for (auto& lc : located) out.push_back(std::move(lc.dp));
@@ -1501,7 +1817,16 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(const ReleaseTarge
                                                               const SyncFilter& filter,
                                                               const SyncPlanOptions& opts,
                                                               std::string* why) const {
-    auto missing = compute_missing_located_chunks(target, filter, why);
+    return build_range_sync_plan_with_external_rule(target, filter, ExternalRule{}, opts, why);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_with_external_rule(
+    const ReleaseTarget& target,
+    const SyncFilter& filter,
+    const ExternalRule& external_rule,
+    const SyncPlanOptions& opts,
+    std::string* why) const {
+    auto missing = compute_missing_located_chunks(target, filter, external_rule, why);
     if (why != nullptr && !why->empty()) return {};
     if (missing.empty()) return {};
     return merge_missing_into_ranges(std::move(missing), opts);
@@ -1515,8 +1840,8 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
     const SyncPlanOptions& opts,
     std::string* why) const {
     std::shared_ptr<const ResolvedTargetCache> local_resolved;
-    return build_range_sync_plan_cached(target, cache_slot, local_resolved, cache_mu, filter, opts,
-                                        why);
+    return build_range_sync_plan_cached_with_external_rule(
+        target, cache_slot, local_resolved, cache_mu, filter, ExternalRule{}, opts, why);
 }
 
 std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
@@ -1527,127 +1852,53 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
     const SyncFilter& filter,
     const SyncPlanOptions& opts,
     std::string* why) const {
+    return build_range_sync_plan_cached_with_external_rule(
+        target, cache_slot, resolved_slot, cache_mu, filter, ExternalRule{}, opts, why);
+}
+
+std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_external_rule(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    const SyncFilter& filter,
+    const ExternalRule& external_rule,
+    const SyncPlanOptions& opts,
+    std::string* why) const {
     auto fail = [&](std::string msg) -> std::vector<MergedRangeRequest> {
         if (why) *why = std::move(msg);
         return {};
     };
     if (!in_update_session()) return fail("update session is not active");
-    if (!patches_version_contiguous(target.base, target.patches, why)) return {};
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-
-    // Compute a digest of the keyring state for every key_id present in `target`.
-    std::set<uint32_t> target_key_ids;
-    for (const auto& sh : target.base.shards) target_key_ids.insert(sh.key_id);
-    for (const auto& p : target.patches) {
-        for (const auto& sh : p.new_shards) target_key_ids.insert(sh.key_id);
-    }
-    Hash32 keyring_digest{};
-    {
-        Blake3Hasher h;
-        for (uint32_t kid : target_key_ids) {
-            const uint8_t le[4] = {
-                static_cast<uint8_t>(kid & 0xFFu),
-                static_cast<uint8_t>((kid >> 8) & 0xFFu),
-                static_cast<uint8_t>((kid >> 16) & 0xFFu),
-                static_cast<uint8_t>((kid >> 24) & 0xFFu),
-            };
-            h.update(le, sizeof(le));
-            Key32 k{};
-            if (keyring_.get_key(kid, k)) {
-                const uint8_t one = 1;
-                h.update(&one, 1);
-                h.update(k.data(), k.size());
-            } else {
-                const uint8_t zero = 0;
-                h.update(&zero, 1);
-            }
-        }
-        keyring_digest = h.finalize();
-    }
-
-    const uint32_t tip_ver = target.tip_version();
-
-    // Fetch or lazily build the decoded TargetPlanCache.
-    std::shared_ptr<TargetPlanCache> cache;
-    {
-        std::lock_guard<std::mutex> cg(cache_mu);
-        if (cache_slot &&
-            cache_slot->base_version == target.base.version &&
-            cache_slot->tip_version == tip_ver &&
-            cache_slot->shard_count == target.base.shards.size() &&
-            cache_slot->patch_count == target.patches.size() &&
-            cache_slot->keyring_digest == keyring_digest) {
-            cache = cache_slot;
-        }
-    }
-
-    if (!cache) {
-        std::shared_ptr<const ResolvedTargetCache> resolved;
-        if (!resolve_target_cached(target, false, resolved_slot, cache_mu, resolved, why)) {
-            return {};
-        }
-
-        auto built = std::make_shared<TargetPlanCache>();
-        built->base_version   = target.base.version;
-        built->tip_version    = tip_ver;
-        built->shard_count    = target.base.shards.size();
-        built->patch_count    = target.patches.size();
-        built->keyring_digest = keyring_digest;
-        built->resolved       = std::move(resolved);
-
-        const Manifest& merged_m = built->merged_manifest();
-        // Open all unlockable shards of the keyless-merged CMNF fmt 13 Manifest.
-        built->envelopes.reserve(merged_m.shards.size());
-        for (const auto& sh : merged_m.shards) {
-            Key32 k{};
-            if (!keyring_.get_key(sh.key_id, k)) continue;
-            CompactEnvelopeData data;
-            if (!open_shard_compact(sh, merged_m.pack_table, k, data)) {
-                return fail("shard for key_id=" + std::to_string(sh.key_id) +
-                            " failed to authenticate");
-            }
-            built->envelopes.push_back(std::move(data));
-        }
-
-        size_t total_files = 0;
-        for (const auto& env : built->envelopes) total_files += env.files.size();
-        built->sorted_files.reserve(total_files);
-        for (uint32_t ei = 0; ei < static_cast<uint32_t>(built->envelopes.size()); ++ei) {
-            const uint32_t n = static_cast<uint32_t>(built->envelopes[ei].files.size());
-            for (uint32_t fi = 0; fi < n; ++fi) {
-                built->sorted_files.push_back(TargetPlanCache::MergedEntry{ei, fi});
-            }
-        }
-
-        std::sort(built->sorted_files.begin(), built->sorted_files.end(),
-                  [&](const TargetPlanCache::MergedEntry& a, const TargetPlanCache::MergedEntry& b) {
-                      return built->entry_path(a) < built->entry_path(b);
-                  });
-
-        for (size_t i = 1; i < built->sorted_files.size(); ++i) {
-            if (built->entry_path(built->sorted_files[i - 1]) ==
-                built->entry_path(built->sorted_files[i])) {
-                const std::string_view dup = built->entry_path(built->sorted_files[i]);
-                return fail("manifest contains duplicate virtual_path across shards: " +
-                            std::string(dup.data(), dup.size()));
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> cg(cache_mu);
-            cache_slot = built;
-        }
-        cache = std::move(built);
-    }
+    auto cache = get_or_build_plan_cache_locked(target, cache_slot, resolved_slot, cache_mu, why);
+    if (!cache) return {};
 
     // Query the warm TargetPlanCache.
     std::vector<LocatedMissingChunk> missing;
-    std::unordered_set<Hash32, Hash32Hash> seen;
+    std::unordered_set<Hash32, Hash32Hash> missing_seen;
     const bool has_selector = filter.has_selector();
     const CompiledFilter compiled(filter);
     std::unordered_set<uint32_t> locked_wanted(filter.locked_key_ids.begin(),
                                                filter.locked_key_ids.end());
+
+    const ExternalRule eff_rule = effective_external_rule_locked(external_rule);
+    const extstore::ExtDirSnapshot ext_snap =
+        extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+    const std::unordered_set<uint64_t> ready_ext_sizes =
+        ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
+    const MountedExtChunkMap mounted_ext_chunks =
+        eff_rule.empty() ? MountedExtChunkMap{} : collect_mounted_ext_chunks(table_);
+
+    std::vector<extstore::EnvelopeExternalMatcher> env_ext_matchers;
+    if (!eff_rule.empty()) {
+        env_ext_matchers.reserve(cache->envelopes.size());
+        for (const auto& env : cache->envelopes) {
+            env_ext_matchers.push_back(
+                extstore::EnvelopeExternalMatcher::compile(eff_rule, env.tag_names));
+        }
+    }
 
     const bool can_record_hints =
         has_current_release_ && table_ && table_->has_missing_chunks &&
@@ -1661,8 +1912,31 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         const auto& env  = cache->envelopes[me.env_idx];
         const auto& rf   = env.files[me.file_idx];
         const auto& plan = *env.download_plan;
+        const std::string_view psv = env.file_path(rf);
+
+        const bool is_ext_rule =
+            !eff_rule.empty() && env_ext_matchers[me.env_idx].matches(eff_rule, psv, env, rf);
+        const bool might_be_ready_ext =
+            ext_snap.has_any_ready() &&
+            ready_ext_sizes.find(rf.raw_size) != ready_ext_sizes.end();
+
+        bool has_part_meta = false;
+        extstore::PartMeta part_meta{};
+        if (is_ext_rule || might_be_ready_ext) {
+            const extstore::FileFp16 fp16 = extstore::compute_file_fp16_compact(env, rf);
+            const std::string ext_name = extstore::make_external_filename(env.key_id, fp16, psv);
+            if (ext_snap.find_ready(ext_name, rf.raw_size) != nullptr) {
+                return;
+            }
+            if (is_ext_rule &&
+                ext_snap.part_meta_names.find(ext_name) != ext_snap.part_meta_names.end()) {
+                has_part_meta = extstore::load_validated_part_meta_compact(
+                    cfg_.storage_dir, ext_name, env, rf, fp16, part_meta);
+            }
+        }
+
         uint32_t table_fi = FrontCodedPaths::kNotFound;
-        if (can_record_hints) table_fi = table_->paths.find(env.file_path(rf));
+        if (can_record_hints && !is_ext_rule) table_fi = table_->paths.find(psv);
 
         for (uint32_t j = 0; j < rf.chunk_count; ++j) {
             const auto& rc = env.chunks[rf.chunk_begin + j];
@@ -1670,9 +1944,21 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
             if (env.pack_table == nullptr || dp.remote_pack_idx >= env.pack_table->size()) {
                 continue;
             }
+            if (missing_seen.find(dp.chunk_id) != missing_seen.end()) continue;
             const PackHash16 ph = (*env.pack_table)[dp.remote_pack_idx].pack_hash;
-            if (!seen.insert(dp.chunk_id).second) continue;
-            if (!store_.has_chunk(dp.chunk_id)) {
+
+            if (is_ext_rule) {
+                if (has_part_meta && part_meta.has_chunk(j)) continue;
+                if (store_.has_chunk(dp.chunk_id)) continue;
+                const auto mit = mounted_ext_chunks.find(dp.chunk_id);
+                if (mit != mounted_ext_chunks.end() && mit->second.raw_len == rc.raw_len) {
+                    continue;
+                }
+                missing_seen.insert(dp.chunk_id);
+                missing.push_back(LocatedMissingChunk{dp, ph});
+            } else {
+                if (store_.has_chunk(dp.chunk_id)) continue;
+                missing_seen.insert(dp.chunk_id);
                 missing.push_back(LocatedMissingChunk{dp, ph});
                 if (table_fi != FrontCodedPaths::kNotFound) {
                     uint32_t slot = 0;
@@ -1704,55 +1990,24 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
     } else if (!has_selector || compiled.all) {
         for (const auto& me : cache->sorted_files) collect_file_chunks(me);
     } else {
-        // Precompute tag inclusion/exclusion masks once per envelope (~711 tags).
-        std::vector<std::vector<uint8_t>> env_tag_inc(cache->envelopes.size());
-        std::vector<std::vector<uint8_t>> env_tag_exc(cache->envelopes.size());
-        const bool default_inc = compiled.tags.find(kDefaultTag) != compiled.tags.end();
-        const bool default_exc = compiled.exclude.find(kDefaultTag) != compiled.exclude.end();
-        for (size_t ei = 0; ei < cache->envelopes.size(); ++ei) {
-            const auto& tnames = cache->envelopes[ei].tag_names;
-            env_tag_inc[ei].assign(tnames.size(), 0u);
-            env_tag_exc[ei].assign(tnames.size(), 0u);
-            for (size_t tid = 0; tid < tnames.size(); ++tid) {
-                if (compiled.tags.find(tnames[tid]) != compiled.tags.end()) env_tag_inc[ei][tid] = 1u;
-                if (compiled.exclude.find(tnames[tid]) != compiled.exclude.end()) env_tag_exc[ei][tid] = 1u;
-            }
+        std::vector<CompiledFilter::EnvelopeMask> env_masks;
+        env_masks.reserve(cache->envelopes.size());
+        for (const auto& env : cache->envelopes) {
+            env_masks.push_back(compiled.compile_for_envelope(env.tag_names));
         }
 
         std::string path_probe;
         for (const auto& me : cache->sorted_files) {
             const auto& env = cache->envelopes[me.env_idx];
             const auto& rf  = env.files[me.file_idx];
-            bool matched = false;
             if (!compiled.paths.empty()) {
                 const std::string_view psv = env.file_path(rf);
                 path_probe.assign(psv.data(), psv.size());
-                if (compiled.paths.find(path_probe) != compiled.paths.end()) matched = true;
+            } else {
+                path_probe.clear();
             }
-            if (!matched) {
-                bool excluded = false;
-                bool included = false;
-                if (rf.tag_count == 0) {
-                    excluded = default_exc;
-                    included = default_inc;
-                } else {
-                    const auto& inc = env_tag_inc[me.env_idx];
-                    const auto& exc = env_tag_exc[me.env_idx];
-                    for (uint16_t j = 0; j < rf.tag_count; ++j) {
-                        const uint16_t tid = env.tag_indices[rf.tag_begin + j];
-                        if (exc[tid]) {
-                            excluded = true;
-                            break;
-                        }
-                        if (inc[tid]) included = true;
-                    }
-                }
-                if (excluded) continue;
-                if (!compiled.tags.empty()) {
-                    if (!included) continue;
-                } else if (!compiled.exclude_only) {
-                    continue;
-                }
+            if (!compiled.matches_compact(env_masks[me.env_idx], path_probe, env, me.file_idx)) {
+                continue;
             }
             collect_file_chunks(me);
         }
@@ -1766,9 +2021,10 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached(
         if (keyring_.get_key(sh.key_id, key)) continue;
         if (has_selector && locked_wanted.find(sh.key_id) == locked_wanted.end()) continue;
         for (const auto& dp : sh.download_plan) {
-            if (!seen.insert(dp.chunk_id).second) continue;
             if (dp.remote_pack_idx >= merged_m.pack_table.size()) continue;
+            if (missing_seen.find(dp.chunk_id) != missing_seen.end()) continue;
             if (!store_.has_chunk(dp.chunk_id)) {
+                missing_seen.insert(dp.chunk_id);
                 missing.push_back(LocatedMissingChunk{
                     dp, merged_m.pack_table[dp.remote_pack_idx].pack_hash});
             }
@@ -1865,7 +2121,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     const SyncPlanOptions& opts) const {
     ReleaseTarget target{};
     target.base = target_manifest;
-    auto missing = compute_missing_located_chunks(target, filter);
+    auto missing = compute_missing_located_chunks(target, filter, ExternalRule{});
     if (missing.empty()) return {};
     return merge_missing_into_ranges(std::move(missing), opts);
 }
@@ -2021,6 +2277,730 @@ bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChun
     return true;
 }
 
+namespace {
+
+bool assemble_external_file(
+    const std::string& storage_dir,
+    const std::string& seed_dir,
+    const VolumeStore& store,
+    const MountedExtChunkMap& mounted_ext_chunks,
+    const ExtFileTarget& ef,
+    const std::unordered_map<Hash32, const VolumeStore::PendingChunk*, Hash32Hash>* incoming_map,
+    bool allow_partial_write,
+    PromotedExtFile* out_promoted,
+    bool* out_did_promote,
+    VolumeStore::CommitError* out_error) {
+    if (out_did_promote) *out_did_promote = false;
+
+    auto set_err = [&](VolumeStore::CommitFailure r, int sys_e = 0) {
+        if (out_error) {
+            out_error->reason    = r;
+            out_error->sys_errno = sys_e;
+        }
+        return false;
+    };
+
+    // Already materialized in writable or read-only seed ext/.
+    const std::string final_path = extstore::ext_file_path(storage_dir, ef.ext_name);
+    if (extstore::verify_external_file_size(final_path, ef.raw_size)) {
+        if (out_promoted) {
+            out_promoted->virtual_path = ef.virtual_path;
+            out_promoted->raw_size     = ef.raw_size;
+            out_promoted->key_id       = ef.key_id;
+            out_promoted->is_seed      = false;
+            out_promoted->ext_name     = ef.ext_name;
+            out_promoted->os_path      = final_path;
+            out_promoted->chunks       = ef.chunks;
+        }
+        if (out_did_promote) *out_did_promote = true;
+        return true;
+    }
+    if (!seed_dir.empty()) {
+        const std::string seed_path = extstore::ext_file_path(seed_dir, ef.ext_name);
+        if (extstore::verify_external_file_size(seed_path, ef.raw_size)) {
+            if (out_promoted) {
+                out_promoted->virtual_path = ef.virtual_path;
+                out_promoted->raw_size     = ef.raw_size;
+                out_promoted->key_id       = ef.key_id;
+                out_promoted->is_seed      = true;
+                out_promoted->ext_name     = ef.ext_name;
+                out_promoted->os_path      = seed_path;
+                out_promoted->chunks       = ef.chunks;
+            }
+            if (out_did_promote) *out_did_promote = true;
+            return true;
+        }
+    }
+
+    // Empty (0-byte) external file: atomically materialize directly.
+    if (ef.raw_size == 0 || ef.chunks.empty()) {
+        int err = 0;
+        if (!extstore::create_empty_external_file(storage_dir, ef.ext_name, &err)) {
+            return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
+        }
+        if (out_promoted) {
+            out_promoted->virtual_path = ef.virtual_path;
+            out_promoted->raw_size     = ef.raw_size;
+            out_promoted->key_id       = ef.key_id;
+            out_promoted->is_seed      = false;
+            out_promoted->ext_name     = ef.ext_name;
+            out_promoted->os_path      = final_path;
+            out_promoted->chunks       = ef.chunks;
+        }
+        if (out_did_promote) *out_did_promote = true;
+        return true;
+    }
+
+    const uint32_t ccount = static_cast<uint32_t>(ef.chunks.size());
+    const std::string part_path = extstore::ext_part_path(storage_dir, ef.ext_name);
+    const std::string meta_path = extstore::ext_meta_path(storage_dir, ef.ext_name);
+
+    extstore::PartMeta meta{};
+    bool reset_part_file = false;
+    if (!extstore::load_validated_part_meta(storage_dir, ef.ext_name, ef.key_id, ef.fp16,
+                                            ef.raw_size, ccount, ef.chunks.data(), meta)) {
+        meta.init(ef.key_id, ef.fp16, ef.raw_size, ccount);
+        reset_part_file = true;
+        // Discard any stale, truncated, or oversized .part/.part.meta before starting fresh.
+        (void)extstore::try_remove_ext_file(part_path);
+        (void)extstore::try_remove_ext_file(meta_path);
+    }
+
+    // Group chunk indices that are not yet written in `meta`.
+    std::vector<uint32_t> incoming_indices;
+    std::vector<uint32_t> remaining_indices;
+    for (uint32_t j = 0; j < ccount; ++j) {
+        if (meta.has_chunk(j)) continue;
+        if (incoming_map != nullptr &&
+            incoming_map->find(ef.chunks[j].chunk_id) != incoming_map->end()) {
+            incoming_indices.push_back(j);
+        } else {
+            remaining_indices.push_back(j);
+        }
+    }
+
+    // Check if every remaining chunk can be filled locally (from VolumeStore or mounted ext/).
+    bool all_remaining_local = true;
+    for (uint32_t j : remaining_indices) {
+        const auto& c = ef.chunks[j];
+        if (store.has_chunk(c.chunk_id)) continue;
+        const auto mit = mounted_ext_chunks.find(c.chunk_id);
+        if (mit != mounted_ext_chunks.end() && mit->second.raw_len == c.raw_len) continue;
+        all_remaining_local = false;
+        break;
+    }
+
+    if (!allow_partial_write && !all_remaining_local) {
+        // Nothing to do in materialize-only mode when chunks are still missing from local storage.
+        return true;
+    }
+
+    if (incoming_indices.empty() && !all_remaining_local && !meta.all_complete()) {
+        return true;
+    }
+
+    extstore::ExtPartWriter writer;
+    bool writer_opened = false;
+    bool wrote_any = false;
+    auto ensure_writer = [&]() -> bool {
+        if (writer_opened) return true;
+        int err = 0;
+        if (!writer.open(part_path, reset_part_file, &err)) {
+            return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
+        }
+        writer_opened = true;
+        return true;
+    };
+
+    // 1. Write incoming chunks (deduplicating decrypt/decompress if the same chunk_id appears
+    //    at multiple offsets within this file).
+    if (!incoming_indices.empty()) {
+        if (!ensure_writer()) return false;
+        std::unordered_map<Hash32, std::vector<uint32_t>, Hash32Hash> by_id;
+        for (uint32_t j : incoming_indices) {
+            by_id[ef.chunks[j].chunk_id].push_back(j);
+        }
+        std::vector<uint8_t> plain;
+        for (const auto& kv : by_id) {
+            const auto it = incoming_map->find(kv.first);
+            if (it == incoming_map->end()) continue;
+            const auto& first_ref = ef.chunks[kv.second.front()];
+            plain.clear();
+            if (!decrypt_and_decompress_chunk(ef.content_key,
+                                              it->second->ciphertext.data(),
+                                              it->second->ciphertext.size(),
+                                              first_ref.flags,
+                                              first_ref.raw_len,
+                                              plain) ||
+                plain.size() != first_ref.raw_len) {
+                return set_err(VolumeStore::CommitFailure::CryptoOrCodec, 0);
+            }
+            for (uint32_t j : kv.second) {
+                const auto& cref = ef.chunks[j];
+                if (cref.raw_len != plain.size()) {
+                    return set_err(VolumeStore::CommitFailure::CryptoOrCodec, 0);
+                }
+                int err = 0;
+                if (!writer.write_at(cref.raw_offset, plain.data(), plain.size(), &err)) {
+                    return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
+                }
+                meta.set_chunk(j);
+                wrote_any = true;
+            }
+        }
+    }
+
+    // 2. If all remaining chunks are available locally, fill them now so the file can be promoted.
+    if (all_remaining_local && !remaining_indices.empty()) {
+        if (!ensure_writer()) return false;
+        std::unordered_map<Hash32, std::vector<uint32_t>, Hash32Hash> by_id;
+        for (uint32_t j : remaining_indices) {
+            by_id[ef.chunks[j].chunk_id].push_back(j);
+        }
+        std::vector<uint8_t> cipher;
+        std::vector<uint8_t> plain;
+        for (const auto& kv : by_id) {
+            const auto& first_ref = ef.chunks[kv.second.front()];
+            plain.clear();
+            bool filled = false;
+            if (store.has_chunk(kv.first)) {
+                cipher.clear();
+                if (!store.read_chunk_ciphertext(kv.first, cipher)) {
+                    return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
+                }
+                if (!decrypt_and_decompress_chunk(ef.content_key,
+                                                  cipher.data(), cipher.size(),
+                                                  first_ref.flags, first_ref.raw_len,
+                                                  plain) ||
+                    plain.size() != first_ref.raw_len) {
+                    return set_err(VolumeStore::CommitFailure::CryptoOrCodec, 0);
+                }
+                filled = true;
+            } else {
+                const auto mit = mounted_ext_chunks.find(kv.first);
+                if (mit != mounted_ext_chunks.end() && mit->second.raw_len == first_ref.raw_len) {
+                    plain.resize(first_ref.raw_len);
+                    if (!extstore::pread_ext_file(mit->second.os_path, mit->second.raw_offset,
+                                                  plain.data(), plain.size())) {
+                        return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
+                    }
+                    filled = true;
+                }
+            }
+            if (!filled) {
+                return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
+            }
+            for (uint32_t j : kv.second) {
+                const auto& cref = ef.chunks[j];
+                if (cref.raw_len != plain.size()) {
+                    return set_err(VolumeStore::CommitFailure::CryptoOrCodec, 0);
+                }
+                int err = 0;
+                if (!writer.write_at(cref.raw_offset, plain.data(), plain.size(), &err)) {
+                    return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
+                }
+                meta.set_chunk(j);
+                wrote_any = true;
+            }
+        }
+    }
+
+    // 3. Durability barrier: fsync .part BEFORE updating .part.meta or renaming.
+    if (writer_opened) {
+        if (wrote_any) {
+            int err = 0;
+            if (!writer.sync(&err)) {
+                return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
+            }
+        }
+        writer.close();
+    }
+
+    if (meta.all_complete()) {
+        int err = 0;
+        if (!extstore::finalize_part_file(part_path, final_path, meta_path, ef.raw_size, &err)) {
+            return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
+        }
+        if (out_promoted) {
+            out_promoted->virtual_path = ef.virtual_path;
+            out_promoted->raw_size     = ef.raw_size;
+            out_promoted->key_id       = ef.key_id;
+            out_promoted->is_seed      = false;
+            out_promoted->ext_name     = ef.ext_name;
+            out_promoted->os_path      = final_path;
+            out_promoted->chunks       = ef.chunks;
+        }
+        if (out_did_promote) *out_did_promote = true;
+    } else if (wrote_any) {
+        if (!extstore::save_part_meta_atomic(meta_path, meta)) {
+            return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool CasVfs::commit_downloaded_chunks_for_target(
+    const ReleaseTarget& target,
+    const std::vector<VolumeStore::PendingChunk>& chunks,
+    const ExternalRule& external_rule,
+    bool verify_hash,
+    VolumeStore::CommitError* out_error) {
+    std::shared_ptr<TargetPlanCache> local_cache;
+    std::shared_ptr<const ResolvedTargetCache> local_resolved;
+    std::mutex local_mu;
+    return commit_for_target_with_cache(target, local_cache, local_resolved, local_mu,
+                                        chunks, external_rule, verify_hash, out_error);
+}
+
+bool CasVfs::commit_downloaded_chunks_for_target_cached(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    const std::vector<VolumeStore::PendingChunk>& chunks,
+    const ExternalRule& external_rule,
+    bool verify_hash,
+    VolumeStore::CommitError* out_error) {
+    return commit_for_target_with_cache(target, cache_slot, resolved_slot, cache_mu,
+                                        chunks, external_rule, verify_hash, out_error);
+}
+
+bool CasVfs::materialize_external_files(const ReleaseTarget& target,
+                                        const SyncFilter& filter,
+                                        const ExternalRule& external_rule,
+                                        VolumeStore::CommitError* out_error) {
+    std::shared_ptr<TargetPlanCache> local_cache;
+    std::shared_ptr<const ResolvedTargetCache> local_resolved;
+    std::mutex local_mu;
+    return materialize_external_with_cache(target, local_cache, local_resolved, local_mu,
+                                           filter, external_rule, out_error);
+}
+
+bool CasVfs::materialize_external_files_cached(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    const SyncFilter& filter,
+    const ExternalRule& external_rule,
+    VolumeStore::CommitError* out_error) {
+    return materialize_external_with_cache(target, cache_slot, resolved_slot, cache_mu,
+                                           filter, external_rule, out_error);
+}
+
+bool CasVfs::commit_for_target_with_cache(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    const std::vector<VolumeStore::PendingChunk>& chunks,
+    const ExternalRule& external_rule,
+    bool verify_hash,
+    VolumeStore::CommitError* out_error) {
+    if (out_error != nullptr) *out_error = VolumeStore::CommitError{};
+    auto set_err = [&](VolumeStore::CommitFailure r, int sys_e = 0) {
+        if (out_error != nullptr) {
+            out_error->reason    = r;
+            out_error->sys_errno = sys_e;
+        }
+        return false;
+    };
+
+    if (!in_update_session()) {
+        return set_err(VolumeStore::CommitFailure::SessionInactive, 0);
+    }
+
+    // Verify all incoming hashes before mutating either vol_XXXX.dat or ext/.
+    if (verify_hash) {
+        for (const auto& c : chunks) {
+            if (blake3_hash(c.ciphertext.data(), c.ciphertext.size()) != c.chunk_id) {
+                return set_err(VolumeStore::CommitFailure::HashMismatch, 0);
+            }
+        }
+    }
+
+    ExternalRule eff_rule;
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        eff_rule = effective_external_rule_locked(external_rule);
+    }
+    if (eff_rule.empty()) {
+        return commit_downloaded_chunks(chunks, false, out_error);
+    }
+
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+
+    // Build lookup table of incoming chunks (first occurrence wins for duplicates in the batch).
+    std::unordered_map<Hash32, const VolumeStore::PendingChunk*, Hash32Hash> incoming_map;
+    incoming_map.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        incoming_map.emplace(c.chunk_id, &c);
+    }
+
+    std::unordered_set<Hash32, Hash32Hash> needs_volume_ids;
+    std::unordered_set<Hash32, Hash32Hash> used_by_ext_ids;
+    std::vector<ExtFileTarget> ext_targets;
+    MountedExtChunkMap mounted_ext_chunks;
+    bool matches_mounted_target = false;
+    uint64_t expected_view_epoch = 0;
+
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        eff_rule = effective_external_rule_locked(external_rule);
+        if (eff_rule.empty()) {
+            lock.unlock();
+            return store_.append_and_commit_chunks(chunks, false, out_error);
+        }
+
+        std::string why;
+        auto cache = get_or_build_plan_cache_locked(target, cache_slot, resolved_slot, cache_mu, &why);
+        if (!cache) {
+            return set_err(VolumeStore::CommitFailure::InvalidTarget, 0);
+        }
+
+        mounted_ext_chunks = collect_mounted_ext_chunks(table_);
+        expected_view_epoch = view_epoch_;
+        matches_mounted_target =
+            has_current_release_ && table_ &&
+            target.base.version == current_base_version_ &&
+            target.tip_version() == current_version_ &&
+            target.patches.size() == applied_patches_.size();
+
+        // Any incoming chunk referenced by a locked shard must go to vol_XXXX.dat.
+        const Manifest& merged_m = cache->merged_manifest();
+        for (const auto& sh : merged_m.shards) {
+            Key32 key{};
+            if (keyring_.get_key(sh.key_id, key)) {
+                secure_zero(key.data(), key.size());
+                continue;
+            }
+            for (const auto& dp : sh.download_plan) {
+                if (incoming_map.find(dp.chunk_id) != incoming_map.end()) {
+                    needs_volume_ids.insert(dp.chunk_id);
+                }
+            }
+        }
+
+        // Classify unlocked files and collect external files touched by this batch (or eligible
+        // for local-only completion when chunks is empty).
+        const bool collect_all_ext = chunks.empty();
+        for (const auto& env : cache->envelopes) {
+            const auto matcher = extstore::EnvelopeExternalMatcher::compile(eff_rule, env.tag_names);
+            const auto& plan = *env.download_plan;
+            for (const auto& rf : env.files) {
+                const std::string_view psv = env.file_path(rf);
+                const bool is_ext = matcher.matches(eff_rule, psv, env, rf);
+                if (!is_ext) {
+                    if (!incoming_map.empty()) {
+                        for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+                            const auto& rc = env.chunks[rf.chunk_begin + j];
+                            const auto& dp = plan[rc.plan_pos];
+                            if (incoming_map.find(dp.chunk_id) != incoming_map.end()) {
+                                needs_volume_ids.insert(dp.chunk_id);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                bool touched = collect_all_ext || rf.chunk_count == 0;
+                if (!incoming_map.empty()) {
+                    for (uint32_t j = 0; j < rf.chunk_count; ++j) {
+                        const auto& rc = env.chunks[rf.chunk_begin + j];
+                        const auto& dp = plan[rc.plan_pos];
+                        if (incoming_map.find(dp.chunk_id) != incoming_map.end()) {
+                            used_by_ext_ids.insert(dp.chunk_id);
+                            touched = true;
+                        }
+                    }
+                }
+                if (!touched) continue;
+
+                ExtFileTarget eft{};
+                eft.key_id       = env.key_id;
+                eft.content_key  = env.content_key;
+                eft.virtual_path.assign(psv.data(), psv.size());
+                eft.raw_size     = rf.raw_size;
+                eft.fp16         = extstore::compute_file_fp16_compact(env, rf);
+                eft.ext_name     = extstore::make_external_filename(env.key_id, eft.fp16, psv);
+                eft.chunks       = build_compact_file_chunks(env, rf);
+                ext_targets.push_back(std::move(eft));
+            }
+        }
+    }
+
+    // 1. Commit chunks required by non-external files, locked envelopes, or unrecognized callers
+    //    into vol_XXXX.dat (chunks exclusively used by matching external files skip vol_XXXX.dat).
+    std::vector<VolumeStore::PendingChunk> vol_chunks;
+    vol_chunks.reserve(chunks.size());
+    for (const auto& c : chunks) {
+        const bool only_ext =
+            (used_by_ext_ids.find(c.chunk_id) != used_by_ext_ids.end()) &&
+            (needs_volume_ids.find(c.chunk_id) == needs_volume_ids.end());
+        if (!only_ext) {
+            vol_chunks.push_back(c);
+        }
+    }
+
+    if (!vol_chunks.empty()) {
+        const uint64_t prev_epoch = store_.commit_epoch();
+        if (!store_.append_and_commit_chunks(vol_chunks, false, out_error)) {
+            return false;
+        }
+        const uint64_t new_epoch = store_.commit_epoch();
+        if (new_epoch != prev_epoch) {
+            // Apply incremental rebind hints for volume chunks if applicable.
+            struct PatchOp {
+                Hash32      chunk_id;
+                uint32_t    slot;
+                bool        is_seed;
+                IndexRecord rec;
+            };
+            std::vector<PatchOp> patch_ops;
+            uint64_t hints_gen = 0;
+            bool all_covered = true;
+            {
+                std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+                if (rebind_hints_.empty()) {
+                    all_covered = false;
+                } else {
+                    hints_gen = rebind_hints_gen_;
+                    patch_ops.reserve(vol_chunks.size());
+                    for (const auto& c : vol_chunks) {
+                        const auto it = rebind_hints_.find(c.chunk_id);
+                        if (it != rebind_hints_.end()) {
+                            patch_ops.push_back(PatchOp{c.chunk_id, it->second, false, IndexRecord{}});
+                        } else {
+                            all_covered = false;
+                        }
+                    }
+                }
+            }
+            if (!patch_ops.empty()) {
+                for (auto& op : patch_ops) {
+                    if (!store_.lookup_any(op.chunk_id, op.is_seed, op.rec)) {
+                        all_covered = false;
+                        op.slot = CompactFileRecord::kEmptyChunks;
+                    }
+                }
+                bool applied = false;
+                {
+                    std::unique_lock<std::shared_mutex> lock(state_mu_);
+                    if (table_ && table_->table_generation == hints_gen) {
+                        for (const auto& op : patch_ops) {
+                            if (op.slot == CompactFileRecord::kEmptyChunks) continue;
+                            if ((op.slot & CompactChunkRef::kMissingBit) != 0) {
+                                const uint32_t midx = op.slot & ~CompactChunkRef::kMissingBit;
+                                const auto mit = table_->missing_to_loc.find(midx);
+                                if (mit != table_->missing_to_loc.end()) {
+                                    table_->set_loc(mit->second, true, op.is_seed,
+                                                    op.rec.vol_id, op.rec.offset, op.rec.comp_len);
+                                } else {
+                                    const uint32_t loc_idx =
+                                        static_cast<uint32_t>(table_->chunk_locs.size());
+                                    table_->chunk_locs.push_back(CompactChunkLoc{});
+                                    table_->set_loc(loc_idx, true, op.is_seed,
+                                                    op.rec.vol_id, op.rec.offset, op.rec.comp_len);
+                                    table_->missing_to_loc[midx] = loc_idx;
+                                }
+                            } else if (op.slot < table_->chunk_locs.size()) {
+                                table_->set_loc(op.slot, true, op.is_seed,
+                                                op.rec.vol_id, op.rec.offset, op.rec.comp_len);
+                            }
+                        }
+                        if (all_covered && table_->bound_commit_epoch == prev_epoch) {
+                            table_->bound_commit_epoch = new_epoch;
+                        }
+                        applied = true;
+                    }
+                }
+                if (applied) {
+                    std::lock_guard<std::mutex> guard(rebind_hints_mu_);
+                    if (rebind_hints_gen_ == hints_gen) {
+                        for (const auto& op : patch_ops) rebind_hints_.erase(op.chunk_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Write plaintext chunks into matching external .part files and promote completed ones.
+    std::vector<PromotedExtFile> promoted;
+    for (const auto& ef : ext_targets) {
+        PromotedExtFile pef{};
+        bool did_promote = false;
+        if (!assemble_external_file(cfg_.storage_dir, cfg_.seed_dir, store_, mounted_ext_chunks,
+                                    ef, &incoming_map, true, &pef, &did_promote, out_error)) {
+            return false;
+        }
+        if (did_promote) {
+            promoted.push_back(std::move(pef));
+        }
+    }
+
+    if (!promoted.empty()) {
+        const uint64_t new_ext_epoch =
+            ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (matches_mounted_target) {
+            std::unique_lock<std::shared_mutex> lock(state_mu_);
+            if (table_ && view_epoch_ == expected_view_epoch) {
+                for (auto& pef : promoted) {
+                    const uint32_t fi = table_->paths.find(pef.virtual_path);
+                    if (fi == FrontCodedPaths::kNotFound) continue;
+                    if (table_->file_raw_size(fi) != pef.raw_size ||
+                        table_->file_key_id(fi) != pef.key_id) {
+                        continue;
+                    }
+                    FileTableSnapshot::ExternalFileMeta meta{};
+                    meta.ext_name = std::move(pef.ext_name);
+                    meta.os_path  = std::move(pef.os_path);
+                    meta.is_seed  = pef.is_seed;
+                    meta.chunks   = std::move(pef.chunks);
+                    table_->external_files[fi] = std::move(meta);
+                }
+                table_->bound_ext_epoch  = new_ext_epoch;
+                table_->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+        }
+    }
+    return true;
+}
+
+bool CasVfs::materialize_external_with_cache(
+    const ReleaseTarget& target,
+    std::shared_ptr<TargetPlanCache>& cache_slot,
+    std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+    std::mutex& cache_mu,
+    const SyncFilter& filter,
+    const ExternalRule& external_rule,
+    VolumeStore::CommitError* out_error) {
+    if (out_error != nullptr) *out_error = VolumeStore::CommitError{};
+    auto set_err = [&](VolumeStore::CommitFailure r, int sys_e = 0) {
+        if (out_error != nullptr) {
+            out_error->reason    = r;
+            out_error->sys_errno = sys_e;
+        }
+        return false;
+    };
+
+    if (!in_update_session()) {
+        return set_err(VolumeStore::CommitFailure::SessionInactive, 0);
+    }
+
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+
+    std::vector<ExtFileTarget> ext_targets;
+    MountedExtChunkMap mounted_ext_chunks;
+    bool matches_mounted_target = false;
+    uint64_t expected_view_epoch = 0;
+
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        const ExternalRule eff_rule = effective_external_rule_locked(external_rule);
+        if (eff_rule.empty()) return true;
+
+        std::string why;
+        auto cache = get_or_build_plan_cache_locked(target, cache_slot, resolved_slot, cache_mu, &why);
+        if (!cache) {
+            return set_err(VolumeStore::CommitFailure::InvalidTarget, 0);
+        }
+
+        mounted_ext_chunks = collect_mounted_ext_chunks(table_);
+        expected_view_epoch = view_epoch_;
+        matches_mounted_target =
+            has_current_release_ && table_ &&
+            target.base.version == current_base_version_ &&
+            target.tip_version() == current_version_ &&
+            target.patches.size() == applied_patches_.size();
+
+        const extstore::ExtDirSnapshot ext_snap =
+            extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+        const bool has_selector = filter.has_selector();
+        const CompiledFilter compiled(filter);
+
+        for (const auto& env : cache->envelopes) {
+            const auto ext_matcher = extstore::EnvelopeExternalMatcher::compile(eff_rule, env.tag_names);
+            const CompiledFilter::EnvelopeMask filter_mask =
+                (has_selector && !compiled.all) ? compiled.compile_for_envelope(env.tag_names)
+                                                : CompiledFilter::EnvelopeMask{};
+
+            std::string path_probe;
+            for (uint32_t fi_in_env = 0; fi_in_env < static_cast<uint32_t>(env.files.size()); ++fi_in_env) {
+                const auto& rf = env.files[fi_in_env];
+                const std::string_view psv = env.file_path(rf);
+                if (!ext_matcher.matches(eff_rule, psv, env, rf)) continue;
+
+                if (has_selector && !compiled.all) {
+                    if (!compiled.paths.empty()) {
+                        path_probe.assign(psv.data(), psv.size());
+                    } else {
+                        path_probe.clear();
+                    }
+                    if (!compiled.matches_compact(filter_mask, path_probe, env, fi_in_env)) {
+                        continue;
+                    }
+                }
+
+                const extstore::FileFp16 fp16 = extstore::compute_file_fp16_compact(env, rf);
+                const std::string ext_name = extstore::make_external_filename(env.key_id, fp16, psv);
+                if (ext_snap.find_ready(ext_name, rf.raw_size) != nullptr) continue;
+
+                ExtFileTarget eft{};
+                eft.key_id       = env.key_id;
+                eft.content_key  = env.content_key;
+                eft.virtual_path.assign(psv.data(), psv.size());
+                eft.raw_size     = rf.raw_size;
+                eft.fp16         = fp16;
+                eft.ext_name     = ext_name;
+                eft.chunks       = build_compact_file_chunks(env, rf);
+                ext_targets.push_back(std::move(eft));
+            }
+        }
+    }
+
+    std::vector<PromotedExtFile> promoted;
+    for (const auto& ef : ext_targets) {
+        PromotedExtFile pef{};
+        bool did_promote = false;
+        if (!assemble_external_file(cfg_.storage_dir, cfg_.seed_dir, store_, mounted_ext_chunks,
+                                    ef, nullptr, false, &pef, &did_promote, out_error)) {
+            return false;
+        }
+        if (did_promote) {
+            promoted.push_back(std::move(pef));
+        }
+    }
+
+    if (!promoted.empty()) {
+        const uint64_t new_ext_epoch =
+            ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (matches_mounted_target) {
+            std::unique_lock<std::shared_mutex> lock(state_mu_);
+            if (table_ && view_epoch_ == expected_view_epoch) {
+                for (auto& pef : promoted) {
+                    const uint32_t fi = table_->paths.find(pef.virtual_path);
+                    if (fi == FrontCodedPaths::kNotFound) continue;
+                    if (table_->file_raw_size(fi) != pef.raw_size ||
+                        table_->file_key_id(fi) != pef.key_id) {
+                        continue;
+                    }
+                    FileTableSnapshot::ExternalFileMeta meta{};
+                    meta.ext_name = std::move(pef.ext_name);
+                    meta.os_path  = std::move(pef.os_path);
+                    meta.is_seed  = pef.is_seed;
+                    meta.chunks   = std::move(pef.chunks);
+                    table_->external_files[fi] = std::move(meta);
+                }
+                table_->bound_ext_epoch  = new_ext_epoch;
+                table_->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path) const {
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool need_rebind = false;
@@ -2030,9 +3010,13 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
             const uint32_t fi = table_->paths.find(virtual_path);
             if (fi == FrontCodedPaths::kNotFound) return nullptr;
 
+            const auto ext_it = table_->external_files.find(fi);
+            const bool is_ext = (ext_it != table_->external_files.end());
+
             // Check if any chunk of this file is marked missing while newer commits landed.
-            if (attempt == 0 && table_->has_missing_chunks &&
-                store_.commit_epoch() != table_->bound_commit_epoch) {
+            if (!is_ext && attempt == 0 && table_->has_missing_chunks &&
+                (store_.commit_epoch() != table_->bound_commit_epoch ||
+                 ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
                 for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
                     uint32_t loc_idx = 0, miss_clen = 0;
                     if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen) ||
@@ -2054,32 +3038,44 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
                 const auto ke_it        = key_epochs_.find(box->key_id);
                 box->key_epoch          = (ke_it != key_epochs_.end()) ? ke_it->second : 0u;
 
-                uint64_t raw_offset = 0;
-                for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t rlen, uint8_t flags) {
-                    OpenEntryBox::ChunkState cs{};
-                    cs.raw_len    = rlen;
-                    cs.flags      = flags;
-                    cs.raw_offset = raw_offset;
-
-                    ChunkRef cref{};
-                    cref.raw_offset = raw_offset;
-                    cref.raw_len    = rlen;
-                    cref.flags      = flags;
-
-                    uint32_t loc_idx = 0, miss_clen = 0;
-                    if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) {
-                        cs.present    = false;
-                        cs.comp_len   = miss_clen;
-                        cref.comp_len = miss_clen;
-                    } else {
-                        table_->resolve_loc(loc_idx, cs.present, cs.is_seed,
-                                            cs.vol_id, cs.offset, cs.comp_len);
-                        cref.comp_len = cs.comp_len;
+                if (is_ext) {
+                    box->is_external  = true;
+                    box->ext_name     = ext_it->second.ext_name;
+                    box->ext_os_path  = ext_it->second.os_path;
+                    box->entry.chunks = ext_it->second.chunks;
+                    if (box->entry.raw_size > 0) {
+                        auto rh = extstore::open_ext_read_handle(box->ext_os_path);
+                        if (!rh) return nullptr;
+                        box->ext_read_handle = std::move(rh);
                     }
-                    box->chunks.push_back(cs);
-                    box->entry.chunks.push_back(cref);
-                    raw_offset += rlen;
-                });
+                } else {
+                    uint64_t raw_offset = 0;
+                    for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t rlen, uint8_t flags) {
+                        OpenEntryBox::ChunkState cs{};
+                        cs.raw_len    = rlen;
+                        cs.flags      = flags;
+                        cs.raw_offset = raw_offset;
+
+                        ChunkRef cref{};
+                        cref.raw_offset = raw_offset;
+                        cref.raw_len    = rlen;
+                        cref.flags      = flags;
+
+                        uint32_t loc_idx = 0, miss_clen = 0;
+                        if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) {
+                            cs.present    = false;
+                            cs.comp_len   = miss_clen;
+                            cref.comp_len = miss_clen;
+                        } else {
+                            table_->resolve_loc(loc_idx, cs.present, cs.is_seed,
+                                                cs.vol_id, cs.offset, cs.comp_len);
+                            cref.comp_len = cs.comp_len;
+                        }
+                        box->chunks.push_back(cs);
+                        box->entry.chunks.push_back(cref);
+                        raw_offset += rlen;
+                    });
+                }
 
                 {
                     std::lock_guard<std::mutex> guard(open_pins_mu_);
@@ -2138,6 +3134,10 @@ bool CasVfs::is_file_ready(const std::string& virtual_path) const {
             const uint32_t fi = table_->paths.find(virtual_path);
             if (fi == FrontCodedPaths::kNotFound) return false;
 
+            if (table_->external_files.find(fi) != table_->external_files.end()) {
+                return true;
+            }
+
             for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
                 if (!ready) return;
                 uint32_t loc_idx = 0, miss_clen = 0;
@@ -2148,7 +3148,8 @@ bool CasVfs::is_file_ready(const std::string& virtual_path) const {
             });
             if (ready) return true;
             if (attempt == 0 && table_->has_missing_chunks &&
-                store_.commit_epoch() != table_->bound_commit_epoch) {
+                (store_.commit_epoch() != table_->bound_commit_epoch ||
+                 ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
                 need_rebind = true;
             }
         }
@@ -2166,6 +3167,10 @@ uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
             if (!table_ || table_->paths.empty()) return 0;
             const uint32_t fi = table_->paths.find(virtual_path);
             if (fi == FrontCodedPaths::kNotFound) return 0;
+
+            if (table_->external_files.find(fi) != table_->external_files.end()) {
+                return 0;
+            }
 
             // A file can reference the same missing chunk many times (a repeated block, or a
             // deliberately duplicated one), and the linear scan this replaces was O(k^2) in the
@@ -2209,7 +3214,8 @@ uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
             });
             if (missing == 0) return 0;
             if (attempt == 0 && table_->has_missing_chunks &&
-                store_.commit_epoch() != table_->bound_commit_epoch) {
+                (store_.commit_epoch() != table_->bound_commit_epoch ||
+                 ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
                 need_rebind = true;
             }
         }
@@ -2294,7 +3300,8 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
         return cur_epoch == b.key_epoch;
     };
 
-    if (pos >= fe.raw_size || len == 0 || fe.chunks.empty()) {
+    if (pos >= fe.raw_size || len == 0 ||
+        (fe.chunks.empty() && !(box != nullptr && box->is_external))) {
         if (box != nullptr && box->has_key_id) {
             std::shared_lock<std::shared_mutex> lock(state_mu_);
             if (!key_still_valid_locked(*box)) return -1;
@@ -2307,6 +3314,17 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
     uint8_t* out_ptr = static_cast<uint8_t*>(dst);
     size_t remaining = to_read;
     uint64_t cur_pos = pos;
+
+    if (box != nullptr && box->is_external) {
+        {
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (!key_still_valid_locked(*box)) return -1;
+        }
+        auto rh = std::static_pointer_cast<const extstore::ExtReadHandle>(box->ext_read_handle);
+        if (!rh) return -1;
+        if (!extstore::pread_ext_handle(*rh, pos, out_ptr, to_read)) return -1;
+        return static_cast<int64_t>(to_read);
+    }
 
     if (box != nullptr && !box->chunks.empty()) {
         auto it = std::upper_bound(
@@ -2476,6 +3494,224 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     return VolumeStore::atomic_replace_file(tmp_path, dest_path);
 }
 
+bool CasVfs::get_external_path(const std::string& virtual_path, std::string& out_os_path) const {
+    out_os_path.clear();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool need_rebind = false;
+        std::string candidate_path;
+        uint64_t expected_size = 0;
+        {
+            std::shared_lock<std::shared_mutex> lock(state_mu_);
+            if (!table_ || table_->paths.empty()) return false;
+            const uint32_t fi = table_->paths.find(virtual_path);
+            if (fi == FrontCodedPaths::kNotFound) return false;
+            const auto it = table_->external_files.find(fi);
+            if (it != table_->external_files.end()) {
+                candidate_path = it->second.os_path;
+                expected_size  = table_->file_raw_size(fi);
+            } else if (attempt == 0 &&
+                       ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch) {
+                need_rebind = true;
+            } else {
+                return false;
+            }
+        }
+        if (!candidate_path.empty()) {
+            if (extstore::verify_external_file_size(candidate_path, expected_size)) {
+                out_os_path = std::move(candidate_path);
+                return true;
+            }
+            return false;
+        }
+        if (!need_rebind || !ensure_fresh_binding_for_missing()) return false;
+    }
+    return false;
+}
+
+bool CasVfs::ensure_external(const std::string& virtual_path,
+                             std::string& out_os_path,
+                             VolumeStore::CommitError* out_error,
+                             std::string* why) {
+    out_os_path.clear();
+    if (out_error != nullptr) *out_error = VolumeStore::CommitError{};
+    auto fail = [&](VolumeStore::CommitFailure reason, int sys_e, std::string msg) {
+        if (out_error != nullptr) {
+            out_error->reason    = reason;
+            out_error->sys_errno = sys_e;
+        }
+        if (why != nullptr) *why = std::move(msg);
+        return false;
+    };
+
+    if (get_external_path(virtual_path, out_os_path)) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    if (init_failed_) {
+        return fail(VolumeStore::CommitFailure::ExternalWrite, EIO,
+                    "engine initialization failed");
+    }
+
+    uint64_t expected_view_epoch = 0;
+    uint32_t file_key_id = 0;
+    uint64_t raw_size = 0;
+    std::string manifest_source;
+    std::vector<PatchManifest> patches_copy;
+    Key32 env_key{};
+
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (!has_current_release_ || !table_ || table_->paths.empty()) {
+            return fail(VolumeStore::CommitFailure::None, 0, "no release is mounted");
+        }
+        const uint32_t fi = table_->paths.find(virtual_path);
+        if (fi == FrontCodedPaths::kNotFound) {
+            return fail(VolumeStore::CommitFailure::None, 0,
+                        "no readable file at path: " + virtual_path);
+        }
+
+        raw_size = table_->file_raw_size(fi);
+        const auto ext_it = table_->external_files.find(fi);
+        if (ext_it != table_->external_files.end() &&
+            extstore::verify_external_file_size(ext_it->second.os_path, raw_size)) {
+            out_os_path = ext_it->second.os_path;
+            return true;
+        }
+
+        // Verify all chunks exist in VolumeStore/seed_dir before materializing.
+        bool all_in_vol = true;
+        for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
+            if (!all_in_vol) return;
+            uint32_t loc_idx = 0, miss_clen = 0;
+            if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen) ||
+                !table_->chunk_locs[loc_idx].is_present()) {
+                all_in_vol = false;
+            }
+        });
+        if (!all_in_vol) {
+            return fail(VolumeStore::CommitFailure::None, 0,
+                        "chunks for '" + virtual_path + "' are missing from local storage");
+        }
+
+        expected_view_epoch = view_epoch_;
+        file_key_id         = table_->file_key_id(fi);
+        manifest_source     = current_manifest_source_path_;
+        patches_copy        = applied_patches_;
+        if (!keyring_.get_key(file_key_id, env_key)) {
+            return fail(VolumeStore::CommitFailure::None, 0,
+                        "envelope key for '" + virtual_path + "' is not in the keyring");
+        }
+    }
+
+    // Resolve the FileEntry (including chunk_ids needed for file_fp) from the active manifest.
+    if (manifest_source.empty()) {
+        secure_zero(env_key.data(), env_key.size());
+        return fail(VolumeStore::CommitFailure::InvalidTarget, 0,
+                    "mounted manifest source path is unavailable");
+    }
+    Manifest base_manifest{};
+    if (!load_manifest_file(manifest_source, base_manifest)) {
+        secure_zero(env_key.data(), env_key.size());
+        return fail(VolumeStore::CommitFailure::ExternalWrite, EIO,
+                    "failed to read current_manifest.bin");
+    }
+    Manifest active_storage{};
+    const Manifest* active = &base_manifest;
+    if (!patches_copy.empty()) {
+        ReleaseTarget t{};
+        t.base    = std::move(base_manifest);
+        t.patches = std::move(patches_copy);
+        std::string mwhy;
+        if (!t.resolve_merged(active_storage, &mwhy)) {
+            secure_zero(env_key.data(), env_key.size());
+            return fail(VolumeStore::CommitFailure::InvalidTarget, 0,
+                        mwhy.empty() ? "failed to resolve mounted patch chain" : mwhy);
+        }
+        active = &active_storage;
+    }
+
+    ExtFileTarget eft{};
+    bool found = false;
+    for (const auto& sh : active->shards) {
+        if (sh.key_id != file_key_id) continue;
+        CompactEnvelopeData data;
+        if (!open_shard_compact(sh, active->pack_table, env_key, data)) continue;
+        // Entries inside a shard are sorted strictly ascending by virtual_path.
+        auto it = std::lower_bound(
+            data.files.begin(), data.files.end(), std::string_view(virtual_path),
+            [&](const CompactEnvelopeData::RawFile& rf, std::string_view target_sv) {
+                return data.file_path(rf) < target_sv;
+            });
+        if (it != data.files.end() && data.file_path(*it) == virtual_path) {
+            eft.key_id       = data.key_id;
+            eft.content_key  = data.content_key;
+            eft.virtual_path = virtual_path;
+            eft.raw_size     = it->raw_size;
+            eft.fp16         = extstore::compute_file_fp16_compact(data, *it);
+            eft.ext_name     = extstore::make_external_filename(data.key_id, eft.fp16, virtual_path);
+            eft.chunks       = build_compact_file_chunks(data, *it);
+            found = true;
+            break;
+        }
+    }
+    secure_zero(env_key.data(), env_key.size());
+    if (!found) {
+        return fail(VolumeStore::CommitFailure::None, 0,
+                    "file '" + virtual_path + "' not found in active manifest");
+    }
+
+    // Ensure volume index is loaded so assemble_external_file can read chunks via store_.
+    if (!store_.ensure_index_loaded()) {
+        return fail(VolumeStore::CommitFailure::ExternalWrite, EIO,
+                    "failed to load local chunk index");
+    }
+
+    PromotedExtFile pef{};
+    bool did_promote = false;
+    VolumeStore::CommitError cerr{};
+    const MountedExtChunkMap no_ext_chunks;
+    const bool ok = assemble_external_file(cfg_.storage_dir, cfg_.seed_dir, store_, no_ext_chunks,
+                                           eft, nullptr, false, &pef, &did_promote, &cerr);
+    if (active_update_sessions_.load(std::memory_order_acquire) == 0) {
+        store_.unload_index();
+    }
+    if (!ok) {
+        std::string msg = "failed to materialize external file '" + virtual_path + "'";
+        if (cerr.reason == VolumeStore::CommitFailure::CryptoOrCodec) {
+            msg += ": chunk decryption or decompression failed";
+        } else if (cerr.reason == VolumeStore::CommitFailure::ExternalWrite) {
+            msg += ": external file I/O error";
+            if (cerr.sys_errno != 0) msg += " (errno " + std::to_string(cerr.sys_errno) + ")";
+        }
+        return fail(cerr.reason, cerr.sys_errno, std::move(msg));
+    }
+    if (!did_promote) {
+        return fail(VolumeStore::CommitFailure::None, 0,
+                    "chunks for '" + virtual_path + "' are incomplete in local storage");
+    }
+
+    const uint64_t new_ext_epoch = ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    out_os_path = pef.os_path;
+    {
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        if (table_ && view_epoch_ == expected_view_epoch) {
+            const uint32_t fi = table_->paths.find(virtual_path);
+            if (fi != FrontCodedPaths::kNotFound && table_->file_raw_size(fi) == pef.raw_size) {
+                FileTableSnapshot::ExternalFileMeta meta{};
+                meta.ext_name = std::move(pef.ext_name);
+                meta.os_path  = std::move(pef.os_path);
+                meta.is_seed  = pef.is_seed;
+                meta.chunks   = std::move(pef.chunks);
+                table_->external_files[fi] = std::move(meta);
+                table_->bound_ext_epoch    = new_ext_epoch;
+                table_->table_generation   = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+        }
+    }
+    return true;
+}
+
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                        const SyncFilter& keep_filter,
                        const std::vector<Manifest>& extra_live_manifests,
@@ -2497,17 +3733,27 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
     const CompiledFilter compiled(keep_filter);
     std::unordered_set<Hash32, Hash32Hash> live_hashes;
     std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> live_locs;
+    std::unordered_map<std::string, uint64_t> live_ext_sizes;
+    std::unordered_set<std::string> pending_ext_names;
+    std::unordered_set<uint32_t> locked_ext_key_ids;
 
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
 
-        // If chunks were committed since the table was last bound, rebind first so live_locs
-        // sees every chunk belonging to kept files in the mounted table. Abort GC if the
+        // If chunks or external files were committed since the table was last bound, rebind first
+        // so live_locs / live_ext_names see every kept file in the mounted table. Abort GC if the
         // on-disk manifest cannot be read rather than sweeping with an incomplete live set.
-        if (has_current_release_ && table_ && table_->has_missing_chunks &&
-            store_.commit_epoch() != table_->bound_commit_epoch) {
+        if (has_current_release_ && table_ &&
+            ((table_->has_missing_chunks && store_.commit_epoch() != table_->bound_commit_epoch) ||
+             ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
             if (!rebuild_file_table_locked()) return {};
         }
+
+        const extstore::ExtDirSnapshot ext_snap =
+            extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+
+        for (uint32_t kid : current_locked_keys_) locked_ext_key_ids.insert(kid);
+        for (uint32_t kid : current_unreadable_keys_) locked_ext_key_ids.insert(kid);
 
         if (has_current_release_ && table_ && !table_->files.empty()) {
             const auto tag_mask = table_->tags.build_filter_mask(
@@ -2534,6 +3780,17 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 }
                 if (!keep) continue;
 
+                // If this unlocked file is already completely materialized under ext/, keep its
+                // external file alive and do NOT pin its chunks in vol_XXXX.dat (unless another
+                // non-external file, locked envelope, extra_live_manifest, or open handle needs them).
+                const auto ext_it = table_->external_files.find(fi);
+                const uint64_t expected_rsize = table_->file_raw_size(fi);
+                if (ext_it != table_->external_files.end() &&
+                    extstore::verify_external_file_size(ext_it->second.os_path, expected_rsize)) {
+                    live_ext_sizes[ext_it->second.ext_name] = expected_rsize;
+                    continue;
+                }
+
                 for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
                     uint32_t loc_idx = 0, miss_clen = 0;
                     if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen)) return;
@@ -2548,12 +3805,14 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             }
         }
 
-        // Only reload current_manifest.bin when there are locked/unreadable shards or an active
-        // unpersisted runtime patch overlay that needs base-release protection.
+        // Reload current_manifest.bin when there are locked/unreadable shards, an active
+        // unpersisted runtime patch overlay, or in-progress .part files that may belong to the
+        // mounted release (to keep resumable downloads alive).
         const bool chain_on_release = has_current_release_ && !applied_patches_.empty();
         const bool need_disk_manifest =
             has_current_release_ &&
-            (!current_locked_keys_.empty() || !current_unreadable_keys_.empty() || chain_on_release);
+            (!current_locked_keys_.empty() || !current_unreadable_keys_.empty() ||
+             chain_on_release || ext_snap.has_any_parts());
 
         if (need_disk_manifest) {
             Manifest base_manifest{};
@@ -2572,41 +3831,82 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 active = &active_storage;
             }
 
-            // Protect every locked or unreadable shard in the active (merged) manifest.
+            // Protect every locked or unreadable shard in the active (merged) manifest, and
+            // collect pending .part targets for kept unlocked files when parts exist.
             for (const auto& sh : active->shards) {
                 Key32 key{};
                 const bool locked = !keyring_.get_key(sh.key_id, key);
-                if (!locked && current_unreadable_keys_.find(sh.key_id) ==
-                                   current_unreadable_keys_.end()) {
+                if (locked || current_unreadable_keys_.find(sh.key_id) !=
+                                  current_unreadable_keys_.end()) {
+                    secure_zero(key.data(), key.size());
+                    locked_ext_key_ids.insert(sh.key_id);
+                    for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
                     continue;
                 }
-                for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
-            }
-
-            // When an unpersisted runtime patch overlay is active, also keep the on-disk base
-            // release's chunks alive so a restart back to current_manifest.bin never loses data.
-            if (chain_on_release) {
-                for (const auto& sh : base_manifest.shards) {
-                    Key32 key{};
-                    if (!keyring_.get_key(sh.key_id, key)) {
-                        for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
-                        continue;
-                    }
+                if (ext_snap.has_any_parts()) {
                     std::vector<FileEntry> entries;
-                    if (!open_shard(sh, key, entries)) {
+                    const bool opened_ok = open_shard(sh, key, entries);
+                    secure_zero(key.data(), key.size());
+                    if (!opened_ok) {
+                        locked_ext_key_ids.insert(sh.key_id);
                         for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
                         continue;
                     }
                     for (const auto& fe : entries) {
                         if (!compiled.matches(fe)) continue;
+                        const auto fp16 = extstore::compute_file_fp16(
+                            fe.raw_size, fe.chunks.data(), fe.chunks.size());
+                        const std::string ename =
+                            extstore::make_external_filename(sh.key_id, fp16, fe.virtual_path);
+                        if (ext_snap.part_meta_names.find(ename) != ext_snap.part_meta_names.end() &&
+                            live_ext_sizes.find(ename) == live_ext_sizes.end()) {
+                            pending_ext_names.insert(ename);
+                        }
+                    }
+                } else {
+                    secure_zero(key.data(), key.size());
+                }
+            }
+
+            // When an unpersisted runtime patch overlay is active, also keep the on-disk base
+            // release's chunks (or ready ext/ files) alive so a restart back to
+            // current_manifest.bin never loses data.
+            if (chain_on_release) {
+                for (const auto& sh : base_manifest.shards) {
+                    Key32 key{};
+                    if (!keyring_.get_key(sh.key_id, key)) {
+                        locked_ext_key_ids.insert(sh.key_id);
+                        for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
+                        continue;
+                    }
+                    std::vector<FileEntry> entries;
+                    const bool opened_ok = open_shard(sh, key, entries);
+                    secure_zero(key.data(), key.size());
+                    if (!opened_ok) {
+                        locked_ext_key_ids.insert(sh.key_id);
+                        for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
+                        continue;
+                    }
+                    for (const auto& fe : entries) {
+                        if (!compiled.matches(fe)) continue;
+                        if (ext_snap.has_any_ready()) {
+                            const auto fp16 = extstore::compute_file_fp16(
+                                fe.raw_size, fe.chunks.data(), fe.chunks.size());
+                            const std::string ename =
+                                extstore::make_external_filename(sh.key_id, fp16, fe.virtual_path);
+                            if (ext_snap.find_ready(ename, fe.raw_size) != nullptr) {
+                                live_ext_sizes[ename] = fe.raw_size;
+                                continue;
+                            }
+                        }
                         for (const auto& c : fe.chunks) live_hashes.insert(c.chunk_id);
                     }
                 }
             }
         }
 
-        // Pin chunks held by any currently open VirtualFileHandle (even from evicted versions or
-        // unsubscribed tags).
+        // Pin chunks and external files held by any currently open VirtualFileHandle (even from
+        // evicted versions or unsubscribed tags).
         std::vector<std::shared_ptr<OpenEntryBox>> live_boxes;
         {
             std::lock_guard<std::mutex> guard(open_pins_mu_);
@@ -2620,6 +3920,10 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             open_pins_.erase(expired, open_pins_.end());
         }
         for (const auto& box : live_boxes) {
+            if (box->is_external) {
+                if (!box->ext_name.empty()) live_ext_sizes[box->ext_name] = box->entry.raw_size;
+                continue;
+            }
             for (const auto& c : box->chunks) {
                 if (c.present && !c.is_seed) {
                     live_locs.insert(VolumeStore::GcLocKey{c.vol_id, c.offset});
@@ -2627,9 +3931,36 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             }
         }
 
+        const bool inspect_extra_ext = ext_snap.has_any_ready() || ext_snap.has_any_parts();
         for (const auto& m : extra_live_manifests) {
             m.for_each_plan_entry(
                 [&](const DownloadPlanEntry& dp) { live_hashes.insert(dp.chunk_id); });
+            if (!inspect_extra_ext) continue;
+            for (const auto& sh : m.shards) {
+                Key32 key{};
+                if (!keyring_.get_key(sh.key_id, key)) {
+                    locked_ext_key_ids.insert(sh.key_id);
+                    continue;
+                }
+                CompactEnvelopeData data;
+                const bool opened_ok = open_shard_compact(sh, m.pack_table, key, data);
+                secure_zero(key.data(), key.size());
+                if (!opened_ok) {
+                    locked_ext_key_ids.insert(sh.key_id);
+                    continue;
+                }
+                for (const auto& rf : data.files) {
+                    const auto fp16 = extstore::compute_file_fp16_compact(data, rf);
+                    const std::string ename =
+                        extstore::make_external_filename(sh.key_id, fp16, data.file_path(rf));
+                    if (ext_snap.find_ready(ename, rf.raw_size) != nullptr) {
+                        live_ext_sizes[ename] = rf.raw_size;
+                    } else if (ext_snap.part_meta_names.find(ename) !=
+                               ext_snap.part_meta_names.end()) {
+                        pending_ext_names.insert(ename);
+                    }
+                }
+            }
         }
 
         std::vector<VolumeStore::GcRelocation> relocations;
@@ -2669,6 +4000,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             }
 
             for (const auto& box : live_boxes) {
+                if (box->is_external) continue;
                 for (auto& c : box->chunks) {
                     if (!c.present || c.is_seed) continue;
                     const VolumeStore::GcLocKey key{c.vol_id, c.offset};
@@ -2685,6 +4017,127 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
 
             cache_.clear();
         }
+
+        // Sweep <storage_dir>/ext/:
+        //   1. Remove dead finalized files (and writable copies already served by seed_dir/ext/).
+        //      Conservatively keep files belonging to locked/unreadable key_ids.
+        //   2. Remove orphan .part / .part.meta files not belonging to any live pending target.
+        //   3. Tolerate EACCES/EBUSY (e.g. external player holding a handle on Windows).
+        bool any_ext_removed = false;
+        std::unordered_set<std::string> removed_ext_names;
+        std::unordered_set<std::string> moved_to_seed_names;
+
+        for (const auto& kv : ext_snap.writable_ready) {
+            const std::string& ename = kv.first;
+            const uint64_t wsize = kv.second.file_size;
+
+            const auto lit = live_ext_sizes.find(ename);
+            const auto sit = ext_snap.seed_ready.find(ename);
+            const bool duplicated_in_seed =
+                (sit != ext_snap.seed_ready.end() && sit->second.file_size == wsize);
+            const bool mismatched_corrupt =
+                (lit != live_ext_sizes.end() && lit->second != wsize);
+
+            bool should_remove = false;
+            if (duplicated_in_seed || mismatched_corrupt) {
+                should_remove = true;
+            } else {
+                uint32_t kid = 0;
+                const bool known_kid = extstore::parse_external_filename_key_id(ename, kid);
+                if (known_kid && locked_ext_key_ids.find(kid) != locked_ext_key_ids.end()) {
+                    should_remove = false;
+                } else if (lit == live_ext_sizes.end()) {
+                    should_remove = true;
+                }
+            }
+
+            if (should_remove) {
+                uint64_t freed = 0;
+                bool busy = false;
+                const std::string full = extstore::ext_file_path(cfg_.storage_dir, ename);
+                if (extstore::try_remove_ext_file(full, &freed, &busy)) {
+                    stats.bytes_reclaimed += freed;
+                    any_ext_removed = true;
+                    if (duplicated_in_seed) {
+                        moved_to_seed_names.insert(ename);
+                    } else if (!mismatched_corrupt) {
+                        removed_ext_names.insert(ename);
+                    }
+                }
+            }
+        }
+
+        // Clean up orphan .part and .part.meta files.
+        std::unordered_set<std::string> all_part_bases = ext_snap.part_names;
+        all_part_bases.insert(ext_snap.part_meta_names.begin(), ext_snap.part_meta_names.end());
+        for (const auto& base : all_part_bases) {
+            bool keep_part = false;
+            uint32_t kid = 0;
+            if (extstore::parse_external_filename_key_id(base, kid) &&
+                locked_ext_key_ids.find(kid) != locked_ext_key_ids.end()) {
+                keep_part = true;
+            } else if (pending_ext_names.find(base) != pending_ext_names.end() &&
+                       live_ext_sizes.find(base) == live_ext_sizes.end()) {
+                extstore::PartMeta pm{};
+                if (extstore::load_part_meta(extstore::ext_meta_path(cfg_.storage_dir, base), pm)) {
+                    keep_part = true;
+                }
+            }
+            if (!keep_part) {
+                uint64_t freed = 0;
+                if (extstore::try_remove_ext_file(extstore::ext_part_path(cfg_.storage_dir, base),
+                                                  &freed, nullptr)) {
+                    stats.bytes_reclaimed += freed;
+                    any_ext_removed = true;
+                }
+                freed = 0;
+                if (extstore::try_remove_ext_file(extstore::ext_meta_path(cfg_.storage_dir, base),
+                                                  &freed, nullptr)) {
+                    stats.bytes_reclaimed += freed;
+                    any_ext_removed = true;
+                }
+            }
+        }
+
+        for (const auto& tmp_name : ext_snap.stale_tmp_names) {
+            uint64_t freed = 0;
+            if (extstore::try_remove_ext_file(extstore::ext_file_path(cfg_.storage_dir, tmp_name),
+                                              &freed, nullptr)) {
+                stats.bytes_reclaimed += freed;
+                any_ext_removed = true;
+            }
+        }
+
+        if (any_ext_removed) {
+            (void)VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir));
+        }
+
+        // Keep mounted table_->external_files consistent with swept/rebound files.
+        if (table_ && !table_->external_files.empty() &&
+            (!removed_ext_names.empty() || !moved_to_seed_names.empty())) {
+            bool table_ext_changed = false;
+            for (auto it = table_->external_files.begin(); it != table_->external_files.end();) {
+                if (!it->second.is_seed &&
+                    removed_ext_names.find(it->second.ext_name) != removed_ext_names.end()) {
+                    it = table_->external_files.erase(it);
+                    table_->has_missing_chunks = true;
+                    table_ext_changed = true;
+                } else if (!it->second.is_seed &&
+                           moved_to_seed_names.find(it->second.ext_name) !=
+                               moved_to_seed_names.end()) {
+                    it->second.os_path = extstore::ext_file_path(cfg_.seed_dir, it->second.ext_name);
+                    it->second.is_seed = true;
+                    table_ext_changed = true;
+                    ++it;
+                } else {
+                    ++it;
+                }
+            }
+            if (table_ext_changed) {
+                table_->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            }
+        }
+
         clear_rebind_hints();
 
         if (active_update_sessions_.load(std::memory_order_acquire) == 0 &&

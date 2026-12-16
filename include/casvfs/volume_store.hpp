@@ -89,6 +89,9 @@ public:
         VolumeWrite,     // appending a frame or fsyncing a volume failed
         IndexPersist,    // the chunks landed but local_index.bin could not be saved
         SessionInactive, // CasVfs::commit_downloaded_chunks called outside an update session
+        InvalidTarget,   // target patch chain or manifest could not be resolved/authenticated
+        CryptoOrCodec,   // decrypting or decompressing a chunk for external output failed
+        ExternalWrite,   // writing, syncing, or finalizing an external file failed
     };
     struct CommitError {
         CommitFailure reason = CommitFailure::None;

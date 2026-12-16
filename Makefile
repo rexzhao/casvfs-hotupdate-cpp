@@ -57,7 +57,7 @@ BUILD_DIR := build/make
 # and patch_build belong to the static archive only. If these two lists drift apart, `make` and
 # `cmake` quietly produce different libcasvfs.so, so both files carry the split.
 RUNTIME_SRCS := src/crypto.cpp src/codec.cpp src/manifest.cpp \
-                src/patch.cpp src/volume_store.cpp \
+                src/patch.cpp src/volume_store.cpp src/external_store.cpp \
                 src/vfs.cpp src/casvfs_c.cpp
 OFFLINE_SRCS := src/fastcdc.cpp src/ingest.cpp src/patch_build.cpp \
                 src/codec_encode.cpp src/manifest_seal.cpp

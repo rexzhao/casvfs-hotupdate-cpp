@@ -17387,6 +17387,1193 @@ void test_pack_rejects_missing_or_zero_version() {
     std::cout << "[PASS] test_pack_rejects_missing_or_zero_version\n";
 }
 
+// ============================================================================
+// External Materialization tests
+// ============================================================================
+
+void test_external_glob_matching() {
+    // 1. Simple glob (*, ?) for tags
+    check(glob_match_simple("*", "anything"), "* matches non-empty");
+    check(glob_match_simple("*", ""), "* matches empty");
+    check(glob_match_simple("video_*", "video_hd"), "prefix wildcard");
+    check(!glob_match_simple("video_*", "audio_hd"), "prefix mismatch");
+    check(glob_match_simple("ch?", "ch1"), "? matches single char");
+    check(!glob_match_simple("ch?", "ch10"), "? does not match two chars");
+    check(glob_match_simple("a*b*c", "axxxbyyyc"), "multiple *");
+
+    // 2. Path glob (*, ?, ** with POSIX '/' boundaries)
+    check(glob_match_path("*.mp4", "intro.mp4"), "*.mp4 matches root file");
+    check(!glob_match_path("*.mp4", "movies/intro.mp4"), "*.mp4 must not cross '/'");
+    check(glob_match_path("**/*.mp4", "intro.mp4"), "**/*.mp4 matches root file");
+    check(glob_match_path("**/*.mp4", "movies/intro.mp4"), "**/*.mp4 matches 1-level dir");
+    check(glob_match_path("**/*.mp4", "movies/ch1/intro.mp4"), "**/*.mp4 matches nested dir");
+    check(!glob_match_path("**/*.mp4", "movies/ch1/intro.mkv"), "**/*.mp4 rejects wrong ext");
+    check(glob_match_path("movies/**/intro.mp4", "movies/intro.mp4"), "middle ** matches 0 dirs");
+    check(glob_match_path("movies/**/intro.mp4", "movies/a/b/intro.mp4"), "middle ** matches nested");
+    check(glob_match_path("movies/**", "movies/a/b.mp4"), "trailing ** matches nested");
+    check(glob_match_path("movies/?/a.mp4", "movies/1/a.mp4"), "? matches single non-slash");
+    check(!glob_match_path("movies/?/a.mp4", "movies/12/a.mp4"), "? rejects two chars");
+    check(!glob_match_path("movies?a.mp4", "movies/a.mp4"), "? must not match '/'");
+    check(glob_match_path("**", "a/b/c.sqlite"), "** matches any path");
+    check(glob_match_path("", ""), "empty pattern matches empty path");
+    check(!glob_match_path("", "a"), "empty pattern rejects non-empty path");
+
+    // 3. Pathological non-ReDoS input
+    const std::string long_a(200, 'a');
+    check(!glob_match_simple("*a*a*a*a*a*a*a*a*a*a*b", long_a), "non-ReDoS simple glob");
+    check(!glob_match_path("**/**/**/**/**/**/nope.mp4", "a/b/c/d/e/f/g/h/i/j.mp4"),
+          "non-ReDoS path glob");
+
+    // 4. ExternalRule union semantics + empty rule + kDefaultTag normalization
+    ExternalRule empty_rule{};
+    check(empty_rule.empty(), "default ExternalRule must be empty");
+    check(!external_rule_matches(empty_rule, "movies/intro.mp4", {"video"}),
+          "empty rule matches nothing");
+
+    ExternalRule rule{};
+    rule.path_globs = {"**/*.mp4", "db/*.sqlite"};
+    rule.tag_globs  = {"ext_*"};
+    check(external_rule_matches(rule, "intro.mp4", {"core"}), "path_glob root match");
+    check(external_rule_matches(rule, "movies/ch1/intro.mp4", {}), "path_glob nested match");
+    check(external_rule_matches(rule, "db/game.sqlite", {"core"}), "second path_glob match");
+    check(external_rule_matches(rule, "assets/big.pak", {"ext_media"}), "tag_glob match");
+    check(!external_rule_matches(rule, "assets/small.bin", {"core"}), "unmatched path and tag");
+
+    ExternalRule default_tag_rule{};
+    default_tag_rule.tag_globs = {"core"};
+    check(external_rule_matches(default_tag_rule, "untagged.bin", {}),
+          "untagged file normalizes to kDefaultTag ('core')");
+
+    std::cout << "[PASS] test_external_glob_matching\n";
+}
+
+void test_external_direct_write_and_transparent_read() {
+    const fs::path root = test_temp_root() / "casvfs_ext_direct";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ExtDirSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtDirKey0"), 10);
+
+    auto make_pattern_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> out(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            out[i] = static_cast<uint8_t>(s >> 24);
+        }
+        return out;
+    };
+
+    const auto mp4_data  = make_pattern_bytes(300 * 1024, 0x11223344u); // multi-chunk video
+    const auto bin_data  = make_pattern_bytes(48 * 1024, 0x55667788u);  // normal VFS file
+    const std::vector<uint8_t> empty_mp4;
+
+    auto write_file = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!d.empty()) {
+            ofs.write(reinterpret_cast<const char*>(d.data()),
+                      static_cast<std::streamsize>(d.size()));
+        }
+    };
+    write_file(root / "src/movies/ch1/intro.MP4", mp4_data);
+    write_file(root / "src/movies/empty.mp4", empty_mp4);
+    write_file(root / "src/data/normal.bin", bin_data);
+
+    IngestOptions opt{};
+    opt.input_dir        = (root / "src").string();
+    opt.output_dir       = (root / "cdn").string();
+    opt.version          = 1;
+    opt.global_salt      = salt;
+    opt.salt_id          = 1;
+    opt.envelope_keys[0] = key0;
+    opt.cdc_config.min_size = 32 * 1024;
+    opt.cdc_config.avg_size = 64 * 1024;
+    opt.cdc_config.max_size = 128 * 1024;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("ext direct ingest failed: " + err).c_str());
+
+    Manifest m1{};
+    check(load_manifest_file(rep.manifest_path, m1), "load v1 manifest");
+    std::vector<FileEntry> m1_files;
+    check(open_key_shards(m1, 0, key0, m1_files), "open v1 shards");
+    const FileEntry* mp4_entry = nullptr;
+    const FileEntry* bin_entry = nullptr;
+    for (const auto& fe : m1_files) {
+        if (fe.virtual_path == "movies/ch1/intro.MP4") mp4_entry = &fe;
+        if (fe.virtual_path == "data/normal.bin") bin_entry = &fe;
+    }
+    check(mp4_entry != nullptr && mp4_entry->chunks.size() >= 2, "mp4 must be multi-chunk");
+    check(bin_entry != nullptr && !bin_entry->chunks.empty(), "bin must have chunks");
+
+    ExternalRule ext_rule{};
+    ext_rule.path_globs = {"**/*.MP4", "**/*.mp4"};
+
+    VfsConfig cfg{};
+    cfg.storage_dir           = (root / "store").string();
+    cfg.max_volume_size       = 4u << 20;
+    cfg.lru_cache_bytes       = 4u << 20;
+    cfg.default_external_rule = ext_rule;
+
+    CasVfs vfs(cfg);
+    check(vfs.init(), "vfs init");
+    vfs.add_key(0, key0);
+
+    ReleaseTarget target{};
+    target.base = m1;
+
+    auto fetch_chunks = [&](const std::vector<MergedRangeRequest>& ranges) {
+        std::vector<VolumeStore::PendingChunk> out;
+        for (const auto& r : ranges) {
+            std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hash_hex(r.remote_pack_hash).c_str()),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "open cdn pack");
+            std::vector<uint8_t> buf(static_cast<size_t>(r.end_offset - r.start_offset + 1));
+            pfs.seekg(static_cast<std::streamoff>(r.start_offset));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            for (const auto& c : r.chunks) {
+                const size_t rel = static_cast<size_t>(c.remote_offset - r.start_offset);
+                VolumeStore::PendingChunk pc{};
+                pc.chunk_id = c.chunk_id;
+                pc.ciphertext.assign(buf.begin() + static_cast<std::ptrdiff_t>(rel),
+                                     buf.begin() + static_cast<std::ptrdiff_t>(rel + c.comp_len));
+                out.push_back(std::move(pc));
+            }
+        }
+        return out;
+    };
+
+    {
+        CasVfs::UpdateSessionGuard guard(vfs);
+        check(static_cast<bool>(guard), "session guard");
+        const auto ranges = vfs.build_range_sync_plan_with_external_rule(target, SyncFilter{}, ext_rule);
+        check(!ranges.empty(), "must have ranges to download");
+        const auto chunks = fetch_chunks(ranges);
+        VolumeStore::CommitError cerr{};
+        check(vfs.commit_downloaded_chunks_for_target(target, chunks, ext_rule, true, &cerr),
+              "commit_downloaded_chunks_for_target failed");
+        check(vfs.materialize_external_files(target, SyncFilter{}, ext_rule, &cerr),
+              "materialize_external_files failed");
+    }
+
+    // Exclusive chunks of intro.MP4 must NOT be stored in vol_XXXX.dat.
+    for (const auto& c : mp4_entry->chunks) {
+        check(!vfs.store().has_chunk(c.chunk_id),
+              "exclusive external file chunk must bypass vol_XXXX.dat");
+    }
+    for (const auto& c : bin_entry->chunks) {
+        check(vfs.store().has_chunk(c.chunk_id), "normal file chunk must reside in vol_XXXX.dat");
+    }
+
+    check(vfs.activate_target(target), "activate target");
+    check(vfs.is_file_ready("movies/ch1/intro.MP4"), "external mp4 must report ready");
+    check(vfs.file_missing_bytes("movies/ch1/intro.MP4") == 0, "external mp4 missing bytes == 0");
+    check(vfs.is_file_ready("movies/empty.mp4"), "empty external mp4 must report ready");
+
+    std::string mp4_os_path;
+    check(vfs.get_external_path("movies/ch1/intro.MP4", mp4_os_path), "get_external_path mp4");
+    check(mp4_os_path.size() >= 4 && mp4_os_path.substr(mp4_os_path.size() - 4) == ".mp4",
+          "safe_ext must be normalized to lowercase .mp4");
+    std::string empty_os_path;
+    check(vfs.get_external_path("movies/empty.mp4", empty_os_path), "get_external_path empty.mp4");
+    check(fs::file_size(empty_os_path) == 0, "empty external file must be 0 bytes");
+
+    std::string normal_os_path;
+    check(!vfs.get_external_path("data/normal.bin", normal_os_path),
+          "normal VFS file must not report external path");
+
+    // Verify transparent open() + read_at() (partial reads + full read + EOF clamping)
+    auto h = vfs.open("movies/ch1/intro.MP4");
+    check(h != nullptr, "open external mp4");
+    check(h->entry->raw_size == mp4_data.size(), "handle raw_size matches");
+    std::vector<uint8_t> got(mp4_data.size(), 0);
+    size_t off = 0;
+    const size_t step = 19 * 1024 + 7;
+    while (off < got.size()) {
+        const int64_t n = vfs.read_at(*h, off, got.data() + off, step);
+        check(n > 0, "transparent read_at failed");
+        off += static_cast<size_t>(n);
+    }
+    check(got == mp4_data, "transparent read_at bytes must match original mp4");
+    uint8_t eof_byte = 0;
+    check(vfs.read_at(*h, mp4_data.size() + 10, &eof_byte, 1) == 0, "EOF read returns 0");
+
+    // Open handle pins external file during GC even when keep_filter drops it.
+    SyncFilter keep_only_normal{};
+    keep_only_normal.virtual_paths = {"data/normal.bin"};
+    vfs.run_gc(0.35, 3, keep_only_normal);
+    check(fs::exists(mp4_os_path), "open handle must pin external file during GC");
+    std::vector<uint8_t> pin_probe(1024);
+    check(vfs.read_at(*h, 4096, pin_probe.data(), pin_probe.size()) == 1024,
+          "pinned handle still readable after GC");
+    check(std::memcmp(pin_probe.data(), mp4_data.data() + 4096, 1024) == 0,
+          "pinned handle bytes intact");
+    h.reset();
+
+    // Once handle is closed, GC collects the unkept external file.
+    vfs.run_gc(0.35, 3, keep_only_normal);
+    check(!fs::exists(mp4_os_path), "GC must remove unkept external file after handle closes");
+    check(!vfs.is_file_ready("movies/ch1/intro.MP4"), "removed external file no longer ready");
+    check(!vfs.get_external_path("movies/ch1/intro.MP4", mp4_os_path),
+          "removed external file no longer has external path");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_external_direct_write_and_transparent_read\n";
+}
+
+void test_external_out_of_order_and_resume() {
+    const fs::path root = test_temp_root() / "casvfs_ext_resume";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ExtResSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtResKey0"), 10);
+
+    std::vector<uint8_t> big_mp4(420 * 1024);
+    uint32_t s = 0xABCDEF01u;
+    for (auto& b : big_mp4) {
+        s = s * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(s >> 24);
+    }
+    fs::create_directories(root / "src/video");
+    {
+        std::ofstream ofs(root / "src/video/trailer.mp4", std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(big_mp4.data()),
+                  static_cast<std::streamsize>(big_mp4.size()));
+    }
+
+    IngestOptions opt{};
+    opt.input_dir        = (root / "src").string();
+    opt.output_dir       = (root / "cdn").string();
+    opt.version          = 1;
+    opt.global_salt      = salt;
+    opt.salt_id          = 1;
+    opt.envelope_keys[0] = key0;
+    opt.cdc_config.min_size = 32 * 1024;
+    opt.cdc_config.avg_size = 64 * 1024;
+    opt.cdc_config.max_size = 128 * 1024;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("resume ingest failed: " + err).c_str());
+
+    Manifest m1{};
+    check(load_manifest_file(rep.manifest_path, m1), "load manifest");
+    ReleaseTarget target{};
+    target.base = m1;
+    ExternalRule ext_rule{};
+    ext_rule.path_globs = {"**/*.mp4"};
+
+    auto read_chunk_from_cdn = [&](const DownloadPlanEntry& dp) {
+        const auto ph = m1.pack_table[dp.remote_pack_idx].pack_hash;
+        std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hash_hex(ph).c_str()),
+                          std::ios::binary);
+        check(static_cast<bool>(pfs), "open pack");
+        VolumeStore::PendingChunk pc{};
+        pc.chunk_id = dp.chunk_id;
+        pc.ciphertext.resize(dp.comp_len);
+        pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+        pfs.read(reinterpret_cast<char*>(pc.ciphertext.data()),
+                 static_cast<std::streamsize>(dp.comp_len));
+        return pc;
+    };
+
+    std::vector<DownloadPlanEntry> all_missing;
+    {
+        VfsConfig cfg{};
+        cfg.storage_dir           = (root / "store").string();
+        cfg.default_external_rule = ext_rule;
+        CasVfs vfs(cfg);
+        check(vfs.init(), "init 1");
+        vfs.add_key(0, key0);
+        CasVfs::UpdateSessionGuard guard(vfs);
+        all_missing = vfs.compute_missing_chunks_with_external_rule(target, SyncFilter{}, ext_rule);
+        check(all_missing.size() >= 4, "need at least 4 chunks for out-of-order test");
+
+        // Submit chunks in reverse / out-of-order (only odd indices first).
+        std::vector<VolumeStore::PendingChunk> batch1;
+        for (size_t i = all_missing.size(); i > 0; --i) {
+            if (((i - 1) & 1u) == 1u) {
+                batch1.push_back(read_chunk_from_cdn(all_missing[i - 1]));
+            }
+        }
+        check(vfs.commit_downloaded_chunks_for_target(target, batch1, ext_rule),
+              "out-of-order batch1 commit");
+
+        // Must have .part and .part.meta on disk, and not yet promoted.
+        size_t part_count = 0, meta_count = 0;
+        for (const auto& e : fs::directory_iterator(root / "store/ext")) {
+            const std::string fn = e.path().filename().string();
+            if (fn.size() > 10 && fn.substr(fn.size() - 10) == ".part.meta") ++meta_count;
+            else if (fn.size() > 5 && fn.substr(fn.size() - 5) == ".part") ++part_count;
+        }
+        check(part_count == 1 && meta_count == 1, "expected 1 .part and 1 .part.meta");
+    }
+
+    // Reopen CasVfs after simulated restart; GC with extra_live_manifests must preserve .part!
+    {
+        VfsConfig cfg{};
+        cfg.storage_dir           = (root / "store").string();
+        cfg.default_external_rule = ext_rule;
+        CasVfs vfs(cfg);
+        check(vfs.init(), "init 2");
+        vfs.add_key(0, key0);
+
+        // Create an unrelated orphan .part + .part.meta to verify GC removes orphans while keeping live .part.
+        {
+            std::ofstream ofs(root / "store/ext/00000000000000000000000000000000.mp4.part",
+                              std::ios::binary);
+            ofs << "orphan";
+        }
+        {
+            std::ofstream ofs(root / "store/ext/00000000000000000000000000000000.mp4.part.meta",
+                              std::ios::binary);
+            ofs << "corrupt";
+        }
+        vfs.run_gc(0.35, 3, SyncFilter{}, {m1});
+        check(!fs::exists(root / "store/ext/00000000000000000000000000000000.mp4.part"),
+              "GC must remove orphan .part");
+        check(!fs::exists(root / "store/ext/00000000000000000000000000000000.mp4.part.meta"),
+              "GC must remove orphan .part.meta");
+
+        CasVfs::UpdateSessionGuard guard(vfs);
+        const auto remaining = vfs.compute_missing_chunks_with_external_rule(target, SyncFilter{}, ext_rule);
+        check(remaining.size() < all_missing.size() && !remaining.empty(),
+              "resume compute_missing_chunks must skip chunks recorded in .part.meta");
+
+        std::vector<VolumeStore::PendingChunk> batch2;
+        for (const auto& dp : remaining) batch2.push_back(read_chunk_from_cdn(dp));
+        check(vfs.commit_downloaded_chunks_for_target(target, batch2, ext_rule),
+              "resume batch2 commit");
+
+        // .part and .part.meta must be gone after promotion.
+        for (const auto& e : fs::directory_iterator(root / "store/ext")) {
+            const std::string fn = e.path().filename().string();
+            check(fn.find(".part") == std::string::npos, "no .part/.part.meta left after promotion");
+        }
+    }
+
+    // Activate and verify final bytes.
+    {
+        VfsConfig cfg{};
+        cfg.storage_dir           = (root / "store").string();
+        cfg.default_external_rule = ext_rule;
+        CasVfs vfs(cfg);
+        check(vfs.init(), "init 3");
+        vfs.add_key(0, key0);
+        check(vfs.activate_target(target), "activate after resume");
+        std::string os_path;
+        check(vfs.get_external_path("video/trailer.mp4", os_path), "get_external_path after resume");
+        std::ifstream ifs(os_path, std::ios::binary);
+        std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+        check(got == big_mp4, "resumed external file bytes must match verbatim");
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_external_out_of_order_and_resume\n";
+}
+
+void test_external_cross_version_chunk_reuse() {
+    const fs::path root = test_temp_root() / "casvfs_ext_reuse";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ExtReuseSt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtReuseK0"), 10);
+
+    // Construct a deterministic multi-chunk video (~384 KB) and tweak only a small tail slice in v2.
+    std::vector<uint8_t> v1_video(384 * 1024);
+    uint32_t s = 0x13579BDFu;
+    for (auto& b : v1_video) {
+        s = s * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(s >> 24);
+    }
+    std::vector<uint8_t> v2_video = v1_video;
+    for (size_t i = v2_video.size() - 4096; i < v2_video.size(); ++i) {
+        v2_video[i] ^= 0xA5u;
+    }
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+
+    // Pack v1
+    write_bin(root / "src1/movies/cutscene.mp4", v1_video);
+    IngestOptions o1{};
+    o1.input_dir        = (root / "src1").string();
+    o1.output_dir       = (root / "cdn").string();
+    o1.version          = 1;
+    o1.global_salt      = salt;
+    o1.salt_id          = 1;
+    o1.envelope_keys[0] = key0;
+    o1.cdc_config.min_size = 32 * 1024;
+    o1.cdc_config.avg_size = 64 * 1024;
+    o1.cdc_config.max_size = 128 * 1024;
+    IngestReport r1{};
+    std::string err;
+    check(run_ingest(o1, r1, err), ("v1 ingest failed: " + err).c_str());
+
+    // Pack v2: cutscene.mp4 modified at tail, plus normal_shared.bin sharing the exact v1 prefix
+    // (to verify normal files never mistakenly skip chunks that only exist in old ext/).
+    write_bin(root / "src2/movies/cutscene.mp4", v2_video);
+    std::vector<uint8_t> normal_shared(v1_video.begin(), v1_video.begin() + 160 * 1024);
+    write_bin(root / "src2/data/normal_shared.bin", normal_shared);
+
+    Manifest m1{};
+    check(load_manifest_file(r1.manifest_path, m1), "load m1");
+
+    IngestOptions o2 = o1;
+    o2.input_dir          = (root / "src2").string();
+    o2.version            = 2;
+    o2.previous_manifests = {m1};
+    IngestReport r2{};
+    check(run_ingest(o2, r2, err), ("v2 ingest failed: " + err).c_str());
+
+    Manifest m2{};
+    check(load_manifest_file(r2.manifest_path, m2), "load m2");
+
+    std::vector<FileEntry> m1_files, m2_files;
+    check(open_key_shards(m1, 0, key0, m1_files), "open m1");
+    check(open_key_shards(m2, 0, key0, m2_files), "open m2");
+    const FileEntry* v2_mp4 = nullptr;
+    for (const auto& fe : m2_files) {
+        if (fe.virtual_path == "movies/cutscene.mp4") v2_mp4 = &fe;
+    }
+    check(v2_mp4 != nullptr && v2_mp4->chunks.size() >= 4, "v2 mp4 must have >=4 chunks");
+
+    ExternalRule ext_rule{};
+    ext_rule.path_globs = {"**/*.mp4"};
+
+    VfsConfig cfg{};
+    cfg.storage_dir           = (root / "store").string();
+    cfg.default_external_rule = ext_rule;
+    CasVfs vfs(cfg);
+    check(vfs.init(), "init");
+    vfs.add_key(0, key0);
+
+    auto fetch_dp = [&](const Manifest& m, const std::vector<DownloadPlanEntry>& dps) {
+        std::vector<VolumeStore::PendingChunk> out;
+        for (const auto& dp : dps) {
+            const auto ph = m.pack_table[dp.remote_pack_idx].pack_hash;
+            std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hash_hex(ph).c_str()),
+                              std::ios::binary);
+            check(static_cast<bool>(pfs), "open pack");
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id = dp.chunk_id;
+            pc.ciphertext.resize(dp.comp_len);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(pc.ciphertext.data()),
+                     static_cast<std::streamsize>(dp.comp_len));
+            out.push_back(std::move(pc));
+        }
+        return out;
+    };
+
+    // Sync and activate v1 into ext/ (vol_XXXX.dat has 0 chunks of cutscene.mp4).
+    ReleaseTarget t1{};
+    t1.base = m1;
+    {
+        CasVfs::UpdateSessionGuard guard(vfs);
+        const auto miss1 = vfs.compute_missing_chunks_with_external_rule(t1, SyncFilter{}, ext_rule);
+        check(vfs.commit_downloaded_chunks_for_target(t1, fetch_dp(m1, miss1), ext_rule),
+              "commit v1");
+    }
+    check(vfs.activate_target(t1), "activate v1");
+    std::string v1_path;
+    check(vfs.get_external_path("movies/cutscene.mp4", v1_path), "v1 ext path");
+    check(vfs.indexed_chunk_count() == 0, "v1 vol store must be empty for exclusive external video");
+
+    // Plan v2 for cutscene.mp4 ONLY: must plan strictly fewer chunks than v2_mp4->chunks.size()!
+    ReleaseTarget t2{};
+    t2.base = m2;
+    {
+        CasVfs::UpdateSessionGuard guard(vfs);
+        SyncFilter only_mp4{};
+        only_mp4.virtual_paths = {"movies/cutscene.mp4"};
+        const auto miss_mp4 = vfs.compute_missing_chunks_with_external_rule(t2, only_mp4, ext_rule);
+        check(!miss_mp4.empty() && miss_mp4.size() < v2_mp4->chunks.size(),
+              "v2 mp4 must reuse unchanged chunks from v1 ext/ file");
+
+        // Now plan ALL of v2 (including normal_shared.bin which shares chunks with v1 ext/):
+        // normal_shared.bin's chunks MUST still be planned because plaintext cannot go into vol.
+        const auto miss_all = vfs.compute_missing_chunks_with_external_rule(t2, SyncFilter{}, ext_rule);
+        check(miss_all.size() >= miss_mp4.size(), "full v2 plan includes normal_shared chunks");
+        check(vfs.commit_downloaded_chunks_for_target(t2, fetch_dp(m2, miss_all), ext_rule),
+              "commit v2");
+    }
+
+    check(vfs.activate_target(t2), "activate v2");
+    std::string v2_path;
+    check(vfs.get_external_path("movies/cutscene.mp4", v2_path), "v2 ext path");
+    check(v2_path != v1_path, "v2 external filename must differ from v1");
+
+    // Verify v2 cutscene.mp4 and normal_shared.bin bytes.
+    {
+        auto h_mp4 = vfs.open("movies/cutscene.mp4");
+        check(h_mp4 != nullptr, "open v2 mp4");
+        std::vector<uint8_t> got(v2_video.size());
+        check(vfs.read_at(*h_mp4, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()),
+              "read v2 mp4");
+        check(got == v2_video, "v2 mp4 bytes must match");
+
+        auto h_norm = vfs.open("data/normal_shared.bin");
+        check(h_norm != nullptr, "open v2 normal_shared.bin");
+        std::vector<uint8_t> got_n(normal_shared.size());
+        check(vfs.read_at(*h_norm, 0, got_n.data(), got_n.size()) ==
+                  static_cast<int64_t>(got_n.size()),
+              "read v2 normal_shared.bin");
+        check(got_n == normal_shared, "v2 normal_shared.bin bytes must match");
+    }
+
+    // GC must remove old v1 external file and keep v2 external file.
+    vfs.run_gc();
+    check(!fs::exists(v1_path), "GC must remove obsolete v1 external file");
+    check(fs::exists(v2_path), "GC must keep active v2 external file");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_external_cross_version_chunk_reuse\n";
+}
+
+void test_external_shared_chunk_and_prerelease_unlock() {
+    const fs::path root = test_temp_root() / "casvfs_ext_shared_unlock";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ExtShrSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtShrKey0"), 10);
+    const Key32 key7 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtShrKey7"), 10);
+
+    std::vector<uint8_t> shared_payload(96 * 1024);
+    for (size_t i = 0; i < shared_payload.size(); ++i) {
+        shared_payload[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    std::vector<uint8_t> event_video(128 * 1024);
+    for (size_t i = 0; i < event_video.size(); ++i) {
+        event_video[i] = static_cast<uint8_t>((i * 73u + 5u) & 0xFFu);
+    }
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+
+    // Identical bytes under key0: one matches external rule, one stays in VFS.
+    write_bin(root / "src/media/shared.mp4", shared_payload);
+    write_bin(root / "src/data/shared.bin", shared_payload);
+    // Pre-release video encrypted under key_id=7.
+    write_bin(root / "src/event/boss.mp4", event_video);
+
+    IngestOptions opt{};
+    opt.input_dir        = (root / "src").string();
+    opt.output_dir       = (root / "cdn").string();
+    opt.version          = 1;
+    opt.global_salt      = salt;
+    opt.salt_id          = 1;
+    opt.envelope_keys[0] = key0;
+    opt.envelope_keys[7] = key7;
+    EnvelopeRule er{};
+    er.path_prefix = "event/";
+    er.key_id      = 7;
+    opt.rules      = {er};
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("shared/unlock ingest failed: " + err).c_str());
+
+    Manifest m1{};
+    check(load_manifest_file(rep.manifest_path, m1), "load manifest");
+    ReleaseTarget target{};
+    target.base = m1;
+
+    ExternalRule ext_rule{};
+    ext_rule.path_globs = {"**/*.mp4"};
+
+    VfsConfig cfg{};
+    cfg.storage_dir           = (root / "store").string();
+    cfg.max_volume_size       = 4096; // small volumes so GC can delete dead volume cleanly
+    cfg.default_external_rule = ext_rule;
+    CasVfs vfs(cfg);
+    check(vfs.init(), "init");
+    // Only key0 is present initially; key7 is locked (pre-release pre-download).
+    vfs.add_key(0, key0);
+
+    {
+        CasVfs::UpdateSessionGuard guard(vfs);
+        const auto miss = vfs.compute_missing_chunks_with_external_rule(target, SyncFilter{}, ext_rule);
+        std::vector<VolumeStore::PendingChunk> batch;
+        for (const auto& dp : miss) {
+            const auto ph = m1.pack_table[dp.remote_pack_idx].pack_hash;
+            std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hash_hex(ph).c_str()),
+                              std::ios::binary);
+            VolumeStore::PendingChunk pc{};
+            pc.chunk_id = dp.chunk_id;
+            pc.ciphertext.resize(dp.comp_len);
+            pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+            pfs.read(reinterpret_cast<char*>(pc.ciphertext.data()),
+                     static_cast<std::streamsize>(dp.comp_len));
+            batch.push_back(std::move(pc));
+        }
+        check(vfs.commit_downloaded_chunks_for_target(target, batch, ext_rule),
+              "commit shared + locked event");
+    }
+
+    check(vfs.activate_target(target), "activate with key0");
+
+    // 1. Shared chunk must serve both external media/shared.mp4 and VFS data/shared.bin.
+    std::string shared_ext_path;
+    check(vfs.get_external_path("media/shared.mp4", shared_ext_path), "shared.mp4 materialized");
+    {
+        auto h1 = vfs.open("media/shared.mp4");
+        auto h2 = vfs.open("data/shared.bin");
+        check(h1 && h2, "both shared files openable");
+        std::vector<uint8_t> b1(shared_payload.size()), b2(shared_payload.size());
+        check(vfs.read_at(*h1, 0, b1.data(), b1.size()) == static_cast<int64_t>(b1.size()), "read mp4");
+        check(vfs.read_at(*h2, 0, b2.data(), b2.size()) == static_cast<int64_t>(b2.size()), "read bin");
+        check(b1 == shared_payload && b2 == shared_payload, "both shared files match payload");
+    }
+
+    // 2. Unlock key7 -> ensure_external() materializes boss.mp4 -> run_gc() reclaims old ciphertext chunks!
+    vfs.add_key(7, key7);
+    std::vector<FileEntry> ev_entries;
+    check(open_key_shards(m1, 7, key7, ev_entries) && ev_entries.size() == 1, "open key7 shard");
+    for (const auto& c : ev_entries[0].chunks) {
+        check(vfs.store().has_chunk(c.chunk_id), "pre-downloaded event chunks start in vol_XXXX.dat");
+    }
+
+    std::string boss_os_path;
+    check(!vfs.get_external_path("event/boss.mp4", boss_os_path), "not yet external before ensure");
+    check(vfs.ensure_external("event/boss.mp4", boss_os_path), "ensure_external boss.mp4");
+    check(fs::exists(boss_os_path), "boss.mp4 physical file exists");
+    check(boss_os_path.find("k7_") != std::string::npos,
+          "non-zero key_id external filename must carry k7_ namespace prefix");
+
+    vfs.run_gc(0.01, 16);
+    for (const auto& c : ev_entries[0].chunks) {
+        check(!vfs.store().has_chunk(c.chunk_id),
+              "GC must reclaim redundant vol_XXXX.dat ciphertext chunks after ensure_external");
+    }
+    check(fs::exists(boss_os_path), "boss.mp4 stays alive in ext/ after GC");
+
+    // 3. Key revocation & locked-key GC protection:
+    //    remove_key(7) revokes open external handles, hides file, AND subsequent GC must NOT
+    //    delete k7_*.mp4 while key 7 is locked!
+    auto h_boss = vfs.open("event/boss.mp4");
+    check(h_boss != nullptr, "open boss.mp4");
+    std::vector<uint8_t> boss_buf(event_video.size());
+    check(vfs.read_at(*h_boss, 0, boss_buf.data(), boss_buf.size()) ==
+              static_cast<int64_t>(boss_buf.size()),
+          "read boss.mp4");
+    check(boss_buf == event_video, "boss.mp4 content matches");
+
+    vfs.remove_key(7);
+    uint8_t tmp_b = 0;
+    check(vfs.read_at(*h_boss, 0, &tmp_b, 1) < 0,
+          "remove_key must revoke open external file handle reads");
+    h_boss.reset();
+    std::string hidden_path;
+    check(!vfs.get_external_path("event/boss.mp4", hidden_path),
+          "locked external file must not be returned by get_external_path");
+
+    vfs.run_gc(0.01, 16);
+    check(fs::exists(boss_os_path),
+          "GC must conservatively preserve k7_ external file while key 7 is locked");
+
+    vfs.add_key(7, key7);
+    check(vfs.get_external_path("event/boss.mp4", hidden_path) && hidden_path == boss_os_path,
+          "re-adding key 7 restores access to preserved external file");
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_external_shared_chunk_and_prerelease_unlock\n";
+}
+
+void test_external_seed_dir_and_c_api() {
+    const fs::path root = test_temp_root() / "casvfs_ext_seed_capi";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ExtSeedSlt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtSeedKy0"), 10);
+
+    std::vector<uint8_t> seed_vid(140 * 1024);
+    std::vector<uint8_t> dl_vid(150 * 1024);
+    std::vector<uint8_t> normal_db(64 * 1024);
+    for (size_t i = 0; i < seed_vid.size(); ++i) seed_vid[i] = static_cast<uint8_t>((i * 19u) & 0xFFu);
+    for (size_t i = 0; i < dl_vid.size(); ++i) dl_vid[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+    for (size_t i = 0; i < normal_db.size(); ++i) normal_db[i] = static_cast<uint8_t>((i * 43u + 3u) & 0xFFu);
+
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+    };
+    write_bin(root / "src/movies/starter.mp4", seed_vid);
+    write_bin(root / "src/movies/extra.mp4", dl_vid);
+    write_bin(root / "src/db/main.sqlite", normal_db);
+
+    IngestOptions opt{};
+    opt.input_dir        = (root / "src").string();
+    opt.output_dir       = (root / "cdn").string();
+    opt.version          = 1;
+    opt.global_salt      = salt;
+    opt.salt_id          = 1;
+    opt.envelope_keys[0] = key0;
+    opt.tag_resolver = [](const std::string& vp, std::vector<std::string>& tags) {
+        if (vp == "movies/starter.mp4") tags = {"starter"};
+        else if (vp == "movies/extra.mp4") tags = {"extra_video"};
+        else tags = {"db"};
+        return true;
+    };
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("seed/capi ingest failed: " + err).c_str());
+
+    const auto manifest_bytes = test_bundle_bytes(rep.manifest_path);
+
+    // Build a read-only seed store containing starter.mp4 in seed/ext/ (and db/main.sqlite in seed vol).
+    {
+        VfsConfig scfg{};
+        scfg.storage_dir = (root / "seed").string();
+        CasVfs svfs(scfg);
+        check(svfs.init(), "seed init");
+        svfs.add_key(0, key0);
+        Manifest m1{};
+        check(load_manifest_file(rep.manifest_path, m1), "seed load m1");
+        ReleaseTarget st{};
+        st.base = m1;
+        ExternalRule srule{};
+        srule.path_globs = {"movies/starter.mp4"};
+        SyncFilter sf{};
+        sf.tags = {"starter", "db"};
+        {
+            CasVfs::UpdateSessionGuard guard(svfs);
+            const auto miss = svfs.compute_missing_chunks_with_external_rule(st, sf, srule);
+            std::vector<VolumeStore::PendingChunk> batch;
+            for (const auto& dp : miss) {
+                const auto ph = m1.pack_table[dp.remote_pack_idx].pack_hash;
+                std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hash_hex(ph).c_str()),
+                                  std::ios::binary);
+                VolumeStore::PendingChunk pc{};
+                pc.chunk_id = dp.chunk_id;
+                pc.ciphertext.resize(dp.comp_len);
+                pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+                pfs.read(reinterpret_cast<char*>(pc.ciphertext.data()),
+                         static_cast<std::streamsize>(dp.comp_len));
+                batch.push_back(std::move(pc));
+            }
+            check(svfs.commit_downloaded_chunks_for_target(st, batch, srule), "seed commit");
+        }
+        check(svfs.activate_target_persist(st), "seed activate persist");
+    }
+
+    // Drive full C API over storage_dir + read-only seed_dir!
+    casvfs_engine_t* eng = casvfs_create_with_seed(
+        (root / "client").string().c_str(),
+        (root / "seed").string().c_str(),
+        4u << 20, 4u << 20);
+    check(eng != nullptr, ("casvfs_create_with_seed failed: " + std::string(casvfs_last_error())).c_str());
+    check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "c add_key");
+    check(casvfs_set_default_external_rule(eng, "**/*.mp4", "extra_*") == CASVFS_OK,
+          "c set_default_external_rule");
+
+    // 1. starter.mp4 is immediately served from seed/ext/ with zero copy.
+    size_t path_len = 0;
+    check(casvfs_get_external_path(eng, "movies/starter.mp4", nullptr, 0, &path_len) == CASVFS_OK,
+          "c get_external_path sizing");
+    check(path_len > 0, "starter external path non-empty");
+    // Too-small buffer must fail with INVALID_ARG and report required length.
+    char tiny[2] = {0};
+    size_t req_len = 0;
+    check(casvfs_get_external_path(eng, "movies/starter.mp4", tiny, sizeof(tiny), &req_len) ==
+              CASVFS_ERR_INVALID_ARG,
+          "short buffer must fail");
+    check(req_len == path_len, "short buffer still sets out_len");
+
+    std::string starter_path(path_len, '\0');
+    check(casvfs_get_external_path(eng, "movies/starter.mp4", &starter_path[0],
+                                   starter_path.size() + 1, &path_len) == CASVFS_OK,
+          "c get_external_path copy");
+    check(starter_path.find("seed") != std::string::npos,
+          "starter.mp4 must resolve directly into read-only seed_dir/ext/");
+
+    // 2. Plan & download extra.mp4 via C API casvfs_plan_* with plan-level external glob.
+    casvfs_target_t* target = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
+    check(target != nullptr, "c target_create");
+    check(casvfs_begin_update_session(eng) == CASVFS_OK, "c begin_session");
+    casvfs_plan_t* plan = casvfs_plan_create(eng, target);
+    check(plan != nullptr, "c plan_create");
+    check(casvfs_plan_add_external_tag_glob(plan, "extra_*") == CASVFS_OK,
+          "c plan_add_external_tag_glob");
+    size_t n_ranges = 0;
+    uint64_t total_bytes = 0;
+    check(casvfs_plan_build(plan, &n_ranges, &total_bytes) == CASVFS_OK, "c plan_build");
+    check(n_ranges > 0, "extra.mp4 needs download");
+    // Setting external glob after build must be rejected.
+    check(casvfs_plan_add_external_path_glob(plan, "*.mp4") == CASVFS_ERR_INVALID_ARG,
+          "setting external glob after build must fail");
+
+    for (size_t i = 0; i < n_ranges; ++i) {
+        const char* pack_hex = nullptr;
+        uint64_t start = 0, end = 0;
+        check(casvfs_plan_get_range(plan, i, &pack_hex, &start, &end) == CASVFS_OK, "c get_range");
+        std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hex), std::ios::binary);
+        check(static_cast<bool>(pfs), "open cdn pack");
+        std::vector<uint8_t> buf(static_cast<size_t>(end - start + 1));
+        pfs.seekg(static_cast<std::streamoff>(start));
+        pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        check(casvfs_plan_commit_range(eng, plan, i, buf.data(), buf.size()) == CASVFS_OK,
+              "c commit_range");
+    }
+    check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "c plan_flush");
+    casvfs_plan_destroy(plan);
+    check(casvfs_end_update_session(eng) == CASVFS_OK, "c end_session");
+    casvfs_target_destroy(target);
+
+    // extra.mp4 must now be ready in client/ext/ and readable through casvfs_open/read_at.
+    check(casvfs_is_file_ready(eng, "movies/extra.mp4") == 1, "c is_file_ready extra.mp4");
+    size_t extra_len = 0;
+    check(casvfs_get_external_path(eng, "movies/extra.mp4", nullptr, 0, &extra_len) == CASVFS_OK,
+          "c get_external_path extra.mp4");
+    std::string extra_path(extra_len, '\0');
+    check(casvfs_get_external_path(eng, "movies/extra.mp4", &extra_path[0], extra_path.size() + 1,
+                                   &extra_len) == CASVFS_OK,
+          "c get_external_path extra.mp4 copy");
+    check(fs::exists(extra_path), "extra.mp4 exists on disk");
+
+    casvfs_file_t* cf = casvfs_open(eng, "movies/extra.mp4");
+    check(cf != nullptr, "c open extra.mp4");
+    std::vector<uint8_t> got_extra(dl_vid.size());
+    check(casvfs_read_at(eng, cf, 0, got_extra.data(), got_extra.size()) ==
+              static_cast<int64_t>(got_extra.size()),
+          "c read_at extra.mp4");
+    check(got_extra == dl_vid, "c read_at extra.mp4 matches");
+    casvfs_close(cf);
+
+    // 3. casvfs_ensure_external on db/main.sqlite (which lives in seed vol_XXXX.dat)
+    size_t db_len = 0;
+    check(casvfs_get_external_path(eng, "db/main.sqlite", nullptr, 0, &db_len) ==
+              CASVFS_ERR_NOT_FOUND,
+          "db/main.sqlite not external yet");
+    check(casvfs_ensure_external(eng, "db/main.sqlite", nullptr, 0, &db_len) == CASVFS_OK,
+          "c ensure_external sizing");
+    std::string db_path(db_len, '\0');
+    check(casvfs_ensure_external(eng, "db/main.sqlite", &db_path[0], db_path.size() + 1, &db_len) ==
+              CASVFS_OK,
+          "c ensure_external copy");
+    std::ifstream dbfs(db_path, std::ios::binary);
+    std::vector<uint8_t> got_db((std::istreambuf_iterator<char>(dbfs)),
+                                std::istreambuf_iterator<char>());
+    check(got_db == normal_db, "c ensure_external sqlite bytes match");
+
+    // 4. Duplicate writable copy of seed/ext/ starter.mp4 gets cleaned by GC while seed copy remains.
+    const fs::path dup_writable = root / "client/ext" / fs::path(starter_path).filename();
+    fs::copy_file(starter_path, dup_writable, fs::copy_options::overwrite_existing);
+    check(fs::exists(dup_writable), "created duplicate writable ext file");
+    casvfs_gc_stats_t gcs{};
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
+          "c run_gc");
+    check(!fs::exists(dup_writable), "GC must remove writable ext copy duplicated in seed_dir/ext/");
+    check(fs::exists(starter_path), "read-only seed_dir/ext/ must remain untouched");
+
+    casvfs_destroy(eng);
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_external_seed_dir_and_c_api\n";
+}
+
+void test_external_review_regressions() {
+    const fs::path root = test_temp_root() / "casvfs_ext_review_reg";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("ExtRevSalt"), 10);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("ExtRevKey0"), 10);
+
+    auto make_bytes = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> out(n);
+        uint32_t s = seed;
+        for (auto& b : out) {
+            s = s * 1664525u + 1013904223u;
+            b = static_cast<uint8_t>(s >> 24);
+        }
+        return out;
+    };
+    auto write_bin = [](const fs::path& p, const std::vector<uint8_t>& d) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!d.empty()) {
+            ofs.write(reinterpret_cast<const char*>(d.data()),
+                      static_cast<std::streamsize>(d.size()));
+        }
+    };
+
+    const auto vid_a = make_bytes(320 * 1024, 0x10203040u);
+    const auto vid_b = make_bytes(200 * 1024, 0x50607080u);
+    const auto norm  = make_bytes(48 * 1024, 0x90A0B0C0u);
+    write_bin(root / "src/movies/a.mp4", vid_a);
+    write_bin(root / "src/movies/b.mp4", vid_b);
+    write_bin(root / "src/data/norm.bin", norm);
+
+    IngestOptions opt{};
+    opt.input_dir           = (root / "src").string();
+    opt.output_dir          = (root / "cdn").string();
+    opt.version             = 1;
+    opt.global_salt         = salt;
+    opt.salt_id             = 1;
+    opt.envelope_keys[0]    = key0;
+    opt.cdc_config.min_size = 32 * 1024;
+    opt.cdc_config.avg_size = 64 * 1024;
+    opt.cdc_config.max_size = 128 * 1024;
+    IngestReport rep{};
+    std::string err;
+    check(run_ingest(opt, rep, err), ("review reg ingest failed: " + err).c_str());
+
+    Manifest m1{};
+    check(load_manifest_file(rep.manifest_path, m1), "load m1");
+    ReleaseTarget target{};
+    target.base = m1;
+    ExternalRule ext_rule{};
+    ext_rule.path_globs = {"**/*.mp4"};
+
+    auto read_dp = [&](const DownloadPlanEntry& dp) {
+        const auto ph = m1.pack_table[dp.remote_pack_idx].pack_hash;
+        std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(pack_hash_hex(ph).c_str()),
+                          std::ios::binary);
+        check(static_cast<bool>(pfs), "open pack");
+        VolumeStore::PendingChunk pc{};
+        pc.chunk_id = dp.chunk_id;
+        pc.ciphertext.resize(dp.comp_len);
+        pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+        pfs.read(reinterpret_cast<char*>(pc.ciphertext.data()),
+                 static_cast<std::streamsize>(dp.comp_len));
+        return pc;
+    };
+
+    // ---- Regression #1: Truncated & oversized .part files must NOT be trusted ----
+    {
+        const fs::path st = root / "reg1_store";
+        CasVfs vfs({st.string(), 4u << 20, 0, "", ext_rule});
+        check(vfs.init(), "reg1 init");
+        vfs.add_key(0, key0);
+
+        SyncFilter only_a{};
+        only_a.virtual_paths = {"movies/a.mp4"};
+        std::vector<DownloadPlanEntry> all_a;
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            // Regression #7: verify legacy {} calls stay unambiguous.
+            (void)vfs.compute_missing_chunks(target, SyncFilter{}, {});
+            (void)vfs.build_range_sync_plan(target, SyncFilter{}, {});
+
+            all_a = vfs.compute_missing_chunks_with_external_rule(target, only_a, ext_rule);
+            check(all_a.size() >= 3, "a.mp4 must have >=3 chunks");
+            // Commit only the LAST chunk (high offset) so .part reaches end of file.
+            check(vfs.commit_downloaded_chunks_for_target(target, {read_dp(all_a.back())}, ext_rule),
+                  "commit last chunk");
+
+            fs::path part_file;
+            for (const auto& e : fs::directory_iterator(st / "ext")) {
+                const std::string fn = e.path().filename().string();
+                if (fn.size() > 5 && fn.substr(fn.size() - 5) == ".part") part_file = e.path();
+            }
+            check(!part_file.empty(), "part file created");
+
+            // Case 1a: Truncate .part to 16 bytes (shorter than the recorded last chunk's end offset).
+            fs::resize_file(part_file, 16);
+            const auto replanned =
+                vfs.compute_missing_chunks_with_external_rule(target, only_a, ext_rule);
+            check(replanned.size() == all_a.size(),
+                  "truncated .part must invalidate .part.meta and re-plan all chunks");
+
+            // Case 1b: Oversize .part beyond raw_size with trailing garbage.
+            {
+                std::ofstream ofs(part_file, std::ios::binary | std::ios::trunc);
+                std::vector<uint8_t> junk(vid_a.size() + 8192, 0xEEu);
+                ofs.write(reinterpret_cast<const char*>(junk.data()),
+                          static_cast<std::streamsize>(junk.size()));
+            }
+            std::vector<VolumeStore::PendingChunk> full_batch;
+            for (const auto& dp : all_a) full_batch.push_back(read_dp(dp));
+            check(vfs.commit_downloaded_chunks_for_target(target, full_batch, ext_rule),
+                  "commit after oversized .part must truncate/reset and promote cleanly");
+        }
+        check(vfs.activate_target(target), "reg1 activate");
+        std::string a_path;
+        check(vfs.get_external_path("movies/a.mp4", a_path), "reg1 a.mp4 ready");
+        check(fs::file_size(a_path) == vid_a.size(), "final file size must equal exact raw_size");
+        std::ifstream ifs(a_path, std::ios::binary);
+        std::vector<uint8_t> got((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+        check(got == vid_a, "final bytes must match verbatim after .part reset");
+    }
+
+    // ---- Regression #2: Concurrent external promotion vs rebind must not lose binding ----
+    {
+        const fs::path st = root / "reg2_store";
+        CasVfs vfs({st.string(), 4u << 20, 0, "", ext_rule});
+        check(vfs.init(), "reg2 init");
+        vfs.add_key(0, key0);
+        // Activate target BEFORE downloading so table_ has missing chunks and readers trigger rebind.
+        check(vfs.activate_target(target), "reg2 activate empty");
+
+        std::atomic<bool> stop{false};
+        std::thread reader([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                (void)vfs.is_file_ready("movies/a.mp4");
+                (void)vfs.is_file_ready("movies/b.mp4");
+                std::string p;
+                (void)vfs.get_external_path("movies/a.mp4", p);
+                auto h = vfs.open("movies/a.mp4");
+                (void)h;
+            }
+        });
+
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            const auto miss = vfs.compute_missing_chunks_with_external_rule(target, SyncFilter{}, ext_rule);
+            // Commit chunks one by one to maximize interleaving with reader rebinds.
+            for (const auto& dp : miss) {
+                check(vfs.commit_downloaded_chunks_for_target(target, {read_dp(dp)}, ext_rule),
+                      "reg2 single chunk commit");
+            }
+        }
+        stop.store(true, std::memory_order_release);
+        reader.join();
+
+        std::string pa, pb;
+        check(vfs.is_file_ready("movies/a.mp4") && vfs.get_external_path("movies/a.mp4", pa),
+              "concurrent rebind must never lose movies/a.mp4 external binding");
+        check(vfs.is_file_ready("movies/b.mp4") && vfs.get_external_path("movies/b.mp4", pb),
+              "concurrent rebind must never lose movies/b.mp4 external binding");
+    }
+
+    // ---- Regression #3 & #4: seed_dir prefix of storage_dir + corrupt writable not shadowing seed ----
+    {
+        const fs::path seed_dir    = root / "seed";
+        const fs::path storage_dir = root / "seed-store"; // intentionally starts with seed_dir!
+
+        // Build seed with movies/a.mp4 in seed/ext/ and data/norm.bin in seed vol.
+        {
+            CasVfs svfs({seed_dir.string(), 4u << 20, 0, "", ext_rule});
+            check(svfs.init(), "seed init");
+            svfs.add_key(0, key0);
+            SyncFilter sf{};
+            sf.virtual_paths = {"movies/a.mp4", "data/norm.bin"};
+            {
+                CasVfs::UpdateSessionGuard guard(svfs);
+                const auto miss = svfs.compute_missing_chunks_with_external_rule(target, sf, ext_rule);
+                std::vector<VolumeStore::PendingChunk> batch;
+                for (const auto& dp : miss) batch.push_back(read_dp(dp));
+                check(svfs.commit_downloaded_chunks_for_target(target, batch, ext_rule), "seed commit");
+            }
+            check(svfs.activate_target_persist(target), "seed persist");
+        }
+
+        // Plant a truncated/corrupt file of the same ext name in storage_dir/ext/ (Regression #4).
+        fs::path seed_a_file;
+        for (const auto& e : fs::directory_iterator(seed_dir / "ext")) {
+            seed_a_file = e.path();
+        }
+        check(!seed_a_file.empty(), "seed/ext/ has a.mp4");
+        const fs::path corrupt_writable_a = storage_dir / "ext" / seed_a_file.filename();
+        write_bin(corrupt_writable_a, std::vector<uint8_t>(128, 0xFFu));
+
+        CasVfs vfs({storage_dir.string(), 4u << 20, 0, seed_dir.string(), ext_rule});
+        check(vfs.init(), "prefix store init");
+        vfs.add_key(0, key0);
+
+        // Regression #4: corrupt writable file must NOT shadow valid seed/ext/ file.
+        std::string resolved_a;
+        check(vfs.get_external_path("movies/a.mp4", resolved_a),
+              "corrupt writable file must fall back to valid seed/ext/ copy");
+        check(resolved_a.find("seed-store") == std::string::npos,
+              "resolved path must point to seed/, not corrupt seed-store/");
+
+        // Download movies/b.mp4 into writable storage_dir ("seed-store").
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            SyncFilter only_b{};
+            only_b.virtual_paths = {"movies/b.mp4"};
+            const auto miss_b = vfs.compute_missing_chunks_with_external_rule(target, only_b, ext_rule);
+            std::vector<VolumeStore::PendingChunk> batch;
+            for (const auto& dp : miss_b) batch.push_back(read_dp(dp));
+            check(vfs.commit_downloaded_chunks_for_target(target, batch, ext_rule), "commit b.mp4");
+        }
+        std::string b_path;
+        check(vfs.get_external_path("movies/b.mp4", b_path), "b.mp4 materialized in seed-store");
+        check(fs::exists(b_path), "b.mp4 on disk");
+
+        // Regression #3: GC drops movies/b.mp4 (keeping only movies/a.mp4 and data/norm.bin).
+        // Because b.mp4 was NOT misclassified as seed, GC must both unlink it AND drop its table entry,
+        // and must also clean the corrupt writable copy of a.mp4 while keeping seed's a.mp4 intact!
+        SyncFilter keep_a_norm{};
+        keep_a_norm.virtual_paths = {"movies/a.mp4", "data/norm.bin"};
+        vfs.run_gc(0.35, 3, keep_a_norm);
+        check(!fs::exists(b_path), "GC must remove b.mp4 in seed-store");
+        check(!vfs.is_file_ready("movies/b.mp4"),
+              "GC must remove b.mp4 from table_->external_files (not misclassified as seed)");
+        check(!vfs.get_external_path("movies/b.mp4", b_path),
+              "get_external_path must return false after GC removes b.mp4");
+        check(!fs::exists(corrupt_writable_a),
+              "GC must clean corrupt writable copy whose size mismatches live seed file");
+        check(vfs.get_external_path("movies/a.mp4", resolved_a) && fs::exists(resolved_a),
+              "valid seed copy of a.mp4 must survive GC");
+    }
+
+    // ---- Regression #6: casvfs_ensure_external distinguishes I/O error from NOT_FOUND ----
+    {
+        const fs::path st = root / "reg6_store";
+        const auto m_bytes = test_bundle_bytes(rep.manifest_path);
+        casvfs_engine_t* eng = casvfs_create(st.string().c_str(), 4u << 20, 4u << 20);
+        check(eng != nullptr, "reg6 create");
+        check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "reg6 add_key");
+        casvfs_target_t* t = casvfs_target_create(m_bytes.data(), m_bytes.size());
+        check(t != nullptr, "reg6 target");
+        check(casvfs_begin_update_session(eng) == CASVFS_OK, "reg6 begin");
+        casvfs_plan_t* p = casvfs_plan_create(eng, t);
+        check(casvfs_plan_add_file(p, "data/norm.bin") == CASVFS_OK, "reg6 add_file");
+        size_t nr = 0;
+        check(casvfs_plan_build(p, &nr, nullptr) == CASVFS_OK, "reg6 build");
+        for (size_t i = 0; i < nr; ++i) {
+            const char* ph = nullptr;
+            uint64_t s = 0, e = 0;
+            check(casvfs_plan_get_range(p, i, &ph, &s, &e) == CASVFS_OK, "reg6 get_range");
+            std::ifstream pfs(root / "cdn" / test_pack_path_from_hex(ph), std::ios::binary);
+            std::vector<uint8_t> buf(static_cast<size_t>(e - s + 1));
+            pfs.seekg(static_cast<std::streamoff>(s));
+            pfs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            check(casvfs_plan_commit_range(eng, p, i, buf.data(), buf.size()) == CASVFS_OK,
+                  "reg6 commit_range");
+        }
+        check(casvfs_plan_flush(eng, p) == CASVFS_OK, "reg6 flush");
+        casvfs_plan_destroy(p);
+        check(casvfs_end_update_session(eng) == CASVFS_OK, "reg6 end");
+        check(casvfs_activate_target_persist(eng, t) == CASVFS_OK, "reg6 activate");
+        casvfs_target_destroy(t);
+
+        // Missing file -> CASVFS_ERR_NOT_FOUND
+        size_t len = 0;
+        check(casvfs_ensure_external(eng, "does/not/exist.mp4", nullptr, 0, &len) ==
+                  CASVFS_ERR_NOT_FOUND,
+              "unknown file must report CASVFS_ERR_NOT_FOUND");
+
+        // Block creation of <storage_dir>/ext/ by placing a regular file named "ext".
+        write_bin(st / "ext", std::vector<uint8_t>{1, 2, 3});
+        const int32_t rc = casvfs_ensure_external(eng, "data/norm.bin", nullptr, 0, &len);
+        check(rc == CASVFS_ERR_IO,
+              ("blocked ext/ dir must report CASVFS_ERR_IO, got " + std::to_string(rc) +
+               " (" + casvfs_last_error() + ")").c_str());
+        check(casvfs_last_error()[0] != '\0', "last_error must explain ensure_external I/O failure");
+
+        casvfs_destroy(eng);
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_external_review_regressions\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -17504,6 +18691,13 @@ int main() {
     test_channel_monotonic_version_gate_and_isolation();
     test_multi_root_retain_shared_pack_safety();
     test_pack_rejects_missing_or_zero_version();
+    test_external_glob_matching();
+    test_external_direct_write_and_transparent_read();
+    test_external_out_of_order_and_resume();
+    test_external_cross_version_chunk_reuse();
+    test_external_shared_chunk_and_prerelease_unlock();
+    test_external_seed_dir_and_c_api();
+    test_external_review_regressions();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

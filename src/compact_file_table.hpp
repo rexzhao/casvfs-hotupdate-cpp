@@ -604,8 +604,19 @@ struct FileTableSnapshot {
     // Empty at mount (0 bytes), grows only for chunks downloaded after mount.
     std::unordered_map<uint32_t, uint32_t>         missing_to_loc;
 
+    // Sparse table of files backed by physical plaintext files under <storage_dir>/ext/ or
+    // <seed_dir>/ext/. Empty (0 bytes) when no external files are present.
+    struct ExternalFileMeta {
+        std::string           ext_name;
+        std::string           os_path;
+        bool                  is_seed = false;
+        std::vector<ChunkRef> chunks;
+    };
+    std::unordered_map<uint32_t, ExternalFileMeta> external_files;
+
     uint64_t table_generation   = 0;
     uint64_t bound_commit_epoch = 0;
+    uint64_t bound_ext_epoch    = 0;
     bool     has_missing_chunks = false;
 
     // Resolves a stored chunk reference (`loc_or_missing`) through missing_to_loc.
@@ -719,8 +730,12 @@ struct OpenEntryBox {
     uint64_t                bound_commit_epoch = 0;
     uint64_t                view_epoch         = 0;
     uint32_t                key_id             = 0;
-    uint64_t                key_epoch          = 0;
-    bool                    has_key_id         = false;
+    uint64_t                    key_epoch          = 0;
+    bool                        has_key_id         = false;
+    bool                        is_external        = false;
+    std::string                 ext_name;
+    std::string                 ext_os_path;
+    std::shared_ptr<const void> ext_read_handle;
 
     ~OpenEntryBox() {
         secure_zero(entry.content_key.data(), entry.content_key.size());

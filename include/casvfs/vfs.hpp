@@ -13,11 +13,30 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace casvfs {
+
+// Rule deciding which unlocked virtual files are materialized as plaintext physical files under
+// <storage_dir>/ext/ (bypassing local vol_XXXX.dat for their exclusive chunks).
+//
+// Union matching: a file matches if ANY path_glob matches virtual_path OR ANY tag_glob matches any
+// of its tags (untagged files normalize to kDefaultTag). Empty rule matches nothing.
+struct ExternalRule {
+    std::vector<std::string> path_globs; // POSIX path boundaries: *, ?, **
+    std::vector<std::string> tag_globs;  // flat string matching: *, ?
+    bool empty() const noexcept { return path_globs.empty() && tag_globs.empty(); }
+};
+
+// Non-recursive O(N*M) glob helpers (zero external dependencies, no ReDoS).
+bool glob_match_simple(std::string_view pattern, std::string_view text) noexcept;
+bool glob_match_path(std::string_view pattern, std::string_view path) noexcept;
+bool external_rule_matches(const ExternalRule& rule,
+                           std::string_view virtual_path,
+                           const std::vector<std::string>& tags) noexcept;
 
 struct VfsConfig {
     std::string storage_dir;
@@ -32,6 +51,10 @@ struct VfsConfig {
     //
     // Empty means "no seed", which is the behaviour every caller had before it existed.
     std::string seed_dir;
+    // Optional default external materialization rule used when callers pass an empty ExternalRule
+    // or use the legacy overloads. Kept at the end with default member initializer so existing
+    // brace-initialisation stays warning-free under -Wextra.
+    ExternalRule default_external_rule{};
 };
 
 struct SyncPlanOptions {
@@ -286,9 +309,20 @@ public:
     std::vector<DownloadPlanEntry> compute_missing_chunks(const ReleaseTarget& target,
                                                           const SyncFilter& filter,
                                                           std::string* why = nullptr) const;
+    std::vector<DownloadPlanEntry> compute_missing_chunks_with_external_rule(
+        const ReleaseTarget& target,
+        const SyncFilter& filter,
+        const ExternalRule& external_rule,
+        std::string* why = nullptr) const;
     std::vector<MergedRangeRequest> build_range_sync_plan(
         const ReleaseTarget& target,
         const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{},
+        std::string* why = nullptr) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan_with_external_rule(
+        const ReleaseTarget& target,
+        const SyncFilter& filter,
+        const ExternalRule& external_rule,
         const SyncPlanOptions& opts = SyncPlanOptions{},
         std::string* why = nullptr) const;
     // Same as build_range_sync_plan(), reusing (or lazily populating) a TargetPlanCache owned by
@@ -307,6 +341,15 @@ public:
         std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
         std::mutex& cache_mu,
         const SyncFilter& filter,
+        const SyncPlanOptions& opts = SyncPlanOptions{},
+        std::string* why = nullptr) const;
+    std::vector<MergedRangeRequest> build_range_sync_plan_cached_with_external_rule(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        const SyncFilter& filter,
+        const ExternalRule& external_rule,
         const SyncPlanOptions& opts = SyncPlanOptions{},
         std::string* why = nullptr) const;
 
@@ -372,6 +415,61 @@ public:
     bool commit_downloaded_chunks(const std::vector<VolumeStore::PendingChunk>& chunks,
                                   bool verify_hash = true,
                                   VolumeStore::CommitError* out_error = nullptr);
+
+    // Target-aware commit supporting external materialization under <storage_dir>/ext/.
+    // Must be called inside an active update session. If `external_rule.empty()`, falls back to
+    // the engine's default_external_rule. Chunks exclusively referenced by matching unlocked files
+    // bypass vol_XXXX.dat and are written directly as decrypted+decompressed plaintext into .part.
+    bool commit_downloaded_chunks_for_target(
+        const ReleaseTarget& target,
+        const std::vector<VolumeStore::PendingChunk>& chunks,
+        const ExternalRule& external_rule,
+        bool verify_hash = true,
+        VolumeStore::CommitError* out_error = nullptr);
+    bool commit_downloaded_chunks_for_target_cached(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        const std::vector<VolumeStore::PendingChunk>& chunks,
+        const ExternalRule& external_rule,
+        bool verify_hash = true,
+        VolumeStore::CommitError* out_error = nullptr);
+
+    // Completes any matching external files in `target` (selected by `filter`) that can be
+    // assembled purely from local chunks (vol_XXXX.dat, seed_dir, or currently mounted ext/ files)
+    // as well as 0-byte external files. Must be called inside an active update session.
+    bool materialize_external_files(const ReleaseTarget& target,
+                                    const SyncFilter& filter,
+                                    const ExternalRule& external_rule,
+                                    VolumeStore::CommitError* out_error = nullptr);
+    bool materialize_external_files_cached(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        const SyncFilter& filter,
+        const ExternalRule& external_rule,
+        VolumeStore::CommitError* out_error = nullptr);
+
+    // Updates or queries the engine's default external materialization rule (thread-safe).
+    void set_default_external_rule(const ExternalRule& rule);
+    ExternalRule default_external_rule() const;
+
+    // Read-only query: returns true and the OS path if `virtual_path` is unlocked in the mounted
+    // table and already fully materialized under <storage_dir>/ext/ or <seed_dir>/ext/.
+    // Callers MUST open the returned file read-only (mutating it corrupts VFS content).
+    bool get_external_path(const std::string& virtual_path, std::string& out_os_path) const;
+
+    // On-demand materialization: if already ready under ext/, returns its path immediately;
+    // otherwise if all chunks exist in vol_XXXX.dat / seed_dir, streams plaintext into .part and
+    // atomically promotes it to <storage_dir>/ext/ before returning its path.
+    // On failure, `out_error` distinguishes I/O/crypto failures from "not found / not ready"
+    // (CommitFailure::None), and `why` receives a diagnostic message when provided.
+    bool ensure_external(const std::string& virtual_path,
+                         std::string& out_os_path,
+                         VolumeStore::CommitError* out_error = nullptr,
+                         std::string* why = nullptr);
 
     // Runtime VFS read API (thread-safe, suitable for Unity background loading threads)
     std::shared_ptr<VirtualFileHandle> open(const std::string& virtual_path) const;
@@ -502,10 +600,35 @@ private:
         DownloadPlanEntry dp;
         PackHash16        pack_hash{};
     };
+    ExternalRule effective_external_rule_locked(const ExternalRule& rule) const;
+    std::shared_ptr<TargetPlanCache> get_or_build_plan_cache_locked(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        std::string* why) const;
     std::vector<LocatedMissingChunk> compute_missing_located_chunks(
         const ReleaseTarget& target,
         const SyncFilter& filter,
+        const ExternalRule& external_rule,
         std::string* why = nullptr) const;
+    bool commit_for_target_with_cache(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        const std::vector<VolumeStore::PendingChunk>& chunks,
+        const ExternalRule& external_rule,
+        bool verify_hash,
+        VolumeStore::CommitError* out_error);
+    bool materialize_external_with_cache(
+        const ReleaseTarget& target,
+        std::shared_ptr<TargetPlanCache>& cache_slot,
+        std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
+        std::mutex& cache_mu,
+        const SyncFilter& filter,
+        const ExternalRule& external_rule,
+        VolumeStore::CommitError* out_error);
     bool activate_target_with_resolved(const ReleaseTarget& target,
                                        const Manifest& merged,
                                        std::string* why);
@@ -533,6 +656,22 @@ private:
         // rejects, then inclusion decides. A path beating exclusion is deliberate - a caller that
         // named the file has said what it wants more precisely than a tag list can.
         bool matches(const FileEntry& entry) const;
+
+        struct EnvelopeMask {
+            bool                 all          = false;
+            bool                 exclude_only = false;
+            bool                 has_paths    = false;
+            bool                 has_tags     = false;
+            bool                 default_inc  = false;
+            bool                 default_exc  = false;
+            std::vector<uint8_t> tag_inc;
+            std::vector<uint8_t> tag_exc;
+        };
+        EnvelopeMask compile_for_envelope(const std::vector<std::string>& env_tag_names) const;
+        bool matches_compact(const EnvelopeMask& mask,
+                             const std::string& virtual_path,
+                             const CompactEnvelopeData& env,
+                             uint32_t file_idx) const;
 
         bool all = false;  // empty selectors: matches everything
         bool exclude_only = false;  // exclusions but no inclusions: everything else is in
@@ -579,6 +718,8 @@ private:
     mutable std::mutex session_mu_;
     mutable std::atomic<uint32_t> active_update_sessions_{0};
     mutable std::atomic<uint64_t> table_generation_{0};
+    // Monotonic counter bumped whenever an external file is promoted/materialized under ext/.
+    mutable std::atomic<uint64_t> ext_commit_epoch_{0};
     // Monotonic counter bumped only when the logical mounted view changes (init, activate_target,
     // add_key, remove_key), NOT on pure chunk-location rebinds. Guarded by state_mu_.
     mutable uint64_t view_epoch_ = 0;

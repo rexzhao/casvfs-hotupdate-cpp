@@ -45,6 +45,7 @@ set(CASVFS_RUNTIME_SOURCES
     src/manifest.cpp
     src/patch.cpp
     src/volume_store.cpp
+    src/external_store.cpp
     src/vfs.cpp
     src/casvfs_c.cpp
 )

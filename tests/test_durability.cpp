@@ -1,6 +1,7 @@
 // Linux-only syscall-order and I/O-failure tests. Linked with --wrap=fsync/rename.
 #include "test_temp_dir.hpp"
 #include "casvfs/crypto.hpp"
+#include "casvfs/ingest.hpp"
 #include "casvfs/vfs.hpp"
 #include <cerrno>
 #include <cstdio>
@@ -272,6 +273,117 @@ int main() {
         check(load_manifest_file((dir / "current_manifest.bin").string(), persisted_rt) &&
                   persisted_rt.version == 2,
               "the second mount did not reach current_manifest.bin");
+    }
+
+    // External materialization durability: promoting .part -> final must execute
+    // file-sync(.part) -> rename(final) -> dir-sync(ext_dir), and a failed dir-sync must fail
+    // loudly rather than silently returning success.
+    {
+        const auto ext_root = root / "ext_durability";
+        const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("DurExtSalt"), 10);
+        const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("DurExtKey0"), 10);
+        fs::create_directories(ext_root / "src/movies");
+        {
+            std::ofstream ofs(ext_root / "src/movies/clip.mp4", std::ios::binary | std::ios::trunc);
+            std::string payload(80 * 1024, 'V');
+            ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+        IngestOptions io{};
+        io.input_dir        = (ext_root / "src").string();
+        io.output_dir       = (ext_root / "cdn").string();
+        io.version          = 1;
+        io.global_salt      = salt;
+        io.salt_id          = 1;
+        io.envelope_keys[0] = key0;
+        IngestReport ir{};
+        std::string err;
+        check(run_ingest(io, ir, err), "External durability ingest failed");
+
+        Manifest m{};
+        check(load_manifest_file(ir.manifest_path, m), "External durability load manifest failed");
+        ReleaseTarget target{};
+        target.base = m;
+        ExternalRule rule{};
+        rule.path_globs = {"**/*.mp4"};
+
+        CasVfs ext_vfs({(ext_root / "store").string(), 1u << 20, 0, "", rule});
+        check(ext_vfs.init(), "External durability VFS init failed");
+        ext_vfs.add_key(0, key0);
+
+        std::vector<VolumeStore::PendingChunk> batch;
+        {
+            CasVfs::UpdateSessionGuard guard(ext_vfs);
+            check(static_cast<bool>(guard), "External durability session failed");
+            const auto miss = ext_vfs.compute_missing_chunks_with_external_rule(target, SyncFilter{}, rule);
+            for (const auto& dp : miss) {
+                const auto ph = m.pack_table[dp.remote_pack_idx].pack_hash;
+                static constexpr char kHex[] = "0123456789abcdef";
+                std::string hex(32, '0');
+                for (size_t i = 0; i < 16; ++i) {
+                    hex[i * 2]     = kHex[(ph[i] >> 4) & 0x0Fu];
+                    hex[i * 2 + 1] = kHex[ph[i] & 0x0Fu];
+                }
+                std::ifstream pfs(ext_root / "cdn/pack" / (hex + ".bin"), std::ios::binary);
+                check(static_cast<bool>(pfs), "Open pack for external durability failed");
+                VolumeStore::PendingChunk pc{};
+                pc.chunk_id = dp.chunk_id;
+                pc.ciphertext.resize(dp.comp_len);
+                pfs.seekg(static_cast<std::streamoff>(dp.remote_offset));
+                pfs.read(reinterpret_cast<char*>(pc.ciphertext.data()),
+                         static_cast<std::streamsize>(dp.comp_len));
+                batch.push_back(std::move(pc));
+            }
+            events.clear();
+            check(ext_vfs.commit_downloaded_chunks_for_target(target, batch, rule),
+                  "External durability commit failed");
+        }
+        check(ext_vfs.activate_target(target), "External durability activate failed");
+        std::string final_os_path;
+        check(ext_vfs.get_external_path("movies/clip.mp4", final_os_path),
+              "External durability path query failed");
+
+        const auto part_sync = event_index("file-sync", final_os_path + ".part");
+        const auto final_ren = event_index("rename", final_os_path, part_sync + 1);
+        event_index("dir-sync", ext_root / "store/ext", final_ren + 1);
+
+        // Fault injection 1: fsync(.part) failure must abort before rename and preserve .part.
+        {
+            const auto fail_part_store = ext_root / "store_fail_part";
+            CasVfs vfs_fp({fail_part_store.string(), 1u << 20, 0, "", rule});
+            check(vfs_fp.init(), "External durability fail_part init failed");
+            vfs_fp.add_key(0, key0);
+            CasVfs::UpdateSessionGuard guard(vfs_fp);
+            events.clear();
+            next_file_error = EIO;
+            VolumeStore::CommitError cerr{};
+            check(!vfs_fp.commit_downloaded_chunks_for_target(target, batch, rule, true, &cerr),
+                  "External commit ignored .part fsync failure");
+            check(cerr.reason == VolumeStore::CommitFailure::ExternalWrite,
+                  "External commit failure reason must be ExternalWrite");
+            for (const auto& ev : events) {
+                check(ev.operation != "rename", "Must not rename .part after fsync failure");
+            }
+            check(fs::exists(fail_part_store / "ext" / (fs::path(final_os_path).filename().string() + ".part")),
+                  "Failed .part fsync must preserve .part for retry");
+        }
+
+        // Fault injection 2: directory fsync failure after rename must fail loudly.
+        {
+            const auto fail_dir_store = ext_root / "store_fail_dir";
+            CasVfs vfs_fd({fail_dir_store.string(), 1u << 20, 0, "", rule});
+            check(vfs_fd.init(), "External durability fail_dir init failed");
+            vfs_fd.add_key(0, key0);
+            CasVfs::UpdateSessionGuard guard(vfs_fd);
+            events.clear();
+            fail_after_rename =
+                (fail_dir_store / "ext" / fs::path(final_os_path).filename()).string();
+            VolumeStore::CommitError cerr{};
+            check(!vfs_fd.commit_downloaded_chunks_for_target(target, batch, rule, true, &cerr),
+                  "External commit ignored ext/ directory fsync failure after rename");
+            fail_after_rename.clear();
+            check(cerr.reason == VolumeStore::CommitFailure::ExternalWrite,
+                  "Directory sync failure must report ExternalWrite");
+        }
     }
 
     fs::remove_all(root);

@@ -340,6 +340,19 @@ static void explain_commit_failure(const casvfs::VolumeStore::CommitError& why,
         case casvfs::VolumeStore::CommitFailure::SessionInactive:
             std::cerr << "no update session is active" << '\n';
             break;
+        case casvfs::VolumeStore::CommitFailure::InvalidTarget:
+            std::cerr << "the target manifest or patch chain could not be resolved" << '\n';
+            break;
+        case casvfs::VolumeStore::CommitFailure::CryptoOrCodec:
+            std::cerr << "a chunk could not be decrypted or decompressed for external output" << '\n';
+            break;
+        case casvfs::VolumeStore::CommitFailure::ExternalWrite:
+            std::cerr << "cannot write external materialized file";
+            if (why.sys_errno != 0) {
+                std::cerr << " (errno " << why.sys_errno << ')';
+            }
+            std::cerr << '\n';
+            break;
         case casvfs::VolumeStore::CommitFailure::None:
             std::cerr << "unknown error" << '\n';
             break;

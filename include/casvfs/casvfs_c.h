@@ -85,6 +85,20 @@ CASVFS_API const char* CASVFS_CALL casvfs_version(void);
 /* Reports the active compression codec. Useful when a host wants to confirm zstd linkage. */
 CASVFS_API const char* CASVFS_CALL casvfs_codec_name(void);
 
+/* Configures the engine's default external materialization rule.
+ *
+ * path_globs_nl and tag_globs_nl are '\n'-separated UTF-8 lists (NULL or "" clears that list).
+ * Union matching: unlocked files matching any path glob (*, ?, **) or any tag glob (*, ?) bypass
+ * local vol_XXXX.dat for their exclusive chunks and are materialized directly under
+ * <storage_dir>/ext/.
+ *
+ * Takes effect for subsequent casvfs_plan_build() calls that do not specify their own plan-level
+ * external globs. */
+CASVFS_API int32_t CASVFS_CALL casvfs_set_default_external_rule(
+    casvfs_engine_t* engine,
+    const char* path_globs_nl,
+    const char* tag_globs_nl);
+
 /* Attaches a key to the engine's keyring, so the envelopes for that key_id can be opened.
  *
  * The keyring is memory only, so it does NOT survive casvfs_destroy: a re-created engine starts
@@ -346,6 +360,17 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan,
                                                              uint32_t key_id);
 
+/* Adds a path glob (*, ?, **) to this plan's external materialization rule. Must be called
+ * before casvfs_plan_build(). When any external glob is configured on the plan, it overrides
+ * the engine's default external rule for this plan. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_path_glob(casvfs_plan_t* plan,
+                                                                  const char* path_glob);
+
+/* Adds a tag glob (*, ?) to this plan's external materialization rule. Must be called before
+ * casvfs_plan_build(). Untagged files normalize to the default tag ("core"). */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_tag_glob(casvfs_plan_t* plan,
+                                                                 const char* tag_glob);
+
 /* max_gap_bytes: merge two chunks into one request when the hole between them is at most this
  * (0 merges only byte-adjacent chunks, UINT64_MAX disables the limit). The bytes in the hole are
  * downloaded but ignored - they belong to no chunk.
@@ -470,6 +495,36 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
     casvfs_engine_t* engine,
     const char* virtual_path,
     const char* dest_path);
+
+/* Read-only query for an already-materialized external file under <storage_dir>/ext/ or
+ * <seed_dir>/ext/. Never triggers writes. Callers MUST open the returned file read-only.
+ *
+ * Two-call sizing contract (same as casvfs_file_tags):
+ *   - *out_len receives the required UTF-8 byte length excluding the NUL terminator.
+ *   - Pass buf == NULL, cap == 0 to query length (returns CASVFS_OK when materialized).
+ *   - Returns CASVFS_ERR_NOT_FOUND if the file is unknown, locked, or not materialized in ext/.
+ *   - Returns CASVFS_ERR_INVALID_ARG if cap < *out_len + 1 when buf != NULL. */
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len);
+
+/* On-demand materialization: if already ready under ext/, returns its OS path; otherwise if all
+ * chunks are present in vol_XXXX.dat / seed_dir, streams plaintext into .part and atomically
+ * promotes it to <storage_dir>/ext/. Same two-call sizing contract as casvfs_get_external_path.
+ * Callers MUST open the returned file read-only.
+ *
+ * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG, CASVFS_ERR_NOT_FOUND (missing/locked/incomplete),
+ * CASVFS_ERR_CRYPTO (decrypt/decompress failure), CASVFS_ERR_CORRUPT (manifest error), or
+ * CASVFS_ERR_IO (external file write/sync/rename failure). */
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len);
 
 /* Readiness of one virtual file, answered from memory (no disk I/O).
  * Returns 1 ready, 0 not ready or not visible (locked envelope / unknown path), or a

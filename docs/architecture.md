@@ -50,7 +50,7 @@ refuse a release the runtime serves. They are for tooling and inspection, not fo
 | **Streaming VFS and LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`, a thread-safe byte-budgeted plaintext LRU (32 MB default), HTTP-Range coalescing plans, graceful EOF truncation, and `extract_to_file` on demand |
 | **Volume garbage collection** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact, marked **per shard**: unlocked shards are judged by the filter, shards that cannot be authenticated stay live wholesale (that shard only — nothing else is implicated). `DeadRatio==100%` updates the index before deleting, `>35%` relocates live chunks with a per-run volume cap |
 | **Keyless shard patch** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4: one shard-delta patch covering every `key_id`. **Building, rolling up and client-side merge-to-disk need no key at all** — no decryption, no re-encryption, and no plaintext tombstones (a deleted file is simply absent from every shard). Unchanged shards are matched by a 16 B content identity `ShardKey16`; a merge enforces `BLAKE3 == target_manifest_blake3`, so the result is byte-identical to the server's full `CMNF` fmt 13 pack. Read/apply lives in `patch.cpp`, building in `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | Internal symbols hidden; exactly 50 `CASVFS_API` entry points (including `casvfs_activate_target_persist` and the keyless `casvfs_target_manifest`). Download plans are an opaque `casvfs_plan_t`: the host gets "which volume, which ranges" and hands bytes back; slicing and verification stay inside the library |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | Internal symbols hidden; exactly 55 `CASVFS_API` entry points (including `casvfs_activate_target_persist`, keyless `casvfs_target_manifest`, and the 5 external materialization entry points). Download plans are an opaque `casvfs_plan_t`: the host gets "which volume, which ranges" and hands bytes back; slicing and verification stay inside the library |
 | **CLI toolchain** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **Read-only seed layer** | `VolumeStore`'s `seed_dir`; `casvfs_create_with_seed` | A store shipped inside the game package mounts read-only underneath the writable one. Existing chunks are read in place, never copied; a newer seed takes over the mount, and `gc` reclaims hot-update residue it superseded |
 | **Content transform plugin** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | Before packing, source files go to a shared library loaded at run time (`casvfs_transform.dll` / `libcasvfs_transform.so` next to the CLI) that decides what bytes are stored. Without it, files are packed verbatim. What to transform is project-specific and does not live in this repository |
@@ -59,9 +59,9 @@ refuse a release the runtime serves. They are for tooling and inspection, not fo
 
 | Target | Contents | Who links it |
 | :--- | :--- | :--- |
-| `casvfs_shared` | Runtime: `crypto` `codec` `manifest` `patch` (read + apply) `volume_store` `vfs` `casvfs_c` | The game client (Android `.so`, iOS, desktop DLL) |
+| `casvfs_shared` | Runtime: `crypto` `codec` `manifest` `patch` (read + apply) `volume_store` `external_store` `vfs` `casvfs_c` | The game client (Android `.so`, iOS, desktop DLL) |
 | `casvfs_static` | The above plus `fastcdc` `ingest` `patch_build` | CLI, tests, the packing machine |
 
 The client does not pack, so neither the chunker nor the ingest pipeline goes into the `.so`.
-Verified on the build output: the runtime `.so` exports the 50 declared `CASVFS_API` entry points and
+Verified on the build output: the runtime `.so` exports the 55 declared `CASVFS_API` entry points and
 zero offline symbols.

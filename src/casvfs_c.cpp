@@ -74,7 +74,10 @@ struct casvfs_plan {
     bool                   built = false;
     casvfs::SyncFilter     filter{};
     casvfs::SyncPlanOptions opts{};
-    // Shared immutable reference to the target and its plan cache until build() finishes.
+    casvfs::ExternalRule   external_rule{};
+    bool                   use_external_commit = false;
+    // Shared immutable reference to the target and its plan cache. Released right after build()
+    // when no external materialization rule is active, or retained until destroy() when active.
     std::shared_ptr<const casvfs::ReleaseTarget> target;
     std::shared_ptr<TargetPlanCacheBox>          target_cache;
 
@@ -173,6 +176,27 @@ int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap,
     return CASVFS_OK;
 }
 
+
+int32_t write_string(const std::string& text, char* buf, size_t cap, size_t* out_len) {
+    if (!out_len) return fail(CASVFS_ERR_INVALID_ARG, "out_len is NULL");
+    *out_len = text.size();
+    if (!buf) return CASVFS_OK;
+    if (cap < text.size() + 1)
+        return fail(CASVFS_ERR_INVALID_ARG, "buffer too small for the returned path");
+    if (!text.empty()) std::memcpy(buf, text.data(), text.size());
+    buf[text.size()] = '\0';
+    return CASVFS_OK;
+}
+
+void split_lines(const char* list, std::vector<std::string>& out) {
+    if (list == nullptr || list[0] == '\0') return;
+    std::stringstream ss(list);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) out.push_back(line);
+    }
+}
 
 casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
                                const uint32_t* locked_key_ids, size_t locked_key_id_count) {
@@ -317,6 +341,22 @@ CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine) {
         engine->plans.clear();
     }
     delete engine;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_set_default_external_rule(
+    casvfs_engine_t* engine,
+    const char* path_globs_nl,
+    const char* tag_globs_nl) {
+    ErrorScope scope;
+    if (!engine || !engine->impl)
+        return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
+    CASVFS_GUARD_BEGIN
+        casvfs::ExternalRule rule{};
+        split_lines(path_globs_nl, rule.path_globs);
+        split_lines(tag_globs_nl, rule.tag_globs);
+        engine->impl->set_default_external_rule(rule);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
 }
 
 CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
@@ -736,6 +776,34 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_locked_key_id(casvfs_plan_t* plan
     CASVFS_GUARD_END
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_path_glob(casvfs_plan_t* plan,
+                                                                  const char* path_glob) {
+    ErrorScope scope;
+    if (!configure_allowed(plan) || path_glob == nullptr || path_glob[0] == '\0') {
+        return fail(CASVFS_ERR_INVALID_ARG,
+                    !configure_allowed(plan) ? "the plan is already built; filters cannot change"
+                                             : "path_glob is NULL or empty");
+    }
+    CASVFS_GUARD_BEGIN
+        plan->external_rule.path_globs.emplace_back(path_glob);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_tag_glob(casvfs_plan_t* plan,
+                                                                 const char* tag_glob) {
+    ErrorScope scope;
+    if (!configure_allowed(plan) || tag_glob == nullptr || tag_glob[0] == '\0') {
+        return fail(CASVFS_ERR_INVALID_ARG,
+                    !configure_allowed(plan) ? "the plan is already built; filters cannot change"
+                                             : "tag_glob is NULL or empty");
+    }
+    CASVFS_GUARD_BEGIN
+        plan->external_rule.tag_globs.emplace_back(tag_glob);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_range_limits(casvfs_plan_t* plan,
                                                             uint64_t max_gap_bytes,
                                                             uint64_t max_range_bytes) {
@@ -764,15 +832,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         // whose envelope is damaged reads as "already up to date" - a host would mount a version
         // it never downloaded anything for.
         if (!plan->target) return fail(CASVFS_ERR_INVALID_ARG, "the plan has no target");
+        // Freeze the effective external rule at build time so commit/flush match planning.
+        casvfs::ExternalRule eff_rule =
+            plan->external_rule.empty() ? impl->default_external_rule() : plan->external_rule;
+        plan->external_rule       = eff_rule;
+        plan->use_external_commit = !eff_rule.empty();
+
         std::string why;
         std::vector<casvfs::MergedRangeRequest> ranges;
         if (plan->target_cache) {
-            ranges = impl->build_range_sync_plan_cached(
+            ranges = impl->build_range_sync_plan_cached_with_external_rule(
                 *plan->target, plan->target_cache->cache, plan->target_cache->resolved,
-                plan->target_cache->mu, plan->filter, plan->opts, &why);
+                plan->target_cache->mu, plan->filter, plan->external_rule, plan->opts, &why);
         } else {
-            ranges = impl->build_range_sync_plan(*plan->target, plan->filter,
-                                                 plan->opts, &why);
+            ranges = impl->build_range_sync_plan_with_external_rule(
+                *plan->target, plan->filter, plan->external_rule, plan->opts, &why);
         }
         if (!why.empty()) {
             // A chain that does not join (or inactive session) is INVALID_ARG; an envelope that
@@ -793,9 +867,12 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
             plan->pack_hex.push_back(casvfs::pack_hash_hex(r.remote_pack_hash));
         }
         plan->built  = true;
-        // Release the shared references immediately after planning.
-        plan->target.reset();
-        plan->target_cache.reset();
+        // Release the shared references immediately when no external materialization is needed;
+        // otherwise keep them alive so commit_range / flush reuse the cached decoded target.
+        if (!plan->use_external_commit) {
+            plan->target.reset();
+            plan->target_cache.reset();
+        }
         if (out_range_count != nullptr) *out_range_count = plan->ranges.size();
         if (out_total_bytes != nullptr) {
             uint64_t total = 0;
@@ -844,11 +921,38 @@ namespace {
 // A failure leaves the buffer intact rather than discarding it: the caller is told the commit
 // failed, and dropping the bytes would push the blame onto a later range that has nothing to do
 // with it. Retrying or destroying both keep the data accounted for.
-bool flush_pending(casvfs::CasVfs& impl, casvfs_plan& plan) {
-    if (plan.pending.empty()) return true;
-    if (!impl.commit_downloaded_chunks(plan.pending, false)) return false;
-    plan.pending.clear();
-    plan.pending_bytes = 0;
+bool flush_pending(casvfs::CasVfs& impl, casvfs_plan& plan, bool finalize_local = false) {
+    if (!plan.pending.empty()) {
+        bool ok = false;
+        if (plan.use_external_commit && plan.target) {
+            if (plan.target_cache) {
+                ok = impl.commit_downloaded_chunks_for_target_cached(
+                    *plan.target, plan.target_cache->cache, plan.target_cache->resolved,
+                    plan.target_cache->mu, plan.pending, plan.external_rule, false);
+            } else {
+                ok = impl.commit_downloaded_chunks_for_target(
+                    *plan.target, plan.pending, plan.external_rule, false);
+            }
+        } else {
+            ok = impl.commit_downloaded_chunks(plan.pending, false);
+        }
+        if (!ok) return false;
+        plan.pending.clear();
+        plan.pending_bytes = 0;
+    }
+    if (finalize_local && plan.use_external_commit && plan.target) {
+        if (plan.target_cache) {
+            if (!impl.materialize_external_files_cached(
+                    *plan.target, plan.target_cache->cache, plan.target_cache->resolved,
+                    plan.target_cache->mu, plan.filter, plan.external_rule)) {
+                return false;
+            }
+        } else {
+            if (!impl.materialize_external_files(*plan.target, plan.filter, plan.external_rule)) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -957,7 +1061,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs
     CASVFS_GUARD_BEGIN
         std::lock_guard<std::mutex> guard(plan->commit_mu);
         // A failed write leaves the buffer intact, so the caller can retry or free the handle.
-        if (!flush_pending(*impl, *plan))
+        if (!flush_pending(*impl, *plan, true))
             return fail(CASVFS_ERR_IO, "writing the buffered chunks failed; see the store error");
         impl->sync_runtime_bindings(false);
         return CASVFS_OK;
@@ -981,7 +1085,7 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
         try {
             std::lock_guard<std::mutex> guard(plan->commit_mu);
             if (auto impl = plan->impl_weak.lock()) {
-                if (impl->in_update_session()) flush_pending(*impl, *plan);
+                if (impl->in_update_session()) flush_pending(*impl, *plan, true);
             }
         } catch (...) {
             // Deliberately swallowed: the return type is void and the handle is going away
@@ -1100,6 +1204,76 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
                     "extracting '" + std::string(virtual_path) + "' to '" + dest_path +
                         "' failed; the file is missing, its chunks are not in the store, or the "
                         "destination could not be written");
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !virtual_path || !out_len)
+        return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or out_len is NULL");
+    if (!buf && cap > 0)
+        return fail(CASVFS_ERR_INVALID_ARG, "buf is NULL but cap is not zero");
+    CASVFS_GUARD_BEGIN
+        std::string os_path;
+        if (!engine->impl->get_external_path(virtual_path, os_path)) {
+            *out_len = 0;
+            return fail(CASVFS_ERR_NOT_FOUND,
+                        "'" + std::string(virtual_path) +
+                            "' is not materialized as an external file");
+        }
+        return write_string(os_path, buf, cap, out_len);
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !virtual_path || !out_len)
+        return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or out_len is NULL");
+    if (!buf && cap > 0)
+        return fail(CASVFS_ERR_INVALID_ARG, "buf is NULL but cap is not zero");
+    CASVFS_GUARD_BEGIN
+        std::string os_path;
+        casvfs::VolumeStore::CommitError cerr{};
+        std::string why;
+        if (!engine->impl->ensure_external(virtual_path, os_path, &cerr, &why)) {
+            *out_len = 0;
+            int32_t rc = CASVFS_ERR_NOT_FOUND;
+            switch (cerr.reason) {
+                case casvfs::VolumeStore::CommitFailure::ExternalWrite:
+                case casvfs::VolumeStore::CommitFailure::VolumeWrite:
+                case casvfs::VolumeStore::CommitFailure::IndexPersist:
+                    rc = CASVFS_ERR_IO;
+                    break;
+                case casvfs::VolumeStore::CommitFailure::CryptoOrCodec:
+                case casvfs::VolumeStore::CommitFailure::HashMismatch:
+                    rc = CASVFS_ERR_CRYPTO;
+                    break;
+                case casvfs::VolumeStore::CommitFailure::InvalidTarget:
+                    rc = CASVFS_ERR_CORRUPT;
+                    break;
+                case casvfs::VolumeStore::CommitFailure::SessionInactive:
+                    rc = CASVFS_ERR_INVALID_ARG;
+                    break;
+                case casvfs::VolumeStore::CommitFailure::None:
+                    rc = CASVFS_ERR_NOT_FOUND;
+                    break;
+            }
+            return fail(rc, why.empty()
+                                ? ("'" + std::string(virtual_path) +
+                                   "' could not be materialized as an external file")
+                                : why);
+        }
+        return write_string(os_path, buf, cap, out_len);
     CASVFS_GUARD_END
 }
 
