@@ -18574,6 +18574,511 @@ void test_external_review_regressions() {
     std::cout << "[PASS] test_external_review_regressions\n";
 }
 
+// End-to-end same-channel DAG workflow:
+//   v10000 -> {v10100, v10200, hotfix v10001}
+//   leaf repack of v10100 while v10200 exists
+//   reparent v10200 from v10000 to v10100 with zero-reupload CAS reuse from old v10200
+//   DAG gate rejects v10100 once v10200 depends on it
+//   retain --apply --verify-hash sweeps old v10200 manifest, old v10000->v10200 patch, & orphan packs
+//   client incremental upgrade v10000 -> v10100 -> v10200 and v10000 -> v10001 verified byte-for-byte
+void test_same_channel_dag_parallel_reparent_and_retain() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_same_channel_dag_parallel_reparent_and_retain (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    const fs::path root = test_temp_root() / "casvfs_dag_parallel_reparent";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path src_10000   = root / "src_10000";
+    const fs::path src_10001   = root / "src_10001";
+    const fs::path src_10100_a = root / "src_10100_a";
+    const fs::path src_10100_b = root / "src_10100_b";
+    const fs::path src_10200_a = root / "src_10200_a";
+    const fs::path src_10200_b = root / "src_10200_b";
+    const fs::path cdn         = root / "cdn";
+    const fs::path meta        = root / "meta";
+    const fs::path store_main  = root / "store_main";
+    const fs::path store_hf    = root / "store_hf";
+
+    auto make_incomp = [](size_t n, uint32_t seed) {
+        std::vector<uint8_t> b(n);
+        uint64_t x = 0x736F6D6570736575ULL ^ (static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL);
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            b[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        return b;
+    };
+
+    const auto base_bin     = make_incomp(48 * 1024, 100);
+    const auto shared_v0    = make_incomp(16 * 1024, 101);
+    const auto shared_v101  = make_incomp(16 * 1024, 102);
+    const auto hotfix_bin   = make_incomp(12 * 1024, 103);
+    const auto feat_101_a   = make_incomp(20 * 1024, 104);
+    const auto feat_101_b   = make_incomp(20 * 1024, 105);
+    const auto feat_102_keep = make_incomp(80 * 1024, 106); // large: seals >=2 packs at 32 KiB
+    const auto feat_102_drop = make_incomp(40 * 1024, 107); // dropped on reparent -> orphan pack
+    const auto feat_102_new  = make_incomp(8 * 1024, 108);
+
+    // v10000
+    write_file(src_10000 / "ab/base.bin", base_bin);
+    write_file(src_10000 / "ab/shared.bin", shared_v0);
+
+    // v10001 (urgent hotfix from v10000)
+    write_file(src_10001 / "ab/base.bin", base_bin);
+    write_file(src_10001 / "ab/shared.bin", shared_v0);
+    write_file(src_10001 / "ab/hotfix.bin", hotfix_bin);
+
+    // v10100 attempt 1 (branch from v10000)
+    write_file(src_10100_a / "ab/base.bin", base_bin);
+    write_file(src_10100_a / "ab/shared.bin", shared_v101);
+    write_file(src_10100_a / "ab/feat_101.bin", feat_101_a);
+
+    // v10100 attempt 2 (leaf bugfix repack while v10200 exists)
+    write_file(src_10100_b / "ab/base.bin", base_bin);
+    write_file(src_10100_b / "ab/shared.bin", shared_v101);
+    write_file(src_10100_b / "ab/feat_101.bin", feat_101_b);
+
+    // v10200 attempt 1 (parallel branch from v10000)
+    write_file(src_10200_a / "ab/base.bin", base_bin);
+    write_file(src_10200_a / "ab/shared.bin", shared_v0);
+    write_file(src_10200_a / "ab/01_feat_102_keep.bin", feat_102_keep);
+    write_file(src_10200_a / "ab/99_feat_102_drop.bin", feat_102_drop);
+
+    // v10200 attempt 2 (reparented onto v10100 after v10100 ships; keeps 80 KiB unchanged)
+    write_file(src_10200_b / "ab/base.bin", base_bin);
+    write_file(src_10200_b / "ab/shared.bin", shared_v101);
+    write_file(src_10200_b / "ab/feat_101.bin", feat_101_b);
+    write_file(src_10200_b / "ab/01_feat_102_keep.bin", feat_102_keep);
+    write_file(src_10200_b / "ab/50_feat_102_new.bin", feat_102_new);
+
+    const std::string salt_hex = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("DagSalt"), 7));
+    const std::string key_hex  = to_hex(blake3_hash(reinterpret_cast<const uint8_t*>("DagKey0"), 7));
+    const PathLayout lay = apply_channel_to_layout(PathLayout{}, "android");
+
+    auto run_pack = [&](const fs::path& in_dir, uint32_t ver, uint32_t prev_ver,
+                        bool inline_prev_eq, bool reuse_same, std::string& out) {
+        std::vector<std::string> args = {
+            "pack", "--channel", "android",
+            "--in", in_dir.string(),
+            "--out", cdn.string(),
+            "--meta-dir", meta.string(),
+            "--version", std::to_string(ver),
+            "--max-pack-size", "32768",
+            "--min", "4096", "--avg", "8192", "--max", "16384",
+            "--salt", salt_hex,
+            "--key", "0:" + key_hex
+        };
+        if (prev_ver != 0) {
+            if (inline_prev_eq) {
+                args.push_back("--prev-version=" + std::to_string(prev_ver));
+            } else {
+                args.push_back("--prev-version");
+                args.push_back(std::to_string(prev_ver));
+            }
+        }
+        if (reuse_same) args.push_back("--reuse-same-version");
+        return run_cli(exe, args, &out, false);
+    };
+
+    std::string out;
+    // 1. Publish v10000 (base).
+    check(run_pack(src_10000, 10000, 0, false, false, out) == 0, ("v10000 failed: " + out).c_str());
+
+    // 2. Parallel branches: v10100 (--prev-version 10000) and v10200 (--prev-version=10000).
+    check(run_pack(src_10100_a, 10100, 10000, false, false, out) == 0,
+          ("v10100 initial failed: " + out).c_str());
+    check(run_pack(src_10200_a, 10200, 10000, true, false, out) == 0,
+          ("v10200 initial failed: " + out).c_str());
+
+    const auto idx101_a = test_release_index_of(cdn, 10100, meta, lay);
+    check(idx101_a.patches.size() == 1 && idx101_a.patches[0].from == 10000 &&
+              idx101_a.patches[0].to == 10100,
+          "v10100 must patch from v10000");
+    check(idx101_a.retained_versions == std::vector<uint32_t>{10000},
+          "v10100 retained_versions must be [10000]");
+
+    const auto idx102_old = test_release_index_of(cdn, 10200, meta, lay);
+    check(idx102_old.patches.size() == 1 && idx102_old.patches[0].from == 10000 &&
+              idx102_old.patches[0].to == 10200,
+          "initial v10200 must patch from v10000");
+    check(idx102_old.retained_versions == std::vector<uint32_t>{10000},
+          "initial v10200 retained_versions must be [10000]");
+
+    const fs::path old_v102_manifest =
+        cdn / manifest_rel_path(lay, hash32_to_pack_hash16(idx102_old.manifest_blake3));
+    const fs::path old_v100_to_v102_patch =
+        cdn / patch_rel_path(lay, hash32_to_pack_hash16(idx102_old.patches[0].blake3));
+    check(fs::is_regular_file(old_v102_manifest), "old v10200 manifest must exist");
+    check(fs::is_regular_file(old_v100_to_v102_patch), "old v10000->v10200 patch must exist");
+
+    // v10000 has downstream dependents (v10100 and v10200) -> MUST be rejected even with
+    // --reuse-same-version, naming both dependents.
+    check(run_pack(src_10000, 10000, 0, false, true, out) != 0,
+          "v10000 must be rejected while v10100 and v10200 depend on it");
+    check(out.find("v10100") != std::string::npos && out.find("v10200") != std::string::npos,
+          ("v10000 rejection must list v10100 and v10200: " + out).c_str());
+
+    // 3. v10100 is still a leaf even though v10200 exists -> leaf repack succeeds!
+    check(run_pack(src_10100_b, 10100, 10000, false, true, out) == 0,
+          ("leaf repack of v10100 must succeed while v10200 exists: " + out).c_str());
+    const auto idx101_b = test_release_index_of(cdn, 10100, meta, lay);
+    check(idx101_b.patches.size() == 1 && idx101_b.patches[0].from == 10000 &&
+              idx101_b.patches[0].to == 10100,
+          "repacked v10100 must still patch from v10000");
+
+    // 4. Urgent hotfix v10001 inserted between v10000 and v10100 succeeds!
+    check(run_pack(src_10001, 10001, 10000, false, false, out) == 0,
+          ("hotfix v10001 must succeed: " + out).c_str());
+    const auto idx10001 = test_release_index_of(cdn, 10001, meta, lay);
+    check(idx10001.patches.size() == 1 && idx10001.patches[0].from == 10000 &&
+              idx10001.patches[0].to == 10001,
+          "hotfix v10001 must patch from v10000");
+
+    // 5. v10100 ships -> reparent v10200 onto v10100 using @args response file too!
+    const fs::path reparent_args = root / "reparent_v10200.args";
+    {
+        std::ofstream ofs(reparent_args, std::ios::binary | std::ios::trunc);
+        ofs << "[pack]\n"
+            << "--channel android\n"
+            << "--prev-version=10100\n"
+            << "--reuse-same-version\n";
+    }
+    std::string out_reparent;
+    check(run_cli(exe, {"pack", "@" + reparent_args.string(),
+                        "--in", src_10200_b.string(),
+                        "--out", cdn.string(),
+                        "--meta-dir", meta.string(),
+                        "--version", "10200",
+                        "--max-pack-size", "32768",
+                        "--min", "4096", "--avg", "8192", "--max", "16384",
+                        "--salt", salt_hex,
+                        "--key", "0:" + key_hex}, &out_reparent, false) == 0,
+          ("reparenting v10200 onto v10100 failed: " + out_reparent).c_str());
+
+    // Verify new patch chain switched to v10000 -> v10100 -> v10200 (no old v10000->v10200 step).
+    const auto idx102_new = test_release_index_of(cdn, 10200, meta, lay);
+    check(idx102_new.manifest_blake3 != idx102_old.manifest_blake3,
+          "reparented v10200 must emit a new manifest");
+    check(idx102_new.patches.size() == 2 &&
+              idx102_new.patches[0].from == 10000 && idx102_new.patches[0].to == 10100 &&
+              idx102_new.patches[1].from == 10100 && idx102_new.patches[1].to == 10200,
+          "reparented v10200 patch chain must be [10000->10100, 10100->10200]");
+    check(idx102_new.retained_versions == (std::vector<uint32_t>{10000, 10100}),
+          "reparented v10200 retained_versions must be [10000, 10100]");
+    for (const auto& p : idx102_new.patches) {
+        check(p.blake3 != idx102_old.patches[0].blake3,
+              "reparented v10200 must not reference old v10000->v10200 patch");
+    }
+
+    // Verify zero-reupload chunk reuse from old v10200 via shared_pool_manifests:
+    // feat_102_keep (~80 KiB) must NOT be re-emitted; newly uploaded pack bytes should cover only
+    // feat_102_new (~8 KiB) plus v10100 tail carry-over (~20 KiB), well below 60 KiB.
+    check(out_reparent.find("Shared Pool:") != std::string::npos,
+          ("reparented v10200 must report shared pool chunk reuse: " + out_reparent).c_str());
+    uint64_t reparent_pack_bytes = 0;
+    for (const auto& uf : test_upload_files_of(out_reparent)) {
+        if (uf.rfind("pack/", 0) == 0) {
+            reparent_pack_bytes += static_cast<uint64_t>(fs::file_size(cdn / uf, ec));
+        }
+    }
+    check(reparent_pack_bytes < 56 * 1024,
+          ("reparented v10200 must reuse old v10200's 80 KiB unchanged chunks without re-upload, "
+           "got " + std::to_string(reparent_pack_bytes) + " B").c_str());
+
+    // Now v10100 has downstream dependent v10200 -> repacking v10100 MUST be rejected!
+    check(run_pack(src_10100_b, 10100, 10000, false, true, out) != 0,
+          "v10100 must be rejected once v10200 depends on it");
+    check(out.find("v10200") != std::string::npos,
+          ("v10100 rejection must list downstream dependent v10200: " + out).c_str());
+
+    // 6. retain --apply --verify-hash must clean up old v10200 manifest, old v10000->v10200 patch,
+    //    and any orphan pack while keeping v10000/v10001/v10100/v10200 intact.
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--apply", "--verify-hash", "--verbose"}, &out, false) == 0,
+          ("retain --apply --verify-hash failed: " + out).c_str());
+    check(!fs::exists(old_v102_manifest),
+          "retain must delete superseded old v10200 manifest");
+    check(!fs::exists(old_v100_to_v102_patch),
+          "retain must delete superseded old v10000->v10200 patch");
+
+    for (uint32_t v : {10000u, 10001u, 10100u, 10200u}) {
+        check(run_cli(exe, {"verify", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                            "--channel", "android", "--manifest", std::to_string(v)}, &out) == 0,
+              ("verify failed for v" + std::to_string(v) + ": " + out).c_str());
+    }
+    // Second retain run must be clean (0 deletable).
+    check(run_cli(exe, {"retain", "--cdn", cdn.string(), "--meta-dir", meta.string(),
+                        "--verify-hash"}, &out, false) == 0,
+          ("second retain failed: " + out).c_str());
+    check(out.find("Deletable unreferenced files (0, 0 B)") != std::string::npos,
+          ("second retain must find 0 deletables: " + out).c_str());
+
+    // 7. Client E2E incremental upgrade: v10000 -> v10100 -> v10200 and v10000 -> v10001.
+    const fs::path p_100_101 =
+        cdn / patch_rel_path(lay, hash32_to_pack_hash16(idx102_new.patches[0].blake3));
+    const fs::path p_101_102 =
+        cdn / patch_rel_path(lay, hash32_to_pack_hash16(idx102_new.patches[1].blake3));
+    const fs::path p_100_10001 =
+        cdn / patch_rel_path(lay, hash32_to_pack_hash16(idx10001.patches[0].blake3));
+
+    check(run_cli(exe, {"sync", "--store", store_main.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "android",
+                        "--manifest", "10000", "--key", "0:" + key_hex, "--activate"},
+                  &out, false) == 0,
+          ("client install v10000 failed: " + out).c_str());
+    check(run_cli(exe, {"sync", "--store", store_main.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "android",
+                        "--patch", p_100_101.string(), "--patch", p_101_102.string(),
+                        "--key", "0:" + key_hex},
+                  &out, false) == 0,
+          ("client incremental patch v10000->v10100->v10200 failed: " + out).c_str());
+
+    Key32 k0{};
+    check(from_hex(key_hex, k0), "from_hex key failed");
+    auto verify_file = [&](CasVfs& vfs, const std::string& p, const std::vector<uint8_t>& want) {
+        auto h = vfs.open(p);
+        check(h != nullptr, ("missing file in store: " + p).c_str());
+        std::vector<uint8_t> got(static_cast<size_t>(h->entry->raw_size));
+        check(vfs.read_at(*h, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()),
+              ("read failed: " + p).c_str());
+        check(got == want, ("content mismatch: " + p).c_str());
+    };
+    {
+        VfsConfig vc{};
+        vc.storage_dir = store_main.string();
+        CasVfs vfs(vc);
+        check(vfs.init(), "store_main init failed");
+        vfs.add_key(0, k0);
+        // Apply v10000 -> v10100 first and verify intermediate v10100 content.
+        PatchManifest pm1{}, pm2{};
+        check(load_patch_manifest_file(p_100_101.string(), pm1), "load patch 10000->10100 failed");
+        check(load_patch_manifest_file(p_101_102.string(), pm2), "load patch 10100->10200 failed");
+        ReleaseTarget t101 = vfs.current_target();
+        t101.patches.push_back(pm1);
+        std::string why;
+        check(vfs.activate_target(t101, &why), ("activate v10100 target failed: " + why).c_str());
+        check(vfs.current_version() == 10100, "store_main must be at v10100 after first patch");
+        verify_file(vfs, "ab/base.bin", base_bin);
+        verify_file(vfs, "ab/shared.bin", shared_v101);
+        verify_file(vfs, "ab/feat_101.bin", feat_101_b);
+
+        // Continue v10100 -> v10200 and verify final v10200 content.
+        ReleaseTarget t102 = vfs.current_target();
+        t102.patches.push_back(pm2);
+        check(vfs.activate_target(t102, &why), ("activate v10200 target failed: " + why).c_str());
+        check(vfs.current_version() == 10200, "store_main must be at v10200");
+        verify_file(vfs, "ab/base.bin", base_bin);
+        verify_file(vfs, "ab/shared.bin", shared_v101);
+        verify_file(vfs, "ab/feat_101.bin", feat_101_b);
+        verify_file(vfs, "ab/01_feat_102_keep.bin", feat_102_keep);
+        verify_file(vfs, "ab/50_feat_102_new.bin", feat_102_new);
+        check(vfs.open("ab/99_feat_102_drop.bin") == nullptr,
+              "dropped file from old v10200 must not exist after reparent");
+    }
+
+    // Hotfix branch upgrade: v10000 -> v10001.
+    check(run_cli(exe, {"sync", "--store", store_hf.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "android",
+                        "--manifest", "10000", "--key", "0:" + key_hex, "--activate"},
+                  &out, false) == 0,
+          ("hotfix client install v10000 failed: " + out).c_str());
+    check(run_cli(exe, {"sync", "--store", store_hf.string(), "--cdn", cdn.string(),
+                        "--meta-dir", meta.string(), "--channel", "android",
+                        "--patch", p_100_10001.string(), "--key", "0:" + key_hex},
+                  &out, false) == 0,
+          ("hotfix client patch v10000->v10001 failed: " + out).c_str());
+    {
+        VfsConfig vc{};
+        vc.storage_dir = store_hf.string();
+        CasVfs vfs(vc);
+        check(vfs.init(), "store_hf init failed");
+        vfs.add_key(0, k0);
+        PatchManifest pm_hf{};
+        check(load_patch_manifest_file(p_100_10001.string(), pm_hf),
+              "load patch 10000->10001 failed");
+        ReleaseTarget t_hf = vfs.current_target();
+        t_hf.patches.push_back(pm_hf);
+        std::string why;
+        check(vfs.activate_target(t_hf, &why), ("activate v10001 target failed: " + why).c_str());
+        check(vfs.current_version() == 10001, "store_hf must be at v10001");
+        verify_file(vfs, "ab/base.bin", base_bin);
+        verify_file(vfs, "ab/shared.bin", shared_v0);
+        verify_file(vfs, "ab/hotfix.bin", hotfix_bin);
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_same_channel_dag_parallel_reparent_and_retain\n";
+}
+
+// Boundary & error tests for --prev-version and the DAG leaf gate (CLI + library run_ingest()).
+void test_dag_prev_version_and_leaf_gate_boundaries() {
+    const fs::path root = test_temp_root() / "casvfs_dag_boundaries";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path src  = root / "src";
+    const fs::path cdn  = root / "cdn";
+    const fs::path meta = root / "meta";
+    write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x31));
+
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("DagBndS"), 7);
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("DagBndK"), 7);
+    const std::string salt_hex = to_hex(salt);
+    const std::string key_hex  = to_hex(key0);
+
+    // Unit-check all four reference fields in release_index_references_version().
+    {
+        detail::ReleaseIndexData idx{};
+        idx.version = 200;
+        check(!detail::release_index_references_version(idx, 100), "empty index must not reference v100");
+        idx.patch_anchor = 100;
+        check(detail::release_index_references_version(idx, 100), "patch_anchor must count as reference");
+        idx.patch_anchor = 0;
+
+        IngestReport::ReleasePatchEntry pe{};
+        pe.from = 100; pe.to = 150;
+        idx.patches = {pe};
+        check(detail::release_index_references_version(idx, 100), "patches[].from must count");
+        check(detail::release_index_references_version(idx, 150), "patches[].to must count");
+        idx.patches.clear();
+
+        idx.rollup_patches = {pe};
+        check(detail::release_index_references_version(idx, 100), "rollup_patches[].from must count");
+        check(detail::release_index_references_version(idx, 150), "rollup_patches[].to must count");
+        idx.rollup_patches.clear();
+
+        idx.retained_versions = {100};
+        check(detail::release_index_references_version(idx, 100), "retained_versions must count");
+    }
+
+    // Part A: Library-level run_ingest() DAG leaf gate checks.
+    {
+        auto lib_pack = [&](uint32_t ver, const std::vector<Manifest>& prev, std::string& err) {
+            IngestOptions o{};
+            o.input_dir          = src.string();
+            o.output_dir         = cdn.string();
+            o.meta_dir           = meta.string();
+            o.version            = ver;
+            o.salt_id            = 1;
+            o.global_salt        = salt;
+            o.envelope_keys[0]   = key0;
+            o.cdc_config         = FastCdcConfig{4096, 8192, 16384};
+            o.previous_manifests = prev;
+            IngestReport rep{};
+            return run_ingest(o, rep, err);
+        };
+
+        std::string err;
+        check(lib_pack(10000, {}, err), ("lib v10000 failed: " + err).c_str());
+        Manifest m10000{};
+        check(load_manifest_file(manifest_path_of(cdn, 10000, meta).string(), m10000),
+              "load m10000 failed");
+
+        write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x32));
+        check(lib_pack(10200, {m10000}, err), ("lib v10200 failed: " + err).c_str());
+
+        // Library DAG gate allows inserting v10100 (leaf, no downstream dependent) while v10200 exists!
+        write_file(src / "a.bin", std::vector<uint8_t>(4096, 0x33));
+        check(lib_pack(10100, {m10000}, err),
+              ("lib leaf insert v10100 while v10200 exists must succeed: " + err).c_str());
+
+        // Library DAG gate MUST reject v10000 even when previous_manifests is empty, naming v10100 & v10200.
+        err.clear();
+        check(!lib_pack(10000, {}, err),
+              "lib v10000 must be rejected when v10100/v10200 depend on it");
+        check(err.find("v10100") != std::string::npos && err.find("v10200") != std::string::npos,
+              ("lib rejection must list v10100 and v10200: " + err).c_str());
+
+        // Corrupt sibling release JSON MUST conservatively reject packing!
+        const fs::path rel102 = meta / release_rel_path(10200);
+        const auto saved_rel102 = read_file(rel102);
+        write_file(rel102, std::vector<uint8_t>{'{', 'b', 'a', 'd'});
+        err.clear();
+        check(!lib_pack(10100, {m10000}, err),
+              "corrupt sibling release index must conservatively block run_ingest");
+        check(err.find("corrupt") != std::string::npos || err.find("unreadable") != std::string::npos,
+              ("corrupt index rejection should explain why: " + err).c_str());
+        write_file(rel102, saved_rel102);
+    }
+
+    // Part B: CLI boundary tests for --prev-version and leaf gate.
+    const std::string exe = cli_bin();
+    if (!exe.empty()) {
+        auto run_cli_pack = [&](uint32_t ver, const std::string& prev_arg, bool reuse_same,
+                                std::string& out) {
+            std::vector<std::string> args = {
+                "pack", "--in", src.string(), "--out", cdn.string(), "--meta-dir", meta.string(),
+                "--version", std::to_string(ver),
+                "--salt", salt_hex, "--key", "0:" + key_hex
+            };
+            if (!prev_arg.empty()) {
+                if (prev_arg.rfind("--prev-version", 0) == 0) {
+                    args.push_back(prev_arg);
+                } else {
+                    args.push_back("--prev-version");
+                    args.push_back(prev_arg);
+                }
+            }
+            if (reuse_same) args.push_back("--reuse-same-version");
+            return run_cli(exe, args, &out, false);
+        };
+
+        std::string out;
+        // Invalid --prev-version values (0, non-numeric, empty inline).
+        check(run_cli_pack(10300, "0", false, out) != 0, "--prev-version 0 must fail");
+        check(run_cli_pack(10300, "abc", false, out) != 0, "--prev-version abc must fail");
+        check(run_cli_pack(10300, "--prev-version=", false, out) != 0,
+              "--prev-version= empty must fail");
+
+        // Non-existent --prev-version.
+        check(run_cli_pack(10300, "9999", false, out) != 0,
+              "--prev-version pointing to missing release must fail");
+        check(out.find("9999") != std::string::npos,
+              ("missing --prev-version error should name version: " + out).c_str());
+
+        // --prev-version >= --version.
+        check(run_cli_pack(10100, "10100", true, out) != 0,
+              "--prev-version == --version must fail");
+        check(run_cli_pack(10100, "10200", true, out) != 0,
+              "--prev-version > --version must fail");
+
+        // Overwriting existing leaf v10100 without --reuse-same-version must fail.
+        check(run_cli_pack(10100, "10000", false, out) != 0,
+              "overwriting existing leaf without --reuse-same-version must fail");
+        check(out.find("--reuse-same-version") != std::string::npos,
+              ("existing leaf rejection must mention --reuse-same-version: " + out).c_str());
+
+        // Inserting v10050 WITHOUT --prev-version when v10200 exists must fail (default linear gate).
+        check(run_cli_pack(10050, "", false, out) != 0,
+              "packing v10050 without --prev-version while v10200 exists must fail");
+        check(out.find("--prev-version") != std::string::npos,
+              ("non-tip without --prev-version should suggest --prev-version: " + out).c_str());
+
+        // Corrupt sibling release JSON must conservatively fail CLI pack too.
+        const fs::path rel102 = meta / release_rel_path(10200);
+        const auto saved_rel102 = read_file(rel102);
+        write_file(rel102, std::vector<uint8_t>{'{', 'b', 'a', 'd'});
+        check(run_cli_pack(10100, "10000", true, out) != 0,
+              "corrupt sibling release index must conservatively block CLI pack");
+        write_file(rel102, saved_rel102);
+
+        // --help must document --prev-version.
+        std::string help_out;
+        run_cli(exe, {"--help"}, &help_out, false);
+        check(help_out.find("--prev-version") != std::string::npos,
+              "--help output must document --prev-version");
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_dag_prev_version_and_leaf_gate_boundaries\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -18698,6 +19203,8 @@ int main() {
     test_external_shared_chunk_and_prerelease_unlock();
     test_external_seed_dir_and_c_api();
     test_external_review_regressions();
+    test_same_channel_dag_parallel_reparent_and_retain();
+    test_dag_prev_version_and_leaf_gate_boundaries();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

@@ -722,13 +722,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::unordered_map<Hash32, KnownChunkLoc, Hash32Hash> known_chunks;
     std::unordered_map<PackHash16, PackVolumeEntry, PackHash16Hash> hist_pack_info;
 
-    // A version may only be packed while it is the newest one. Rewriting an older version would
-    // invalidate everything that descends from it: the patch published as v100 -> v101 was
-    // computed against v100 as it was, and the retention chain says v101 keeps v100's bytes alive.
-    // Replacing v100's manifest afterwards leaves holders of that patch assembling a client out of
-    // two different v100 releases - silently, because every individual file still passes its own
-    // digest. The version is also what a client compares against, so an older one can never be
-    // delivered again anyway.
+    // No ancestor in previous_manifests may be newer than opts.version (client upgrades require
+    // target_version > base_version).
     for (const auto& pm : opts.previous_manifests) {
         if (pm.version > opts.version) {
             out_error = "cannot pack v" + std::to_string(opts.version) +
@@ -739,26 +734,32 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
     }
-    // Also check release/ on disk (meta_dir and output_dir) so even a caller passing an explicit
-    // subset of previous_manifests cannot silently re-pack a version older than the newest release.
+    // DAG leaf gate over this channel's release indexes on disk (meta_dir first, then output_dir):
+    // allow packing parallel branches, hotfix insertions, and leaf repacks, but refuse to overwrite
+    // any version that a downstream release still references in its patch chain, roll-ups, active
+    // patch_anchor, or retained_versions (or when any sibling release index is corrupt/unreadable).
     {
-        uint32_t newest_on_disk = 0;
-        for (const std::string& rdir : {meta_dir, opts.output_dir}) {
-            std::vector<std::pair<std::string, std::string>> rel_files;
-            std::string scan_err;
-            if (!scan_layout_files(rdir, opts.path_layout.release, rel_files, scan_err)) continue;
-            for (const auto& kv : rel_files) {
-                uint32_t v = 0;
-                if (!parse_release_rel_path(opts.path_layout, kv.first, v)) continue;
-                if (v > newest_on_disk) newest_on_disk = v;
-            }
+        std::map<uint32_t, std::string> on_disk_releases;
+        std::string scan_err;
+        if (!detail::scan_channel_release_indexes(meta_dir, opts.output_dir, opts.path_layout,
+                                                  on_disk_releases, scan_err)) {
+            out_error = "cannot verify DAG dependencies for v" + std::to_string(opts.version) +
+                        ": " + scan_err;
+            return false;
         }
-        if (newest_on_disk > opts.version) {
+        std::vector<uint32_t> dependents;
+        std::string dep_err;
+        if (!detail::find_downstream_dependents(on_disk_releases, opts.version, dependents,
+                                                dep_err)) {
+            out_error = dep_err;
+            return false;
+        }
+        if (!dependents.empty()) {
             out_error = "cannot pack v" + std::to_string(opts.version) +
-                        ": v" + std::to_string(newest_on_disk) +
-                        " already exists and is newer. Re-packing an older version would "
-                        "invalidate the patches and the retention chain that descend from it - "
-                        "pack the newest version, or move forward to a new one.";
+                        ": downstream release(s) " +
+                        detail::format_dependent_versions(dependents) +
+                        " depend on it. Re-packing a referenced version would invalidate the "
+                        "patches and retention chains that descend from it.";
             return false;
         }
     }

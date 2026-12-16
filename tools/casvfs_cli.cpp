@@ -271,6 +271,9 @@ void print_usage(const char* prog) {
         << "            --salt <64hex> --key 0:<64hex>       # repeatable --in overlay + channel isolation;\n"
         << "                                                  # auto-discovers same-channel history and\n"
         << "                                                  # deduplicates against other channels' CAS pool\n"
+        << "            [--prev-version <N>]                  # explicitly select an existing same-channel\n"
+        << "                                                  # release (< --version) as the parent version\n"
+        << "                                                  # for parallel branches, hotfixes, or reparenting\n"
         << "            --reuse-same-version                  # development repack of the same version:\n"
         << "                                                  # reuse the previous attempt as a\n"
         << "                                                  # checkpoint (carry-over + tail roll)\n"
@@ -422,6 +425,8 @@ int cmd_pack(int argc, char** argv) {
     casvfs::IngestOptions opts{};
     std::string channel;
     bool has_version = false;
+    bool has_prev_version = false;
+    uint32_t prev_version = 0;
     bool has_salt = false;
     std::string file_list_path;
     // Tag selection applied to the file list: only the entries whose tags match are packed.
@@ -460,6 +465,19 @@ int cmd_pack(int argc, char** argv) {
                 return 1;
             }
             has_version = true;
+        } else if (a == "--prev-version" || a.rfind("--prev-version=", 0) == 0) {
+            std::string val;
+            if (a == "--prev-version") {
+                const char* v = need_val(); if (!v) return 1;
+                val = v;
+            } else {
+                val = a.substr(15);
+            }
+            if (!parse_u32(val, prev_version) || prev_version == 0) {
+                std::cerr << "Invalid --prev-version (expected an integer >= 1): " << val << "\n";
+                return 1;
+            }
+            has_prev_version = true;
         } else if (a == "--salt-id") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.salt_id)) { std::cerr << "Invalid --salt-id: " << v << "\n"; return 1; }
@@ -687,50 +705,104 @@ int cmd_pack(int argc, char** argv) {
         return 1;
     }
 
-    // Auto-discover THIS channel's existing releases (meta_dir first, then output_dir) and enforce
-    // the monotonic version gate:
-    //   - opts.version < max_ver  -> reject (cannot roll back or insert an older version)
-    //   - opts.version == max_ver -> reject unless --reuse-same-version is passed
-    //   - opts.version > max_ver  -> load max_ver + its retained_versions chain into previous_manifests
+    // Auto-discover THIS channel's existing releases (meta_dir first, then output_dir), enforce
+    // the DAG leaf gate, and load the predecessor chain into opts.previous_manifests:
+    //   - With --prev-version <P>: P must be > 0, < opts.version, and exist in this channel;
+    //     loads P + its retained_versions ancestors (never mixing old opts.version into the chain).
+    //   - Without --prev-version: defaults to max_ver (linear mode: rejects opts.version < max_ver).
+    //   - In both modes: any downstream release depending on opts.version (or any corrupt release
+    //     index in this channel) rejects the pack; overwriting an existing leaf still requires
+    //     explicit --reuse-same-version.
     const std::string eff_meta = opts.meta_dir.empty() ? opts.output_dir : opts.meta_dir;
+    const std::string ch_desc =
+        channel.empty() ? std::string() : (" in channel '" + channel + "'");
+    std::map<uint32_t, std::string> channel_releases;
     {
-        std::map<uint32_t, std::string> channel_releases;
-        std::vector<std::string> scan_dirs;
-        if (!opts.meta_dir.empty()) scan_dirs.push_back(opts.meta_dir);
-        if (opts.output_dir != opts.meta_dir) scan_dirs.push_back(opts.output_dir);
+        std::string scan_err;
+        if (!casvfs::detail::scan_channel_release_indexes(opts.meta_dir, opts.output_dir,
+                                                          opts.path_layout, channel_releases,
+                                                          scan_err)) {
+            std::cerr << scan_err << "\n";
+            return 1;
+        }
 
-        for (const std::string& rdir : scan_dirs) {
-            std::vector<std::pair<std::string, std::string>> on_disk;
-            std::string scan_err;
-            if (!casvfs::scan_layout_files(rdir, opts.path_layout.release, on_disk, scan_err)) {
-                std::cerr << scan_err << "\n";
+        if (has_prev_version) {
+            if (prev_version >= opts.version) {
+                std::cerr << "Invalid --prev-version " << prev_version << ch_desc
+                          << ": must be strictly less than --version " << opts.version << "\n";
                 return 1;
             }
-            for (const auto& kv : on_disk) {
-                uint32_t v = 0;
-                if (!casvfs::parse_release_rel_path(opts.path_layout, kv.first, v)) continue;
-                channel_releases.emplace(v, kv.second);
+            if (channel_releases.find(prev_version) == channel_releases.end()) {
+                std::cerr << "Cannot pack v" << opts.version << ch_desc
+                          << ": --prev-version v" << prev_version << " ("
+                          << casvfs::release_rel_path(opts.path_layout, prev_version)
+                          << ") does not exist in " << eff_meta << "\n";
+                return 1;
             }
         }
 
-        if (!channel_releases.empty()) {
+        {
+            std::vector<uint32_t> dependents;
+            std::string dep_err;
+            if (!casvfs::detail::find_downstream_dependents(channel_releases, opts.version,
+                                                            dependents, dep_err)) {
+                std::cerr << dep_err << "\n";
+                return 1;
+            }
+            if (!dependents.empty()) {
+                std::cerr << "Cannot pack v" << opts.version << ch_desc
+                          << ": downstream release(s) "
+                          << casvfs::detail::format_dependent_versions(dependents)
+                          << " depend on it in " << eff_meta << ".\n"
+                          << "Re-packing a referenced version would invalidate the patches and\n"
+                          << "retention chains that descend from it.\n";
+                return 1;
+            }
+        }
+
+        if (channel_releases.find(opts.version) != channel_releases.end() &&
+            !opts.reuse_same_version) {
+            std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << opts.version
+                      << " already exists in " << eff_meta << ".\n"
+                      << "Pass --reuse-same-version to repack v" << opts.version
+                      << " as a development checkpoint, or bump --version.\n";
+            return 1;
+        }
+
+        if (has_prev_version) {
+            const std::string& prev_rel_path = channel_releases.at(prev_version);
+            casvfs::detail::ReleaseIndexData prev_idx{};
+            std::string idx_err;
+            if (!casvfs::detail::read_release_index(prev_rel_path, prev_idx, &idx_err)) {
+                std::cerr << "Cannot read previous release index " << prev_rel_path << ": "
+                          << idx_err << "\n";
+                return 1;
+            }
+            if (prev_idx.version != prev_version) {
+                std::cerr << "Release index " << prev_rel_path << " declares version "
+                          << prev_idx.version << ", expected " << prev_version << "\n";
+                return 1;
+            }
+            const std::string prev_manifest = casvfs::join_layout_path(
+                opts.output_dir,
+                casvfs::manifest_rel_path(opts.path_layout,
+                                          casvfs::hash32_to_pack_hash16(prev_idx.manifest_blake3)));
+            std::set<std::string> seen;
+            if (!casvfs::load_previous_manifest_chain(prev_manifest, opts.previous_manifests, err,
+                                                      opts.meta_dir, &seen, opts.path_layout)) {
+                std::cerr << err << "\n";
+                return 1;
+            }
+        } else if (!channel_releases.empty()) {
             const uint32_t max_ver = channel_releases.rbegin()->first;
             const std::string& max_rel_path = channel_releases.rbegin()->second;
-            const std::string ch_desc =
-                channel.empty() ? std::string() : (" in channel '" + channel + "'");
 
             if (opts.version < max_ver) {
                 std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << max_ver
                           << " already exists in " << eff_meta << " and is newer.\n"
-                          << "Re-packing an older version would invalidate the patches and the\n"
-                          << "retention chain that descend from it - move forward to a newer version.\n";
-                return 1;
-            }
-            if (opts.version == max_ver && !opts.reuse_same_version) {
-                std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << max_ver
-                          << " already exists in " << eff_meta << ".\n"
-                          << "Pass --reuse-same-version to repack v" << opts.version
-                          << " as a development checkpoint, or bump --version.\n";
+                          << "Pass --prev-version <P> (with P < " << opts.version
+                          << ") to pack a parallel branch or hotfix, or bump --version past v"
+                          << max_ver << ".\n";
                 return 1;
             }
 
@@ -759,77 +831,107 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
-    // Auto-discover OTHER channels' active releases under meta_dir / output_dir to populate the
-    // read-only cross-channel CAS dedup pool (`opts.shared_pool_manifests`).
-    // Only active when `base_layout.release` actually contains `<channel>`: templates without
-    // `<channel>` have no sibling channels.
-    if (casvfs::detail::template_has_placeholder(base_layout.release, "channel")) {
-        std::map<std::string, std::map<uint32_t, std::string>> other_releases;
-        std::vector<std::string> scan_dirs;
-        if (!opts.meta_dir.empty()) scan_dirs.push_back(opts.meta_dir);
-        if (opts.output_dir != opts.meta_dir) scan_dirs.push_back(opts.output_dir);
-
-        for (const std::string& rdir : scan_dirs) {
-            std::vector<casvfs::ChannelScannedFile> found;
-            std::string scan_err;
-            if (!casvfs::scan_layout_files_with_channels(rdir, base_layout.release, found,
-                                                         scan_err)) {
-                std::cerr << "warning: failed scanning sibling channels in " << rdir << ": "
-                          << scan_err << "\n";
-                continue;
-            }
-            for (const auto& entry : found) {
-                if (entry.channel == channel) continue;
-                const casvfs::PathLayout ch_layout =
-                    casvfs::apply_channel_to_layout(base_layout, entry.channel);
-                uint32_t v = 0;
-                if (!casvfs::parse_release_rel_path(ch_layout, entry.rel, v)) continue;
-                other_releases[entry.channel].emplace(v, entry.full);
-            }
-        }
-
+    // Populate the read-only CAS dedup pool (`opts.shared_pool_manifests`) with:
+    //   1. THIS channel's existing releases NOT in `opts.previous_manifests` (prior same-version
+    //      manifest when reparenting/repacking with explicit --prev-version, plus sibling branches);
+    //   2. OTHER channels' latest releases (when `base_layout.release` contains `<channel>`).
+    // Strictly read-only: never pollutes patch chains, base_version, or retained_versions.
+    {
         std::set<casvfs::Hash32> loaded_pool_hashes;
-        for (const auto& ch_kv : other_releases) {
-            if (ch_kv.second.empty()) continue;
-            const uint32_t latest_ver = ch_kv.second.rbegin()->first;
-            const std::string& rel_full = ch_kv.second.rbegin()->second;
-
+        auto try_load_pool_manifest = [&](const std::string& rel_full, uint32_t expected_ver,
+                                          const casvfs::PathLayout& man_layout,
+                                          const char* kind_label) {
             casvfs::detail::ReleaseIndexData idx{};
             std::string idx_err;
             if (!casvfs::detail::read_release_index(rel_full, idx, &idx_err) ||
-                idx.version != latest_ver) {
-                std::cerr << "warning: skipping unreadable sibling release " << rel_full
-                          << " for shared CAS pool"
+                idx.version != expected_ver) {
+                std::cerr << "warning: skipping unreadable " << kind_label << " release "
+                          << rel_full << " for shared CAS pool"
                           << (idx_err.empty() ? "" : (": " + idx_err)) << "\n";
-                continue;
+                return;
             }
-            if (!loaded_pool_hashes.insert(idx.manifest_blake3).second) continue;
+            if (!loaded_pool_hashes.insert(idx.manifest_blake3).second) return;
 
             const std::string man_rel = casvfs::manifest_rel_path(
-                base_layout, casvfs::hash32_to_pack_hash16(idx.manifest_blake3));
+                man_layout, casvfs::hash32_to_pack_hash16(idx.manifest_blake3));
             const std::string man_full = casvfs::join_layout_path(opts.output_dir, man_rel);
             std::error_code man_ec;
             if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(man_full), man_ec) || man_ec) {
-                std::cerr << "warning: sibling manifest missing on disk, skipping for shared pool: "
-                          << man_full << "\n";
-                continue;
+                std::cerr << "warning: " << kind_label
+                          << " manifest missing on disk, skipping for shared pool: " << man_full
+                          << "\n";
+                return;
             }
             casvfs::Hash32 got_hash{};
             uint64_t got_size = 0;
             std::string hash_err;
             if (!stream_blake3_file(man_full, got_hash, got_size, hash_err) ||
                 got_size != idx.manifest_bytes || got_hash != idx.manifest_blake3) {
-                std::cerr << "warning: sibling manifest BLAKE3 mismatch, skipping for shared pool: "
-                          << man_full << "\n";
-                continue;
+                std::cerr << "warning: " << kind_label
+                          << " manifest BLAKE3 mismatch, skipping for shared pool: " << man_full
+                          << "\n";
+                return;
             }
             casvfs::Manifest sm{};
-            if (!casvfs::load_manifest_file(man_full, base_layout, sm, opts.output_dir)) {
-                std::cerr << "warning: cannot deserialize sibling manifest, skipping for shared pool: "
-                          << man_full << "\n";
-                continue;
+            if (!casvfs::load_manifest_file(man_full, man_layout, sm, opts.output_dir)) {
+                std::cerr << "warning: cannot deserialize " << kind_label
+                          << " manifest, skipping for shared pool: " << man_full << "\n";
+                return;
             }
             opts.shared_pool_manifests.push_back(std::move(sm));
+        };
+
+        // 1. Same-channel releases outside opts.previous_manifests (old opts.version first, then
+        //    sibling branches newest-first).
+        if (!channel_releases.empty()) {
+            std::set<uint32_t> prev_versions;
+            for (const auto& pm : opts.previous_manifests) {
+                prev_versions.insert(pm.version);
+            }
+            const auto self_it = channel_releases.find(opts.version);
+            if (self_it != channel_releases.end() && prev_versions.count(opts.version) == 0) {
+                try_load_pool_manifest(self_it->second, self_it->first, opts.path_layout,
+                                       "previous same-version");
+            }
+            for (auto it = channel_releases.rbegin(); it != channel_releases.rend(); ++it) {
+                if (it->first == opts.version) continue;
+                if (prev_versions.count(it->first) != 0) continue;
+                try_load_pool_manifest(it->second, it->first, opts.path_layout, "sibling-branch");
+            }
+        }
+
+        // 2. Other channels' latest active releases.
+        if (casvfs::detail::template_has_placeholder(base_layout.release, "channel")) {
+            std::map<std::string, std::map<uint32_t, std::string>> other_releases;
+            std::vector<std::string> scan_dirs;
+            if (!opts.meta_dir.empty()) scan_dirs.push_back(opts.meta_dir);
+            if (opts.output_dir != opts.meta_dir) scan_dirs.push_back(opts.output_dir);
+
+            for (const std::string& rdir : scan_dirs) {
+                std::vector<casvfs::ChannelScannedFile> found;
+                std::string scan_err;
+                if (!casvfs::scan_layout_files_with_channels(rdir, base_layout.release, found,
+                                                             scan_err)) {
+                    std::cerr << "warning: failed scanning sibling channels in " << rdir << ": "
+                              << scan_err << "\n";
+                    continue;
+                }
+                for (const auto& entry : found) {
+                    if (entry.channel == channel) continue;
+                    const casvfs::PathLayout ch_layout =
+                        casvfs::apply_channel_to_layout(base_layout, entry.channel);
+                    uint32_t v = 0;
+                    if (!casvfs::parse_release_rel_path(ch_layout, entry.rel, v)) continue;
+                    other_releases[entry.channel].emplace(v, entry.full);
+                }
+            }
+
+            for (const auto& ch_kv : other_releases) {
+                if (ch_kv.second.empty()) continue;
+                const uint32_t latest_ver = ch_kv.second.rbegin()->first;
+                const std::string& rel_full = ch_kv.second.rbegin()->second;
+                try_load_pool_manifest(rel_full, latest_ver, base_layout, "sibling");
+            }
         }
     }
 
@@ -946,7 +1048,7 @@ int cmd_pack(int argc, char** argv) {
               << "  Reused Chunks:   " << rep.reused_chunks << "\n";
     if (rep.shared_pool_reused_chunks > 0) {
         std::cout << "  Shared Pool:     " << rep.shared_pool_reused_chunks
-                  << " chunk(s) reused from other channel(s)\n";
+                  << " chunk(s) reused from shared CAS pool\n";
     }
     std::cout << "  Tail Carried:    " << rep.tail_carried_chunks << " chunks ("
               << rep.tail_carried_bytes << " B)\n"

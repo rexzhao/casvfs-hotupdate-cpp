@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -513,6 +514,93 @@ inline bool resolve_manifest_path_for_version(const std::string& cdn_dir,
     out_manifest_path = join_layout_path(base_dir, rel);
     if (out_data) *out_data = std::move(idx);
     return true;
+}
+
+// Returns true if `idx` (belonging to some release R != target_version) references
+// `target_version` in its patch chain, roll-up patches, active patch anchor, or retained ancestors.
+inline bool release_index_references_version(const ReleaseIndexData& idx,
+                                             uint32_t target_version) {
+    if (idx.patch_anchor == target_version) return true;
+    for (const auto& p : idx.patches) {
+        if (p.from == target_version || p.to == target_version) return true;
+    }
+    for (const auto& r : idx.rollup_patches) {
+        if (r.from == target_version || r.to == target_version) return true;
+    }
+    for (uint32_t rv : idx.retained_versions) {
+        if (rv == target_version) return true;
+    }
+    return false;
+}
+
+// Scans this channel's existing release indexes (`meta_dir` first, then `output_dir`) matching
+// `layout.release`. Returns false only on filesystem scan error.
+inline bool scan_channel_release_indexes(const std::string& meta_dir,
+                                         const std::string& output_dir,
+                                         const PathLayout& layout,
+                                         std::map<uint32_t, std::string>& out_releases,
+                                         std::string& out_error) {
+    out_releases.clear();
+    out_error.clear();
+    std::vector<std::string> scan_dirs;
+    if (!meta_dir.empty()) scan_dirs.push_back(meta_dir);
+    if (!output_dir.empty() && output_dir != meta_dir) scan_dirs.push_back(output_dir);
+
+    for (const std::string& rdir : scan_dirs) {
+        std::vector<std::pair<std::string, std::string>> on_disk;
+        if (!scan_layout_files(rdir, layout.release, on_disk, out_error)) {
+            return false;
+        }
+        for (const auto& kv : on_disk) {
+            uint32_t v = 0;
+            if (!parse_release_rel_path(layout, kv.first, v)) continue;
+            out_releases.emplace(v, kv.second);
+        }
+    }
+    return true;
+}
+
+// DAG leaf gate: inspects every release R != target_version in `channel_releases`.
+// If any release index is corrupt/unreadable or its declared version mismatches its filename,
+// conservatively fails with an error so an unknown dependency graph never permits overwriting a
+// referenced release. Otherwise appends all dependent versions R (ascending) into `out_dependents`.
+inline bool find_downstream_dependents(const std::map<uint32_t, std::string>& channel_releases,
+                                       uint32_t target_version,
+                                       std::vector<uint32_t>& out_dependents,
+                                       std::string& out_error) {
+    out_dependents.clear();
+    out_error.clear();
+    for (const auto& kv : channel_releases) {
+        const uint32_t rver = kv.first;
+        if (rver == target_version) continue;
+        ReleaseIndexData idx{};
+        std::string parse_err;
+        if (!read_release_index(kv.second, idx, &parse_err)) {
+            out_error = "Cannot verify DAG dependencies for v" + std::to_string(target_version) +
+                        ": unreadable or corrupt release index " + kv.second +
+                        (parse_err.empty() ? "" : (" (" + parse_err + ")"));
+            return false;
+        }
+        if (idx.version != rver) {
+            out_error = "Cannot verify DAG dependencies for v" + std::to_string(target_version) +
+                        ": release index " + kv.second + " declares version " +
+                        std::to_string(idx.version) + ", expected " + std::to_string(rver);
+            return false;
+        }
+        if (release_index_references_version(idx, target_version)) {
+            out_dependents.push_back(rver);
+        }
+    }
+    return true;
+}
+
+inline std::string format_dependent_versions(const std::vector<uint32_t>& versions) {
+    std::string out;
+    for (size_t i = 0; i < versions.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += "v" + std::to_string(versions[i]);
+    }
+    return out;
 }
 
 } // namespace detail
