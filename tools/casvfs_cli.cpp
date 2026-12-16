@@ -239,59 +239,317 @@ std::string resolve_manifest_arg(const std::string& arg,
     return resolved;
 }
 
-void print_usage(const char* prog) {
-    std::cout
-        << "casvfs_cli - FastCDC + CAS Game Hot-Update End-to-End Test & Ops CLI\n"
-        << "Active codec: " << casvfs::active_codec_name() << "\n\n"
-        << "Commands:\n"
-        << "  pack          Package an input directory into CDN pack + version manifest\n"
-        << "  make-patch    Derive a hotfix layer from two published releases\n"
-        << "  plan          Compare local CAS store against a manifest and print download plan\n"
-        << "  sync          Download missing chunks from local CDN pack files (simulated HTTP Range)\n"
-        << "  dump          Extract/dump a virtual file from the local CAS store\n"
-        << "  ls            List unlocked virtual files in the local CAS store\n"
-        << "  activate      Activate a manifest on the local CAS store\n"
-        << "  gc            Reclaim dead chunks inside a local store (--store)\n"
-        << "  retain        Mark-Verify-Sweep CDN cleanup rooted at release/*.json (--cdn)\n"
-        << "  verify        Verify every pack volume referenced by a manifest\n"
-        << "  rebuild-index Rebuild local_index.bin by scanning vol_XXXX.dat 44B frame headers\n"
-        << "  inspect       Inspect a manifest file and decrypt accessible envelopes\n"
-        << "  diff-dedup    Measure FastCDC chunk & byte reuse ratio between two builds\n"
-        << "  genkey        Derive a deterministic 32-byte hex key via BLAKE3\n\n"
-        << "Response files & secrets (any command):\n"
-        << "  @<file>          Expand CLI flags from a file in-place (repeatable, nestable,\n"
-        << "                   optional [cmd] / [cmd1, cmd2] / [global] sections, '#' comments,\n"
-        << "                   single/double quotes).\n"
-        << "  env:<NAME> / file:<path>\n"
-        << "                   Supported by --salt, --key <id>:<secret>, and --domain-rule so\n"
-        << "                   plaintext keys never appear in shell history or process listings.\n\n"
-        << "Examples:\n"
-        << "  " << prog << " pack --in ./assets_v1 --out ./cdn --version 261119 --salt <64hex> --key 0:<64hex>\n"
-        << "  " << prog << " pack --in ./common --in ./android --out ./cdn --channel android --version 261204 \\\n"
-        << "            --salt <64hex> --key 0:<64hex>       # repeatable --in overlay + channel isolation;\n"
-        << "                                                  # auto-discovers same-channel history and\n"
-        << "                                                  # deduplicates against other channels' CAS pool\n"
-        << "            [--prev-version <N>]                  # explicitly select an existing same-channel\n"
-        << "                                                  # release (< --version) as the parent version\n"
-        << "                                                  # for parallel branches, hotfixes, or reparenting\n"
-        << "            --reuse-same-version                  # development repack of the same version:\n"
-        << "                                                  # reuse the previous attempt as a\n"
-        << "                                                  # checkpoint (carry-over + tail roll)\n"
-        << "            [--no-patch-rollup] [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R]\n"
-        << "                                                  # epoch roll-up patch controls\n"
-        << "       (pure append-only: writes content-addressed pack/<32hex>.bin, manifest/<32hex>.bin,\n"
-        << "        patch/<32hex>.bin + release/[<ch>/]release_vNNNN.json)\n"
-        << "  " << prog << " plan --store ./client_store --cdn ./cdn [--channel <ch>] --manifest 100 [--verbose]\n"
-        << "  " << prog << " sync --store ./client_store --cdn ./cdn [--channel <ch>] --manifest 100 --key 0:<64hex>\n"
-        << "  " << prog << " ls   --store ./client_store\n"
-        << "  " << prog << " dump --store ./client_store --file ab/scene_01.ab --out ./dumped_scene.ab\n"
-        << "  " << prog << " gc   --store ./client_store --threshold 0.35 --max-volumes 3\n"
-        << "  " << prog << " verify  --cdn ./cdn [--channel <ch>] --manifest 100\n"
-        << "  " << prog << " make-patch --from ./cdn/manifest/<h100>.bin --to ./cdn/manifest/<h101>.bin\n"
-        << "  " << prog << " sync --store ./s --cdn ./cdn --patch ./cdn/patch/<hpatch>.bin\n"
-        << "  " << prog << " activate --store ./s --cdn ./cdn [--channel <ch>] --manifest 100 --key 0:<hex>\n"
-        << "  " << prog << " retain  --cdn ./cdn [--meta-dir ./meta] [--verify-hash] [--apply] [--json] [--verbose]\n"
-        << "  " << prog << " pack @./deploy/v201.args   # expand flags from response file\n";
+void print_opt(std::ostream& os, const char* spec, const char* desc, size_t col_width = 32) {
+    os << "  " << spec;
+    const size_t len = std::strlen(spec);
+    if (len + 2 <= col_width) {
+        os << std::string(col_width - len, ' ');
+    } else {
+        os << "  ";
+    }
+    os << desc << "\n";
+}
+
+void print_global_options(std::ostream& os, bool include_layout_flags) {
+    os << "Global Options:\n";
+    print_opt(os, "-h, --help", "Show this help message and exit");
+    print_opt(os, "@<file>", "Expand arguments from response file [repeatable, nestable; supports [cmd]/[global] sections and '#' comments]");
+    print_opt(os, "env:<NAME> | file:<path>", "Secret indirection for --salt, --key, and --domain-rule (avoids plaintext secrets in shell history)");
+    if (include_layout_flags) {
+        os << "\nPath Layout Options:\n";
+        print_opt(os, "--pack-path <tmpl>", "Pack volume path template [default: pack/<hash>.bin]");
+        print_opt(os, "--manifest-path <tmpl>", "Manifest path template [default: manifest/<hash>.bin]");
+        print_opt(os, "--patch-path <tmpl>", "Patch path template [default: patch/<hash>.bin]");
+        print_opt(os, "--release-path <tmpl>", "Release index template [default: release/<channel>/release_v<version>.json]");
+        print_opt(os, "--md5-path <tmpl>", "Digest sidecar template [default: md5/<channel>/manifest_v<version>.md5.zst]");
+    }
+}
+
+void print_top_help(std::ostream& os, const char* prog) {
+    os << "casvfs_cli - FastCDC + CAS Game Hot-Update End-to-End Test & Ops CLI\n"
+       << "Active codec: " << casvfs::active_codec_name() << "\n\n"
+       << "Usage: " << prog << " <command> [options]\n\n"
+       << "Commands:\n"
+       << "  pack            Package an input directory into CDN packs and version manifest\n"
+       << "  make-patch      Derive a keyless shard-delta patch from two published manifests\n"
+       << "  plan            Compare local CAS store against a manifest/patch and print download plan\n"
+       << "  sync            Download missing chunks from local CDN packs (simulated HTTP Range)\n"
+       << "  dump            Extract a virtual file from the local CAS store\n"
+       << "  ls              List unlocked virtual files in the local CAS store\n"
+       << "  activate        Activate a manifest on the local CAS store\n"
+       << "  gc              Reclaim dead chunks inside a local CAS store (--store)\n"
+       << "  retain          Mark-Verify-Sweep CDN cleanup rooted at release/*.json (--cdn)\n"
+       << "  verify          Verify every pack volume referenced by a manifest\n"
+       << "  rebuild-index   Rebuild local_index.bin by scanning vol_XXXX.dat frame headers\n"
+       << "  inspect         Inspect a CMNF manifest or CPAT patch and decrypt accessible shards\n"
+       << "  diff-dedup      Measure FastCDC chunk & byte reuse ratio between two builds\n"
+       << "  genkey          Derive a deterministic 32-byte hex key via BLAKE3\n\n"
+       << "Run '" << prog << " <command> --help' for command-specific options.\n\n";
+    print_global_options(os, false);
+}
+
+void print_pack_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog
+       << " pack --in <dir> --out <dir> --version <N> --salt <secret> --key <id>:<secret> [options]\n"
+       << "Package input directories into content-addressed CDN packs, manifest, patch, and release index.\n\n"
+       << "Options:\n";
+    print_opt(os, "--in <dir>", "Input asset directory; later dirs overlay earlier ones [required, repeatable]");
+    print_opt(os, "--out, --delta-out <dir>", "Output CDN directory for packs, manifests, and patches [required]");
+    print_opt(os, "--version <N>", "Release version integer (>= 1) [required]");
+    print_opt(os, "--salt <secret>", "Global 32-byte salt (64hex | env:NAME | file:PATH) [required]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key (id:64hex | id:env:NAME | id:file:PATH) [required, repeatable]");
+    print_opt(os, "--meta-dir <dir>", "Directory for release_*.json and md5 sidecars [default: --out]");
+    print_opt(os, "--channel <name>", "Channel name for release/md5 path isolation");
+    print_opt(os, "--prev-version <N>", "Explicit same-channel parent version (< --version) for branching/hotfix/reparenting");
+    print_opt(os, "--prev-pack-dir <dir>", "Directory holding historical packs for carry-over/compaction [default: --out]");
+    print_opt(os, "--reuse-same-version", "Reuse existing same-version release as a dev repack checkpoint");
+    print_opt(os, "--salt-id <N>", "Salt identifier recorded in manifest [default: 1]");
+    print_opt(os, "--allow-salt-change", "Allow salt_id change relative to previous manifest");
+    print_opt(os, "--rule <prefix>:<key_id>", "Route virtual path prefix to envelope key_id [repeatable]");
+    print_opt(os, "--domain-rule <pfx>:<id>:<sec>", "Route path prefix with domain-isolated salt [repeatable]");
+    print_opt(os, "--max-pack-size <bytes>", "Max bytes per sealed CDN pack volume; 0 disables split [default: 268435456]");
+    print_opt(os, "--compact-dead-ratio <R>", "Dead-byte ratio [0..1] triggering old pack compaction; <=0 disables [default: 0.40]");
+    print_opt(os, "--max-compact-volumes <N>", "Max old sealed volumes compacted per release; 0 = unlimited [default: 1]");
+    print_opt(os, "--force-compact-all", "Compact all old sealed volumes from previous release");
+    print_opt(os, "--no-patch", "Disable automatic single-step patch generation");
+    print_opt(os, "--patch-id <N>", "Override patch counter ID; 0 defaults to 1 [default: 0]");
+    print_opt(os, "--no-patch-rollup", "Disable epoch roll-up patch generation");
+    print_opt(os, "--patch-rollup-max-steps <N>", "Max versions per roll-up epoch; 0 = unlimited [default: 8]");
+    print_opt(os, "--patch-rollup-size-ratio <R>", "Roll-up patch size ratio threshold in [0, 1) [default: 0.25]");
+    print_opt(os, "--file-list <path>", "Strict whitelist file list (with optional tags and MD5 digests)");
+    print_opt(os, "--tags <csv>", "Pack only whitelisted files matching tags (requires --file-list) [repeatable]");
+    print_opt(os, "--tag-prefix <csv>", "Pack only whitelisted files matching tag prefixes (requires --file-list) [repeatable]");
+    print_opt(os, "--exclude-tags <csv>", "Exclude whitelisted files matching tags (requires --file-list) [repeatable]");
+    print_opt(os, "--transform-dll <path>", "Override path to content transform plugin shared library");
+    print_opt(os, "--transform-options <str>", "Opaque option string passed to transform plugin open()");
+    print_opt(os, "--no-transform", "Disable content transform plugin even if present next to CLI");
+    print_opt(os, "--assume-transform-unchanged", "Allow MD5 carry-over skip while transform plugin is active");
+    print_opt(os, "--read-threads <N>", "Concurrent file reader threads; 0 = auto [default: 0]");
+    print_opt(os, "--min <bytes>", "FastCDC minimum chunk size [default: 32768]");
+    print_opt(os, "--avg <bytes>", "FastCDC average chunk size [default: 131072]");
+    print_opt(os, "--max <bytes>", "FastCDC maximum chunk size [default: 524288]");
+    print_opt(os, "--level <N>", "Zstd compression level [default: 3]");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_make_patch_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " make-patch --from <manifest> --to <manifest> [options]\n"
+       << "Derive a keyless CPAT shard-delta patch from two published CMNF manifests.\n\n"
+       << "Options:\n";
+    print_opt(os, "--from <manifest>", "Base CMNF manifest file path [required]");
+    print_opt(os, "--to <manifest>", "Target CMNF manifest file path [required]");
+    print_opt(os, "--out <dir>", "Output CDN root directory for patch/<hash>.bin [default: root of --to]");
+    print_opt(os, "--patch <id>", "Patch ID counter recorded in patch header [default: 1]");
+    print_opt(os, "--max-shards <N>", "Skip patch if changed shards exceed N; 0 disables [default: 0]");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_plan_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog
+       << " plan --store <dir> (--manifest <path|ver> | --patch <path>...) [options]\n"
+       << "Compare a local CAS store against a manifest or patch chain and print the download plan.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version (required unless --patch is given)");
+    print_opt(os, "--patch <path>", "Patch file chained onto mounted release (required unless --manifest is given) [repeatable]");
+    print_opt(os, "--cdn <dir>", "CDN root directory (used to resolve bare version in --manifest)");
+    print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
+    print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_opt(os, "--tag <tag>", "Include files carrying this tag (requires --key) [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (requires --key) [repeatable]");
+    print_opt(os, "--file <vpath>", "Include specific virtual file path (requires --key) [repeatable]");
+    print_opt(os, "--locked-key-id <id>", "Plan locked envelope wholesale without its key [repeatable]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables for --tag/--file [repeatable]");
+    print_opt(os, "--max-gap <bytes>", "Max gap bytes to coalesce adjacent HTTP ranges [default: 65536]");
+    print_opt(os, "--max-range <bytes>", "Max bytes per merged HTTP range request [default: 4194304]");
+    print_opt(os, "-v, --verbose", "Print per-chunk offsets and full tag filter list");
+    print_opt(os, "--json", "Output download plan as JSON");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_sync_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog
+       << " sync --store <dir> --cdn <dir> (--manifest <path|ver> | --patch <path>...) [options]\n"
+       << "Download missing chunks from local CDN pack files (simulated HTTP Range) into a local CAS store.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--cdn <dir>", "Local CDN root directory containing pack files [required]");
+    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version (required unless --patch is given)");
+    print_opt(os, "--patch <path>", "Patch file chained onto mounted/target release [repeatable]");
+    print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
+    print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_opt(os, "--tag <tag>", "Download only files carrying this tag (requires --key) [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (requires --key) [repeatable]");
+    print_opt(os, "--file <vpath>", "Download specific virtual file path (requires --key) [repeatable]");
+    print_opt(os, "--locked-key-id <id>", "Pre-download locked envelope wholesale without its key [repeatable]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables [repeatable]");
+    print_opt(os, "--max-vol <bytes>", "Maximum local store volume file size [default: 268435456]");
+    print_opt(os, "--max-gap <bytes>", "Max gap bytes to coalesce adjacent HTTP ranges [default: 65536]");
+    print_opt(os, "--max-range <bytes>", "Max bytes per merged HTTP range request [default: 4194304]");
+    print_opt(os, "--delay <ms>", "Simulated per-range latency in ms (0..600000) [default: 0]");
+    print_opt(os, "--activate", "Activate target manifest immediately after download completes");
+    print_opt(os, "--progress", "Display live download progress bar");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_dump_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " dump --store <dir> --file <vpath> --out <path|-> [options]\n"
+       << "Extract a virtual file from the local CAS store to disk or stdout.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--file <vpath>", "Virtual file path to extract [required]");
+    print_opt(os, "--out <path|->", "Destination file path, or '-' to write raw bytes to stdout [required]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to unlock the file's envelope [repeatable]");
+    os << "\n";
+    print_global_options(os, false);
+}
+
+void print_ls_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " ls --store <dir> [options]\n"
+       << "List unlocked virtual files in the local CAS store.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to unlock virtual files [repeatable]");
+    print_opt(os, "--tag <tag>", "List only files carrying this tag");
+    print_opt(os, "--status", "Show per-file availability ([READY] or [MISSING N B])");
+    os << "\n";
+    print_global_options(os, false);
+}
+
+void print_activate_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " activate --store <dir> --manifest <path|ver> [options]\n"
+       << "Verify chunk readiness and activate a manifest on the local CAS store.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version number [required]");
+    print_opt(os, "--cdn, --out <dir>", "CDN root directory (used to resolve bare version in --manifest)");
+    print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
+    print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory");
+    print_opt(os, "--tag <tag>", "Require files with this tag to be ready before activating [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Exclude files with this tag from readiness check [repeatable]");
+    print_opt(os, "--file <vpath>", "Require specific virtual file path to be ready [repeatable]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key for unlocking and authenticating envelopes [repeatable]");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_gc_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " gc --store <dir> [options]\n"
+       << "Reclaim dead chunks and compact sparse volumes inside a local CAS store.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_opt(os, "--threshold <ratio>", "Dead-byte ratio threshold to compact a volume [default: 0.35]");
+    print_opt(os, "--max-volumes <N>", "Max volumes to compact in a single pass [default: 3]");
+    print_opt(os, "--tag <tag>", "Keep only files carrying this tag (requires --key) [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Do not keep files carrying this tag (requires --key) [repeatable]");
+    print_opt(os, "--file <vpath>", "Keep specific virtual file path (requires --key) [repeatable]");
+    print_opt(os, "--keep-manifest <path>", "Protect all chunks referenced by an unmounted manifest [repeatable]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables for selective GC [repeatable]");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_retain_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " retain --cdn <dir> [options]\n"
+       << "Deterministic Mark-Verify-Sweep CDN cleanup rooted at release/*.json across all channels.\n\n"
+       << "Options:\n";
+    print_opt(os, "--cdn, --out <dir>", "CDN root directory containing pack/, manifest/, and patch/ [required]");
+    print_opt(os, "--meta-dir <dir>", "Metadata directory holding release/ and md5/ [default: --cdn]");
+    print_opt(os, "--verify-hash", "Stream-verify BLAKE3 hashes of all live objects (not just file size)");
+    print_opt(os, "--apply", "Delete unreferenced objects (dry-run by default)");
+    print_opt(os, "--json", "Emit structured JSON report");
+    print_opt(os, "--verbose", "List live objects and per-file deletion reasons");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_verify_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " verify --manifest <path|ver> [options]\n"
+       << "Read-only check that every pack volume referenced by a manifest exists and covers its byte ranges.\n\n"
+       << "Options:\n";
+    print_opt(os, "--manifest <path|ver>", "Manifest path or bare version number to verify [required]");
+    print_opt(os, "--cdn, --out <dir>", "CDN root directory [default: inferred from --manifest]");
+    print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
+    print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_rebuild_index_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " rebuild-index --store <dir>\n"
+       << "Rebuild local_index.bin by scanning vol_XXXX.dat 44-byte frame headers.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory containing vol_*.dat [required]");
+    os << "\n";
+    print_global_options(os, false);
+}
+
+void print_inspect_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " inspect --manifest <path> [options]\n"
+       << "Inspect a CMNF manifest or CPAT patch file and decrypt accessible envelope shards.\n\n"
+       << "Options:\n";
+    print_opt(os, "--manifest <path>", "Path to a CMNF manifest or CPAT patch file [required]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to decrypt and list files in matching shards [repeatable]");
+    os << "\n";
+    print_global_options(os, true);
+}
+
+void print_diff_dedup_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " diff-dedup --old <path> --new <path> [options]\n"
+       << "Measure FastCDC chunk and byte reuse ratio between two build files or directories.\n\n"
+       << "Options:\n";
+    print_opt(os, "--old <path>", "Baseline (old) file or directory path [required]");
+    print_opt(os, "--new <path>", "Target (new) file or directory path [required]");
+    print_opt(os, "--min <bytes>", "FastCDC minimum chunk size [default: 32768]");
+    print_opt(os, "--avg <bytes>", "FastCDC average chunk size [default: 131072]");
+    print_opt(os, "--max <bytes>", "FastCDC maximum chunk size [default: 524288]");
+    os << "\n";
+    print_global_options(os, false);
+}
+
+void print_genkey_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " genkey <seed>\n"
+       << "Derive a deterministic 32-byte hex key via BLAKE3 from the given seed string.\n\n"
+       << "Arguments:\n";
+    print_opt(os, "<seed>", "Input seed string hashed with BLAKE3 [required]");
+    os << "\n";
+    print_global_options(os, false);
+}
+
+bool print_command_help(const std::string& cmd, std::ostream& os, const char* prog) {
+    if (cmd == "pack")               { print_pack_help(os, prog); return true; }
+    if (cmd == "make-patch")         { print_make_patch_help(os, prog); return true; }
+    if (cmd == "plan")               { print_plan_help(os, prog); return true; }
+    if (cmd == "sync")               { print_sync_help(os, prog); return true; }
+    if (cmd == "dump")               { print_dump_help(os, prog); return true; }
+    if (cmd == "ls")                 { print_ls_help(os, prog); return true; }
+    if (cmd == "activate")           { print_activate_help(os, prog); return true; }
+    if (cmd == "gc")                 { print_gc_help(os, prog); return true; }
+    if (cmd == "retain")             { print_retain_help(os, prog); return true; }
+    if (cmd == "verify")             { print_verify_help(os, prog); return true; }
+    if (cmd == "rebuild-index")      { print_rebuild_index_help(os, prog); return true; }
+    if (cmd == "inspect")            { print_inspect_help(os, prog); return true; }
+    if (cmd == "diff-dedup")         { print_diff_dedup_help(os, prog); return true; }
+    if (cmd == "genkey")             { print_genkey_help(os, prog); return true; }
+    return false;
+}
+
+bool has_help_flag(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // One pack volume a release still needs, and what it claims from it.
@@ -408,6 +666,10 @@ private:
 };
 
 int cmd_pack(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_pack_help(std::cout, argv[0]);
+        return 0;
+    }
     // "The transform is the same one the previous release used" - the assertion that makes the
     // digest skip usable together with a transform plugin. Only meaningful for a run whose
     // plugin is unchanged; asserting it wrongly publishes previous bytes for a changed file, so
@@ -636,7 +898,8 @@ int cmd_pack(int argc, char** argv) {
 
     if (opts.input_dirs.empty() || opts.output_dir.empty() || !has_version ||
         !has_salt || opts.envelope_keys.empty()) {
-        std::cerr << "Missing required arguments (--in, --out, --version, --salt, --key)\n";
+        std::cerr << "Missing required arguments (--in, --out, --version, --salt, --key)\n\n";
+        print_pack_help(std::cerr, argv[0]);
         return 1;
     }
 
@@ -1114,6 +1377,10 @@ int cmd_pack(int argc, char** argv) {
 // make-patch: derive a keyless Sorted-CDC shard delta (CPAT fmt 4) from two CMNF fmt 13 releases
 // ---------------------------------------------------------------------------
 int cmd_make_patch(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_make_patch_help(std::cout, argv[0]);
+        return 0;
+    }
     casvfs::PatchBuildOptions opts{};
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1160,14 +1427,9 @@ int cmd_make_patch(int argc, char** argv) {
     }
 
     if (opts.from_manifest.empty() || opts.to_manifest.empty()) {
-        std::cerr
-            << "Usage: casvfs_cli make-patch --from <manifest> --to <manifest> "
-               "[--out <dir>] [--patch <id>] [--max-shards <n>]\n"
-               "  Keylessly diffs two CMNF fmt 13 manifests across all key_ids and writes\n"
-               "  patch/<32hex>.bin (CPAT fmt 4) into --out (default: the root holding --to).\n"
-               "  No keys and no packs are written: every chunk already lives in the packs\n"
-               "  described by the two manifests.\n";
-        return 2;
+        std::cerr << "Missing required arguments (--from, --to)\n\n";
+        print_make_patch_help(std::cerr, argv[0]);
+        return 1;
     }
 
     casvfs::PatchBuildReport rep{};
@@ -1374,6 +1636,10 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
 }
 
 int cmd_plan(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_plan_help(std::cout, argv[0]);
+        return 0;
+    }
     TargetArgs targs{};
     bool verbose = false;
     bool json_out = false;
@@ -1403,11 +1669,8 @@ int cmd_plan(int argc, char** argv) {
 
     // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
     if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
-        std::cerr << "Usage: casvfs_cli plan --store <dir> [--manifest <path>] [--patch <path>]... "
-                     "[--tag T...] [--exclude-tag T...] [--file P...] [--locked-key-id N...] [--key id:64hex...]\n"
-                     "        [--key id:64hex...] [--max-gap N] [--max-range N] [--verbose] [--json]\n"
-                     "  --tag/--file need --key (or a populated keyring): a locked envelope has no\n"
-                     "  readable file table, so its files cannot be matched by tag or path.\n";
+        std::cerr << "Missing required arguments (--store and either --manifest or --patch)\n\n";
+        print_plan_help(std::cerr, argv[0]);
         return 1;
     }
     {
@@ -1698,6 +1961,10 @@ int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
 }
 
 int cmd_sync(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_sync_help(std::cout, argv[0]);
+        return 0;
+    }
     TargetArgs targs{};
     uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be exercised
@@ -1736,13 +2003,8 @@ int cmd_sync(int argc, char** argv) {
     const bool         patch_only    = !patch_paths.empty() && manifest_path.empty();
 
     if (store_dir.empty() || cdn_dir.empty() || (manifest_path.empty() && !patch_only)) {
-        std::cerr << "Usage: casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] "
-                     "[--patch <path>...] [--tag T...] [--exclude-tag T...] [--file P...] [--locked-key-id N...] "
-                     "[--key id:64hex...] [--max-vol N] [--max-gap N] [--max-range N] "
-                     "[--delay ms] [--seed <dir>] [--activate] [--progress]\n"
-                     "  --activate mounts the release when the download finishes. Without it sync\n"
-                     "  only writes bytes; the mounted version stays what it was.\n"
-                     "  --progress draws bytes and ranges as they land.\n";
+        std::cerr << "Missing required arguments (--store, --cdn, and either --manifest or --patch)\n\n";
+        print_sync_help(std::cerr, argv[0]);
         return 1;
     }
     {
@@ -1960,6 +2222,10 @@ int cmd_sync(int argc, char** argv) {
 }
 
 int cmd_dump(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_dump_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string store_dir;
     std::string vpath;
     std::string out_path;
@@ -1998,7 +2264,8 @@ int cmd_dump(int argc, char** argv) {
     }
 
     if (store_dir.empty() || vpath.empty() || out_path.empty()) {
-        std::cerr << "Usage: casvfs_cli dump --store <dir> --file <virtual_path> --out <dest_path|-> [--key id:64hex...]\n";
+        std::cerr << "Missing required arguments (--store, --file, --out)\n\n";
+        print_dump_help(std::cerr, argv[0]);
         return 1;
     }
 
@@ -2060,6 +2327,10 @@ int cmd_dump(int argc, char** argv) {
 }
 
 int cmd_ls(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_ls_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string store_dir;
     std::string seed_dir;
     std::string tag_filter;
@@ -2088,8 +2359,8 @@ int cmd_ls(int argc, char** argv) {
         }
     }
     if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli ls --store <dir> [--seed <dir>] [--key id:64hex...] "
-                     "[--tag <tag>] [--status]\n";
+        std::cerr << "Missing required argument (--store)\n\n";
+        print_ls_help(std::cerr, argv[0]);
         return 1;
     }
 
@@ -2130,6 +2401,10 @@ int cmd_ls(int argc, char** argv) {
 }
 
 int cmd_activate(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_activate_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string store_dir;
     std::string seed_dir;
     std::string manifest_path;
@@ -2174,12 +2449,8 @@ int cmd_activate(int argc, char** argv) {
         }
     }
     if (store_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli activate --store <dir> --manifest <path|version> "
-                     "[--cdn <dir>] [--meta-dir <dir>] [--channel <name>] [--seed <dir>] "
-                     "[--tag T...] [--exclude-tag T...] [--file P...] [--key id:64hex...]\n"
-                     "  --tag/--file say which files must already be present; without them every\n"
-                     "  visible file counts. --key supplies an envelope key for this run: keys\n"
-                     "  are memory-only, so a locked envelope needs one every time.\n";
+        std::cerr << "Missing required arguments (--store, --manifest)\n\n";
+        print_activate_help(std::cerr, argv[0]);
         return 1;
     }
     {
@@ -2263,6 +2534,10 @@ int cmd_activate(int argc, char** argv) {
 }
 
 int cmd_gc(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_gc_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string store_dir;
     std::string seed_dir;
     double threshold = 0.35;
@@ -2307,18 +2582,8 @@ int cmd_gc(int argc, char** argv) {
         }
     }
     if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli gc --store <dir> [--seed <dir>] "
-                     "[--threshold 0.35] [--max-volumes 3]\n"
-                     "                    [--tag T...] [--exclude-tag T...] [--file P...] [--keep-manifest <path>...]\n"
-                     "                    [--key id:64hex...]\n"
-                     "  --tag/--file say which of the mounted release's files to keep; without\n"
-                     "  them every visible file is kept. Chunks of a locked envelope are always\n"
-                     "  kept.\n"
-                     "  --key is required for --tag/--file to mean anything: keys live in this\n"
-                     "  process only, so without it every envelope is locked, no file is\n"
-                     "  visible, and a selective pass degenerates to keeping everything.\n"
-                     "  --keep-manifest protects a manifest the store does not have mounted, such\n"
-                     "  as a release pre-downloaded ahead of time or one kept for rollback.\n";
+        std::cerr << "Missing required argument (--store)\n\n";
+        print_gc_help(std::cerr, argv[0]);
         return 1;
     }
 
@@ -2366,6 +2631,10 @@ int cmd_gc(int argc, char** argv) {
 }
 
 int cmd_rebuild_index(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_rebuild_index_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string store_dir;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2378,7 +2647,8 @@ int cmd_rebuild_index(int argc, char** argv) {
         }
     }
     if (store_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli rebuild-index --store <dir>\n";
+        std::cerr << "Missing required argument (--store)\n\n";
+        print_rebuild_index_help(std::cerr, argv[0]);
         return 1;
     }
 
@@ -2394,6 +2664,10 @@ int cmd_rebuild_index(int argc, char** argv) {
 }
 
 int cmd_inspect(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_inspect_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string mpath;
     casvfs::Keyring kr;
     casvfs::PathLayout layout{};
@@ -2419,7 +2693,8 @@ int cmd_inspect(int argc, char** argv) {
         }
     }
     if (mpath.empty()) {
-        std::cerr << "Usage: casvfs_cli inspect --manifest <path> [--key id:64hex]...\n";
+        std::cerr << "Missing required argument (--manifest)\n\n";
+        print_inspect_help(std::cerr, argv[0]);
         return 1;
     }
     {
@@ -2505,6 +2780,10 @@ int cmd_inspect(int argc, char** argv) {
 }
 
 int cmd_diff_dedup(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_diff_dedup_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string old_p, new_p;
     casvfs::FastCdcConfig cfg{};
     for (int i = 2; i < argc; ++i) {
@@ -2522,8 +2801,13 @@ int cmd_diff_dedup(int argc, char** argv) {
             return 1;
         }
     }
+    if (old_p.empty() || new_p.empty()) {
+        std::cerr << "Missing required arguments (--old, --new)\n\n";
+        print_diff_dedup_help(std::cerr, argv[0]);
+        return 1;
+    }
     casvfs::DedupComparison cmp{};
-    if (old_p.empty() || new_p.empty() || !casvfs::compare_fastcdc_reuse(old_p, new_p, cfg, cmp)) {
+    if (!casvfs::compare_fastcdc_reuse(old_p, new_p, cfg, cmp)) {
         std::cerr << "Failed to compare paths\n";
         return 1;
     }
@@ -2626,6 +2910,10 @@ std::string format_version_set(const std::set<uint32_t>& vers) {
 // Never uses mtime or wall-clock time. Any unreadable/corrupt release json or missing/truncated/
 // hash-mismatched live object aborts immediately with non-zero status and deletes nothing.
 int cmd_retain(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_retain_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string cdn_dir;
     std::string meta_dir;
     bool verbose = false;
@@ -2658,11 +2946,8 @@ int cmd_retain(int argc, char** argv) {
         }
     }
     if (cdn_dir.empty()) {
-        std::cerr << "Usage: casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--verify-hash] "
-                     "[--apply] [--json] [--verbose]\n"
-                     "  Deterministic Multi-Root Mark-Verify-Sweep rooted at release/*.json and\n"
-                     "  release/<channel>/*.json across all channels.\n"
-                     "  Dry-run by default; pass --apply to delete unreferenced objects.\n";
+        std::cerr << "Missing required argument (--cdn)\n\n";
+        print_retain_help(std::cerr, argv[0]);
         return 1;
     }
     {
@@ -3242,6 +3527,10 @@ int cmd_retain(int argc, char** argv) {
 // claims. This is the release gate: the same problem discovered by a client shows up here
 // as "Failed to open ... pack" instead.
 int cmd_verify(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_verify_help(std::cout, argv[0]);
+        return 0;
+    }
     std::string manifest_path;
     std::string cdn_dir;
     std::string meta_dir;
@@ -3266,11 +3555,8 @@ int cmd_verify(int argc, char** argv) {
         }
     }
     if (manifest_path.empty()) {
-        std::cerr << "Usage: casvfs_cli verify --manifest <path|version> [--cdn <dir>] "
-                     "[--meta-dir <dir>] [--channel <name>]\n"
-                     "  Checks that every pack volume the manifest references exists and holds the\n"
-                     "  byte ranges the plan points at. Defaults to the CDN root inferred from the\n"
-                     "  manifest path. Read-only; exits 1 on any problem.\n";
+        std::cerr << "Missing required argument (--manifest)\n\n";
+        print_verify_help(std::cerr, argv[0]);
         return 1;
     }
     {
@@ -3356,6 +3642,22 @@ int cmd_verify(int argc, char** argv) {
     return 0;
 }
 
+int cmd_genkey(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_genkey_help(std::cout, argv[0]);
+        return 0;
+    }
+    if (argc < 3) {
+        std::cerr << "Missing required argument (<seed>)\n\n";
+        print_genkey_help(std::cerr, argv[0]);
+        return 1;
+    }
+    const auto h = casvfs::blake3_hash(
+        reinterpret_cast<const uint8_t*>(argv[2]), std::strlen(argv[2]));
+    std::cout << casvfs::to_hex(h) << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3389,7 +3691,7 @@ int main(int argc, char** argv) {
     argv = expanded_argv.data();
 
     if (argc < 2) {
-        print_usage(argv[0]);
+        print_top_help(std::cerr, argv[0]);
         flush_all();
         return 1;
     }
@@ -3403,7 +3705,22 @@ int main(int argc, char** argv) {
     // truncated file. Flushing here, before main returns, closes the window from this side.
     std::string cmd = argv[1];
     int rc = 0;
-    if (cmd == "pack")               rc = cmd_pack(argc, argv);
+    if (cmd == "--help" || cmd == "-h") {
+        print_top_help(std::cout, argv[0]);
+        rc = 0;
+    } else if (cmd == "help") {
+        if (argc < 3 || std::strcmp(argv[2], "--help") == 0 || std::strcmp(argv[2], "-h") == 0) {
+            print_top_help(std::cout, argv[0]);
+            rc = 0;
+        } else if (print_command_help(argv[2], std::cout, argv[0])) {
+            rc = 0;
+        } else {
+            std::cerr << "Unknown command: " << argv[2] << "\n\n";
+            print_top_help(std::cerr, argv[0]);
+            rc = 1;
+        }
+    }
+    else if (cmd == "pack")          rc = cmd_pack(argc, argv);
     else if (cmd == "make-patch")    rc = cmd_make_patch(argc, argv);
     else if (cmd == "plan")          rc = cmd_plan(argc, argv);
     else if (cmd == "sync")          rc = cmd_sync(argc, argv);
@@ -3420,13 +3737,10 @@ int main(int argc, char** argv) {
     else if (cmd == "retain")        rc = cmd_retain(argc, argv);
     else if (cmd == "verify")        rc = cmd_verify(argc, argv);
     else if (cmd == "diff-dedup")    rc = cmd_diff_dedup(argc, argv);
-    else if (cmd == "genkey" && argc >= 3) {
-        const auto h = casvfs::blake3_hash(
-            reinterpret_cast<const uint8_t*>(argv[2]), std::strlen(argv[2]));
-        std::cout << casvfs::to_hex(h) << "\n";
-        rc = 0;
-    } else {
-        print_usage(argv[0]);
+    else if (cmd == "genkey")        rc = cmd_genkey(argc, argv);
+    else {
+        std::cerr << "Unknown command: " << cmd << "\n\n";
+        print_top_help(std::cerr, argv[0]);
         rc = 1;
     }
 

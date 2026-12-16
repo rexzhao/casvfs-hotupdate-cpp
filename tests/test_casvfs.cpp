@@ -4102,9 +4102,13 @@ bool cli_command_is_read_only(const std::vector<std::string>& args) {
         if (a.size() > 1 && a[0] == '@') return false;
     }
 
-    if (verb == "--version" || verb == "--help" || verb == "verify" || verb == "ls" ||
-        verb == "inspect" || verb == "dump" || verb == "plan") {
+    if (verb == "--version" || verb == "--help" || verb == "-h" || verb == "help" ||
+        verb == "verify" || verb == "ls" || verb == "inspect" || verb == "dump" ||
+        verb == "plan" || verb == "genkey") {
         return true;
+    }
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--help" || args[i] == "-h") return true;
     }
     if (verb == "retain") {
         // Dry-run unless --apply: without it retain only reports what it would delete.
@@ -19068,15 +19072,179 @@ void test_dag_prev_version_and_leaf_gate_boundaries() {
               "corrupt sibling release index must conservatively block CLI pack");
         write_file(rel102, saved_rel102);
 
-        // --help must document --prev-version.
+        // pack --help must document --prev-version.
         std::string help_out;
-        run_cli(exe, {"--help"}, &help_out, false);
+        check(run_cli(exe, {"pack", "--help"}, &help_out, false) == 0,
+              "pack --help must succeed");
         check(help_out.find("--prev-version") != std::string::npos,
-              "--help output must document --prev-version");
+              "pack --help output must document --prev-version");
     }
 
     fs::remove_all(root, ec);
     std::cout << "[PASS] test_dag_prev_version_and_leaf_gate_boundaries\n";
+}
+
+void test_cli_help_and_missing_args() {
+    const std::string exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_help_and_missing_args (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+
+    struct CmdSpec {
+        const char* name;
+        bool        has_layout;
+        const char* section_header; // "Options:" or "Arguments:"
+        const char* sample_flag;    // a command-specific flag/arg that must appear in its help
+    };
+
+    const std::vector<CmdSpec> cmds = {
+        {"pack",          true,  "Options:",   "--prev-version"},
+        {"make-patch",    true,  "Options:",   "--max-shards"},
+        {"plan",          true,  "Options:",   "--locked-key-id"},
+        {"sync",          true,  "Options:",   "--activate"},
+        {"dump",          false, "Options:",   "--file"},
+        {"ls",            false, "Options:",   "--status"},
+        {"activate",      true,  "Options:",   "--exclude-tag"},
+        {"gc",            true,  "Options:",   "--keep-manifest"},
+        {"retain",        true,  "Options:",   "--verify-hash"},
+        {"verify",        true,  "Options:",   "--channel"},
+        {"rebuild-index", false, "Options:",   "--store"},
+        {"inspect",       true,  "Options:",   "--manifest"},
+        {"diff-dedup",    false, "Options:",   "--old"},
+        {"genkey",        false, "Arguments:", "<seed>"},
+    };
+
+    auto check_top_help = [&](const std::string& out, const char* label) {
+        check(out.find("Usage:") != std::string::npos,
+              (std::string(label) + ": missing Usage:").c_str());
+        check(out.find("Commands:") != std::string::npos,
+              (std::string(label) + ": missing Commands:").c_str());
+        for (const auto& c : cmds) {
+            check(out.find(std::string("  ") + c.name) != std::string::npos,
+                  (std::string(label) + ": missing command " + c.name).c_str());
+        }
+        const size_t global_pos = out.find("Global Options:");
+        check(global_pos != std::string::npos,
+              (std::string(label) + ": missing Global Options:").c_str());
+        check(out.find("@<file>", global_pos) != std::string::npos,
+              (std::string(label) + ": missing @<file> in Global Options").c_str());
+        check(out.find("env:<NAME> | file:<path>", global_pos) != std::string::npos,
+              (std::string(label) + ": missing env:/file: in Global Options").c_str());
+        check(out.find("Path Layout Options:") == std::string::npos,
+              (std::string(label) + ": top-level help should not include Path Layout Options").c_str());
+    };
+
+    // 1. Top-level --help, -h, help -> exit 0 with full command list & Global Options.
+    std::string top_help_ref;
+    for (const char* flag : {"--help", "-h", "help"}) {
+        std::string out;
+        check(run_cli(exe, {flag}, &out, true) == 0,
+              (std::string("casvfs_cli ") + flag + " must exit 0").c_str());
+        check_top_help(out, flag);
+        if (top_help_ref.empty()) top_help_ref = out;
+        else check(out == top_help_ref,
+                   (std::string("casvfs_cli ") + flag + " must match --help output").c_str());
+    }
+
+    // 2. No arguments, unknown command, and `help <unknown>` -> non-zero + top-level help.
+    {
+        std::string out;
+        check(run_cli(exe, {}, &out, false) != 0, "no-arg casvfs_cli must exit non-zero");
+        check_top_help(out, "no-args");
+    }
+    {
+        std::string out;
+        check(run_cli(exe, {"no-such-command"}, &out, false) != 0,
+              "unknown command must exit non-zero");
+        check_top_help(out, "unknown-cmd");
+    }
+    {
+        std::string out;
+        check(run_cli(exe, {"help", "no-such-command"}, &out, false) != 0,
+              "help <unknown> must exit non-zero");
+        check_top_help(out, "help-unknown");
+    }
+
+    // 3. Every subcommand: `<cmd> --help`, `<cmd> -h`, `help <cmd>` -> exit 0, identical output,
+    //    proper 3-section structure, and accurate Path Layout Options presence.
+    for (const auto& c : cmds) {
+        std::string out_long, out_short, out_help;
+        check(run_cli(exe, {c.name, "--help"}, &out_long, true) == 0,
+              (std::string(c.name) + " --help must exit 0").c_str());
+        check(run_cli(exe, {c.name, "-h"}, &out_short, true) == 0,
+              (std::string(c.name) + " -h must exit 0").c_str());
+        check(run_cli(exe, {"help", c.name}, &out_help, true) == 0,
+              (std::string("help ") + c.name + " must exit 0").c_str());
+
+        check(out_long == out_short,
+              (std::string(c.name) + " -h must match --help").c_str());
+        check(out_long == out_help,
+              (std::string("help ") + c.name + " must match " + c.name + " --help").c_str());
+
+        const size_t usage_pos  = out_long.find("Usage:");
+        const size_t sec_pos    = out_long.find(c.section_header);
+        const size_t global_pos = out_long.find("Global Options:");
+        check(usage_pos != std::string::npos,
+              (std::string(c.name) + " help missing Usage:").c_str());
+        check(sec_pos != std::string::npos && sec_pos > usage_pos,
+              (std::string(c.name) + " help missing " + c.section_header).c_str());
+        check(global_pos != std::string::npos && global_pos > sec_pos,
+              (std::string(c.name) + " help missing Global Options: at end").c_str());
+        check(out_long.find(c.sample_flag) != std::string::npos,
+              (std::string(c.name) + " help missing " + c.sample_flag).c_str());
+
+        const bool has_layout_text =
+            out_long.find("Path Layout Options:") != std::string::npos;
+        check(has_layout_text == c.has_layout,
+              (std::string(c.name) + " Path Layout Options mismatch").c_str());
+        if (c.has_layout) {
+            for (const char* lf : {"--pack-path", "--manifest-path", "--patch-path",
+                                   "--release-path", "--md5-path"}) {
+                check(out_long.find(lf) != std::string::npos,
+                      (std::string(c.name) + " help missing layout flag " + lf).c_str());
+            }
+        }
+    }
+
+    // Extra coverage for pack's key flags.
+    {
+        std::string out;
+        check(run_cli(exe, {"pack", "--help"}, &out, true) == 0, "pack --help failed");
+        for (const char* f : {"--in", "--out", "--delta-out", "--version", "--salt", "--key",
+                              "--meta-dir", "--channel", "--prev-version", "--prev-pack-dir",
+                              "--reuse-same-version", "--salt-id", "--allow-salt-change",
+                              "--rule", "--domain-rule", "--max-pack-size",
+                              "--compact-dead-ratio", "--max-compact-volumes",
+                              "--force-compact-all", "--no-patch", "--patch-id",
+                              "--no-patch-rollup", "--patch-rollup-max-steps",
+                              "--patch-rollup-size-ratio", "--file-list", "--tags",
+                              "--tag-prefix", "--exclude-tags", "--transform-dll",
+                              "--transform-options", "--no-transform",
+                              "--assume-transform-unchanged", "--read-threads",
+                              "--min", "--avg", "--max", "--level"}) {
+            check(out.find(f) != std::string::npos,
+                  (std::string("pack --help missing flag: ") + f).c_str());
+        }
+    }
+
+    // 4. Invoking subcommands with missing required args returns non-zero and prints full
+    //    subcommand-specific help (not just a single truncated usage line).
+    for (const auto& c : cmds) {
+        std::string out;
+        check(run_cli(exe, {c.name}, &out, false) != 0,
+              (std::string(c.name) + " with no args must exit non-zero").c_str());
+        check(out.find("Usage:") != std::string::npos,
+              (std::string(c.name) + " missing-args output must include Usage:").c_str());
+        check(out.find(c.section_header) != std::string::npos,
+              (std::string(c.name) + " missing-args output must include " + c.section_header).c_str());
+        check(out.find(c.sample_flag) != std::string::npos,
+              (std::string(c.name) + " missing-args output must include " + c.sample_flag).c_str());
+        check(out.find("Global Options:") != std::string::npos,
+              (std::string(c.name) + " missing-args output must include Global Options:").c_str());
+    }
+
+    std::cout << "[PASS] test_cli_help_and_missing_args\n";
 }
 
 int main() {
@@ -19205,6 +19373,7 @@ int main() {
     test_external_review_regressions();
     test_same_channel_dag_parallel_reparent_and_retain();
     test_dag_prev_version_and_leaf_gate_boundaries();
+    test_cli_help_and_missing_args();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }
