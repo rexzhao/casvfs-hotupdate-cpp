@@ -2459,6 +2459,9 @@ bool assemble_external_file(
         }
         std::vector<uint8_t> cipher;
         std::vector<uint8_t> plain;
+        // Cache read handles by os_path across all reused chunks so a multi-thousand-chunk
+        // cross-version copy opens each old external file once instead of per chunk.
+        std::unordered_map<std::string, std::shared_ptr<extstore::ExtReadHandle>> ext_read_cache;
         for (const auto& kv : by_id) {
             const auto& first_ref = ef.chunks[kv.second.front()];
             plain.clear();
@@ -2479,9 +2482,16 @@ bool assemble_external_file(
             } else {
                 const auto mit = mounted_ext_chunks.find(kv.first);
                 if (mit != mounted_ext_chunks.end() && mit->second.raw_len == first_ref.raw_len) {
+                    auto& rh = ext_read_cache[mit->second.os_path];
+                    if (!rh) {
+                        rh = extstore::open_ext_read_handle(mit->second.os_path);
+                        if (!rh) {
+                            return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
+                        }
+                    }
                     plain.resize(first_ref.raw_len);
-                    if (!extstore::pread_ext_file(mit->second.os_path, mit->second.raw_offset,
-                                                  plain.data(), plain.size())) {
+                    if (!extstore::pread_ext_handle(*rh, mit->second.raw_offset,
+                                                    plain.data(), plain.size())) {
                         return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
                     }
                     filled = true;
@@ -2630,7 +2640,7 @@ bool CasVfs::commit_for_target_with_cache(
         return commit_downloaded_chunks(chunks, false, out_error);
     }
 
-    std::lock_guard<std::mutex> update_lock(update_mu_);
+    std::unique_lock<std::mutex> update_lock(update_mu_);
 
     // Build lookup table of incoming chunks (first occurrence wins for duplicates in the batch).
     std::unordered_map<Hash32, const VolumeStore::PendingChunk*, Hash32Hash> incoming_map;
@@ -2650,8 +2660,11 @@ bool CasVfs::commit_for_target_with_cache(
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         eff_rule = effective_external_rule_locked(external_rule);
         if (eff_rule.empty()) {
+            // Default rule was cleared concurrently: delegate to commit_downloaded_chunks() so
+            // incremental rebind_hints_ fast path still runs without releasing coverage.
             lock.unlock();
-            return store_.append_and_commit_chunks(chunks, false, out_error);
+            update_lock.unlock();
+            return commit_downloaded_chunks(chunks, false, out_error);
         }
 
         std::string why;
