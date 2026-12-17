@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -24,6 +25,8 @@ struct Event {
 std::vector<Event> events;
 std::string fail_after_rename;
 bool fail_renamed_directory = false;
+std::string delta_path;
+int delta_error = 0;
 int next_file_error = 0;
 int next_directory_error = 0;
 
@@ -73,6 +76,11 @@ extern "C" int __wrap_fsync(int fd) {
     if (::fstat(fd, &st) != 0) return -1;
     const bool directory = S_ISDIR(st.st_mode);
     events.push_back({directory ? "dir-sync" : "file-sync", fd_path(fd)});
+    if (delta_error && !directory && events.back().path == delta_path) {
+        errno = delta_error;
+        delta_error = 0;
+        return -1;
+    }
     int& next_error = directory ? next_directory_error : next_file_error;
     if (directory && fail_renamed_directory) {
         fail_renamed_directory = false;
@@ -198,9 +206,66 @@ int main() {
     std::vector<uint8_t> got;
     check(store.read_chunk_ciphertext(alive.chunk_id, got) && got == alive.ciphertext,
           "Directory sync failure lost live data");
+    store.unload_index();
+    check(store.is_index_loaded() && !store.append_and_commit_chunks({chunk(1, 3)}) &&
+          store.run_gc({}, 0.35, 3).volumes_scanned == 0, "Unconfirmed GC allowed mutations");
+    check(store.rebuild_index_from_volumes(), "Failed GC repair");
     store.run_gc({alive.chunk_id}, 0.35, 3);
     check(store.read_chunk_ciphertext(alive.chunk_id, got) && got == alive.ciphertext,
           "GC retry after sync failure lost live data");
+
+    // Large snapshots switch to append-only index updates. Verify syscall
+    // ordering and keep a failed delta isolated even if its bytes are visible.
+    {
+        const auto dir = root / "delta";
+        VolumeStoreConfig cfg{dir.string(), 16384 * (kVolumeFrameHeaderSize + 4), {}};
+        VolumeStore x(cfg);
+        std::vector<VolumeStore::PendingChunk> base(16384);
+        for (uint32_t i = 0; i < base.size(); ++i) {
+            auto& item = base[i];
+            item.ciphertext.resize(sizeof(i));
+            std::memcpy(item.ciphertext.data(), &i, sizeof(i));
+            item.chunk_id = blake3_hash(item.ciphertext.data(), item.ciphertext.size());
+        }
+        check(x.init() && x.append_and_commit_chunks(base), "Delta setup failed");
+        delta_path = x.index_path();
+        events.clear();
+        delta_error = EINTR;
+        check(x.append_and_commit_chunks({alive}), "Delta did not retry EINTR");
+        const auto vol = event_index("file-sync", x.volume_path(2));
+        const auto entry = event_index("dir-sync", dir, vol + 1);
+        const auto first = event_index("file-sync", delta_path, entry + 1);
+        event_index("file-sync", delta_path, first + 1);
+
+        const auto epoch = x.commit_epoch();
+        delta_error = EIO;
+        VolumeStore::CommitError error{};
+        check(!x.append_and_commit_chunks({dead}, true, &error) && !delta_error &&
+              error.reason == VolumeStore::CommitFailure::IndexPersist, "Delta sync error ignored");
+        x.unload_index();
+        check(x.is_index_loaded() && x.commit_epoch() == epoch && !x.has_chunk(dead.chunk_id) &&
+              !x.append_and_commit_chunks({dead}) && x.run_gc({}).volumes_scanned == 0,
+              "Unconfirmed delta allowed mutations");
+        check(x.rebuild_index_from_volumes() && x.append_and_commit_chunks({dead}) &&
+              x.chunk_count() == base.size() + 2, "Delta repair/retry failed");
+
+        // Losing the end of a delta must sync the recovered tail before the
+        // checkpoint. The untouched first volume should never need a resync.
+        const auto extra = chunk(10, 3);
+        check(x.append_and_commit_chunks({extra}), "Tail setup failed");
+        fs::resize_file(delta_path, fs::file_size(delta_path) - 1);
+        events.clear();
+        VolumeStore restarted(cfg);
+        check(restarted.init() && restarted.read_chunk_ciphertext(extra.chunk_id, got) &&
+              got == extra.ciphertext, "Torn delta recovery failed");
+        const auto tail_sync = event_index("file-sync", x.volume_path(2));
+        const auto dir_sync = event_index("dir-sync", dir, tail_sync + 1);
+        event_index("rename", delta_path, dir_sync + 1);
+        for (const auto& ev : events) {
+            check(ev.path != x.volume_path(1), "Tail recovery revisited a committed volume");
+        }
+        delta_path.clear();
+    }
 
     // After a repair has resized the active volume, neither a failed volume sync nor
     // a failed directory sync after the index rename may revive the old append offset.

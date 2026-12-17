@@ -639,6 +639,16 @@ Scans each `vol_XXXX.dat`'s 44-byte frame headers and rebuilds `local_index.bin`
 cross-checked by BLAKE3(ciphertext) against the `chunk_id` in its header — CRC32 does not cover that
 field, so relying on it alone would let mis-associated chunks into the index.
 
+Once the writable index has 16,384 entries, ordinary commits append CRC32-protected deltas
+to the v1 snapshot and checkpoint every 128 batches. Each batch syncs its volumes before the index.
+Startup verifies new tail frames and truncates incomplete ones. An invalid prefix or a missing
+or shortened volume triggers a full scan. An uncertain index sync blocks writes, GC and index
+unloading until repair succeeds.
+
+This command always writes a complete v1 snapshot. Run it on the writable staging directory
+before shipping a read-only seed to older clients. Older clients reject seeds with deltas and
+may rescan all volumes when opening a writable store containing deltas.
+
 ### 3.13 `diff-dedup` — measure reuse between two releases
 
 ```bash

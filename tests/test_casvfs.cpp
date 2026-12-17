@@ -1094,6 +1094,90 @@ void test_gc_concurrent_commits() {
     std::cout << "[PASS] test_gc_concurrent_commits\n";
 }
 
+void test_incremental_index_recovery() {
+    const auto root = test_temp_root() / "casvfs_index_deltas";
+    fs::remove_all(root);
+    const auto dir = root / "store";
+    constexpr size_t n = 16384;
+    std::vector<VolumeStore::PendingChunk> initial(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& c = initial[i];
+        c.ciphertext.resize(sizeof(i));
+        std::memcpy(c.ciphertext.data(), &i, sizeof(i));
+        c.chunk_id = blake3_hash(c.ciphertext.data(), c.ciphertext.size());
+    }
+    // The snapshot fills volume 1 exactly. The next batch crosses volumes 2 and 3.
+    VolumeStoreConfig cfg{dir.string(), n * (kVolumeFrameHeaderSize + 4), {}};
+    const auto a = make_test_chunk(100, 1);
+    const auto b = make_test_chunk(500000, 2);
+    const auto c = make_test_chunk(500000, 3);
+    const auto d = make_test_chunk(100, 4);
+    const auto idx = dir / "local_index.bin";
+    {
+        VolumeStore store(cfg);
+        check(store.init() && store.append_and_commit_chunks(initial), "Snapshot setup failed");
+        const auto snapshot = read_file(idx);
+        check(snapshot.size() == 16 + n * 48, "Expected v1 snapshot");
+        check(store.append_and_commit_chunks({a, a}), "Delta append failed");
+        const auto delta = read_file(idx);
+        check(delta.size() == snapshot.size() + 64 &&
+              std::equal(snapshot.begin(), snapshot.end(), delta.begin()), "Snapshot was rewritten");
+        check(store.append_and_commit_chunks({a}) && fs::file_size(idx) == delta.size(),
+              "Duplicate commit changed delta chain");
+        store.unload_index();
+        check(store.ensure_index_loaded() && store.has_chunk(a.chunk_id), "Delta reload failed");
+        check(store.append_and_commit_chunks({b, c}), "Cross-volume append failed");
+        check(fs::file_size(idx) == delta.size() + 112, "Wrong second delta size");
+        VolumeStore seed({(root / "upper").string(), 0, cfg.root_dir});
+        check(seed.init() && seed.has_chunk(c.chunk_id), "Seed could not read complete deltas");
+        seed.unload_index();
+        check(seed.has_chunk(a.chunk_id), "Seed lost delta after unload");
+    }
+    const auto image = read_file(idx);
+    for (size_t torn : {size_t(1), size_t(60), size_t(107), size_t(112)}) {
+        write_file(idx, image);
+        fs::resize_file(idx, image.size() - torn);
+        if (torn != 112) {
+            VolumeStore bad_seed({(root / "bad").string(), 0, cfg.root_dir});
+            check(!bad_seed.init(), "Read-only seed accepted partial delta");
+        }
+        VolumeStore store(cfg);
+        check(store.init() && store.chunk_count() == n + 3, "Tail repair lost committed rows");
+        std::vector<uint8_t> got;
+        for (const auto* item : {&a, &b, &c}) {
+            check(store.read_chunk_ciphertext(item->chunk_id, got) && got == item->ciphertext,
+                  "Tail repair mapped a wrong location");
+        }
+        check(fs::file_size(idx) == 16 + (n + 3) * 48, "Repair did not checkpoint");
+    }
+    {
+        VolumeStore store(cfg);
+        write_file(idx, image);
+        fs::resize_file(idx, image.size() - 5);
+        fs::resize_file(store.volume_path(3), 100);
+        check(store.init() && store.has_chunk(b.chunk_id) && !store.has_chunk(c.chunk_id) &&
+              fs::file_size(store.volume_path(3)) == 0, "Partial rollover frame retained");
+        check(store.append_and_commit_chunks({d}), "Append after tail repair failed");
+        for (size_t i = 1; i < 128; ++i) {
+            check(store.append_and_commit_chunks({make_test_chunk(32, static_cast<uint8_t>(i))}),
+                  "Checkpoint cycle failed");
+        }
+        check(fs::file_size(idx) == 16 + store.chunk_count() * 48, "Missing periodic checkpoint");
+    }
+    {
+        VolumeStore store(cfg);
+        check(store.init() && store.chunk_count() == n + 130 && store.has_chunk(d.chunk_id),
+              "Checkpoint restart mismatch");
+        check(store.append_and_commit_chunks({c}), "Post-checkpoint append failed");
+        fs::resize_file(store.volume_path(1), 48);
+        check(store.init() && store.has_chunk(initial.front().chunk_id) &&
+              !store.has_chunk(initial.back().chunk_id) && store.has_chunk(c.chunk_id),
+              "Shortened older volume did not trigger full rebuild");
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_incremental_index_recovery\n";
+}
+
 void test_restart_recovers_tail_with_valid_index() {
     const fs::path root = test_temp_root() / "casvfs_test_restart_tail";
     fs::remove_all(root);
@@ -20187,6 +20271,7 @@ int main() {
     test_gc_multiple_compaction_candidates();
     test_gc_concurrent_commits();
     test_restart_recovers_tail_with_valid_index();
+    test_incremental_index_recovery();
     test_gc_preserves_open_file_snapshots();
     test_concurrent_reads_across_volumes();
     test_reads_during_gc_compaction();

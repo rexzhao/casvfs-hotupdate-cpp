@@ -75,7 +75,7 @@ public:
 
     // Phase 1 & 2 of 3-phase crash-safe commit:
     // Verifies BLAKE3(cipher) == chunk_id, appends to active volume (rolling over at max_volume_size),
-    // fsyncs volume, updates in-memory index, and atomically persists index snapshot.
+    // fsyncs volume, updates in-memory index, and syncs an index delta or atomically replaces the snapshot.
     struct PendingChunk {
         Hash32               chunk_id{};
         std::vector<uint8_t> ciphertext;
@@ -207,10 +207,11 @@ private:
     bool pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const;
     void invalidate_read_handles() const;
     void close_read_handles();
-    bool load_index_file();
-    bool index_matches_volumes_locked() const;
-    enum class PersistResult { Ok, FailedBeforeRename, FailedAfterRename };
-    PersistResult save_index_file_detailed_locked();
+    bool scan_volumes_locked(std::unique_lock<std::shared_mutex>& lock, ScrubStats& out_stats,
+                             const std::function<bool(const ScrubProgress&)>& progress_cb,
+                             bool* out_cancelled, bool use_prefix, bool torn_tail);
+    enum class PersistResult { Ok, FailedBeforeRename, Unconfirmed };
+    PersistResult save_index_file_detailed_locked(size_t added = 0);
     bool save_index_file_locked();
     bool ensure_active_volume_locked(uint64_t incoming_frame_bytes);
     bool append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher, uint32_t comp_len,
@@ -223,7 +224,7 @@ private:
     bool write_stream_locked(uint32_t vol_id, std::ofstream*& out);
     void close_write_stream_locked();
     bool fsync_volume_locked(uint32_t vol_id);
-    std::vector<uint32_t> list_volume_ids_locked() const;
+    bool list_volume_ids_locked(std::vector<uint32_t>& ids) const;
     uint64_t get_file_size_bytes(const std::string& path) const;
 
     VolumeStoreConfig cfg_;
@@ -288,6 +289,8 @@ private:
     mutable std::atomic<uint64_t> commit_epoch_{0};
     mutable std::unique_ptr<CompactChunkMap> index_;
     mutable bool index_loaded_ = false;
+    // End of the validated snapshot and complete deltas. Never append beyond a failed write.
+    mutable size_t index_bytes_ = 0;
     mutable size_t cached_chunk_count_ = 0;
     uint32_t active_vol_id_   = 0;
     uint64_t active_vol_size_ = 0;

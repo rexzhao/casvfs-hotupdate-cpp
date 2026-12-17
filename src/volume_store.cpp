@@ -33,6 +33,11 @@ namespace {
 
 constexpr uint32_t kIndexMagic   = 0x58444943u; // "CIDX"
 constexpr uint32_t kIndexVersion = 1u;
+constexpr uint32_t kDeltaMagic   = 0x41544c44u; // "DLTA"
+constexpr size_t kDeltaThreshold = 16384;
+constexpr size_t kCheckpointPeriod = 128;
+constexpr size_t kIndexEntryBytes = 48;
+constexpr size_t kIndexBlockOverhead = 16; // magic, version or prior count, count, CRC32
 
 inline void put_le32(uint8_t* p, uint32_t v) noexcept {
     p[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -159,7 +164,7 @@ bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
 
 bool parse_index_file_raw(const std::string& path,
                           std::vector<CompactIndexEntry>& out,
-                          Hash32* out_image_hash = nullptr) {
+                          Hash32* out_image_hash, size_t& valid_bytes, bool* torn_tail) {
     std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     const std::streamoff sz = ifs.tellg();
@@ -168,54 +173,64 @@ bool parse_index_file_raw(const std::string& path,
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) return false;
 
-    const uint32_t magic = get_le32(buf.data());
-    const uint32_t ver   = get_le32(buf.data() + 4);
-    const uint32_t count = get_le32(buf.data() + 8);
-    const uint32_t stored_crc = get_le32(buf.data() + buf.size() - 4);
-    const uint32_t calc_crc   = crc32(buf.data(), buf.size() - 4);
-    if (magic != kIndexMagic || ver != kIndexVersion || stored_crc != calc_crc) {
-        return false;
-    }
-    // Each entry: 32B ChunkID + 4B VolID + 8B Offset + 4B CompLen = 48 bytes
-    if (static_cast<size_t>(count) > (buf.size() - 16) / 48) return false;
-    const size_t expected_size = 12 + static_cast<size_t>(count) * 48 + 4;
-    if (buf.size() != expected_size) return false;
-
-    if (out_image_hash != nullptr) *out_image_hash = blake3_hash(buf.data(), buf.size());
-
+    // A v1 image remains a complete snapshot. Only startup may salvage a torn final
+    // delta. Lazy reload and read-only seed loading require the entire file to validate.
     out.clear();
-    out.resize(count);
-    size_t pos = 12;
-    for (uint32_t i = 0; i < count; ++i) {
-        auto& e = out[i];
-        std::memcpy(e.chunk_id.data(), buf.data() + pos, 32);
-        e.vol_id   = get_le32(buf.data() + pos + 32);
-        e.offset   = get_le64(buf.data() + pos + 36);
-        e.comp_len = get_le32(buf.data() + pos + 44);
-        if (e.comp_len > kMaxChunkCipherBytes) return false;
-        pos += 48;
+    out.reserve((buf.size() - kIndexBlockOverhead) / kIndexEntryBytes);
+    valid_bytes = 0;
+    while (valid_bytes < buf.size()) {
+        const auto* block = buf.data() + valid_bytes;
+        const size_t left = buf.size() - valid_bytes;
+        const bool snapshot = valid_bytes == 0;
+        auto incomplete = [&]() {
+            if (snapshot || !torn_tail) return false;
+            *torn_tail = true;
+            return true;
+        };
+        if (left < kIndexBlockOverhead) return incomplete();
+        if (get_le32(block) != (snapshot ? kIndexMagic : kDeltaMagic) ||
+            get_le32(block + 4) != (snapshot ? kIndexVersion : out.size())) return false;
+        const uint32_t count = get_le32(block + 8);
+        if (!snapshot && count == 0) return false;
+        if (count > (left - kIndexBlockOverhead) / kIndexEntryBytes) return incomplete();
+        const size_t len = kIndexBlockOverhead + count * kIndexEntryBytes;
+        if (crc32(block, len - 4) != get_le32(block + len - 4)) {
+            return len == left && incomplete();
+        }
+        const uint8_t* row = block + 12;
+        for (uint32_t i = 0; i < count; ++i, row += kIndexEntryBytes) {
+            auto& e = out.emplace_back();
+            std::memcpy(e.chunk_id.data(), row, 32);
+            e.vol_id   = get_le32(row + 32);
+            e.offset   = get_le64(row + 36);
+            e.comp_len = get_le32(row + 44);
+            if (e.comp_len > kMaxChunkCipherBytes ||
+                e.offset > UINT64_MAX - kVolumeFrameHeaderSize - e.comp_len) return false;
+        }
+        valid_bytes += len;
     }
+    if (out_image_hash) *out_image_hash = blake3_hash(buf.data(), buf.size());
     return true;
 }
 
-bool parse_index_into_map(const std::string& path,
-                          CompactChunkMap& out,
-                          Hash32* out_image_hash = nullptr) {
+bool parse_index_into_map(const std::string& path, CompactChunkMap& out,
+                          size_t& valid_bytes, bool* torn_tail = nullptr) {
     std::vector<CompactIndexEntry> raw;
-    if (!parse_index_file_raw(path, raw, out_image_hash)) return false;
+    size_t parsed_bytes = 0;
+    if (!parse_index_file_raw(path, raw, nullptr, parsed_bytes, torn_tail)) return false;
+    valid_bytes = parsed_bytes;
     out.clear();
     out.reserve(raw.size());
-    for (const auto& e : raw) {
-        out.insert_or_assign(e.chunk_id, e.to_record());
-    }
-    return true;
+    for (const auto& e : raw) out.insert_or_assign(e.chunk_id, e.to_record());
+    return out.size() == raw.size();
 }
 
 bool parse_index_into_seed(const std::string& path,
                            CompactSeedIndex& out,
                            Hash32* out_image_hash = nullptr) {
     std::vector<CompactIndexEntry> raw;
-    if (!parse_index_file_raw(path, raw, out_image_hash)) return false;
+    size_t valid_bytes = 0;
+    if (!parse_index_file_raw(path, raw, out_image_hash, valid_bytes, nullptr)) return false;
     out.build(std::move(raw));
     return true;
 }
@@ -240,29 +255,25 @@ AtomicReplaceStatus atomic_replace_file_status(const std::string& staging_path,
     return AtomicReplaceStatus::Ok;
 }
 
-AtomicReplaceStatus atomic_write_file_status(const std::string& path,
-                                             const uint8_t* data, size_t len) {
-    if (len > 0 && data == nullptr) {
-        return AtomicReplaceStatus::FailedBeforeRename;
-    }
-    const std::string tmp = make_staging_path(path);
-    std::error_code ec;
-    // Write and fsync on a single open handle so the staging file is not closed and reopened
-    // (which avoids extra open/close syscalls and duplicate AV scans on Windows).
+// Use the same handle for writes and sync. A nonzero append_at requires an existing
+// file ending exactly at the last validated boundary. Never create a delta-only file.
+bool write_and_sync(const std::string& path, const uint8_t* data, size_t len, size_t append_at) {
     constexpr size_t kWriteChunkBytes = 16u * 1024u * 1024u;
 #if defined(_WIN32)
-    const std::wstring wide_tmp = fsutf8::wide_from_utf8(tmp);
-    if (wide_tmp.empty()) {
-        return AtomicReplaceStatus::FailedBeforeRename;
+    const std::wstring wide_path = fsutf8::wide_from_utf8(path);
+    if (wide_path.empty()) {
+        return false;
     }
-    HANDLE h = CreateFileW(wide_tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    HANDLE h = CreateFileW(wide_path.c_str(), GENERIC_WRITE, 0, nullptr, append_at ? OPEN_EXISTING : CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        return AtomicReplaceStatus::FailedBeforeRename;
+        return false;
     }
-    bool write_ok = true;
+    LARGE_INTEGER end{};
+    bool write_ok = !append_at || (SetFilePointerEx(h, {}, &end, FILE_END) &&
+                                   end.QuadPart == static_cast<LONGLONG>(append_at));
     size_t offset = 0;
-    while (offset < len) {
+    while (write_ok && offset < len) {
         const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, kWriteChunkBytes));
         DWORD written = 0;
         if (!WriteFile(h, data + offset, chunk, &written, nullptr) || written == 0) {
@@ -273,20 +284,18 @@ AtomicReplaceStatus atomic_write_file_status(const std::string& path,
     }
     const bool flush_ok = write_ok && (FlushFileBuffers(h) != FALSE);
     const bool close_ok = (CloseHandle(h) != FALSE);
-    if (!flush_ok || !close_ok) {
-        fs::remove(fsutf8::path_from_utf8(tmp), ec);
-        return AtomicReplaceStatus::FailedBeforeRename;
-    }
+    return flush_ok && close_ok;
 #else
     // O_CLOEXEC: a host that forks/execs while a write is in flight must not inherit this staging
     // descriptor and keep the temp file alive past the rename.
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int flags = append_at ? O_APPEND : (O_CREAT | O_TRUNC);
+    int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | flags, 0644);
     if (fd < 0) {
-        return AtomicReplaceStatus::FailedBeforeRename;
+        return false;
     }
-    bool write_ok = true;
+    bool write_ok = !append_at || ::lseek(fd, 0, SEEK_END) == static_cast<off_t>(append_at);
     size_t offset = 0;
-    while (offset < len) {
+    while (write_ok && offset < len) {
         const size_t chunk = std::min<size_t>(len - offset, kWriteChunkBytes);
         ssize_t n;
         do {
@@ -305,11 +314,21 @@ AtomicReplaceStatus atomic_write_file_status(const std::string& path,
         sync_ok = (rc == 0);
     }
     const int close_rc = ::close(fd);
-    if (!sync_ok || close_rc != 0) {
+    return sync_ok && close_rc == 0;
+#endif
+}
+
+AtomicReplaceStatus atomic_write_file_status(const std::string& path,
+                                             const uint8_t* data, size_t len) {
+    if (len > 0 && data == nullptr) {
+        return AtomicReplaceStatus::FailedBeforeRename;
+    }
+    const std::string tmp = make_staging_path(path);
+    std::error_code ec;
+    if (!write_and_sync(tmp, data, len, 0)) {
         fs::remove(fsutf8::path_from_utf8(tmp), ec);
         return AtomicReplaceStatus::FailedBeforeRename;
     }
-#endif
     if (!atomic_rename_path(tmp, path)) {
         fs::remove(fsutf8::path_from_utf8(tmp), ec);
         return AtomicReplaceStatus::FailedBeforeRename;
@@ -519,19 +538,23 @@ bool VolumeStore::fsync_directory(const std::string& dir_path) {
     return fsync_directory_path(fsutf8::path_from_utf8(dir_path));
 }
 
-std::vector<uint32_t> VolumeStore::list_volume_ids_locked() const {
-    std::vector<uint32_t> ids;
+bool VolumeStore::list_volume_ids_locked(std::vector<uint32_t>& ids) const {
+    // An incomplete listing must not be interpreted as missing volumes and
+    // checkpointed over a good index.
     std::error_code ec;
-    if (!fs::exists(fsutf8::path_from_utf8(cfg_.root_dir), ec)) return ids;
-    for (const auto& entry : fs::directory_iterator(fsutf8::path_from_utf8(cfg_.root_dir), ec)) {
-        if (!entry.is_regular_file(ec)) continue;
+    fs::directory_iterator it(fsutf8::path_from_utf8(cfg_.root_dir), ec);
+    if (ec) return false;
+    while (it != fs::directory_iterator{}) {
         uint32_t vid = 0;
-        if (parse_volume_filename(fsutf8::utf8_from_path(entry.path().filename()), vid)) {
-            ids.push_back(vid);
+        if (parse_volume_filename(fsutf8::utf8_from_path(it->path().filename()), vid)) {
+            if (it->is_regular_file(ec)) ids.push_back(vid);
+            if (ec) return false;
         }
+        it.increment(ec);
+        if (ec) return false;
     }
     std::sort(ids.begin(), ids.end());
-    return ids;
+    return true;
 }
 
 bool VolumeStore::init() {
@@ -550,43 +573,25 @@ bool VolumeStore::init() {
     ++mutation_epoch_;
     if (!create_directories_durable(cfg_.root_dir)) return false;
 
-    if (repair_pending_ || !load_index_file() || !index_matches_volumes_locked()) {
-        // An intact old index can coexist with uncommitted/partial frames after
-        // a crash. Recover those tails before allowing another append.
-        lock.unlock();
-        if (!rebuild_index_from_volumes()) return false;
-        lock.lock();
-    } else {
-        index_loaded_ = true;
-        if (seed_loaded_ && !seed_index_loaded_) {
-            if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
-                return false;
-            }
-            seed_index_loaded_ = true;
-        }
-        update_cached_chunk_count_locked();
-    }
-
-    auto vols = list_volume_ids_locked();
-    if (!vols.empty()) {
-        active_vol_id_   = vols.back();
-        active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
-    } else {
-        active_vol_id_   = 0;
-        active_vol_size_ = 0;
-    }
-    return true;
+    bool torn_tail = false;
+    const bool use_prefix = !repair_pending_ &&
+        parse_index_into_map(index_path(), *index_, index_bytes_, &torn_tail);
+    ScrubStats stats{};
+    if (scan_volumes_locked(lock, stats, {}, nullptr, use_prefix, torn_tail)) return true;
+    repair_pending_ = true;
+    return false;
 }
 
 bool VolumeStore::ensure_index_loaded_locked() const {
     bool ok = true;
     if (!index_loaded_) {
-        if (parse_index_into_map(index_path(), *index_)) {
+        if (parse_index_into_map(index_path(), *index_, index_bytes_)) {
             index_loaded_ = true;
         } else {
             std::error_code ec;
-            if (!fs::exists(fsutf8::path_from_utf8(index_path()), ec) && !ec) {
+            if (!index_bytes_ && !fs::exists(fsutf8::path_from_utf8(index_path()), ec) && !ec) {
                 index_->clear();
+                index_bytes_ = 0;
                 index_loaded_ = true;
             } else {
                 ok = false;
@@ -644,43 +649,30 @@ bool VolumeStore::is_index_loaded() const {
     return index_loaded_ && (!seed_loaded_ || seed_index_loaded_);
 }
 
-bool VolumeStore::load_index_file() {
-    if (!parse_index_into_map(index_path(), *index_)) return false;
-    index_loaded_ = true;
-    return true;
-}
-
-bool VolumeStore::index_matches_volumes_locked() const {
-    // A cleanly committed append-only volume ends at an indexed frame boundary.
-    // Checking lengths keeps the normal startup path free of full payload scans.
-    std::unordered_map<uint32_t, uint64_t> indexed_ends;
-    for (const auto& e : index_->entries()) {
-        const uint64_t frame_bytes = kVolumeFrameHeaderSize + static_cast<uint64_t>(e.comp_len);
-        if (e.offset > std::numeric_limits<uint64_t>::max() - frame_bytes) return false;
-        auto& end = indexed_ends[e.vol_id];
-        end = std::max(end, e.offset + frame_bytes);
-    }
-    for (uint32_t vid : list_volume_ids_locked()) {
-        std::error_code ec;
-        const auto size = fs::file_size(fsutf8::path_from_utf8(volume_path(vid)), ec);
-        if (ec) return false;
-        auto it = indexed_ends.find(vid);
-        const uint64_t indexed_end = it == indexed_ends.end() ? 0 : it->second;
-        if (size != indexed_end) return false;
-        if (it != indexed_ends.end()) indexed_ends.erase(it);
-    }
-    return indexed_ends.empty(); // No index references to missing volumes.
-}
-
-VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked() {
+VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked(size_t added) {
     const auto& entries = index_->entries();
-    const size_t total = 12 + entries.size() * 48 + 4;
+    if (entries.size() > (kMaxIndexFileBytes - kIndexBlockOverhead) / kIndexEntryBytes) {
+        return PersistResult::FailedBeforeRename;
+    }
+    // Only a deduplicated append grows the dense array at the end. GC and scrub
+    // can reorder or remove rows and must always replace the whole image.
+    const size_t prior = entries.size() - added;
+    const size_t base = kIndexBlockOverhead + prior * kIndexEntryBytes;
+    const size_t delta_bytes = kIndexBlockOverhead + added * kIndexEntryBytes;
+    // Each validated delta adds exactly one extra block header/trailer.
+    const bool delta = added && prior >= kDeltaThreshold && index_bytes_ >= base &&
+        index_bytes_ - base < (kCheckpointPeriod - 1) * kIndexBlockOverhead &&
+        index_bytes_ + delta_bytes <= kMaxIndexFileBytes;
+    const size_t first = delta ? prior : 0;
+    const size_t count = entries.size() - first;
+    const size_t total = kIndexBlockOverhead + count * kIndexEntryBytes;
     std::vector<uint8_t> buf(total);
-    put_le32(buf.data() + 0, kIndexMagic);
-    put_le32(buf.data() + 4, kIndexVersion);
-    put_le32(buf.data() + 8, static_cast<uint32_t>(entries.size()));
+    put_le32(buf.data(), delta ? kDeltaMagic : kIndexMagic);
+    put_le32(buf.data() + 4, delta ? static_cast<uint32_t>(prior) : kIndexVersion);
+    put_le32(buf.data() + 8, static_cast<uint32_t>(count));
     size_t pos = 12;
-    for (const auto& e : entries) {
+    for (size_t i = first; i < entries.size(); ++i) {
+        const auto& e = entries[i];
         std::memcpy(buf.data() + pos, e.chunk_id.data(), 32);
         put_le32(buf.data() + pos + 32, e.vol_id);
         put_le64(buf.data() + pos + 36, e.offset);
@@ -689,10 +681,24 @@ VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked() {
     }
     const uint32_t c = crc32(buf.data(), total - 4);
     put_le32(buf.data() + total - 4, c);
+    if (delta) {
+        if (!write_and_sync(index_path(), buf.data(), total, index_bytes_)) {
+            // A failed sync may still leave a readable (even complete) delta. Keep
+            // all referenced volumes and forbid further mutations until repair.
+            repair_pending_ = true;
+            return PersistResult::Unconfirmed;
+        }
+        index_bytes_ += total;
+        return PersistResult::Ok;
+    }
     switch (atomic_write_file_status(index_path(), buf.data(), buf.size())) {
-        case AtomicReplaceStatus::Ok:                 return PersistResult::Ok;
+        case AtomicReplaceStatus::Ok:
+            index_bytes_ = total;
+            return PersistResult::Ok;
         case AtomicReplaceStatus::FailedBeforeRename: return PersistResult::FailedBeforeRename;
-        case AtomicReplaceStatus::FailedAfterRename:  return PersistResult::FailedAfterRename;
+        case AtomicReplaceStatus::FailedAfterRename:
+            repair_pending_ = true;
+            return PersistResult::Unconfirmed;
     }
     return PersistResult::FailedBeforeRename;
 }
@@ -1071,6 +1077,7 @@ bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cip
             close_write_stream_locked();
             std::error_code ec;
             fs::resize_file(fsutf8::path_from_utf8(vpath), offset, ec);
+            if (ec) repair_pending_ = true;
             return false;
         }
     }
@@ -1129,7 +1136,7 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     const uint32_t prev_active_vol_id   = active_vol_id_;
     const uint64_t prev_active_vol_size = active_vol_size_;
 
-    // Safe to call ONLY before local_index.bin has been renamed to reference these frames.
+    // Only safe before any index bytes referencing this batch could be visible.
     auto roll_back_appends = [&]() {
         close_write_stream_locked();
         for (const auto& kv : volume_start_size) {
@@ -1139,6 +1146,7 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
             } else {
                 fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
             }
+            if (ec) repair_pending_ = true;
         }
         active_vol_id_   = prev_active_vol_id;
         active_vol_size_ = prev_active_vol_size;
@@ -1187,41 +1195,30 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
         }
     }
 
-    // Phase 2: Batch-update local index & persist atomically.
+    if (new_entries.empty()) return true;
+
+    // Phase 2: Batch-update local index and persist it.
     //
-    // The in-memory update is rolled back if the durable write fails: the caller is told the
-    // commit failed, so has_chunk() must not start reporting the chunk as present - the next
-    // index load would not have it, and a restart would look like data loss.
-    std::vector<std::pair<Hash32, IndexRecord>> previous;
-    previous.reserve(new_entries.size());
-    for (const auto& kv : new_entries) {
-        if (const auto* existing = index_->find(kv.first)) {
-            previous.emplace_back(kv.first, existing->to_record());
-        }
-        index_->insert_or_assign(kv.first, kv.second);
-    }
+    // The lock and batch_seen guarantee these are new rows, densely appended
+    // in volume order. On failure none of them can be visible to readers.
+    for (const auto& kv : new_entries) index_->insert_or_assign(kv.first, kv.second);
     // Same ordering as append_frame_locked() above: clear before, capture immediately after,
     // and only then do anything that touches files. Reporting errno *after* the rollback would
     // report 0 every time, because the `errno = 0` meant to clear a stale value would instead
     // wipe the one the failure just set.
     errno = 0;
-    const PersistResult persist = save_index_file_detailed_locked();
+    const PersistResult persist = save_index_file_detailed_locked(new_entries.size());
     if (persist != PersistResult::Ok) {
         const int saved_errno = errno;
         for (const auto& kv : new_entries) index_->erase(kv.first);
-        for (const auto& kv : previous) index_->insert_or_assign(kv.first, kv.second);
-        // Only truncate volume tails if the index rename itself never happened. If the rename
-        // already succeeded and only directory fsync failed, the on-disk local_index.bin already
-        // references those frames - truncating them would corrupt the store.
+        // A partial delta or an unconfirmed rename may already reference these frames.
         if (persist == PersistResult::FailedBeforeRename) {
             roll_back_appends();
         }
         return fail(CommitFailure::IndexPersist, saved_errno);
     }
     update_cached_chunk_count_locked();
-    if (!new_entries.empty()) {
-        commit_epoch_.fetch_add(1, std::memory_order_release);
-    }
+    commit_epoch_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1249,11 +1246,20 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
 
     std::unique_lock<std::shared_mutex> lock(mu_);
 
-    const auto vols = list_volume_ids_locked();
+    return scan_volumes_locked(lock, out_stats, progress_cb, out_cancelled, false, false);
+}
+
+bool VolumeStore::scan_volumes_locked(std::unique_lock<std::shared_mutex>& lock,
+                                      ScrubStats& out_stats,
+                                      const std::function<bool(const ScrubProgress&)>& progress_cb,
+                                      bool* out_cancelled, bool use_prefix, bool torn_tail) {
+    std::vector<uint32_t> vols;
+    if (!list_volume_ids_locked(vols)) return false;
     struct VolInfo {
         uint32_t    vid = 0;
         std::string path;
         uint64_t    fsize = 0;
+        uint64_t    start = 0;
     };
     std::vector<VolInfo> vol_infos;
     vol_infos.reserve(vols.size());
@@ -1265,6 +1271,47 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
         if (size_ec) return false;
         vol_infos.push_back(VolInfo{vid, vpath, fsize});
         bytes_total += fsize;
+    }
+
+    // Startup alone may trust a verified prefix. Only the last indexed volume
+    // can grow, followed by consecutive new volumes. Missing/truncated volumes,
+    // unexpected older files and holes require a full scrub (e.g. interrupted GC).
+    if (use_prefix) {
+        std::unordered_map<uint32_t, uint64_t> ends;
+        uint32_t last = 0;
+        for (const auto& e : index_->entries()) {
+            auto& end = ends[e.vol_id];
+            end = std::max(end, e.offset + kVolumeFrameHeaderSize + e.comp_len);
+            last = std::max(last, e.vol_id);
+        }
+        bool clean = !torn_tail;
+        uint64_t next = static_cast<uint64_t>(last) + 1;
+        for (auto& vi : vol_infos) {
+            auto it = ends.find(vi.vid);
+            if (it != ends.end()) {
+                vi.start = it->second;
+                ends.erase(it);
+            } else {
+                if (vi.vid != next) use_prefix = false;
+                ++next;
+            }
+            if (vi.fsize < vi.start || (vi.vid < last && vi.fsize != vi.start)) use_prefix = false;
+            if (vi.fsize != vi.start) clean = false;
+        }
+        if (!ends.empty()) use_prefix = false;
+        if (!use_prefix) {
+            for (auto& vi : vol_infos) vi.start = 0;
+        } else if (clean) {
+            index_loaded_ = true;
+            if (seed_loaded_ && !seed_index_loaded_) {
+                if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) return false;
+                seed_index_loaded_ = true;
+            }
+            update_cached_chunk_count_locked();
+            active_vol_id_ = vols.empty() ? 0 : vols.back();
+            active_vol_size_ = vol_infos.empty() ? 0 : vol_infos.back().fsize;
+            return true;
+        }
     }
 
     constexpr uint64_t kProgressIntervalBytes = 4ULL * 1024ULL * 1024ULL;
@@ -1349,13 +1396,13 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
         const uint32_t vid   = vi.vid;
         const uint64_t fsize = vi.fsize;
 
-        if (fsize > 0) {
+        if (fsize > vi.start) {
             std::shared_ptr<ReadHandle> rh = open_read_handle(vi.path);
             if (!rh) return false;
             BufferedReader reader(this, rh.get(), fsize);
 
-            uint64_t offset         = 0;
-            uint64_t last_clean_end = 0;
+            uint64_t offset         = vi.start;
+            uint64_t last_clean_end = vi.start;
 
             while (offset < fsize) {
                 bool counted_checked = false;
@@ -1528,20 +1575,27 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
         seed_index_loaded_ = true;
     }
 
-    // A previous resize may have succeeded without its fsync. A rescan alone would
-    // see a clean EOF and skip that durability barrier.
-    if (repair_pending_) {
-        for (const auto& vi : vol_infos) {
-            if (!fsync_file_path(vi.path)) return false;
+    if (use_prefix) {
+        // Normal appends never copy a committed ID. A duplicate can be a GC
+        // relocation whose checkpoint never landed. Resolve it using all volumes.
+        for (const auto& e : rebuilt.entries()) {
+            if (index_->find(e.chunk_id)) {
+                return scan_volumes_locked(lock, out_stats, {}, nullptr, false, false);
+            }
         }
     }
+
     // Rollback to the old index is unsafe once any volume is truncated. Pin the verified
     // map and block appends/GC until a successful repair, even after a persistence failure.
     ++mutation_epoch_;
     repair_pending_ = true;
     close_write_stream_locked();
     invalidate_read_handles();
-    *index_ = std::move(rebuilt);
+    if (use_prefix) {
+        for (const auto& e : rebuilt.entries()) index_->insert_or_assign(e.chunk_id, e.to_record());
+    } else {
+        *index_ = std::move(rebuilt);
+    }
     index_loaded_ = true;
     update_cached_chunk_count_locked();
     commit_epoch_.fetch_add(1, std::memory_order_release);
@@ -1551,10 +1605,21 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
         const std::string vpath = volume_path(tr.first);
         std::error_code ec;
         fs::resize_file(fsutf8::path_from_utf8(vpath), tr.second, ec);
-        if (ec || !fsync_file_path(vpath)) return false;
+        if (ec) return false;
         if (tr.first == active_vol_id_) active_vol_size_ = tr.second;
         ++stats.volumes_truncated;
     }
+    // Recovered frames may have been visible only in the OS cache. A previous
+    // resize may also have succeeded without its sync. Persist both the data and
+    // any new directory entries before publishing a snapshot that refers to them.
+    bool sync_directory = false;
+    for (const auto& vi : vol_infos) {
+        if (!use_prefix || vi.start < vi.fsize) {
+            if (!fsync_file_path(vi.path)) return false;
+            sync_directory = true;
+        }
+    }
+    if (sync_directory && !fsync_directory_path(fsutf8::path_from_utf8(cfg_.root_dir))) return false;
     if (!save_index_file_locked()) return false;
     repair_pending_ = false;
     out_stats = stats;
@@ -1592,7 +1657,8 @@ GcStats VolumeStore::run_gc_with_locs(
         ~WriteStreamGuard() { store->close_write_stream_locked(); }
     } write_stream_guard{this};
 
-    const auto vols = list_volume_ids_locked();
+    std::vector<uint32_t> vols;
+    if (!list_volume_ids_locked(vols)) return stats;
     stats.volumes_scanned = static_cast<uint32_t>(vols.size());
 
     // Group indexed chunks by volume
@@ -1726,7 +1792,7 @@ GcStats VolumeStore::run_gc_with_locs(
     // Never relocate into a volume in the snapshot being swept. In particular,
     // the active volume can itself be a later candidate whose snapshot does not
     // contain chunks moved into it earlier in this pass.
-    if (!compact_candidates.empty() && max_volumes_to_compact > 0) {
+    if (!repair_pending_ && !compact_candidates.empty() && max_volumes_to_compact > 0) {
         if (active_vol_id_ == std::numeric_limits<uint32_t>::max()) return stats;
         ++active_vol_id_;
         active_vol_size_ = 0;
@@ -1734,7 +1800,7 @@ GcStats VolumeStore::run_gc_with_locs(
 
     uint32_t compacted = 0;
     for (const auto& cand : compact_candidates) {
-        if (compacted >= max_volumes_to_compact) break;
+        if (repair_pending_ || compacted >= max_volumes_to_compact) break;
 
         const auto& entries = by_vol[cand.vid];
         struct RelocPair {
@@ -1763,6 +1829,7 @@ GcStats VolumeStore::run_gc_with_locs(
                 } else {
                     fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
                 }
+                if (ec) repair_pending_ = true;
                 if (kv.first == active_vol_id_) active_vol_size_ = kv.second;
             }
         };

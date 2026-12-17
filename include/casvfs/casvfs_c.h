@@ -350,11 +350,8 @@ typedef struct casvfs_plan casvfs_plan_t;
 
 /* How many verified bytes casvfs_plan_commit_range may accumulate before writing them out.
  *
- * Committing is not free: each batch fsyncs the volumes it touched and rewrites local_index.bin,
- * measured at about 2 ms per call regardless of index size. A host that downloads in small ranges
- * therefore pays that per range. Buffering a few ranges together was measured at 11% less total
- * time (434 ms -> 384 ms for 24 ranges); beyond roughly this much the gain flattens, because what
- * remains is hashing rather than I/O.
+ * Each commit syncs the affected volumes and a local index delta or snapshot.
+ * Buffering ranges amortizes those syncs across multiple downloads.
  *
  * The trade is crash granularity: up to this many bytes may have to be downloaded again after a
  * crash, because they never reached the index. They are not corrupt - a restarted host re-plans
