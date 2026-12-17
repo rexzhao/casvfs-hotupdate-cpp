@@ -20,6 +20,30 @@ typedef struct casvfs_gc_stats {
     uint64_t bytes_relocated;
 } casvfs_gc_stats_t;
 
+typedef struct casvfs_scrub_stats {
+    uint32_t volumes_scanned;
+    uint32_t volumes_truncated;
+    uint64_t chunks_checked;
+    uint64_t chunks_valid;
+    uint64_t chunks_corrupt;
+    uint64_t bytes_scanned;
+    uint64_t bytes_corrupt;
+    uint32_t ext_files_removed;
+} casvfs_scrub_stats_t;
+
+typedef struct casvfs_scrub_progress {
+    uint32_t volumes_done;
+    uint32_t volumes_total;
+    uint64_t bytes_scanned;
+    uint64_t bytes_total;
+    uint64_t chunks_corrupt;
+} casvfs_scrub_progress_t;
+
+/* Return non-zero to continue scanning, or 0 to cancel safely without mutating the store. */
+typedef int32_t (CASVFS_CALL *casvfs_scrub_progress_cb)(
+    const casvfs_scrub_progress_t* progress,
+    void* user_data);
+
 /* Engine lifecycle */
 /* Creates an engine over a writable store plus a read-only seed layer.
  *
@@ -453,6 +477,7 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 #define CASVFS_ERR_CORRUPT     -5
 #define CASVFS_ERR_INTERNAL    -6
 #define CASVFS_ERR_BUSY        -7
+#define CASVFS_ERR_CANCELLED   -8
 // These values are part of the ABI: a host switches on them. -6 was internal and stays internal;
 // nothing may be inserted above without a documented version bump on the binding side.
 
@@ -595,6 +620,21 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
 
 /* Index recovery from vol_XXXX.dat 44B frame headers */
 CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine);
+
+/* Scans writable vol_XXXX.dat volumes, evicts corrupt chunks from local_index.bin while
+ * preserving healthy data after damaged regions, cleans size-mismatched writable ext/ files,
+ * clears plaintext cache, and refreshes the mounted file table. Never modifies seed_dir.
+ *
+ * progress_cb may be NULL; when provided, returning 0 cancels safely without mutating the
+ * store (returns CASVFS_ERR_CANCELLED). out_stats may be NULL.
+ *
+ * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG, CASVFS_ERR_BUSY, CASVFS_ERR_CANCELLED, or
+ * CASVFS_ERR_IO. */
+CASVFS_API int32_t CASVFS_CALL casvfs_scrub_store(
+    casvfs_engine_t* engine,
+    casvfs_scrub_progress_cb progress_cb,
+    void* user_data,
+    casvfs_scrub_stats_t* out_stats);
 
 /* BLAKE3 over arbitrary bytes, for verifying a downloaded artifact before trusting it.
  *

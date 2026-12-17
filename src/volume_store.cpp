@@ -1315,6 +1315,347 @@ bool VolumeStore::rebuild_index_from_volumes() {
     return true;
 }
 
+bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
+                                const std::function<bool(const ScrubProgress&)>& progress_cb,
+                                bool* out_cancelled) {
+    out_stats = ScrubStats{};
+    if (out_cancelled != nullptr) *out_cancelled = false;
+
+    std::unique_lock<std::shared_mutex> lock(mu_);
+
+    const auto vols = list_volume_ids_locked();
+    struct VolInfo {
+        uint32_t    vid = 0;
+        std::string path;
+        uint64_t    fsize = 0;
+    };
+    std::vector<VolInfo> vol_infos;
+    vol_infos.reserve(vols.size());
+    uint64_t bytes_total = 0;
+    for (uint32_t vid : vols) {
+        const std::string vpath = volume_path(vid);
+        std::error_code size_ec;
+        const uint64_t fsize = fs::file_size(fsutf8::path_from_utf8(vpath), size_ec);
+        if (size_ec) return false;
+        vol_infos.push_back(VolInfo{vid, vpath, fsize});
+        bytes_total += fsize;
+    }
+
+    constexpr uint64_t kProgressIntervalBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr size_t   kResyncBufSize         = 64u * 1024u;
+    constexpr uint8_t  kMagicB0 = static_cast<uint8_t>(kVolumeMagic & 0xFFu);
+    constexpr uint8_t  kMagicB1 = static_cast<uint8_t>((kVolumeMagic >> 8) & 0xFFu);
+    constexpr uint8_t  kMagicB2 = static_cast<uint8_t>((kVolumeMagic >> 16) & 0xFFu);
+    constexpr uint8_t  kMagicB3 = static_cast<uint8_t>((kVolumeMagic >> 24) & 0xFFu);
+
+    ScrubStats stats{};
+    CompactChunkMap rebuilt;
+    std::vector<std::pair<uint32_t, uint64_t>> pending_truncations;
+    std::vector<uint8_t> payload_buf;
+    std::vector<uint8_t> scan_buf(kResyncBufSize);
+
+    uint64_t last_reported_bytes = 0;
+    uint32_t volumes_done = 0;
+
+    auto report_progress = [&](bool force) -> bool {
+        if (!progress_cb) return true;
+        if (!force && stats.bytes_scanned - last_reported_bytes < kProgressIntervalBytes) {
+            return true;
+        }
+        last_reported_bytes = stats.bytes_scanned;
+        ScrubProgress p{};
+        p.volumes_done   = volumes_done;
+        p.volumes_total  = static_cast<uint32_t>(vol_infos.size());
+        p.bytes_scanned  = stats.bytes_scanned;
+        p.bytes_total    = bytes_total;
+        p.chunks_corrupt = stats.chunks_corrupt;
+        if (!progress_cb(p)) {
+            if (out_cancelled != nullptr) *out_cancelled = true;
+            out_stats = stats;
+            return false;
+        }
+        return true;
+    };
+
+    struct BufferedReader {
+        const VolumeStore*   store   = nullptr;
+        const ReadHandle*    rh      = nullptr;
+        uint64_t             fsize   = 0;
+        uint64_t             buf_off = 0;
+        size_t               buf_len = 0;
+        std::vector<uint8_t> buf;
+
+        BufferedReader(const VolumeStore* s, const ReadHandle* h, uint64_t sz)
+            : store(s), rh(h), fsize(sz), buf(kResyncBufSize) {}
+
+        bool read_exact(uint64_t pos, uint8_t* dst, size_t len) {
+            if (len == 0) return true;
+            if (pos > fsize || len > fsize - pos) return false;
+            if (buf_len > 0 && pos >= buf_off && (pos - buf_off) <= buf_len &&
+                len <= buf_len - static_cast<size_t>(pos - buf_off)) {
+                std::memcpy(dst, buf.data() + static_cast<size_t>(pos - buf_off), len);
+                return true;
+            }
+            if (len >= buf.size()) {
+                return store->pread_handle(*rh, pos, dst, len,
+                                           std::numeric_limits<uint32_t>::max());
+            }
+            const size_t to_fill =
+                static_cast<size_t>(std::min<uint64_t>(buf.size(), fsize - pos));
+            if (!store->pread_handle(*rh, pos, buf.data(), to_fill,
+                                     std::numeric_limits<uint32_t>::max())) {
+                buf_len = 0;
+                return false;
+            }
+            buf_off = pos;
+            buf_len = to_fill;
+            std::memcpy(dst, buf.data(), len);
+            return true;
+        }
+    };
+
+    for (const auto& vi : vol_infos) {
+        const uint32_t vid   = vi.vid;
+        const uint64_t fsize = vi.fsize;
+
+        if (fsize > 0) {
+            std::shared_ptr<ReadHandle> rh = open_read_handle(vi.path);
+            if (!rh) return false;
+            BufferedReader reader(this, rh.get(), fsize);
+
+            uint64_t offset         = 0;
+            uint64_t last_clean_end = 0;
+
+            while (offset < fsize) {
+                bool counted_checked = false;
+
+                if (fsize - offset >= kVolumeFrameHeaderSize) {
+                    uint8_t hdr[kVolumeFrameHeaderSize];
+                    if (!reader.read_exact(offset, hdr, kVolumeFrameHeaderSize)) {
+                        return false;
+                    }
+                    const uint32_t magic      = get_le32(hdr + 0);
+                    const uint32_t comp_len   = get_le32(hdr + 36);
+                    const uint32_t stored_crc = get_le32(hdr + 40);
+
+                    const bool header_plausible =
+                        (magic == kVolumeMagic) &&
+                        (comp_len <= kMaxChunkCipherBytes) &&
+                        (comp_len <= fsize - offset - kVolumeFrameHeaderSize);
+
+                    if (header_plausible) {
+                        Hash32 cid{};
+                        std::memcpy(cid.data(), hdr + 4, 32);
+
+                        payload_buf.resize(comp_len);
+                        if (comp_len > 0) {
+                            if (!reader.read_exact(offset + kVolumeFrameHeaderSize,
+                                                   payload_buf.data(), comp_len)) {
+                                return false;
+                            }
+                        }
+
+                        ++stats.chunks_checked;
+                        counted_checked = true;
+
+                        const bool crc_ok = (crc32(payload_buf.data(), comp_len) == stored_crc);
+                        const bool b3_ok  = crc_ok &&
+                                            (blake3_hash(payload_buf.data(), comp_len) == cid);
+
+                        const uint64_t frame_bytes =
+                            kVolumeFrameHeaderSize + static_cast<uint64_t>(comp_len);
+
+                        if (crc_ok && b3_ok) {
+                            IndexRecord rec{vid, offset, comp_len};
+                            rebuilt.insert_or_assign(cid, rec);
+                            ++stats.chunks_valid;
+                            offset += frame_bytes;
+                            last_clean_end = offset;
+                            stats.bytes_scanned += frame_bytes;
+                            if (!report_progress(false)) return false;
+                            continue;
+                        }
+
+                        // CRC32 or BLAKE3 failed: keep any earlier healthy copy of `cid` in
+                        // `rebuilt`, do not insert this corrupt frame. Check if `next_off` lands
+                        // cleanly on EOF or the next frame's magic.
+                        const uint64_t next_off = offset + frame_bytes;
+                        bool next_looks_aligned = (next_off == fsize);
+                        if (!next_looks_aligned && (fsize - next_off >= 4)) {
+                            uint8_t peek[4];
+                            if (!reader.read_exact(next_off, peek, 4)) {
+                                return false;
+                            }
+                            if (get_le32(peek) == kVolumeMagic) {
+                                next_looks_aligned = true;
+                            }
+                        }
+
+                        if (next_looks_aligned) {
+                            ++stats.chunks_corrupt;
+                            stats.bytes_corrupt += frame_bytes;
+                            offset = next_off;
+                            stats.bytes_scanned += frame_bytes;
+                            if (!report_progress(false)) return false;
+                            continue;
+                        }
+                        // Otherwise `comp_len` itself may be corrupted: fall through to resync.
+                    }
+                }
+
+                // Corrupt header / partial tail resync branch: stream-scan with 64 KiB windows
+                // for the next valid frame (kVolumeMagic + comp_len bounds + CRC32 + BLAKE3).
+                if (!counted_checked) {
+                    ++stats.chunks_checked;
+                }
+                const uint64_t corrupt_start   = offset;
+                const uint64_t scan_base_bytes = stats.bytes_scanned;
+                bool     resynced        = false;
+                uint64_t resync_off      = 0;
+                Hash32   resync_cid{};
+                uint32_t resync_comp_len = 0;
+
+                if (fsize >= kVolumeFrameHeaderSize &&
+                    offset + 1 <= fsize - kVolumeFrameHeaderSize) {
+                    const uint64_t max_cand = fsize - kVolumeFrameHeaderSize;
+                    uint64_t win_pos = offset + 1;
+                    while (win_pos <= max_cand) {
+                        const size_t win_len = static_cast<size_t>(
+                            std::min<uint64_t>(kResyncBufSize, fsize - win_pos));
+                        if (!pread_handle(*rh, win_pos, scan_buf.data(), win_len,
+                                          std::numeric_limits<uint32_t>::max())) {
+                            return false;
+                        }
+                        const size_t max_j = static_cast<size_t>(
+                            std::min<uint64_t>(win_len - 4, max_cand - win_pos));
+                        for (size_t j = 0; j <= max_j; ++j) {
+                            if (scan_buf[j] != kMagicB0 || scan_buf[j + 1] != kMagicB1 ||
+                                scan_buf[j + 2] != kMagicB2 || scan_buf[j + 3] != kMagicB3) {
+                                continue;
+                            }
+                            const uint64_t cand = win_pos + j;
+                            uint8_t chdr[kVolumeFrameHeaderSize];
+                            if (j + kVolumeFrameHeaderSize <= win_len) {
+                                std::memcpy(chdr, scan_buf.data() + j, kVolumeFrameHeaderSize);
+                            } else {
+                                if (!reader.read_exact(cand, chdr, kVolumeFrameHeaderSize)) {
+                                    return false;
+                                }
+                            }
+                            const uint32_t c_comp_len   = get_le32(chdr + 36);
+                            const uint32_t c_stored_crc = get_le32(chdr + 40);
+                            if (c_comp_len > kMaxChunkCipherBytes ||
+                                c_comp_len > fsize - cand - kVolumeFrameHeaderSize) {
+                                continue;
+                            }
+                            Hash32 c_cid{};
+                            std::memcpy(c_cid.data(), chdr + 4, 32);
+                            payload_buf.resize(c_comp_len);
+                            if (c_comp_len > 0) {
+                                if (!reader.read_exact(cand + kVolumeFrameHeaderSize,
+                                                       payload_buf.data(), c_comp_len)) {
+                                    return false;
+                                }
+                            }
+                            if (crc32(payload_buf.data(), c_comp_len) != c_stored_crc) continue;
+                            if (blake3_hash(payload_buf.data(), c_comp_len) != c_cid) continue;
+
+                            resynced        = true;
+                            resync_off      = cand;
+                            resync_cid      = c_cid;
+                            resync_comp_len = c_comp_len;
+                            break;
+                        }
+                        if (resynced) break;
+
+                        const uint64_t checked_end = win_pos + max_j + 1;
+                        stats.bytes_scanned = scan_base_bytes + (checked_end - corrupt_start);
+                        if (!report_progress(false)) return false;
+
+                        if (win_pos + max_j >= max_cand) break;
+                        win_pos += (win_len - 3);
+                    }
+                }
+
+                if (resynced) {
+                    ++stats.chunks_corrupt;
+                    stats.bytes_corrupt += (resync_off - corrupt_start);
+
+                    IndexRecord rec{vid, resync_off, resync_comp_len};
+                    rebuilt.insert_or_assign(resync_cid, rec);
+                    ++stats.chunks_checked;
+                    ++stats.chunks_valid;
+
+                    const uint64_t frame_end =
+                        resync_off + kVolumeFrameHeaderSize + static_cast<uint64_t>(resync_comp_len);
+                    offset         = frame_end;
+                    last_clean_end = frame_end;
+                    stats.bytes_scanned = scan_base_bytes + (frame_end - corrupt_start);
+                    if (!report_progress(false)) return false;
+                } else {
+                    // Genuine unrecoverable corrupt/partial tail through EOF.
+                    ++stats.chunks_corrupt;
+                    stats.bytes_corrupt += (fsize - corrupt_start);
+                    stats.bytes_scanned = scan_base_bytes + (fsize - corrupt_start);
+                    pending_truncations.emplace_back(vid, last_clean_end);
+                    ++stats.volumes_truncated;
+                    break;
+                }
+            }
+        }
+
+        ++stats.volumes_scanned;
+        ++volumes_done;
+        if (!report_progress(true)) return false;
+    }
+
+    if (vol_infos.empty()) {
+        if (!report_progress(true)) return false;
+    }
+
+    // Ensure seed index is loaded before mutating state so cached_chunk_count_ stays exact.
+    if (seed_loaded_ && !seed_index_loaded_) {
+        if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
+            return false;
+        }
+        seed_index_loaded_ = true;
+    }
+
+    // Atomic commit phase: only truncate unrecoverable tails after the full scan succeeded
+    // without cancellation, invalidating read handles only when truncation actually occurs.
+    if (!pending_truncations.empty()) {
+        close_write_stream_locked();
+        invalidate_read_handles();
+        for (const auto& tr : pending_truncations) {
+            const std::string vpath = volume_path(tr.first);
+            std::error_code ec;
+            fs::resize_file(fsutf8::path_from_utf8(vpath), tr.second, ec);
+            if (ec || !fsync_file_path(vpath)) return false;
+        }
+    }
+
+    CompactChunkMap old_index = std::move(*index_);
+    const bool old_loaded = index_loaded_;
+    *index_ = std::move(rebuilt);
+    index_loaded_ = true;
+    if (!save_index_file_locked()) {
+        *index_ = std::move(old_index);
+        index_loaded_ = old_loaded;
+        return false;
+    }
+    update_cached_chunk_count_locked();
+    if (!vols.empty()) {
+        active_vol_id_   = vols.back();
+        active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
+    } else {
+        active_vol_id_   = 0;
+        active_vol_size_ = 0;
+    }
+    commit_epoch_.fetch_add(1, std::memory_order_release);
+    out_stats = stats;
+    return true;
+}
+
 GcStats VolumeStore::run_gc(const std::unordered_set<Hash32, Hash32Hash>& live_set,
                             double compaction_dead_ratio_threshold,
                             uint32_t max_volumes_to_compact) {

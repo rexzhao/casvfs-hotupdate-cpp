@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -104,6 +105,14 @@ public:
 
     // Rebuild index from scratch by scanning all vol_XXXX.dat 44-byte frame headers + CRC32
     bool rebuild_index_from_volumes();
+
+    // Scan writable vol_XXXX.dat volumes, evict corrupt chunks from local_index.bin while
+    // preserving all healthy chunks after damaged regions, and truncate only unrecoverable
+    // corrupt/partial tails. Never modifies seed_dir.
+    // progress_cb returning false cancels safely without modifying index_, volumes, or local_index.bin.
+    bool scrub_volumes(ScrubStats& out_stats,
+                       const std::function<bool(const ScrubProgress&)>& progress_cb = {},
+                       bool* out_cancelled = nullptr);
 
     struct GcLocKey {
         uint32_t vol_id = 0;

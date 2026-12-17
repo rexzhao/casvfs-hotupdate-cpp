@@ -1421,6 +1421,60 @@ CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine) {
     CASVFS_GUARD_END
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_scrub_store(
+    casvfs_engine_t* engine,
+    casvfs_scrub_progress_cb progress_cb,
+    void* user_data,
+    casvfs_scrub_stats_t* out_stats) {
+    ErrorScope scope;
+    if (!engine || !engine->impl)
+        return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL or already destroyed");
+    CASVFS_GUARD_BEGIN
+        std::function<bool(const casvfs::ScrubProgress&)> cb;
+        if (progress_cb != nullptr) {
+            cb = [progress_cb, user_data](const casvfs::ScrubProgress& p) -> bool {
+                casvfs_scrub_progress_t cp{};
+                cp.volumes_done   = p.volumes_done;
+                cp.volumes_total  = p.volumes_total;
+                cp.bytes_scanned  = p.bytes_scanned;
+                cp.bytes_total    = p.bytes_total;
+                cp.chunks_corrupt = p.chunks_corrupt;
+                return progress_cb(&cp, user_data) != 0;
+            };
+        }
+
+        casvfs::ScrubStats stats{};
+        bool rejected_busy = false;
+        bool cancelled     = false;
+        const bool ok = engine->impl->scrub_store(stats, cb, &rejected_busy, &cancelled);
+
+        if (out_stats != nullptr) {
+            out_stats->volumes_scanned   = stats.volumes_scanned;
+            out_stats->volumes_truncated = stats.volumes_truncated;
+            out_stats->chunks_checked    = stats.chunks_checked;
+            out_stats->chunks_valid      = stats.chunks_valid;
+            out_stats->chunks_corrupt    = stats.chunks_corrupt;
+            out_stats->bytes_scanned     = stats.bytes_scanned;
+            out_stats->bytes_corrupt     = stats.bytes_corrupt;
+            out_stats->ext_files_removed = stats.ext_files_removed;
+        }
+
+        if (rejected_busy) {
+            return fail(CASVFS_ERR_BUSY,
+                        "an update session is active; end it before running scrub");
+        }
+        if (cancelled) {
+            return fail(CASVFS_ERR_CANCELLED,
+                        "scrub cancelled by progress callback; store was not modified");
+        }
+        if (!ok) {
+            return fail(CASVFS_ERR_IO,
+                        "scrub failed due to a volume read, truncation, or index persistence error");
+        }
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_blake3(const uint8_t* data, size_t len,
                                             uint8_t out_hash32[32]) {
     ErrorScope scope;

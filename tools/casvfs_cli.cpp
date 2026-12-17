@@ -281,6 +281,7 @@ void print_top_help(std::ostream& os, const char* prog) {
        << "  retain          Mark-Verify-Sweep CDN cleanup rooted at release/*.json (--cdn)\n"
        << "  verify          Verify every pack volume referenced by a manifest\n"
        << "  rebuild-index   Rebuild local_index.bin by scanning vol_XXXX.dat frame headers\n"
+       << "  scrub           Scan writable volumes, evict corrupt chunks from index, and preserve healthy data\n"
        << "  inspect         Inspect a CMNF manifest or CPAT patch and decrypt accessible shards\n"
        << "  diff-dedup      Measure FastCDC chunk & byte reuse ratio between two builds\n"
        << "  genkey          Derive a deterministic 32-byte hex key via BLAKE3\n\n"
@@ -493,6 +494,18 @@ void print_rebuild_index_help(std::ostream& os, const char* prog) {
     print_global_options(os, false);
 }
 
+void print_scrub_help(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " scrub --store <dir> [options]\n"
+       << "Scan writable vol_XXXX.dat volumes, evict corrupt chunks from local_index.bin, and preserve healthy data.\n\n"
+       << "Options:\n";
+    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--seed-dir <dir>", "Read-only seed store directory mounted underneath --store");
+    print_opt(os, "--key <id>:<secret>", "Envelope key to unlock mounted files for ext/ verification [repeatable]");
+    print_opt(os, "--json", "Emit structured JSON report");
+    os << "\n";
+    print_global_options(os, false);
+}
+
 void print_inspect_help(std::ostream& os, const char* prog) {
     os << "Usage: " << prog << " inspect --manifest <path> [options]\n"
        << "Inspect a CMNF manifest or CPAT patch file and decrypt accessible envelope shards.\n\n"
@@ -537,6 +550,7 @@ bool print_command_help(const std::string& cmd, std::ostream& os, const char* pr
     if (cmd == "retain")             { print_retain_help(os, prog); return true; }
     if (cmd == "verify")             { print_verify_help(os, prog); return true; }
     if (cmd == "rebuild-index")      { print_rebuild_index_help(os, prog); return true; }
+    if (cmd == "scrub")              { print_scrub_help(os, prog); return true; }
     if (cmd == "inspect")            { print_inspect_help(os, prog); return true; }
     if (cmd == "diff-dedup")         { print_diff_dedup_help(os, prog); return true; }
     if (cmd == "genkey")             { print_genkey_help(os, prog); return true; }
@@ -2663,6 +2677,92 @@ int cmd_rebuild_index(int argc, char** argv) {
     return 0;
 }
 
+int cmd_scrub(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_scrub_help(std::cout, argv[0]);
+        return 0;
+    }
+    std::string store_dir;
+    std::string seed_dir;
+    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+    bool json_out = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--store" && i + 1 < argc) {
+            store_dir = argv[++i];
+        } else if ((a == "--seed-dir" || a == "--seed") && i + 1 < argc) {
+            seed_dir = argv[++i];
+        } else if (a == "--key" && i + 1 < argc) {
+            uint32_t kid = 0;
+            casvfs::Key32 k{};
+            std::string sec_err;
+            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
+                std::cerr << "Invalid --key ("
+                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
+                          << ")\n";
+                return 1;
+            }
+            keys.emplace_back(kid, k);
+        } else if (a == "--json") {
+            json_out = true;
+        } else {
+            std::cerr << "Unknown option for scrub: " << a << "\n";
+            return 1;
+        }
+    }
+    if (store_dir.empty()) {
+        std::cerr << "Missing required argument (--store)\n\n";
+        print_scrub_help(std::cerr, argv[0]);
+        return 1;
+    }
+
+    casvfs::VfsConfig cfg{};
+    cfg.storage_dir = store_dir;
+    cfg.seed_dir    = seed_dir;
+    casvfs::CasVfs vfs(cfg);
+    std::string init_why;
+    if (!vfs.init(&init_why)) {
+        std::cerr << "Failed to initialize local store: " << store_dir;
+        if (!init_why.empty()) std::cerr << " (" << init_why << ")";
+        std::cerr << "\n";
+        return 1;
+    }
+    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+
+    casvfs::ScrubStats stats{};
+    if (!vfs.scrub_store(stats)) {
+        std::cerr << "Failed to scrub local store: " << store_dir << "\n";
+        return 1;
+    }
+
+    if (json_out) {
+        std::cout << "{\n"
+                  << "  \"volumes_scanned\": " << stats.volumes_scanned << ",\n"
+                  << "  \"volumes_truncated\": " << stats.volumes_truncated << ",\n"
+                  << "  \"chunks_checked\": " << stats.chunks_checked << ",\n"
+                  << "  \"chunks_valid\": " << stats.chunks_valid << ",\n"
+                  << "  \"chunks_corrupt\": " << stats.chunks_corrupt << ",\n"
+                  << "  \"bytes_scanned\": " << stats.bytes_scanned << ",\n"
+                  << "  \"bytes_corrupt\": " << stats.bytes_corrupt << ",\n"
+                  << "  \"ext_files_removed\": " << stats.ext_files_removed << ",\n"
+                  << "  \"indexed_chunks\": " << vfs.indexed_chunk_count() << "\n"
+                  << "}\n";
+    } else {
+        std::cout << "Scrub completed:\n"
+                  << "  Volumes Scanned:   " << stats.volumes_scanned << "\n"
+                  << "  Volumes Truncated: " << stats.volumes_truncated << "\n"
+                  << "  Chunks Checked:    " << stats.chunks_checked << "\n"
+                  << "  Chunks Valid:      " << stats.chunks_valid << "\n"
+                  << "  Chunks Corrupt:    " << stats.chunks_corrupt << "\n"
+                  << "  Bytes Scanned:     " << stats.bytes_scanned << "\n"
+                  << "  Bytes Corrupt:     " << stats.bytes_corrupt << "\n"
+                  << "  Ext Files Removed: " << stats.ext_files_removed << "\n"
+                  << "  Indexed Chunks:    " << vfs.indexed_chunk_count() << "\n";
+    }
+    return 0;
+}
+
 int cmd_inspect(int argc, char** argv) {
     if (has_help_flag(argc, argv)) {
         print_inspect_help(std::cout, argv[0]);
@@ -3733,6 +3833,7 @@ int main(int argc, char** argv) {
     // for --cdn would send `gc --apply` to the wrong tool and say nothing about it.
     else if (cmd == "gc")              rc = cmd_gc(argc, argv);
     else if (cmd == "rebuild-index") rc = cmd_rebuild_index(argc, argv);
+    else if (cmd == "scrub")         rc = cmd_scrub(argc, argv);
     else if (cmd == "inspect")       rc = cmd_inspect(argc, argv);
     else if (cmd == "retain")        rc = cmd_retain(argc, argv);
     else if (cmd == "verify")        rc = cmd_verify(argc, argv);

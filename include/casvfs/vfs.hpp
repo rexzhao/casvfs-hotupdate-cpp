@@ -508,6 +508,14 @@ public:
 
     // Maintenance & diagnostics
     bool rebuild_index();
+    // Scans writable vol_XXXX.dat volumes, evicts corrupt chunks from local_index.bin while
+    // preserving healthy data, cleans size-mismatched writable ext/ files, clears plaintext cache,
+    // and refreshes the mounted file table. Never modifies seed_dir.
+    // Refuses with *out_rejected_busy = true while an update session is active.
+    bool scrub_store(ScrubStats& out_stats,
+                     const std::function<bool(const ScrubProgress&)>& progress_cb = {},
+                     bool* out_rejected_busy = nullptr,
+                     bool* out_cancelled = nullptr);
     size_t indexed_chunk_count() const;
     // Active open-handle snapshots retained for GC pinning (pruned on GC).
     size_t tracked_snapshot_count() const;

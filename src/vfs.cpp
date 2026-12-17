@@ -4176,6 +4176,68 @@ bool CasVfs::rebuild_index() {
     return ok;
 }
 
+bool CasVfs::scrub_store(ScrubStats& out_stats,
+                         const std::function<bool(const ScrubProgress&)>& progress_cb,
+                         bool* out_rejected_busy,
+                         bool* out_cancelled) {
+    out_stats = ScrubStats{};
+    if (out_rejected_busy != nullptr) *out_rejected_busy = false;
+    if (out_cancelled != nullptr) *out_cancelled = false;
+
+    std::lock_guard<std::mutex> update_lock(update_mu_);
+    if (init_failed_) return false;
+    // Match run_gc() lock order strictly: update_mu_ -> session_mu_ -> state_mu_ -> VolumeStore::mu_.
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    if (active_update_sessions_.load(std::memory_order_acquire) > 0) {
+        if (out_rejected_busy != nullptr) *out_rejected_busy = true;
+        return false;
+    }
+
+    if (!store_.scrub_volumes(out_stats, progress_cb, out_cancelled)) {
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    cache_.clear();
+
+    bool any_ext_removed = false;
+    if (table_ && !table_->external_files.empty()) {
+        std::unordered_set<std::string> checked_paths;
+        for (const auto& kv : table_->external_files) {
+            const uint32_t fi = kv.first;
+            const auto& emeta = kv.second;
+            if (emeta.is_seed) continue; // Never touch seed_dir
+            const std::string expected_path =
+                extstore::ext_file_path(cfg_.storage_dir, emeta.ext_name);
+            if (emeta.os_path != expected_path) continue;
+            if (!checked_paths.insert(emeta.os_path).second) continue;
+
+            const uint64_t expected_raw_size = table_->file_raw_size(fi);
+            std::error_code ec;
+            const fs::path p = fsutf8::path_from_utf8(emeta.os_path);
+            if (fs::exists(p, ec) && !ec) {
+                const uint64_t actual_size = fs::file_size(p, ec);
+                if (!ec && actual_size != expected_raw_size) {
+                    if (extstore::try_remove_ext_file(emeta.os_path)) {
+                        ++out_stats.ext_files_removed;
+                        any_ext_removed = true;
+                    }
+                }
+            }
+        }
+        if (any_ext_removed) {
+            ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel);
+            (void)VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir));
+        }
+    }
+
+    clear_rebind_hints();
+    if (has_current_release_) {
+        (void)rebuild_file_table_locked();
+    }
+    return true;
+}
+
 size_t CasVfs::indexed_chunk_count() const {
     return store_.chunk_count();
 }

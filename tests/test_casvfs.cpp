@@ -19110,6 +19110,7 @@ void test_cli_help_and_missing_args() {
         {"retain",        true,  "Options:",   "--verify-hash"},
         {"verify",        true,  "Options:",   "--channel"},
         {"rebuild-index", false, "Options:",   "--store"},
+        {"scrub",         false, "Options:",   "--seed-dir"},
         {"inspect",       true,  "Options:",   "--manifest"},
         {"diff-dedup",    false, "Options:",   "--old"},
         {"genkey",        false, "Arguments:", "<seed>"},
@@ -19247,6 +19248,607 @@ void test_cli_help_and_missing_args() {
     std::cout << "[PASS] test_cli_help_and_missing_args\n";
 }
 
+void test_scrub_mid_volume_corruption_and_targeted_repair() {
+    const fs::path root = test_temp_root() / "casvfs_test_scrub_mid_volume";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path in_dir    = root / "in";
+    const fs::path cdn_dir   = root / "cdn";
+    const fs::path store_dir = root / "store";
+
+    // Build 6 distinct incompressible files (~256 KiB each) so FastCDC splits them into many
+    // distinct chunks packed into a single local volume.
+    std::map<std::string, std::vector<uint8_t>> orig_files;
+    for (int f = 0; f < 6; ++f) {
+        std::vector<uint8_t> data(256u * 1024u);
+        std::mt19937 rng(0x5C80B000u + static_cast<uint32_t>(f));
+        for (auto& b : data) b = static_cast<uint8_t>(rng() & 0xFFu);
+        const std::string rel = "assets/file_" + std::to_string(f) + ".bin";
+        write_file(in_dir / rel, data);
+        orig_files[rel] = std::move(data);
+    }
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("scrub-key0"), 10);
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("scrub-salt"), 10);
+
+    IngestOptions iopt{};
+    iopt.input_dir  = fsutf8::utf8_from_path(in_dir);
+    iopt.output_dir = fsutf8::utf8_from_path(cdn_dir);
+    iopt.version    = 1;
+    iopt.salt_id    = 1;
+    iopt.global_salt = salt;
+    iopt.envelope_keys[0] = key0;
+    iopt.cdc_config.min_size = 32u * 1024u;
+    iopt.cdc_config.avg_size = 64u * 1024u;
+    iopt.cdc_config.max_size = 128u * 1024u;
+
+    IngestReport irep{};
+    std::string ierr;
+    check(run_ingest(iopt, irep, ierr), ("scrub test ingest failed: " + ierr).c_str());
+
+    Manifest manifest{};
+    check(load_manifest_file(fsutf8::utf8_from_path(manifest_path_of(cdn_dir, 1)), manifest),
+          "load manifest for scrub test failed");
+
+    // Map chunk_id -> owning virtual path(s) from opened shards.
+    std::unordered_map<Hash32, std::vector<std::string>, Hash32Hash> chunk_to_files;
+    for (const auto& sh : manifest.shards) {
+        std::vector<FileEntry> entries;
+        check(open_shard(sh, key0, entries), "open_shard failed in scrub test");
+        for (const auto& fe : entries) {
+            for (const auto& cr : fe.chunks) {
+                chunk_to_files[cr.chunk_id].push_back(fe.virtual_path);
+            }
+        }
+    }
+
+    VfsConfig vcfg{};
+    vcfg.storage_dir     = fsutf8::utf8_from_path(store_dir);
+    vcfg.max_volume_size = 64ULL * 1024ULL * 1024ULL; // Keep all chunks in one volume
+    vcfg.lru_cache_bytes = 16u * 1024u * 1024u;
+    CasVfs vfs(vcfg);
+    check(vfs.init(), "vfs.init failed in scrub test");
+    vfs.add_key(0, key0);
+
+    auto sync_missing_from_cdn = [&](const std::vector<MergedRangeRequest>& ranges) {
+        std::vector<VolumeStore::PendingChunk> batch;
+        for (const auto& r : ranges) {
+            const fs::path pack_file =
+                cdn_dir / fsutf8::path_from_utf8(test_pack_path(r.remote_pack_hash));
+            const uint32_t range_len = static_cast<uint32_t>(r.end_offset - r.start_offset + 1);
+            std::vector<uint8_t> rbuf;
+            check(read_pack_range(pack_file, r.start_offset, range_len, rbuf),
+                  "read_pack_range failed in scrub test");
+            for (const auto& dp : r.chunks) {
+                const uint64_t rel = dp.remote_offset - r.start_offset;
+                VolumeStore::PendingChunk pc{};
+                pc.chunk_id = dp.chunk_id;
+                pc.ciphertext.assign(rbuf.begin() + static_cast<std::ptrdiff_t>(rel),
+                                     rbuf.begin() + static_cast<std::ptrdiff_t>(rel + dp.comp_len));
+                batch.push_back(std::move(pc));
+            }
+        }
+        check(vfs.commit_downloaded_chunks(batch, true), "commit_downloaded_chunks failed");
+    };
+
+    auto verify_file_bytes = [&](const std::string& vpath) {
+        auto h = vfs.open(vpath);
+        check(h != nullptr, ("open failed for " + vpath).c_str());
+        const auto& expected = orig_files.at(vpath);
+        std::vector<uint8_t> got(expected.size());
+        const int64_t n = vfs.read_at(*h, 0, got.data(), got.size());
+        check(n == static_cast<int64_t>(expected.size()),
+              ("read_at short for " + vpath).c_str());
+        check(got == expected, ("file content mismatch for " + vpath).c_str());
+    };
+
+    // Initial full sync and activation.
+    {
+        CasVfs::UpdateSessionGuard guard(vfs);
+        check(static_cast<bool>(guard), "begin_update_session failed");
+        const auto ranges = vfs.build_range_sync_plan(manifest);
+        check(!ranges.empty(), "initial sync plan must be non-empty");
+        sync_missing_from_cdn(ranges);
+    }
+    check(vfs.activate_manifest(manifest), "activate_manifest failed");
+    for (const auto& kv : orig_files) {
+        check(vfs.is_file_ready(kv.first), ("file not ready: " + kv.first).c_str());
+        verify_file_bytes(kv.first); // Also warms plaintext LRU cache
+    }
+
+    // Enumerate all chunks in vol_0001.dat sorted by offset.
+    struct IndexedChunk {
+        Hash32      id{};
+        IndexRecord rec{};
+    };
+    auto collect_sorted_chunks = [&]() {
+        std::vector<IndexedChunk> out;
+        std::unordered_set<Hash32, Hash32Hash> seen;
+        manifest.for_each_plan_entry([&](const DownloadPlanEntry& dp) {
+            if (!seen.insert(dp.chunk_id).second) return;
+            IndexRecord rec{};
+            if (vfs.store().lookup(dp.chunk_id, rec)) {
+                out.push_back(IndexedChunk{dp.chunk_id, rec});
+            }
+        });
+        std::sort(out.begin(), out.end(), [](const IndexedChunk& a, const IndexedChunk& b) {
+            if (a.rec.vol_id != b.rec.vol_id) return a.rec.vol_id < b.rec.vol_id;
+            return a.rec.offset < b.rec.offset;
+        });
+        return out;
+    };
+
+    const auto all_chunks = collect_sorted_chunks();
+    check(all_chunks.size() >= 10, "expected at least 10 chunks for mid-volume scrub tests");
+    const size_t total_chunks = all_chunks.size();
+
+    auto flip_volume_bytes = [&](uint32_t vid, uint64_t file_off, const std::vector<uint8_t>& xor_mask) {
+        const fs::path vpath = fsutf8::path_from_utf8(vfs.store().volume_path(vid));
+        std::fstream fs_io(vpath, std::ios::in | std::ios::out | std::ios::binary);
+        check(static_cast<bool>(fs_io), "failed to open volume for corruption injection");
+        fs_io.seekg(static_cast<std::streamoff>(file_off), std::ios::beg);
+        std::vector<uint8_t> buf(xor_mask.size());
+        fs_io.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        check(fs_io.gcount() == static_cast<std::streamsize>(buf.size()), "short read before flip");
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] ^= xor_mask[i];
+        fs_io.seekp(static_cast<std::streamoff>(file_off), std::ios::beg);
+        fs_io.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        fs_io.flush();
+        check(static_cast<bool>(fs_io), "failed to write corrupted bytes");
+    };
+
+    // ---- 1A. Mid-volume payload 1-byte bit flip (CRC32/BLAKE3 failure, aligned next frame) ----
+    {
+        const size_t victim_idx = total_chunks / 3;
+        const auto& victim = all_chunks[victim_idx];
+        const std::string damaged_file = chunk_to_files.at(victim.id).front();
+
+        // Flip 1 byte inside the victim's payload (after 44-byte frame header).
+        flip_volume_bytes(victim.rec.vol_id,
+                          victim.rec.offset + kVolumeFrameHeaderSize + (victim.rec.comp_len / 2),
+                          {0x01});
+
+        ScrubStats stats{};
+        bool busy = false, cancelled = false;
+        check(vfs.scrub_store(stats, {}, &busy, &cancelled), "scrub_store 1A failed");
+        check(!busy && !cancelled, "scrub_store 1A unexpected busy/cancelled");
+        check(stats.volumes_scanned == 1, "1A: volumes_scanned must be 1");
+        check(stats.volumes_truncated == 0, "1A: mid-volume flip must NOT truncate volume");
+        check(stats.chunks_checked == total_chunks, "1A: chunks_checked mismatch");
+        check(stats.chunks_valid == total_chunks - 1, "1A: all healthy chunks must survive");
+        check(stats.chunks_corrupt == 1, "1A: chunks_corrupt must be 1");
+        check(stats.bytes_corrupt == kVolumeFrameHeaderSize + victim.rec.comp_len,
+              "1A: bytes_corrupt mismatch");
+
+        // Every chunk AFTER victim_idx must still be indexed!
+        check(!vfs.store().has_chunk(victim.id), "1A: victim chunk must be evicted from index");
+        for (size_t i = 0; i < all_chunks.size(); ++i) {
+            if (i == victim_idx) continue;
+            check(vfs.store().has_chunk(all_chunks[i].id),
+                  "1A: healthy chunk (before or after victim) was lost");
+        }
+
+        // Damaged file is immediately unready; healthy files remain ready and readable.
+        check(!vfs.is_file_ready(damaged_file), "1A: damaged file must be unready after scrub");
+        check(vfs.file_missing_bytes(damaged_file) == victim.rec.comp_len,
+              "1A: file_missing_bytes must equal corrupt chunk comp_len");
+        for (const auto& kv : orig_files) {
+            if (kv.first == damaged_file) continue;
+            check(vfs.is_file_ready(kv.first),
+                  ("1A: healthy file became unready: " + kv.first).c_str());
+            verify_file_bytes(kv.first);
+        }
+
+        // Targeted repair: compute_missing_chunks & build_range_sync_plan must plan ONLY the 1 chunk.
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            check(static_cast<bool>(guard), "1A: begin_update_session failed");
+            const auto missing = vfs.compute_missing_chunks(manifest);
+            check(missing.size() == 1 && missing[0].chunk_id == victim.id,
+                  "1A: compute_missing_chunks must plan ONLY the 1 corrupt chunk");
+            const auto plan = vfs.build_range_sync_plan(manifest);
+            check(plan.size() == 1 && plan[0].chunks.size() == 1 &&
+                      plan[0].chunks[0].chunk_id == victim.id,
+                  "1A: build_range_sync_plan must plan ONLY the 1 corrupt chunk");
+            sync_missing_from_cdn(plan);
+        }
+        check(vfs.is_file_ready(damaged_file), "1A: repaired file must be ready immediately");
+        check(vfs.file_missing_bytes(damaged_file) == 0, "1A: repaired file missing bytes must be 0");
+        verify_file_bytes(damaged_file);
+
+        // GC compacts the volume and reclaims the dead bytes of the old corrupt frame.
+        const GcStats gc = vfs.run_gc(0.0001, 10);
+        check(gc.volumes_compacted >= 1 && gc.bytes_reclaimed >= kVolumeFrameHeaderSize + victim.rec.comp_len,
+              "1A: GC must compact and reclaim dead corrupt frame bytes");
+        for (const auto& kv : orig_files) {
+            verify_file_bytes(kv.first);
+        }
+    }
+
+    // ---- 1B. Frame header magic corruption triggering 64 KiB resync ----
+    {
+        const auto cur_chunks = collect_sorted_chunks();
+        check(cur_chunks.size() == total_chunks, "1B: expected full chunk set before magic test");
+        const size_t victim_idx = cur_chunks.size() / 4;
+        const auto& victim = cur_chunks[victim_idx];
+        const std::string damaged_file = chunk_to_files.at(victim.id).front();
+
+        // Corrupt 1 byte of the 4-byte kVolumeMagic header.
+        flip_volume_bytes(victim.rec.vol_id, victim.rec.offset, {0xFF});
+
+        ScrubStats stats{};
+        check(vfs.scrub_store(stats), "scrub_store 1B failed");
+        check(stats.volumes_truncated == 0, "1B: magic corruption mid-volume must NOT truncate");
+        check(stats.chunks_corrupt == 1, "1B: chunks_corrupt must be 1");
+        check(stats.chunks_valid == total_chunks - 1, "1B: resync must rescue all subsequent chunks");
+        check(stats.bytes_corrupt == kVolumeFrameHeaderSize + victim.rec.comp_len,
+              "1B: bytes_corrupt must cover exact damaged frame");
+        check(!vfs.store().has_chunk(victim.id), "1B: victim must be evicted");
+        for (size_t i = 0; i < cur_chunks.size(); ++i) {
+            if (i == victim_idx) continue;
+            check(vfs.store().has_chunk(cur_chunks[i].id),
+                  "1B: resync lost a healthy chunk");
+        }
+        check(!vfs.is_file_ready(damaged_file), "1B: damaged file must be unready");
+
+        // Targeted repair of that 1 chunk.
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            const auto plan = vfs.build_range_sync_plan(manifest);
+            check(plan.size() == 1 && plan[0].chunks.size() == 1 &&
+                      plan[0].chunks[0].chunk_id == victim.id,
+                  "1B: repair plan must contain ONLY the magic-corrupted chunk");
+            sync_missing_from_cdn(plan);
+        }
+        check(vfs.is_file_ready(damaged_file), "1B: file must recover after repair");
+        verify_file_bytes(damaged_file);
+        (void)vfs.run_gc(0.0001, 10);
+    }
+
+    // ---- 1C. Frame header comp_len corruption (both undersized & oversized) triggering resync ----
+    for (int mode = 0; mode < 2; ++mode) {
+        const auto cur_chunks = collect_sorted_chunks();
+        check(cur_chunks.size() == total_chunks, "1C: expected full chunk set");
+        const size_t victim_idx = cur_chunks.size() / 2;
+        const auto& victim = cur_chunks[victim_idx];
+        const std::string damaged_file = chunk_to_files.at(victim.id).front();
+
+        // Corrupt comp_len field (at offset + 36):
+        // mode 0: flip low byte (undersized/misaligned next_off -> falls into resync from A1)
+        // mode 1: flip high byte (oversized > kMaxChunkCipherBytes -> direct resync branch)
+        if (mode == 0) {
+            flip_volume_bytes(victim.rec.vol_id, victim.rec.offset + 36, {0x37});
+        } else {
+            flip_volume_bytes(victim.rec.vol_id, victim.rec.offset + 39, {0x40});
+        }
+
+        ScrubStats stats{};
+        check(vfs.scrub_store(stats), "scrub_store 1C failed");
+        check(stats.volumes_truncated == 0, "1C: comp_len corruption mid-volume must NOT truncate");
+        check(stats.chunks_corrupt == 1, "1C: chunks_corrupt must be 1");
+        check(stats.chunks_valid == total_chunks - 1, "1C: resync must rescue all subsequent chunks");
+        check(!vfs.store().has_chunk(victim.id), "1C: victim must be evicted");
+        for (size_t i = 0; i < cur_chunks.size(); ++i) {
+            if (i == victim_idx) continue;
+            check(vfs.store().has_chunk(cur_chunks[i].id), "1C: healthy chunk lost on comp_len resync");
+        }
+
+        {
+            CasVfs::UpdateSessionGuard guard(vfs);
+            const auto plan = vfs.build_range_sync_plan(manifest);
+            check(plan.size() == 1 && plan[0].chunks.size() == 1 &&
+                      plan[0].chunks[0].chunk_id == victim.id,
+                  "1C: repair plan must contain ONLY the comp_len-corrupted chunk");
+            sync_missing_from_cdn(plan);
+        }
+        check(vfs.is_file_ready(damaged_file), "1C: repaired file must be ready");
+        verify_file_bytes(damaged_file);
+        (void)vfs.run_gc(0.0001, 10);
+    }
+
+    // ---- 1D. Size-mismatched writable <storage_dir>/ext/ file cleanup ----
+    {
+        const std::string ext_vpath = "assets/file_0.bin";
+        std::string ext_os_path;
+        check(vfs.ensure_external(ext_vpath, ext_os_path), "1D: ensure_external failed");
+        check(fs::exists(fsutf8::path_from_utf8(ext_os_path)), "1D: external file missing");
+        // Truncate external file on disk so its size mismatches expected_raw_size.
+        fs::resize_file(fsutf8::path_from_utf8(ext_os_path), 123, ec);
+        check(!ec, "1D: resize_file on ext file failed");
+
+        ScrubStats stats{};
+        check(vfs.scrub_store(stats), "1D: scrub_store failed");
+        check(stats.ext_files_removed == 1, "1D: ext_files_removed must be 1");
+        check(!fs::exists(fsutf8::path_from_utf8(ext_os_path)),
+              "1D: size-mismatched ext file must be removed");
+        // Chunks are still in vol_XXXX.dat, so file remains readable via volume fallback.
+        verify_file_bytes(ext_vpath);
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_scrub_mid_volume_corruption_and_targeted_repair\n";
+}
+
+void test_scrub_tail_cancel_busy_seed_c_api_and_cli() {
+    const fs::path root = test_temp_root() / "casvfs_test_scrub_edge_cases";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    const fs::path in_dir    = root / "in";
+    const fs::path cdn_dir   = root / "cdn";
+    const fs::path seed_dir  = root / "seed";
+    const fs::path store_dir = root / "store";
+
+    // Create 4 files (file_0, file_1 in seed + writable; file_2, file_3 in writable).
+    std::map<std::string, std::vector<uint8_t>> orig_files;
+    for (int f = 0; f < 4; ++f) {
+        std::vector<uint8_t> data(160u * 1024u);
+        std::mt19937 rng(0x7A110000u + static_cast<uint32_t>(f));
+        for (auto& b : data) b = static_cast<uint8_t>(rng() & 0xFFu);
+        const std::string rel = "data/f" + std::to_string(f) + ".bin";
+        write_file(in_dir / rel, data);
+        orig_files[rel] = std::move(data);
+    }
+
+    const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("scrub-edge-key0"), 15);
+    const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("scrub-edge-salt"), 15);
+
+    IngestOptions iopt{};
+    iopt.input_dir  = fsutf8::utf8_from_path(in_dir);
+    iopt.output_dir = fsutf8::utf8_from_path(cdn_dir);
+    iopt.version    = 1;
+    iopt.salt_id    = 1;
+    iopt.global_salt = salt;
+    iopt.envelope_keys[0] = key0;
+    iopt.cdc_config.min_size = 32u * 1024u;
+    iopt.cdc_config.avg_size = 64u * 1024u;
+    iopt.cdc_config.max_size = 128u * 1024u;
+
+    IngestReport irep{};
+    std::string ierr;
+    check(run_ingest(iopt, irep, ierr), ("scrub edge ingest failed: " + ierr).c_str());
+
+    const fs::path mpath = manifest_path_of(cdn_dir, 1);
+    const std::vector<uint8_t> mbytes = read_file(mpath);
+    Manifest manifest{};
+    check(deserialize_manifest(mbytes.data(), mbytes.size(), manifest), "deserialize manifest failed");
+
+    auto fetch_all_chunks_for_files = [&](const std::unordered_set<std::string>& wanted_paths) {
+        std::vector<VolumeStore::PendingChunk> out;
+        std::unordered_set<Hash32, Hash32Hash> seen;
+        for (const auto& sh : manifest.shards) {
+            std::vector<FileEntry> entries;
+            check(open_shard(sh, key0, entries), "open_shard failed");
+            std::unordered_map<Hash32, DownloadPlanEntry, Hash32Hash> dp_map;
+            for (const auto& dp : sh.download_plan) dp_map[dp.chunk_id] = dp;
+            for (const auto& fe : entries) {
+                if (!wanted_paths.empty() && wanted_paths.find(fe.virtual_path) == wanted_paths.end()) {
+                    continue;
+                }
+                for (const auto& cr : fe.chunks) {
+                    if (!seen.insert(cr.chunk_id).second) continue;
+                    const auto& dp = dp_map.at(cr.chunk_id);
+                    const fs::path pack_file =
+                        cdn_dir / fsutf8::path_from_utf8(
+                                      test_pack_path(manifest.pack_table[dp.remote_pack_idx].pack_hash));
+                    VolumeStore::PendingChunk pc{};
+                    pc.chunk_id = dp.chunk_id;
+                    check(read_pack_range(pack_file, dp.remote_offset, dp.comp_len, pc.ciphertext),
+                          "read_pack_range failed");
+                    out.push_back(std::move(pc));
+                }
+            }
+        }
+        return out;
+    };
+
+    // Build seed store containing f0 and f1.
+    {
+        VfsConfig scfg{};
+        scfg.storage_dir     = fsutf8::utf8_from_path(seed_dir);
+        scfg.max_volume_size = 64ULL * 1024ULL * 1024ULL;
+        CasVfs svfs(scfg);
+        check(svfs.init(), "seed init failed");
+        svfs.add_key(0, key0);
+        {
+            CasVfs::UpdateSessionGuard g(svfs);
+            check(svfs.commit_downloaded_chunks(fetch_all_chunks_for_files({"data/f0.bin", "data/f1.bin"})),
+                  "seed commit failed");
+        }
+        check(svfs.activate_manifest(manifest), "seed activate failed");
+    }
+
+    // Record exact seed_dir snapshot (file names -> BLAKE3) to prove seed_dir is NEVER modified.
+    std::map<std::string, Hash32> seed_snapshot;
+    for (const auto& entry : fs::recursive_directory_iterator(seed_dir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto bytes = read_file(entry.path());
+        seed_snapshot[fsutf8::utf8_from_path(entry.path())] =
+            blake3_hash(bytes.data(), bytes.size());
+    }
+    check(!seed_snapshot.empty(), "seed snapshot must be non-empty");
+
+    // Populate writable store BEFORE attaching seed_dir so f0's chunks also exist in writable layer,
+    // along with f2 and f3.
+    {
+        VfsConfig wcfg{};
+        wcfg.storage_dir     = fsutf8::utf8_from_path(store_dir);
+        wcfg.max_volume_size = 64ULL * 1024ULL * 1024ULL;
+        CasVfs wvfs(wcfg);
+        check(wvfs.init(), "writable store init failed");
+        wvfs.add_key(0, key0);
+        {
+            CasVfs::UpdateSessionGuard g(wvfs);
+            check(wvfs.commit_downloaded_chunks(
+                      fetch_all_chunks_for_files({"data/f0.bin", "data/f2.bin", "data/f3.bin"})),
+                  "writable commit failed");
+        }
+        check(wvfs.activate_manifest(manifest), "writable activate failed");
+    }
+
+    // Open C API engine with seed_dir + writable store_dir.
+    casvfs_engine_t* engine = casvfs_create_with_seed(
+        fsutf8::utf8_from_path(store_dir).c_str(),
+        fsutf8::utf8_from_path(seed_dir).c_str(),
+        64ULL * 1024ULL * 1024ULL,
+        8u * 1024u * 1024u);
+    check(engine != nullptr, "casvfs_create_with_seed failed");
+    check(casvfs_add_key(engine, 0, key0.data()) == CASVFS_OK, "casvfs_add_key failed");
+    check(casvfs_scrub_store(nullptr, nullptr, nullptr, nullptr) == CASVFS_ERR_INVALID_ARG,
+          "casvfs_scrub_store(NULL) must return CASVFS_ERR_INVALID_ARG");
+
+    // Find f0's first chunk in writable store_dir/vol_0001.dat and corrupt it, PLUS append a
+    // 25-byte half-written tail frame at EOF of vol_0001.dat.
+    const fs::path wvol = store_dir / "vol_0001.dat";
+    const uint64_t clean_vol_size = fs::file_size(wvol);
+    check(clean_vol_size > 100, "writable volume unexpectedly small");
+
+    // Flip 1 byte in frame 0's payload (which belongs to f0, also present in seed_dir!).
+    {
+        std::fstream fio(wvol, std::ios::in | std::ios::out | std::ios::binary);
+        check(static_cast<bool>(fio), "open wvol failed");
+        fio.seekg(static_cast<std::streamoff>(kVolumeFrameHeaderSize), std::ios::beg);
+        char b = 0;
+        fio.read(&b, 1);
+        b = static_cast<char>(static_cast<uint8_t>(b) ^ 0x80u);
+        fio.seekp(static_cast<std::streamoff>(kVolumeFrameHeaderSize), std::ios::beg);
+        fio.write(&b, 1);
+        // Append 25 bytes of partial half-written header/garbage at EOF.
+        fio.seekp(0, std::ios::end);
+        const uint8_t partial_tail[25] = {
+            0x43, 0x41, 0x53, 0x56, // "CASV" partial header
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+        };
+        fio.write(reinterpret_cast<const char*>(partial_tail), sizeof(partial_tail));
+        fio.flush();
+        check(static_cast<bool>(fio), "append partial tail failed");
+    }
+    const uint64_t dirty_vol_size = fs::file_size(wvol);
+    check(dirty_vol_size == clean_vol_size + 25, "dirty volume size mismatch");
+    const std::vector<uint8_t> index_before_cancel = read_file(store_dir / "local_index.bin");
+
+    // 1. Active update session must reject scrub with CASVFS_ERR_BUSY.
+    check(casvfs_begin_update_session(engine) == CASVFS_OK, "begin_update_session failed");
+    {
+        casvfs_scrub_stats_t busy_stats{};
+        const int32_t rc = casvfs_scrub_store(engine, nullptr, nullptr, &busy_stats);
+        check(rc == CASVFS_ERR_BUSY, "scrub during update session must return CASVFS_ERR_BUSY");
+        check(std::strlen(casvfs_last_error()) > 0, "casvfs_last_error must explain BUSY");
+        check(busy_stats.volumes_scanned == 0, "busy scrub must not scan volumes");
+    }
+    check(casvfs_end_update_session(engine) == CASVFS_OK, "end_update_session failed");
+
+    // 2. Progress callback returning 0 cancels safely without mutating volumes or local_index.bin.
+    struct CancelCtx {
+        int calls = 0;
+    } cancel_ctx{};
+    auto cancel_cb = [](const casvfs_scrub_progress_t* p, void* ud) -> int32_t {
+        auto* c = static_cast<CancelCtx*>(ud);
+        check(p != nullptr && p->volumes_total == 1, "cancel progress snapshot invalid");
+        c->calls++;
+        return 0; // cancel!
+    };
+    {
+        casvfs_scrub_stats_t cancel_stats{};
+        const int32_t rc = casvfs_scrub_store(engine, cancel_cb, &cancel_ctx, &cancel_stats);
+        check(rc == CASVFS_ERR_CANCELLED, "cancelled scrub must return CASVFS_ERR_CANCELLED");
+        check(cancel_ctx.calls == 1, "cancel_cb must have been invoked once");
+        check(fs::file_size(wvol) == dirty_vol_size,
+              "cancelled scrub must NOT truncate volume");
+        check(read_file(store_dir / "local_index.bin") == index_before_cancel,
+              "cancelled scrub must NOT rewrite local_index.bin");
+    }
+
+    // 3. Successful C API scrub: truncates 25B partial tail, evicts corrupt writable frame 0,
+    //    preserves healthy f2/f3 chunks, and falls back to seed_dir for f0!
+    struct ProgressCtx {
+        int      calls        = 0;
+        uint64_t last_scanned = 0;
+        uint32_t last_done    = 0;
+        uint32_t last_total   = 0;
+    } prog_ctx{};
+    auto prog_cb = [](const casvfs_scrub_progress_t* p, void* ud) -> int32_t {
+        auto* c = static_cast<ProgressCtx*>(ud);
+        check(p != nullptr, "progress pointer is NULL");
+        check(p->bytes_scanned >= c->last_scanned, "bytes_scanned must be monotonic");
+        check(p->bytes_scanned <= p->bytes_total, "bytes_scanned must not exceed bytes_total");
+        c->calls++;
+        c->last_scanned = p->bytes_scanned;
+        c->last_done    = p->volumes_done;
+        c->last_total   = p->volumes_total;
+        return 1; // continue
+    };
+    {
+        casvfs_scrub_stats_t st{};
+        const int32_t rc = casvfs_scrub_store(engine, prog_cb, &prog_ctx, &st);
+        check(rc == CASVFS_OK, ("casvfs_scrub_store failed: " + std::string(casvfs_last_error())).c_str());
+        check(prog_ctx.calls >= 1 && prog_ctx.last_done == 1 && prog_ctx.last_total == 1,
+              "progress callback did not report completion");
+        check(st.volumes_scanned == 1, "volumes_scanned must be 1");
+        check(st.volumes_truncated == 1, "partial tail must trigger volumes_truncated == 1");
+        check(st.chunks_corrupt == 2, "expected 2 corrupt items (1 flipped frame + 1 partial tail)");
+        check(st.chunks_valid >= 4, "healthy writable chunks must survive");
+        check(st.chunks_checked == st.chunks_valid + st.chunks_corrupt,
+              "chunks_checked must equal chunks_valid + chunks_corrupt");
+        check(fs::file_size(wvol) == clean_vol_size,
+              "partial tail must be truncated back to clean_vol_size");
+    }
+
+    // Verify ALL 4 files are ready and readable (f0 fell back to seed_dir seamlessly!).
+    for (const auto& kv : orig_files) {
+        check(casvfs_is_file_ready(engine, kv.first.c_str()) == 1,
+              ("file not ready after seed fallback scrub: " + kv.first).c_str());
+        casvfs_file_t* fh = casvfs_open(engine, kv.first.c_str());
+        check(fh != nullptr, ("casvfs_open failed: " + kv.first).c_str());
+        std::vector<uint8_t> got(kv.second.size());
+        const int64_t n = casvfs_read_at(engine, fh, 0, got.data(), got.size());
+        casvfs_close(fh);
+        check(n == static_cast<int64_t>(kv.second.size()) && got == kv.second,
+              ("file bytes mismatch after seed fallback scrub: " + kv.first).c_str());
+    }
+
+    // Verify seed_dir was NEVER modified.
+    {
+        std::map<std::string, Hash32> seed_after;
+        for (const auto& entry : fs::recursive_directory_iterator(seed_dir)) {
+            if (!entry.is_regular_file()) continue;
+            const auto bytes = read_file(entry.path());
+            seed_after[fsutf8::utf8_from_path(entry.path())] =
+                blake3_hash(bytes.data(), bytes.size());
+        }
+        check(seed_after == seed_snapshot, "seed_dir must NEVER be modified by scrub");
+    }
+
+    casvfs_destroy(engine);
+
+    // 4. CLI `casvfs_cli scrub --store ... --seed-dir ... --key ... --json` end-to-end test.
+    const std::string exe = cli_bin();
+    if (!exe.empty()) {
+        std::string out;
+        const int rc = run_cli(
+            exe,
+            {"scrub",
+             "--store", fsutf8::utf8_from_path(store_dir),
+             "--seed-dir", fsutf8::utf8_from_path(seed_dir),
+             "--key", "0:" + to_hex(key0),
+             "--json"},
+            &out, true);
+        check(rc == 0, ("casvfs_cli scrub failed: " + out).c_str());
+        check(out.find("\"volumes_scanned\": 1") != std::string::npos,
+              ("cli scrub JSON missing volumes_scanned: " + out).c_str());
+        check(out.find("\"volumes_truncated\": 0") != std::string::npos,
+              ("cli scrub JSON missing volumes_truncated: " + out).c_str());
+        check(out.find("\"chunks_corrupt\": 1") != std::string::npos,
+              ("cli scrub JSON expected 1 dead corrupt frame still on disk: " + out).c_str());
+        check(out.find("\"indexed_chunks\":") != std::string::npos,
+              ("cli scrub JSON missing indexed_chunks: " + out).c_str());
+    }
+
+    fs::remove_all(root, ec);
+    std::cout << "[PASS] test_scrub_tail_cancel_busy_seed_c_api_and_cli\n";
+}
+
 int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
@@ -19374,6 +19976,8 @@ int main() {
     test_same_channel_dag_parallel_reparent_and_retain();
     test_dag_prev_version_and_leaf_gate_boundaries();
     test_cli_help_and_missing_args();
+    test_scrub_mid_volume_corruption_and_targeted_repair();
+    test_scrub_tail_cancel_busy_seed_c_api_and_cli();
     std::cout << "ALL CASVFS TESTS PASSED!\n";
     return 0;
 }

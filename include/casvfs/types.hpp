@@ -95,7 +95,9 @@ constexpr size_t kChunkRefWireBytes = 4 + 4 + 1;
 // 16-byte chunk that declares raw_len = 0xFFFFFFFF makes a reader allocate 4 GiB. That needs no
 // key at all - key_id 0 is the public envelope key - so it is a decompression bomb reachable by
 // anyone who can serve a manifest, corrupt one on disk, or hold a mirror.
-constexpr uint32_t kMaxChunkRawBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kMaxChunkRawBytes    = 64u * 1024u * 1024u;
+// Upper bound on one chunk's ciphertext size: max raw payload + AEAD nonce(12) + tag(16) + margin.
+constexpr uint32_t kMaxChunkCipherBytes = kMaxChunkRawBytes + 64u;
 
 // Upper bounds for whole-file reads of serialized metadata (manifests, patches, local volume
 // index). Generous for multi-hundred-thousand-file releases while preventing unbounded allocation
@@ -217,6 +219,27 @@ struct GcStats {
     // Writable-layer chunks that the read-only seed already serves. They are treated as dead
     // regardless of the live set, because the seed makes them pure duplication.
     uint64_t chunks_in_seed = 0;
+};
+
+// Local volume scrub / corruption-repair execution statistics
+struct ScrubStats {
+    uint32_t volumes_scanned   = 0;
+    uint32_t volumes_truncated = 0; // Only volumes with an unrecoverable corrupt/partial tail
+    uint64_t chunks_checked    = 0; // Frames checked (both valid and corrupt)
+    uint64_t chunks_valid      = 0; // Frames passing both CRC32 and BLAKE3 and retained in index
+    uint64_t chunks_corrupt    = 0; // Corrupt frames/regions evicted from index
+    uint64_t bytes_scanned     = 0;
+    uint64_t bytes_corrupt     = 0; // Total bytes in corrupt frames/regions
+    uint32_t ext_files_removed = 0; // Size-mismatched files cleaned under <storage_dir>/ext/
+};
+
+// Periodic progress snapshot reported during VolumeStore::scrub_volumes() / CasVfs::scrub_store()
+struct ScrubProgress {
+    uint32_t volumes_done   = 0;
+    uint32_t volumes_total  = 0;
+    uint64_t bytes_scanned  = 0;
+    uint64_t bytes_total    = 0;
+    uint64_t chunks_corrupt = 0;
 };
 
 std::string to_hex(const Hash32& h);
