@@ -2020,15 +2020,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // Zstd-compressed digest sidecar in meta_dir ("<manifest_rel_path>.md5.zst"). Written after
-    // the manifest so a reader that finds it can always find the manifest it describes.
-    //
-    // Plaintext format is one "md5<TAB>path" per line, compressed with zstd so large 200k-file
-    // release tables shrink dramatically while remaining readable by standard zstd tools.
+    // Stage the version-scoped digest cache before changing the published release.
+    StagedArtifact sidecar;
+    sidecar.final_path = join_layout_path(meta_dir, md5_sidecar_rel_path(opts.path_layout, opts.version));
+    if (!ensure_parent_dir(sidecar.final_path, out_error)) return false;
     {
-        const std::string md5_path =
-            join_layout_path(meta_dir, md5_sidecar_rel_path(opts.path_layout, opts.version));
-        if (!ensure_parent_dir(md5_path, out_error)) return false;
         std::string body;
         body.reserve(publish_md5.size() * 72);
         for (const auto& kv : publish_md5) {
@@ -2046,16 +2042,30 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             out_error = "Failed to compress digest sidecar: " + std::string(ZSTD_getErrorName(csize));
             return false;
         }
-        if (!VolumeStore::atomic_write_file(md5_path, comp.data(), csize)) {
-            out_error = "Failed to write the digest sidecar: " + md5_path;
+        sidecar.stage_path = VolumeStore::staging_path_for(sidecar.final_path);
+        if (!VolumeStore::atomic_write_file(sidecar.stage_path, comp.data(), csize)) {
+            out_error = "Failed to write the digest sidecar: " + sidecar.final_path;
             return false;
         }
     }
 
-    // Publish the release pointer only after all required sidecars are durable.
     const std::string idx_path = release_index_path(meta_dir, opts.path_layout, opts.version);
     if (!ensure_parent_dir(idx_path, out_error)) return false;
     const std::string idx_body = detail::build_release_index(opts, out_report);
+
+    // A repack reuses the same cache name. Invalidate the old cache durably so
+    // interruption on either side of the release rename only costs a full reread.
+    const auto old_sidecar = fsutf8::path_from_utf8(sidecar.final_path);
+    if (fs::exists(old_sidecar, ec)) {
+        if (!fs::is_regular_file(old_sidecar, ec) || !fs::remove(old_sidecar, ec) ||
+            !VolumeStore::fsync_directory(fsutf8::utf8_from_path(old_sidecar.parent_path()))) {
+            out_error = "Failed to invalidate the digest sidecar: " + sidecar.final_path;
+            return false;
+        }
+    } else if (ec) {
+        out_error = "Cannot check the digest sidecar: " + sidecar.final_path;
+        return false;
+    }
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {
@@ -2063,6 +2073,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         return false;
     }
     out_report.release_index_path = idx_path;
+    // The release is committed. A missing cache only disables carry-over on the next run.
+    std::string cache_error;
+    if (!commit_artifact(sidecar, cache_error)) {
+        std::fprintf(stderr, "warning: %s\n", cache_error.c_str());
+    }
     return true;
 }
 

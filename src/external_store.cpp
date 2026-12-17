@@ -365,6 +365,8 @@ std::string extract_safe_ext(std::string_view virtual_path) {
             return {};
         }
     }
+    // The directory scanner and GC reserve this suffix for incomplete downloads.
+    if (out == ".part") return {};
     return out;
 }
 

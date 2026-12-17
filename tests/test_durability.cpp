@@ -320,6 +320,16 @@ int main() {
         std::string err;
         check(run_ingest(io, ir, err), "External durability ingest failed");
 
+        // The release rename can succeed even when the directory sync fails.
+        // Neither the previous nor the staged cache is safe to use in that case.
+        io.reuse_same_version = true;
+        fail_after_rename = ir.release_index_path;
+        check(!run_ingest(io, ir, err), "Repack ignored release directory sync failure");
+        fail_after_rename.clear();
+        check(!fs::exists(fs::path(io.output_dir) / md5_sidecar_rel_path(io.version)),
+              "Uncertain release retained a version-scoped digest cache");
+        check(run_ingest(io, ir, err), "Retry after failed release sync failed");
+
         Manifest m{};
         check(load_manifest_file(ir.manifest_path, m), "External durability load manifest failed");
         ReleaseTarget target{};

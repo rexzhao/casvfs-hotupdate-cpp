@@ -10556,6 +10556,21 @@ void test_incremental_rebind_and_offlock_fallback() {
         {
             CasVfs::UpdateSessionGuard session(vfs);
             check(vfs.commit_downloaded_chunks(raw_c), "direct commit of s/c.bin failed");
+            // All readers must observe the same completed download, even if another
+            // thread publishes the refreshed table between lookup and rebind.
+            std::atomic<int> waiting{0};
+            std::vector<std::thread> readers;
+            for (int i = 0; i < 4; ++i) {
+                readers.emplace_back([&] {
+                    ++waiting;
+                    while (waiting < 4) std::this_thread::yield();
+                    auto h = vfs.open("s/c.bin");
+                    uint8_t byte = 0;
+                    check(h && vfs.read_at(*h, 0, &byte, 1) == 1 && byte == b_c[0],
+                          "concurrent first open lost the refreshed binding");
+                });
+            }
+            for (auto& reader : readers) reader.join();
         }
         check(vfs.is_file_ready("s/c.bin"), "off-lock fallback rebind must mark s/c.bin ready");
         check(!vfs.store().is_index_loaded(), "index must unload after off-lock fallback rebind");
@@ -11886,6 +11901,14 @@ void test_cli_custom_path_layout_end_to_end() {
                         "--file", "ab/c.bin", "--out", dumped.string()}, &out, true) == 0,
           ("dump after custom-layout sync failed: " + out).c_str());
     check(read_file(dumped) == c_v102, "dumped file bytes mismatch");
+
+    // Missing digests in the release's metadata directory must not select stale CDN digests.
+    fs::remove(meta_dir / "v102" / "digests.md5.zst");
+    write_file(cdn_dir / "v102" / "digests.md5.zst", read_file(meta_dir / "v100/digests.md5.zst"));
+    check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
+                        "--meta-dir", meta_str, "--version", "103", "--file-list", fl101.string()},
+                  &out, false) == 0 && out.find("Previous digests:") == std::string::npos,
+          "loaded digests from a different metadata root");
 
     // CLI override: invalid --pack-path must fail cleanly.
     check(run_cli(exe, {"pack", at_common, "--in", src_str, "--out", cdn_str,
@@ -17495,6 +17518,7 @@ void test_external_direct_write_and_transparent_read() {
     };
     write_file(root / "src/movies/ch1/intro.MP4", mp4_data);
     write_file(root / "src/movies/empty.mp4", empty_mp4);
+    write_file(root / "src/movies/clip.PART", {1, 2, 3});
     write_file(root / "src/data/normal.bin", bin_data);
 
     IngestOptions opt{};
@@ -17525,7 +17549,7 @@ void test_external_direct_write_and_transparent_read() {
     check(bin_entry != nullptr && !bin_entry->chunks.empty(), "bin must have chunks");
 
     ExternalRule ext_rule{};
-    ext_rule.path_globs = {"**/*.MP4", "**/*.mp4"};
+    ext_rule.path_globs = {"**/*.MP4", "**/*.mp4", "**/*.PART"};
 
     VfsConfig cfg{};
     cfg.storage_dir           = (root / "store").string();
@@ -17587,6 +17611,11 @@ void test_external_direct_write_and_transparent_read() {
     check(vfs.is_file_ready("movies/ch1/intro.MP4"), "external mp4 must report ready");
     check(vfs.file_missing_bytes("movies/ch1/intro.MP4") == 0, "external mp4 missing bytes == 0");
     check(vfs.is_file_ready("movies/empty.mp4"), "empty external mp4 must report ready");
+    std::string part_path;
+    check(vfs.get_external_path("movies/clip.PART", part_path), "final file mistaken for a partial");
+    vfs.run_gc();
+    check(fs::is_regular_file(part_path) && read_file(part_path) == std::vector<uint8_t>({1, 2, 3}),
+          "GC removed a finalized .PART asset");
 
     std::string mp4_os_path;
     check(vfs.get_external_path("movies/ch1/intro.MP4", mp4_os_path), "get_external_path mp4");
@@ -20036,6 +20065,22 @@ void test_repair_and_release_regressions() {
           "release was published despite failed sidecar");
     fs::remove(md5);
     check(run_ingest(opts, report, err), "publish after sidecar failure");
+#if defined(_WIN32)
+    const auto release = cdn / release_rel_path(opts.path_layout, 1);
+    const auto original = read_file(release);
+    HANDLE held = CreateFileW(release.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "hold release index during repack");
+    opts.reuse_same_version = true;
+    opts.expected_md5[path] = std::string(32, 'b');
+    write_file(root / "input" / path, b.plaintext);
+    IngestReport failed{};
+    const bool published = run_ingest(opts, failed, err);
+    CloseHandle(held);
+    check(!published && read_file(release) == original, "failed repack changed the release");
+    check(!fs::exists(md5) && fs::is_empty(md5.parent_path()),
+          "failed repack left new digests paired with the old release or leaked staging files");
+#endif
     const auto cli = cli_bin();
     if (!cli.empty()) {
         check(run_cli(cli, {"verify", "--cdn", cdn.string(), "--manifest", "1"}) == 0,

@@ -1225,19 +1225,22 @@ int cmd_pack(int argc, char** argv) {
             if (!opts.reuse_same_version && pm.version == opts.version) continue;
             newest_version = std::max(newest_version, pm.version);
         }
-        if (newest_version != 0) {
-            std::vector<std::string> search_dirs;
-            if (!opts.meta_dir.empty()) search_dirs.push_back(opts.meta_dir);
-            if (!opts.output_dir.empty()) search_dirs.push_back(opts.output_dir);
+        const auto release = channel_releases.find(newest_version);
+        if (release != channel_releases.end()) {
+            // A missing cache after an interrupted repack must not fall back to
+            // another metadata root's digests for the same version number.
+            const auto rel = casvfs::release_rel_path(opts.path_layout, newest_version);
             const std::string zst_rel = casvfs::md5_sidecar_rel_path(opts.path_layout, newest_version);
             std::string side;
-            for (const auto& dir : search_dirs) {
+            for (const auto& dir : {eff_meta, opts.output_dir}) {
+                if (casvfs::fsutf8::path_from_utf8(casvfs::join_layout_path(dir, rel)) !=
+                    casvfs::fsutf8::path_from_utf8(release->second)) continue;
                 std::error_code sec;
                 const std::string zst_cand = casvfs::join_layout_path(dir, zst_rel);
                 if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(zst_cand), sec)) {
                     side = zst_cand;
-                    break;
                 }
+                break;
             }
             if (!side.empty()) {
                 const long loaded = casvfs::read_digest_sidecar(side, opts.previous_md5);

@@ -960,8 +960,9 @@ void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened) const
 }
 
 bool CasVfs::ensure_fresh_binding_for_missing() const {
-    // Snapshot lightweight state under shared_lock, then perform all disk I/O, decryption and
-    // table construction OFF state_mu_ so concurrent open()/read_at()/file_size() never block.
+    // Only one reader rebuilds a stale table. Waiters recheck it before doing any I/O.
+    // Reads of already bound chunks never take this lock.
+    std::lock_guard<std::mutex> rebind_lock(rebind_mu_);
     uint64_t expected_gen = 0;
     uint32_t snap_version = 0;
     uint32_t snap_base_version = 0;
@@ -971,10 +972,11 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     Keyring snap_keyring;
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
-        if (!has_current_release_ || !table_ || !table_->has_missing_chunks) return false;
-        if (store_.commit_epoch() == table_->bound_commit_epoch &&
-            ext_commit_epoch_.load(std::memory_order_acquire) == table_->bound_ext_epoch) {
-            return false;
+        if (!has_current_release_ || !table_) return false;
+        if (!table_->has_missing_chunks ||
+            (store_.commit_epoch() == table_->bound_commit_epoch &&
+             ext_commit_epoch_.load(std::memory_order_acquire) == table_->bound_ext_epoch)) {
+            return true; // Another thread refreshed the binding. Retry the lookup.
         }
         expected_gen      = table_->table_generation;
         snap_version      = current_version_;
@@ -1017,12 +1019,12 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
 
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
-        if (!has_current_release_ || !table_ ||
-            table_->table_generation != expected_gen ||
+        if (!has_current_release_ || !table_) return false;
+        if (table_->table_generation != expected_gen ||
             current_version_ != snap_version ||
             current_base_version_ != snap_base_version ||
             current_manifest_image_hash_ != snap_hash) {
-            return false;
+            return true; // Discard this snapshot and look up the path in the newer view.
         }
         new_snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
         table_ = std::move(new_snap);

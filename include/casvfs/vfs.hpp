@@ -693,9 +693,10 @@ private:
     mutable VolumeStore store_;
     mutable ChunkLruCache cache_;
 
-    // Lock order: update_mu_ -> session_mu_ -> state_mu_ -> VolumeStore's mutex.
+    // Lock order: update_mu_ -> session_mu_ -> rebind_mu_ -> state_mu_ -> VolumeStore's mutex.
     // update_mu_ spans all commit phases and the complete GC mark/sweep transaction.
     mutable std::mutex update_mu_;
+    mutable std::mutex rebind_mu_; // Serialize off-lock rebuilds for missing chunks.
     bool manifest_persistence_uncertain_ = false; // guarded by update_mu_
     bool init_failed_ = false; // guarded by update_mu_
     mutable std::shared_mutex state_mu_;
