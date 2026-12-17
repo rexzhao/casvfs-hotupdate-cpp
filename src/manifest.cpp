@@ -155,7 +155,8 @@ bool validate_plan_against_pack_table(const std::vector<PackVolumeEntry>& pack_t
     for (const auto& dp : download_plan) {
         if (dp.remote_pack_idx >= pack_table.size()) return false;
         const uint64_t vol_size = pack_table[dp.remote_pack_idx].byte_size;
-        if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) return false;
+        if (dp.comp_len > kMaxChunkCipherBytes || dp.comp_len > vol_size ||
+            dp.remote_offset > vol_size - dp.comp_len) return false;
     }
     return true;
 }
@@ -239,7 +240,8 @@ bool read_envelope_shard(BinReader& r,
         }
         if (dp.remote_pack_idx >= pack_table.size()) return false;
         const uint64_t vol_size = pack_table[dp.remote_pack_idx].byte_size;
-        if (dp.comp_len > vol_size || dp.remote_offset > vol_size - dp.comp_len) return false;
+        if (dp.comp_len > kMaxChunkCipherBytes || dp.comp_len > vol_size ||
+            dp.remote_offset > vol_size - dp.comp_len) return false;
     }
 
     uint32_t blob_len = 0;

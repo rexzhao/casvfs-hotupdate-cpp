@@ -2020,18 +2020,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         }
     }
 
-    // The release index stays in meta_dir and records the relative directory of the CDN artifacts.
-    const std::string idx_path = release_index_path(meta_dir, opts.path_layout, opts.version);
-    if (!ensure_parent_dir(idx_path, out_error)) return false;
-    const std::string idx_body = detail::build_release_index(opts, out_report);
-    if (!VolumeStore::atomic_write_file(idx_path,
-                                        reinterpret_cast<const uint8_t*>(idx_body.data()),
-                                        idx_body.size())) {
-        out_error = "Failed to write release index: " + idx_path;
-        return false;
-    }
-    out_report.release_index_path = idx_path;
-
     // Zstd-compressed digest sidecar in meta_dir ("<manifest_rel_path>.md5.zst"). Written after
     // the manifest so a reader that finds it can always find the manifest it describes.
     //
@@ -2063,6 +2051,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             return false;
         }
     }
+
+    // Publish the release pointer only after all required sidecars are durable.
+    const std::string idx_path = release_index_path(meta_dir, opts.path_layout, opts.version);
+    if (!ensure_parent_dir(idx_path, out_error)) return false;
+    const std::string idx_body = detail::build_release_index(opts, out_report);
+    if (!VolumeStore::atomic_write_file(idx_path,
+                                        reinterpret_cast<const uint8_t*>(idx_body.data()),
+                                        idx_body.size())) {
+        out_error = "Failed to write release index: " + idx_path;
+        return false;
+    }
+    out_report.release_index_path = idx_path;
     return true;
 }
 

@@ -214,29 +214,35 @@ std::string cdn_pack_path(const std::string& cdn_dir, const casvfs::PathLayout& 
 // Manifests are content-addressed (manifest/<32hex>.bin), so a bare version number is resolved
 // through release/release_v<version>.json (in --meta-dir then --cdn) -> manifest.blake3[0..15] ->
 // manifest/<hash>.bin under --cdn. Anything that is not all digits is passed through untouched.
-std::string resolve_manifest_arg(const std::string& arg,
-                                 const std::string& cdn_dir,
-                                 const std::string& meta_dir,
-                                 const casvfs::PathLayout& layout,
-                                 std::string& err) {
-    err.clear();
-    if (arg.empty()) return arg;
-
+bool load_manifest_arg(const std::string& arg, const std::string& cdn_dir,
+                       const std::string& meta_dir, const casvfs::PathLayout& layout,
+                       casvfs::Manifest& out) {
     uint32_t version = 0;
-    if (!parse_u32(arg, version)) return arg;  // not a number: a path, as before
+    if (!parse_u32(arg, version)) return load_manifest_or_explain(arg, out, layout, cdn_dir);
 
-    std::string resolved;
+    casvfs::detail::ReleaseIndexData idx{};
+    std::string path, err;
     if (!casvfs::detail::resolve_manifest_path_for_version(cdn_dir, meta_dir, layout, version,
-                                                           resolved, err)) {
-        return {};
+                                                          path, err, &idx)) {
+        std::cerr << err << "\n";
+        return false;
     }
-    std::error_code ec;
-    if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(resolved), ec) || ec) {
-        err = "Manifest for version " + std::to_string(version) +
-              " (referenced by release index) is missing on disk: " + resolved;
-        return {};
+    // Authenticate and parse the very same bytes, even if the CDN path changes concurrently.
+    std::ifstream in(casvfs::fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
+    if (!in || idx.manifest_bytes > casvfs::kMaxManifestFileBytes ||
+        in.tellg() != static_cast<std::streamoff>(idx.manifest_bytes)) {
+        std::cerr << "Missing manifest or size mismatch for v" << version << ": " << path << "\n";
+        return false;
     }
-    return resolved;
+    std::vector<uint8_t> bytes(static_cast<size_t>(idx.manifest_bytes));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())) ||
+        casvfs::blake3_hash(bytes.data(), bytes.size()) != idx.manifest_blake3 ||
+        !casvfs::deserialize_manifest(bytes.data(), bytes.size(), out) || out.version != version) {
+        std::cerr << "Manifest integrity or version mismatch for v" << version << ": " << path << "\n";
+        return false;
+    }
+    return true;
 }
 
 void print_opt(std::ostream& os, const char* spec, const char* desc, size_t col_width = 32) {
@@ -496,7 +502,8 @@ void print_rebuild_index_help(std::ostream& os, const char* prog) {
 
 void print_scrub_help(std::ostream& os, const char* prog) {
     os << "Usage: " << prog << " scrub --store <dir> [options]\n"
-       << "Scan writable vol_XXXX.dat volumes, evict corrupt chunks from local_index.bin, and preserve healthy data.\n\n"
+       << "Scan writable vol_XXXX.dat volumes, evict corrupt chunks from local_index.bin, and preserve healthy data.\n"
+       << "Unlocked ext/ files with damaged data or missing .auth.bin metadata may need re-download.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
     print_opt(os, "--seed-dir <dir>", "Read-only seed store directory mounted underneath --store");
@@ -580,9 +587,7 @@ struct ReleaseRefs {
 
 // Defined further down, next to the retention tooling it was written for; the pack
 // summary needs it to print which packs a release still references.
-bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
-                          const casvfs::PathLayout& layout,
-                          bool check_hash, ReleaseRefs& out, std::string& err);
+void collect_release_refs(const casvfs::Manifest& manifest, ReleaseRefs& out);
 bool stream_blake3_file(const std::string& path, casvfs::Hash32& out_hash, uint64_t& out_size,
                         std::string& err);
 
@@ -1359,9 +1364,9 @@ int cmd_pack(int argc, char** argv) {
     const std::string refs_source = rep.manifest_path;
     if (!refs_source.empty()) {
         ReleaseRefs refs{};
-        std::string refs_err;
-        if (collect_release_refs(refs_source, opts.output_dir, opts.path_layout, false, refs,
-                                 refs_err)) {
+        casvfs::Manifest published{};
+        if (load_manifest_or_explain(refs_source, published, opts.path_layout, opts.output_dir)) {
+            collect_release_refs(published, refs);
             std::vector<casvfs::PackHash16> packs;
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
             std::sort(packs.begin(), packs.end());
@@ -1707,17 +1712,9 @@ int cmd_plan(int argc, char** argv) {
     // store already has mounted, and an empty --manifest is not an error there. A bare version
     // number is resolved through the layout, so the caller does not have to know where the
     // manifest lives.
-    std::string manifest_resolve_err;
-    const std::string resolved_manifest =
-        resolve_manifest_arg(manifest_path, targs.cdn_dir, targs.meta_dir, targs.path_layout,
-                             manifest_resolve_err);
-    if (!manifest_resolve_err.empty()) {
-        std::cerr << manifest_resolve_err << "\n";
-        return 1;
-    }
     casvfs::Manifest release{};
-    if (!resolved_manifest.empty() &&
-        !load_manifest_or_explain(resolved_manifest, release, targs.path_layout, targs.cdn_dir)) {
+    if (!manifest_path.empty() &&
+        !load_manifest_arg(manifest_path, targs.cdn_dir, targs.meta_dir, targs.path_layout, release)) {
         return 1;
     }
 
@@ -2061,17 +2058,7 @@ int cmd_sync(int argc, char** argv) {
     casvfs::Manifest release{};
     // A bare version number is resolved through the layout templates against --cdn, so the caller
     // names a release instead of reproducing where this particular project files its manifests.
-    {
-        std::string resolve_err;
-        const std::string resolved =
-            resolve_manifest_arg(manifest_path, cdn_dir, targs.meta_dir, targs.path_layout,
-                                 resolve_err);
-        if (!resolve_err.empty()) {
-            std::cerr << resolve_err << "\n";
-            return 1;
-        }
-        if (!load_manifest_or_explain(resolved, release, targs.path_layout, cdn_dir)) return 1;
-    }
+    if (!load_manifest_arg(manifest_path, cdn_dir, targs.meta_dir, targs.path_layout, release)) return 1;
     casvfs::Manifest target = release;
 
     casvfs::VfsConfig cfg{};
@@ -2495,16 +2482,7 @@ int cmd_activate(int argc, char** argv) {
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     casvfs::Manifest release{};
-    {
-        std::string resolve_err;
-        const std::string resolved =
-            resolve_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, resolve_err);
-        if (!resolve_err.empty()) {
-            std::cerr << resolve_err << "\n";
-            return 1;
-        }
-        if (!load_manifest_or_explain(resolved, release, layout, cdn_dir)) return 1;
-    }
+    if (!load_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, release)) return 1;
     casvfs::Manifest m = release;
     // Readiness is this command's policy, not the library's: activate_manifest authenticates the
     // manifest and mounts it, and deliberately says nothing about which chunks are on disk (a
@@ -2926,15 +2904,7 @@ int cmd_diff_dedup(int argc, char** argv) {
 // Path layout templates live in include/casvfs/path_layout.hpp and are shared with
 // src/ingest.cpp via src/pack_name.hpp so packer, retain and verify can never drift apart.
 
-bool collect_release_refs(const std::string& manifest_path, const std::string& cdn_dir,
-                          const casvfs::PathLayout& layout,
-                          bool check_hash, ReleaseRefs& out, std::string& err) {
-    (void)check_hash;
-    casvfs::Manifest manifest{};
-    if (!load_manifest_or_explain(manifest_path, manifest, layout, cdn_dir)) {
-        err = "cannot load " + manifest_path;
-        return false;
-    }
+void collect_release_refs(const casvfs::Manifest& manifest, ReleaseRefs& out) {
     out.version = manifest.version;
     for (const auto& sh : manifest.shards) {
         for (const auto& dp : sh.download_plan) {
@@ -2950,7 +2920,6 @@ bool collect_release_refs(const std::string& manifest_path, const std::string& c
             need.end = std::max<uint64_t>(need.end, end);
         }
     }
-    return true;
 }
 
 bool stream_blake3_file(const std::string& path, casvfs::Hash32& out_hash, uint64_t& out_size,
@@ -3674,31 +3643,15 @@ int cmd_verify(int argc, char** argv) {
             return 1;
         }
     }
-    {
-        uint32_t bare_ver = 0;
-        const bool is_bare_version = parse_u32(manifest_path, bare_ver);
-        if (cdn_dir.empty() && !is_bare_version) {
-            cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
-        }
-        std::string resolve_err;
-        const std::string resolved =
-            resolve_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, resolve_err);
-        if (!resolve_err.empty()) {
-            std::cerr << resolve_err << "\n";
-            return 1;
-        }
-        manifest_path = resolved;
-        if (cdn_dir.empty()) {
-            cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
-        }
+    uint32_t bare_ver = 0;
+    if (cdn_dir.empty() && !parse_u32(manifest_path, bare_ver)) {
+        cdn_dir = casvfs::infer_root_from_manifest_path(layout, manifest_path);
     }
-
+    casvfs::Manifest manifest{};
+    if (!load_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, manifest)) return 1;
+    if (cdn_dir.empty()) cdn_dir = meta_dir;
     ReleaseRefs refs{};
-    std::string refs_err;
-    if (!collect_release_refs(manifest_path, cdn_dir, layout, true, refs, refs_err)) {
-        std::cerr << "verify FAILED: " << refs_err << "\n";
-        return 1;
-    }
+    collect_release_refs(manifest, refs);
     const auto& uses = refs.packs;
 
     std::cout << "Manifest v" << refs.version << ": " << uses.size() << " pack volume(s) in "

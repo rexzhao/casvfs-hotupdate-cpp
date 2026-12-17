@@ -230,7 +230,7 @@ struct ScrubStats {
     uint64_t chunks_corrupt    = 0; // Corrupt frames/regions evicted from index
     uint64_t bytes_scanned     = 0;
     uint64_t bytes_corrupt     = 0; // Total bytes in corrupt frames/regions
-    uint32_t ext_files_removed = 0; // Size-mismatched files cleaned under <storage_dir>/ext/
+    uint32_t ext_files_removed = 0; // Corrupt or unverifiable files removed under <storage_dir>/ext/
 };
 
 // Periodic progress snapshot reported during VolumeStore::scrub_volumes() / CasVfs::scrub_store()

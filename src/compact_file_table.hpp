@@ -733,6 +733,7 @@ struct OpenEntryBox {
     uint64_t                    key_epoch          = 0;
     bool                        has_key_id         = false;
     bool                        is_external        = false;
+    bool                        invalidated        = false;
     std::string                 ext_name;
     std::string                 ext_os_path;
     std::shared_ptr<const void> ext_read_handle;

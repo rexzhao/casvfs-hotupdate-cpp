@@ -187,6 +187,10 @@ public:
     const Hash32& seed_fingerprint() const noexcept { return seed_fingerprint_; }
 
 private:
+    friend class CasVfs;
+    void exclude_indexed_locations(std::unordered_set<GcLocKey, GcLocKeyHash>& locations) const;
+    bool repair_pending_ = false;
+    uint64_t mutation_epoch_ = 0; // guarded by mu_, including across unlocked scrub callbacks
     // Requires mu_ (shared for readers, exclusive for GC).
     bool read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
     // Reads through a cached per-volume read handle. The handle is invalidated by

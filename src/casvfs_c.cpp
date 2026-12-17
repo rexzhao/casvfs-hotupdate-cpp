@@ -1469,7 +1469,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_scrub_store(
         }
         if (!ok) {
             return fail(CASVFS_ERR_IO,
-                        "scrub failed due to a volume read, truncation, or index persistence error");
+                        "scrub failed during storage repair or manifest refresh, or a concurrent write invalidated the scan");
         }
         return CASVFS_OK;
     CASVFS_GUARD_END

@@ -68,6 +68,7 @@ struct PartMeta {
     uint64_t             raw_size    = 0;
     uint32_t             chunk_count = 0;
     std::vector<uint8_t> bitset; // bit i == 1 means chunk i has been durably written to .part
+    std::vector<Hash32> tags; // keyed plaintext digests bound to the manifest chunk IDs
 
     void init(uint32_t kid, const FileFp16& fp, uint64_t rsize, uint32_t ccount);
     bool has_chunk(uint32_t idx) const noexcept;
@@ -76,6 +77,9 @@ struct PartMeta {
     uint32_t present_count() const noexcept;
 };
 
+Hash32 plaintext_tag(const Key32& key, const ChunkRef& chunk, const std::vector<uint8_t>& plain);
+bool verify_external_chunks(const std::string& path, const Key32& key,
+                            const std::vector<ChunkRef>& chunks, const PartMeta& meta);
 bool load_part_meta(const std::string& meta_path, PartMeta& out);
 bool load_validated_part_meta(const std::string& storage_dir,
                               const std::string& ext_name,

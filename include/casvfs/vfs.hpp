@@ -115,12 +115,8 @@ struct ReleaseTarget {
     // Base CMNF fmt 13 Manifest (version == 0 means empty).
     Manifest                   base;
     // Digest of `base` as it was read off the wire, when the caller knows it.
-    //
-    // A re-pack of the same version produces a different base with the same version, the same
-    // shard count and the same patch count, so the cached keyless merge must compare content, not
-    // shape. Left zero by callers that only hold a Manifest (activate_manifest, hand-built
-    // targets); the cached-merge comparison then falls back to version and counts, which is why
-    // resolve_target_cached's cache slot must stay bound to one immutable target.
+    // Leave zero for hand-built targets to hash the canonical image on demand.
+    // Clear this field if the base is modified.
     Hash32                     base_digest{};
     // Contiguous CPAT fmt 4 shard-delta patch chain starting at `base`.
     std::vector<PatchManifest> patches;
@@ -509,7 +505,7 @@ public:
     // Maintenance & diagnostics
     bool rebuild_index();
     // Scans writable vol_XXXX.dat volumes, evicts corrupt chunks from local_index.bin while
-    // preserving healthy data, cleans size-mismatched writable ext/ files, clears plaintext cache,
+    // preserving healthy data, cleans corrupt or unverifiable writable ext/ files, clears plaintext cache,
     // and refreshes the mounted file table. Never modifies seed_dir.
     // Refuses with *out_rejected_busy = true while an update session is active.
     bool scrub_store(ScrubStats& out_stats,
@@ -558,11 +554,16 @@ public:
     const ChunkLruCache& cache() const noexcept { return cache_; }
 
 private:
+    bool matches_mounted_locked(const ReleaseTarget& target, const Hash32& digest) const;
+    void discard_file_table_locked();
+    bool refresh_after_repair_locked(ScrubStats* scrub);
     // Reads a persisted manifest back from current_manifest_source_path_.
     bool load_current_manifest_locked(Manifest& out) const;
     bool save_release_file(const std::string& path, const Manifest& manifest);
-    bool rebuild_file_table_locked() const;
-    void rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const;
+    bool rebuild_file_table_locked(ScrubStats* scrub = nullptr) const;
+    bool rebuild_file_table_from_manifest_locked(const Manifest& base_manifest,
+                                                 ScrubStats* scrub = nullptr) const;
+    bool scrub_external_locked(const std::vector<CompactEnvelopeData>& shards, ScrubStats& stats) const;
     bool ensure_fresh_binding_for_missing() const;
     // Already-decrypted shards of a single unified CMNF fmt 13 Manifest.
     struct CompactOpenedManifest {

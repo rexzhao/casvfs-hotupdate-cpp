@@ -7245,8 +7245,8 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         {make_chunk_id(0x02), 1u, 127ull, 127u},
         {make_chunk_id(0x03), 2u, 16384ull, 65536u},
         {make_chunk_id(0x04), 3u,
-         std::numeric_limits<uint64_t>::max() - std::numeric_limits<uint32_t>::max(),
-         std::numeric_limits<uint32_t>::max()},
+         std::numeric_limits<uint64_t>::max() - kMaxChunkCipherBytes,
+         kMaxChunkCipherBytes},
     };
 
     FileEntry fe{};
@@ -7313,6 +7313,11 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
     // 3. Invalid pack flags (unknown reserved bits), out-of-range remote_pack_idx, and offset+len
     //    exceeding pack byte_size are rejected by serializer.
     {
+        Manifest oversized = m;
+        oversized.shards[0].download_plan.back().remote_offset = 0;
+        oversized.shards[0].download_plan.back().comp_len = std::numeric_limits<uint32_t>::max();
+        check(serialize_manifest(oversized).empty(), "serializer accepted oversized ciphertext");
+
         Manifest bad_flags = m;
         bad_flags.pack_table[0].flags = 0x02;
         check(serialize_manifest(bad_flags).empty(),
@@ -7380,6 +7385,13 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         Manifest out{};
         check(deserialize_manifest(good_raw.data(), good_raw.size(), out),
               "hand-built valid CMNF manifest must parse");
+    }
+    {
+        // 64 MiB + 65 fits in the declared pack but exceeds the ciphertext limit.
+        auto raw = build_raw_manifest(kPackFlagSealed, 0x80, {0, 0, 0xc1, 0x80, 0x80, 0x20});
+        raw.insert(raw.begin() + 34, {0x80, 0x80, 0x40}); // pack size 128 MiB
+        Manifest out{};
+        check(!deserialize_manifest(raw.data(), raw.size(), out), "oversized comp_len accepted");
     }
 
     // 4. Malformed cases: reserved flag bits, pack_idx OOB, offset+len OOB, non-canonical varints,
@@ -17902,6 +17914,15 @@ void test_external_cross_version_chunk_reuse() {
         check(!miss_mp4.empty() && miss_mp4.size() < v2_mp4->chunks.size(),
               "v2 mp4 must reuse unchanged chunks from v1 ext/ file");
 
+        auto corrupt = v1_video;
+        corrupt.front() ^= 1;
+        write_file(v1_path, corrupt);
+        VolumeStore::CommitError error{};
+        check(!vfs.commit_downloaded_chunks_for_target(t2, fetch_dp(m2, miss_mp4), ext_rule, true, &error) &&
+              error.reason == VolumeStore::CommitFailure::CryptoOrCodec,
+              "cross-version copy accepted damaged plaintext");
+        write_file(v1_path, v1_video);
+
         // Now plan ALL of v2 (including normal_shared.bin which shares chunks with v1 ext/):
         // normal_shared.bin's chunks MUST still be planned because plaintext cannot go into vol.
         const auto miss_all = vfs.compute_missing_chunks_with_external_rule(t2, SyncFilter{}, ext_rule);
@@ -17936,6 +17957,7 @@ void test_external_cross_version_chunk_reuse() {
     // GC must remove old v1 external file and keep v2 external file.
     vfs.run_gc();
     check(!fs::exists(v1_path), "GC must remove obsolete v1 external file");
+    check(!fs::exists(v1_path + ".auth.bin"), "GC must remove obsolete integrity metadata");
     check(fs::exists(v2_path), "GC must keep active v2 external file");
 
     fs::remove_all(root, ec);
@@ -18478,7 +18500,7 @@ void test_external_review_regressions() {
         // Plant a truncated/corrupt file of the same ext name in storage_dir/ext/ (Regression #4).
         fs::path seed_a_file;
         for (const auto& e : fs::directory_iterator(seed_dir / "ext")) {
-            seed_a_file = e.path();
+            if (e.path().extension() == ".mp4") seed_a_file = e.path();
         }
         check(!seed_a_file.empty(), "seed/ext/ has a.mp4");
         const fs::path corrupt_writable_a = storage_dir / "ext" / seed_a_file.filename();
@@ -19849,7 +19871,192 @@ void test_scrub_tail_cancel_busy_seed_c_api_and_cli() {
     std::cout << "[PASS] test_scrub_tail_cancel_busy_seed_c_api_and_cli\n";
 }
 
+void test_repair_and_release_regressions() {
+    const fs::path root = test_temp_root() / "casvfs_repair_regressions";
+    fs::remove_all(root);
+    const auto a = make_test_version(1, 11);
+    const auto b = make_test_version(1, 22);
+    const auto c = make_test_version(2, 33);
+    auto init = [](CasVfs& v) {
+        check(v.init(), "repair init");
+        v.add_key(0, Key32{});
+    };
+    auto put = [](CasVfs& v, const TestVersion& t) {
+        CasVfs::UpdateSessionGuard session(v);
+        check(v.commit_downloaded_chunks({t.chunk}), "repair commit");
+    };
+    const std::string path = "asset.bin";
+    uint8_t byte = 0;
+    ScrubStats stats{};
+    for (int mode = 0; mode < 3; ++mode) {
+        CasVfs v({(root / std::to_string(mode)).string(), 4096, 0, {}});
+        init(v);
+        if (mode == 2) put(v, a);
+        check(v.activate_manifest(a.manifest), "mount original");
+        ReleaseTarget target{};
+        target.base = b.manifest;
+        {
+            CasVfs::UpdateSessionGuard session(v);
+            if (mode == 2) {
+                ExternalRule rule{};
+                rule.path_globs = {"*.bin"};
+                check(v.commit_downloaded_chunks_for_target(target, {b.chunk}, rule), "ext repack");
+            } else {
+                if (mode == 0) {
+                    check(!v.compute_missing_chunks(b.manifest).empty(), "plan repack");
+                } else {
+                    std::shared_ptr<TargetPlanCache> cache;
+                    std::shared_ptr<const ResolvedTargetCache> resolved;
+                    std::mutex mu;
+                    auto original = v.current_target();
+                    original.base_digest = {};
+                    check(!v.build_range_sync_plan_cached(original, cache, resolved, mu, {}).empty(),
+                          "warm original cache");
+                    const auto ranges = v.build_range_sync_plan_cached(target, cache, resolved, mu, {});
+                    check(ranges.size() == 1 && ranges[0].chunks.at(0).chunk_id == b.chunk.chunk_id,
+                          "repack reused an unrelated plan");
+                }
+                check(v.commit_downloaded_chunks({b.chunk}), "commit repack");
+            }
+        }
+        auto h = v.open(path);
+        check(h && (mode == 2 ? v.read_at(*h, 0, &byte, 1) == 1 && byte == 11
+                              : v.read_at(*h, 0, &byte, 1) < 0), "unactivated repack leaked into mount");
+    }
+
+    for (bool rebuild : {false, true}) {
+        const auto dir = root / (rebuild ? "rebuild" : "scrub");
+        CasVfs v({dir.string(), 4096, 0, {}});
+        init(v);
+        put(v, a);
+        check(v.activate_manifest(a.manifest), "mount before truncation");
+        auto h = v.open(path);
+        fs::resize_file(dir / "vol_0001.dat", 64);
+        check(rebuild ? v.rebuild_index() : v.scrub_store(stats), "repair failed");
+        put(v, c);
+        check(h && v.read_at(*h, 0, &byte, 1) < 0, "old handle read reused offset");
+        bool called = false;
+        check(v.scrub_store(stats, [&](const ScrubProgress&) {
+            called = true;
+            check(v.indexed_chunk_count() == 1 && v.begin_update_session(), "progress reentry");
+            return v.end_update_session();
+        }) && called, "reentrant progress callback");
+        check(!v.scrub_store(stats, [&](const ScrubProgress&) {
+            put(v, b);
+            return true;
+        }) && v.store().has_chunk(b.chunk.chunk_id), "scan overwrote a concurrent commit");
+    }
+
+    const auto restart = root / "restart";
+    const auto vol = restart / "vol_0001.dat";
+    const size_t frame = kVolumeFrameHeaderSize + a.chunk.ciphertext.size();
+    {
+        VolumeStore store({restart.string(), 4096, {}});
+        check(store.init() && store.append_and_commit_chunks({a.chunk, b.chunk, c.chunk}), "three frames");
+        auto bytes = read_file(vol);
+        bytes[frame + 40] ^= 1;
+        write_file(vol, bytes);
+        check(store.scrub_volumes(stats) && store.has_chunk(c.chunk.chunk_id), "middle damage");
+        std::ofstream(vol, std::ios::binary | std::ios::app) << "partial";
+    }
+    {
+        VolumeStore store({restart.string(), 4096, {}});
+        check(store.init() && store.has_chunk(c.chunk.chunk_id) && fs::file_size(vol) == 3 * frame,
+              "startup lost valid suffix");
+        auto bytes = read_file(vol);
+        bytes.back() ^= 1;
+        write_file(vol, bytes);
+        check(store.scrub_volumes(stats) && stats.volumes_truncated == 1 &&
+              fs::file_size(vol) == frame, "complete corrupt tail was retained");
+    }
+    {
+        const auto dir = root / "persist";
+        VolumeStore store({dir.string(), 4096, {}});
+        check(store.init() && store.append_and_commit_chunks({a.chunk, b.chunk}), "persist setup");
+        fs::resize_file(store.volume_path(1), frame + 10);
+        fs::rename(store.index_path(), dir / "old");
+        fs::create_directory(store.index_path());
+        check(!store.scrub_volumes(stats), "index replacement failure ignored");
+        fs::rename(store.index_path(), dir / "empty");
+        fs::rename(dir / "old", store.index_path());
+        store.unload_index();
+        check(!store.has_chunk(b.chunk.chunk_id) && !store.append_and_commit_chunks({c.chunk}),
+              "failed repair allowed stale index reload or append");
+        check(store.scrub_volumes(stats), "retry after failed repair");
+        std::vector<uint8_t> got;
+        check(store.append_and_commit_chunks({c.chunk}) &&
+              store.read_chunk_ciphertext(c.chunk.chunk_id, got) && got == c.chunk.ciphertext,
+              "append after failed repair used stale offset");
+    }
+
+    const auto dir = root / "ext";
+    std::string ext;
+    {
+        CasVfs v({dir.string(), 4096, 0, {}});
+        init(v);
+        put(v, a);
+        check(v.activate_manifest(a.manifest) && v.ensure_external(path, ext), "materialize");
+    }
+    fs::resize_file(ext, 1);
+    {
+        CasVfs v({dir.string(), 4096, 0, {}});
+        init(v);
+        check(v.scrub_store(stats) && stats.ext_files_removed == 1 && !fs::exists(ext),
+              "pre-existing truncated external file survived");
+        check(v.ensure_external(path, ext), "rematerialize");
+        check(v.scrub_store(stats) && !stats.ext_files_removed && fs::exists(ext),
+              "scrub discarded authenticated plaintext");
+        write_file(ext, b.plaintext);
+        check(v.scrub_store(stats) && stats.ext_files_removed == 1 && !fs::exists(ext),
+              "same-size external corruption survived");
+        check(v.ensure_external(path, ext), "rematerialize before key removal");
+        fs::rename(dir / "current_manifest.bin", dir / "unavailable");
+        v.remove_key(0);
+        check(!v.file_exists(path) && !v.open(path) && !v.get_external_path(path, ext),
+              "revocation retained inaccessible manifest's entries");
+        check(!v.scrub_store(stats), "scrub ignored failed table refresh");
+        fs::rename(dir / "unavailable", dir / "current_manifest.bin");
+        v.add_key(0, Key32{});
+        check(v.is_file_ready(path), "failed to recover after restoring manifest");
+    }
+
+    const auto cdn = root / "cdn";
+    IngestOptions opts{};
+    opts.input_dir = (root / "input").string();
+    opts.output_dir = cdn.string();
+    opts.version = 1;
+    opts.salt_id = 1;
+    opts.envelope_keys[0] = Key32{};
+    write_file(root / "input" / path, a.plaintext);
+    IngestReport report{};
+    std::string err;
+    const auto md5 = cdn / md5_sidecar_rel_path(opts.path_layout, 1);
+    fs::create_directories(md5);
+    check(!run_ingest(opts, report, err) && !fs::exists(cdn / release_rel_path(opts.path_layout, 1)),
+          "release was published despite failed sidecar");
+    fs::remove(md5);
+    check(run_ingest(opts, report, err), "publish after sidecar failure");
+    const auto cli = cli_bin();
+    if (!cli.empty()) {
+        check(run_cli(cli, {"verify", "--cdn", cdn.string(), "--manifest", "1"}) == 0,
+              "valid release verification");
+        auto bytes = read_file(report.manifest_path);
+        bytes[12] ^= 1; // same version and size, different salt ID and digest
+        write_file(report.manifest_path, bytes);
+        for (const std::string cmd : {"verify", "plan", "sync", "activate"}) {
+            std::vector<std::string> args{cmd, "--cdn", cdn.string(), "--manifest", "1"};
+            if (cmd != "verify") args.insert(args.end(), {"--store", (root / "client").string()});
+            std::string out;
+            check(run_cli(cli, args, &out) != 0 && out.find("mismatch") != std::string::npos,
+                  "misplaced manifest accepted or wrong diagnostic");
+        }
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_repair_and_release_regressions\n";
+}
+
 int main() {
+    test_repair_and_release_regressions();
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();

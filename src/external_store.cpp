@@ -158,7 +158,7 @@ namespace extstore {
 namespace {
 
 constexpr uint32_t kPartMetaMagic   = 0x54584543u; // "CEXT" little-endian
-constexpr uint32_t kPartMetaVersion = 1u;
+constexpr uint32_t kPartMetaVersion = 2u; // adds one authentication tag per chunk
 constexpr uint32_t kMaxPartChunks   = 16u * 1024u * 1024u;
 constexpr size_t   kPartMetaHeader  = 4 + 4 + 4 + 16 + 8 + 4; // 40 bytes
 
@@ -459,6 +459,7 @@ void PartMeta::init(uint32_t kid, const FileFp16& fp, uint64_t rsize, uint32_t c
     raw_size    = rsize;
     chunk_count = ccount;
     bitset.assign((static_cast<size_t>(ccount) + 7u) / 8u, 0u);
+    tags.assign(ccount, Hash32{});
 }
 
 bool PartMeta::has_chunk(uint32_t idx) const noexcept {
@@ -498,6 +499,31 @@ uint32_t PartMeta::present_count() const noexcept {
     return n;
 }
 
+Hash32 plaintext_tag(const Key32& key, const ChunkRef& chunk, const std::vector<uint8_t>& plain) {
+    static constexpr char domain[] = "casvfs:ext-plaintext-v1";
+    Blake3Hasher hash(key);
+    hash.update(reinterpret_cast<const uint8_t*>(domain), sizeof(domain) - 1);
+    hash.update(chunk.chunk_id.data(), chunk.chunk_id.size());
+    hash.update(&chunk.flags, 1);
+    hash.update(plain.data(), plain.size());
+    return hash.finalize();
+}
+
+bool verify_external_chunks(const std::string& path, const Key32& key,
+                            const std::vector<ChunkRef>& chunks, const PartMeta& meta) {
+    if (meta.tags.size() != chunks.size() || !meta.all_complete()) return false;
+    auto file = open_ext_read_handle(path);
+    if (!file) return false;
+    std::vector<uint8_t> plain;
+    for (size_t j = 0; j < chunks.size(); ++j) {
+        const auto& c = chunks[j];
+        plain.resize(c.raw_len);
+        if (!pread_ext_handle(*file, c.raw_offset, plain.data(), plain.size()) ||
+            plaintext_tag(key, c, plain) != meta.tags[j]) return false;
+    }
+    return true;
+}
+
 bool load_part_meta(const std::string& meta_path, PartMeta& out) {
     out = PartMeta{};
     std::ifstream ifs(fsutf8::path_from_utf8(meta_path), std::ios::binary | std::ios::ate);
@@ -528,7 +554,10 @@ bool load_part_meta(const std::string& meta_path, PartMeta& out) {
     if (ccount > kMaxPartChunks) return false;
 
     const size_t bitset_bytes = (static_cast<size_t>(ccount) + 7u) / 8u;
-    if (buf.size() != kPartMetaHeader + bitset_bytes + 4) return false;
+    const size_t tag_bytes = static_cast<size_t>(ccount) * sizeof(Hash32);
+    if (buf.size() != kPartMetaHeader + bitset_bytes + tag_bytes + 4) return false;
+    out.tags.resize(ccount);
+    if (tag_bytes) std::memcpy(out.tags.data(), buf.data() + kPartMetaHeader + bitset_bytes, tag_bytes);
 
     out.key_id      = kid;
     out.file_fp16   = fp;
@@ -620,9 +649,13 @@ bool load_validated_part_meta_compact(const std::string& storage_dir,
 
 bool save_part_meta_atomic(const std::string& meta_path, const PartMeta& meta) {
     const size_t bitset_bytes = (static_cast<size_t>(meta.chunk_count) + 7u) / 8u;
-    if (meta.bitset.size() != bitset_bytes) return false;
-
-    std::vector<uint8_t> buf(kPartMetaHeader + bitset_bytes + 4, 0u);
+    if (meta.bitset.size() != bitset_bytes || meta.tags.size() != meta.chunk_count ||
+        meta.chunk_count > kMaxPartChunks) return false;
+    const size_t tag_bytes = meta.tags.size() * sizeof(Hash32);
+    const size_t total = kPartMetaHeader + bitset_bytes + tag_bytes + 4;
+    if (total > kMaxIndexFileBytes) return false;
+    std::vector<uint8_t> buf(total, 0u);
+    if (tag_bytes) std::memcpy(buf.data() + kPartMetaHeader + bitset_bytes, meta.tags.data(), tag_bytes);
     put_le32(buf.data() + 0, kPartMetaMagic);
     put_le32(buf.data() + 4, kPartMetaVersion);
     put_le32(buf.data() + 8, meta.key_id);
@@ -671,6 +704,7 @@ ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::str
                 if (!is_seed) snap.stale_tmp_names.push_back(fname);
                 continue;
             }
+            if (ends_with(fname, ".auth.bin")) continue;
             if (ends_with(fname, ".part.meta")) {
                 if (!is_seed) {
                     snap.part_meta_names.insert(fname.substr(0, fname.size() - 10));

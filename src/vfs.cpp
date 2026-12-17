@@ -53,6 +53,12 @@ bool patches_version_contiguous(const Manifest& base, const std::vector<PatchMan
     return true;
 }
 
+Hash32 base_image_digest(const ReleaseTarget& target) {
+    if (target.base_digest != Hash32{}) return target.base_digest;
+    const auto bytes = serialize_manifest(target.base);
+    return bytes.empty() ? Hash32{} : blake3_hash(bytes.data(), bytes.size());
+}
+
 enum class ManifestLoad { Missing, Loaded, Unreadable };
 
 ManifestLoad read_manifest_file_with_hash(const std::string& path, Manifest& out, Hash32& out_hash) {
@@ -154,6 +160,7 @@ struct MountedExtChunkSource {
     std::string os_path;
     uint64_t    raw_offset = 0;
     uint32_t    raw_len    = 0;
+    Hash32      tag{};
 };
 
 using MountedExtChunkMap = std::unordered_map<Hash32, MountedExtChunkSource, Hash32Hash>;
@@ -163,8 +170,13 @@ MountedExtChunkMap collect_mounted_ext_chunks(const std::shared_ptr<FileTableSna
     if (!table || table->external_files.empty()) return out;
     for (const auto& kv : table->external_files) {
         const auto& meta = kv.second;
-        for (const auto& c : meta.chunks) {
-            out.emplace(c.chunk_id, MountedExtChunkSource{meta.os_path, c.raw_offset, c.raw_len});
+        extstore::PartMeta auth;
+        if (!extstore::load_part_meta(meta.os_path + ".auth.bin", auth) ||
+            auth.tags.size() != meta.chunks.size() || !auth.all_complete()) continue;
+        for (size_t j = 0; j < meta.chunks.size(); ++j) {
+            const auto& c = meta.chunks[j];
+            out.emplace(c.chunk_id, MountedExtChunkSource{meta.os_path, c.raw_offset, c.raw_len,
+                                                          auth.tags[j]});
         }
     }
     return out;
@@ -313,6 +325,8 @@ bool resolve_target_cached(const ReleaseTarget& target,
     }
 
     const uint32_t tip_ver = target.tip_version();
+    const Hash32 digest = base_image_digest(target);
+    if (digest == Hash32{}) return fail(CASVFS_ERR_CORRUPT, "invalid base manifest");
     auto matches_target = [&](const std::shared_ptr<const ResolvedTargetCache>& r) -> bool {
         if (!r) return false;
         if (r->base_version != target.base.version || r->tip_version != tip_ver ||
@@ -320,12 +334,7 @@ bool resolve_target_cached(const ReleaseTarget& target,
             r->patch_count != target.patches.size()) {
             return false;
         }
-        // Compare content when both sides know it. Version and counts alone would let a re-pack of
-        // the same version reuse a merge of the release it replaced.
-        if (r->base_digest != Hash32{} && target.base_digest != Hash32{} &&
-            r->base_digest != target.base_digest) {
-            return false;
-        }
+        if (r->base_digest != digest) return false;
         if (!target.patches.empty()) {
             if (!r->has_merged_bytes || r->merged_hash != target.patches.back().target_manifest_blake3) {
                 return false;
@@ -344,7 +353,7 @@ bool resolve_target_cached(const ReleaseTarget& target,
     }
 
     auto built = std::make_shared<ResolvedTargetCache>();
-    built->base_digest  = target.base_digest;
+    built->base_digest  = digest;
     built->base_version = target.base.version;
     built->tip_version  = tip_ver;
     built->shard_count  = target.base.shards.size();
@@ -429,7 +438,9 @@ CasVfs::~CasVfs() = default;
 
 bool CasVfs::load_current_manifest_locked(Manifest& out) const {
     if (!has_current_release_ || current_manifest_source_path_.empty()) return false;
-    return load_manifest_file(current_manifest_source_path_, out);
+    Hash32 hash{};
+    return read_manifest_file_with_hash(current_manifest_source_path_, out, hash) == ManifestLoad::Loaded &&
+           hash == current_manifest_image_hash_;
 }
 
 bool CasVfs::init(std::string* why) {
@@ -551,9 +562,7 @@ void CasVfs::add_key(uint32_t key_id, const Key32& key) {
     }
     secure_zero(prev.data(), prev.size());
     keyring_.set_key(key_id, key);
-    if (has_current_release_) {
-        rebuild_file_table_locked();
-    }
+    if (has_current_release_ && !rebuild_file_table_locked()) discard_file_table_locked();
 }
 
 void CasVfs::remove_key(uint32_t key_id) {
@@ -562,9 +571,15 @@ void CasVfs::remove_key(uint32_t key_id) {
     ++key_epochs_[key_id];
     keyring_.remove_key(key_id);
     cache_.clear();
-    if (has_current_release_) {
-        rebuild_file_table_locked();
-    }
+    if (has_current_release_ && !rebuild_file_table_locked()) discard_file_table_locked();
+}
+
+void CasVfs::discard_file_table_locked() {
+    // Fail closed until the manifest can be reopened. GC must not sweep an unknown live set.
+    table_.reset();
+    current_envelope_content_hashes_.clear();
+    has_current_content_hash_ = false;
+    clear_rebind_hints();
 }
 
 std::vector<uint32_t> CasVfs::key_ids() const {
@@ -574,7 +589,7 @@ std::vector<uint32_t> CasVfs::key_ids() const {
     return ids;
 }
 
-bool CasVfs::rebuild_file_table_locked() const {
+bool CasVfs::rebuild_file_table_locked(ScrubStats* scrub) const {
     if (!has_current_release_) {
         publish_compact_manifest_locked(CompactOpenedManifest{});
         return true;
@@ -585,11 +600,11 @@ bool CasVfs::rebuild_file_table_locked() const {
         // (which would make a subsequent GC treat all live chunks as garbage).
         return false;
     }
-    rebuild_file_table_from_manifest_locked(base_manifest);
-    return true;
+    return rebuild_file_table_from_manifest_locked(base_manifest, scrub);
 }
 
-void CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manifest) const {
+bool CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manifest,
+                                                      ScrubStats* scrub) const {
     CompactOpenedManifest opened{};
     // Must outlive publish_compact_manifest_locked() because CompactEnvelopeData holds raw
     // pointers into active->pack_table and active->shards[i].download_plan.
@@ -603,9 +618,8 @@ void CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manife
             ReleaseTarget t{};
             t.base    = base_manifest;
             t.patches = applied_patches_;
-            if (t.resolve_merged(active_storage, nullptr)) {
-                active = &active_storage;
-            }
+            if (!t.resolve_merged(active_storage, nullptr)) return false;
+            active = &active_storage;
         }
         for (const auto& sh : active->shards) {
             Key32 k{};
@@ -621,7 +635,9 @@ void CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manife
             opened.shards.push_back(std::move(data));
         }
     }
+    if (scrub && !scrub_external_locked(opened.shards, *scrub)) return false;
     publish_compact_manifest_locked(std::move(opened));
+    return true;
 }
 
 void CasVfs::clear_rebind_hints() const {
@@ -971,7 +987,9 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
 
     if (snap_source.empty()) return false;
     Manifest base_manifest{};
-    if (!load_manifest_file(snap_source, base_manifest)) return false;
+    Hash32 disk_hash{};
+    if (read_manifest_file_with_hash(snap_source, base_manifest, disk_hash) != ManifestLoad::Loaded ||
+        disk_hash != snap_hash) return false;
 
     Manifest active_storage{};
     const Manifest* active = &base_manifest;
@@ -1514,6 +1532,14 @@ ExternalRule CasVfs::effective_external_rule_locked(const ExternalRule& rule) co
     return rule.empty() ? cfg_.default_external_rule : rule;
 }
 
+bool CasVfs::matches_mounted_locked(const ReleaseTarget& target, const Hash32& digest) const {
+    return has_current_release_ && table_ && digest == current_manifest_image_hash_ &&
+           target.base.version == current_base_version_ && target.tip_version() == current_version_ &&
+           target.patches.size() == applied_patches_.size() &&
+           (target.patches.empty() || target.patches.back().target_manifest_blake3 ==
+                                      applied_patches_.back().target_manifest_blake3);
+}
+
 std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     const ReleaseTarget& target,
     std::shared_ptr<TargetPlanCache>& cache_slot,
@@ -1557,9 +1583,13 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     }
 
     const uint32_t tip_ver = target.tip_version();
+    const Hash32 digest = base_image_digest(target);
     {
         std::lock_guard<std::mutex> cg(cache_mu);
         if (cache_slot &&
+            cache_slot->resolved->base_digest == digest &&
+            (target.patches.empty() ||
+             cache_slot->resolved->merged_hash == target.patches.back().target_manifest_blake3) &&
             cache_slot->base_version == target.base.version &&
             cache_slot->tip_version == tip_ver &&
             cache_slot->shard_count == target.base.shards.size() &&
@@ -1660,11 +1690,8 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
     const MountedExtChunkMap mounted_ext_chunks =
         eff_rule.empty() ? MountedExtChunkMap{} : collect_mounted_ext_chunks(table_);
 
-    const bool can_record_hints =
-        has_current_release_ && table_ && table_->has_missing_chunks &&
-        target.base.version == current_base_version_ &&
-        target.tip_version() == current_version_ &&
-        target.patches.size() == applied_patches_.size();
+    const bool can_record_hints = table_ && table_->has_missing_chunks &&
+                                  matches_mounted_locked(target, base_image_digest(target));
     const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
     std::vector<std::pair<Hash32, uint32_t>> new_hints;
 
@@ -1900,11 +1927,8 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
         }
     }
 
-    const bool can_record_hints =
-        has_current_release_ && table_ && table_->has_missing_chunks &&
-        target.base.version == current_base_version_ &&
-        target.tip_version() == current_version_ &&
-        target.patches.size() == applied_patches_.size();
+    const bool can_record_hints = table_ && table_->has_missing_chunks &&
+                                  matches_mounted_locked(target, cache->resolved->base_digest);
     const uint64_t hint_gen = can_record_hints ? table_->table_generation : 0u;
     std::vector<std::pair<Hash32, uint32_t>> new_hints;
 
@@ -2444,6 +2468,7 @@ bool assemble_external_file(
                 if (!writer.write_at(cref.raw_offset, plain.data(), plain.size(), &err)) {
                     return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
                 }
+                meta.tags[j] = extstore::plaintext_tag(ef.content_key, cref, plain);
                 meta.set_chunk(j);
                 wrote_any = true;
             }
@@ -2494,6 +2519,9 @@ bool assemble_external_file(
                                                     plain.data(), plain.size())) {
                         return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
                     }
+                    if (extstore::plaintext_tag(ef.content_key, first_ref, plain) != mit->second.tag) {
+                        return set_err(VolumeStore::CommitFailure::CryptoOrCodec);
+                    }
                     filled = true;
                 }
             }
@@ -2509,6 +2537,7 @@ bool assemble_external_file(
                 if (!writer.write_at(cref.raw_offset, plain.data(), plain.size(), &err)) {
                     return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
                 }
+                meta.tags[j] = extstore::plaintext_tag(ef.content_key, cref, plain);
                 meta.set_chunk(j);
                 wrote_any = true;
             }
@@ -2528,6 +2557,14 @@ bool assemble_external_file(
 
     if (meta.all_complete()) {
         int err = 0;
+        // Tags originate from authenticated chunks, never from rereading untrusted partial data.
+        if (!reset_part_file && !extstore::verify_external_chunks(part_path, ef.content_key, ef.chunks, meta)) {
+            (void)extstore::try_remove_ext_file(meta_path);
+            return set_err(VolumeStore::CommitFailure::CryptoOrCodec);
+        }
+        if (!extstore::save_part_meta_atomic(final_path + ".auth.bin", meta)) {
+            return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
+        }
         if (!extstore::finalize_part_file(part_path, final_path, meta_path, ef.raw_size, &err)) {
             return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
         }
@@ -2623,11 +2660,10 @@ bool CasVfs::commit_for_target_with_cache(
     }
 
     // Verify all incoming hashes before mutating either vol_XXXX.dat or ext/.
-    if (verify_hash) {
-        for (const auto& c : chunks) {
-            if (blake3_hash(c.ciphertext.data(), c.ciphertext.size()) != c.chunk_id) {
-                return set_err(VolumeStore::CommitFailure::HashMismatch, 0);
-            }
+    for (const auto& c : chunks) {
+        if (c.ciphertext.size() > kMaxChunkCipherBytes) return set_err(VolumeStore::CommitFailure::InvalidTarget);
+        if (verify_hash && blake3_hash(c.ciphertext.data(), c.ciphertext.size()) != c.chunk_id) {
+            return set_err(VolumeStore::CommitFailure::HashMismatch);
         }
     }
 
@@ -2675,11 +2711,7 @@ bool CasVfs::commit_for_target_with_cache(
 
         mounted_ext_chunks = collect_mounted_ext_chunks(table_);
         expected_view_epoch = view_epoch_;
-        matches_mounted_target =
-            has_current_release_ && table_ &&
-            target.base.version == current_base_version_ &&
-            target.tip_version() == current_version_ &&
-            target.patches.size() == applied_patches_.size();
+        matches_mounted_target = matches_mounted_locked(target, cache->resolved->base_digest);
 
         // Any incoming chunk referenced by a locked shard must go to vol_XXXX.dat.
         const Manifest& merged_m = cache->merged_manifest();
@@ -2922,11 +2954,7 @@ bool CasVfs::materialize_external_with_cache(
 
         mounted_ext_chunks = collect_mounted_ext_chunks(table_);
         expected_view_epoch = view_epoch_;
-        matches_mounted_target =
-            has_current_release_ && table_ &&
-            target.base.version == current_base_version_ &&
-            target.tip_version() == current_version_ &&
-            target.patches.size() == applied_patches_.size();
+        matches_mounted_target = matches_mounted_locked(target, cache->resolved->base_digest);
 
         const extstore::ExtDirSnapshot ext_snap =
             extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
@@ -3306,6 +3334,7 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
 
     auto box = std::static_pointer_cast<const OpenEntryBox>(handle.pin.lock());
     auto key_still_valid_locked = [&](const OpenEntryBox& b) -> bool {
+        if (b.invalidated) return false;
         if (!b.has_key_id) return true;
         if (!keyring_.has_key(b.key_id)) return false;
         const auto ke_it = key_epochs_.find(b.key_id);
@@ -3569,6 +3598,7 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
     uint64_t expected_view_epoch = 0;
     uint32_t file_key_id = 0;
     uint64_t raw_size = 0;
+    Hash32 expected_hash{};
     std::string manifest_source;
     std::vector<PatchManifest> patches_copy;
     Key32 env_key{};
@@ -3610,6 +3640,7 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
         expected_view_epoch = view_epoch_;
         file_key_id         = table_->file_key_id(fi);
         manifest_source     = current_manifest_source_path_;
+        expected_hash       = current_manifest_image_hash_;
         patches_copy        = applied_patches_;
         if (!keyring_.get_key(file_key_id, env_key)) {
             return fail(VolumeStore::CommitFailure::None, 0,
@@ -3624,7 +3655,9 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
                     "mounted manifest source path is unavailable");
     }
     Manifest base_manifest{};
-    if (!load_manifest_file(manifest_source, base_manifest)) {
+    Hash32 disk_hash{};
+    if (read_manifest_file_with_hash(manifest_source, base_manifest, disk_hash) != ManifestLoad::Loaded ||
+        disk_hash != expected_hash) {
         secure_zero(env_key.data(), env_key.size());
         return fail(VolumeStore::CommitFailure::ExternalWrite, EIO,
                     "failed to read current_manifest.bin");
@@ -3752,6 +3785,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
 
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
+        if (has_current_release_ && !table_ && !rebuild_file_table_locked()) return {};
 
         // If chunks or external files were committed since the table was last bound, rebind first
         // so live_locs / live_ext_names see every kept file in the mounted table. Abort GC if the
@@ -4069,6 +4103,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 bool busy = false;
                 const std::string full = extstore::ext_file_path(cfg_.storage_dir, ename);
                 if (extstore::try_remove_ext_file(full, &freed, &busy)) {
+                    (void)extstore::try_remove_ext_file(full + ".auth.bin");
                     stats.bytes_reclaimed += freed;
                     any_ext_removed = true;
                     if (duplicated_in_seed) {
@@ -4161,19 +4196,69 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
     }
 }
 
+bool CasVfs::scrub_external_locked(const std::vector<CompactEnvelopeData>& shards,
+                                    ScrubStats& stats) const {
+    // A truncated file may have been rejected at mount time, so enumerate the manifest.
+    const auto ext = extstore::scan_external_dirs(cfg_.storage_dir, {});
+    if (ext.writable_ready.empty()) return true;
+    std::unordered_set<std::string> checked;
+    for (const auto& env : shards) {
+        for (const auto& rf : env.files) {
+            const auto fp = extstore::compute_file_fp16_compact(env, rf);
+            const auto name = extstore::make_external_filename(env.key_id, fp, env.file_path(rf));
+            const auto it = ext.writable_ready.find(name);
+            if (it == ext.writable_ready.end() || !checked.insert(name).second) continue;
+            const auto& path = it->second.os_path;
+            extstore::PartMeta auth;
+            if (it->second.file_size == rf.raw_size &&
+                (!rf.raw_size || (extstore::load_part_meta(path + ".auth.bin", auth) &&
+                 extstore::verify_external_chunks(path, env.content_key,
+                                                  build_compact_file_chunks(env, rf), auth)))) continue;
+            if (!extstore::try_remove_ext_file(path)) return false;
+            (void)extstore::try_remove_ext_file(path + ".auth.bin");
+            ++stats.ext_files_removed;
+            for (const auto& weak : open_pins_) {
+                if (auto box = weak.lock(); box && box->ext_os_path == path) box->invalidated = true;
+            }
+        }
+    }
+    if (!stats.ext_files_removed) return true;
+    ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    return VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir));
+}
+
+// state_mu_ is exclusive here. Preserve healthy pins (including previous versions), but
+// never let a handle keep reading an offset a future append may reuse.
+bool CasVfs::refresh_after_repair_locked(ScrubStats* scrub) {
+    cache_.clear();
+    std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> missing;
+    for (const auto& weak : open_pins_) {
+        if (auto box = weak.lock()) {
+            for (const auto& c : box->chunks) {
+                if (c.present && !c.is_seed) missing.insert({c.vol_id, c.offset});
+            }
+        }
+    }
+    store_.exclude_indexed_locations(missing);
+    for (const auto& weak : open_pins_) {
+        if (auto box = weak.lock()) {
+            for (auto& c : box->chunks) {
+                if (!c.is_seed && missing.count({c.vol_id, c.offset})) c.present = false;
+            }
+        }
+    }
+    if (has_current_release_ && !rebuild_file_table_locked(scrub)) {
+        discard_file_table_locked();
+        return false;
+    }
+    return true;
+}
+
 bool CasVfs::rebuild_index() {
     std::lock_guard<std::mutex> update_lock(update_mu_);
     const bool ok = store_.rebuild_index_from_volumes();
-    if (ok) {
-        std::unique_lock<std::shared_mutex> lock(state_mu_);
-        // Truncating corrupt volume tails allows subsequent appends to reuse the same
-        // (vol_id, offset), so drop location-keyed plaintext cache entries.
-        cache_.clear();
-        if (has_current_release_ && table_ && !table_->files.empty()) {
-            rebuild_file_table_locked();
-        }
-    }
-    return ok;
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    return refresh_after_repair_locked(nullptr) && ok;
 }
 
 bool CasVfs::scrub_store(ScrubStats& out_stats,
@@ -4184,58 +4269,36 @@ bool CasVfs::scrub_store(ScrubStats& out_stats,
     if (out_rejected_busy != nullptr) *out_rejected_busy = false;
     if (out_cancelled != nullptr) *out_cancelled = false;
 
-    std::lock_guard<std::mutex> update_lock(update_mu_);
+    std::unique_lock<std::mutex> update_lock(update_mu_);
     if (init_failed_) return false;
     // Match run_gc() lock order strictly: update_mu_ -> session_mu_ -> state_mu_ -> VolumeStore::mu_.
-    std::lock_guard<std::mutex> session_lock(session_mu_);
+    std::unique_lock<std::mutex> session_lock(session_mu_);
     if (active_update_sessions_.load(std::memory_order_acquire) > 0) {
         if (out_rejected_busy != nullptr) *out_rejected_busy = true;
         return false;
     }
 
-    if (!store_.scrub_volumes(out_stats, progress_cb, out_cancelled)) {
-        return false;
-    }
-
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-    cache_.clear();
-
-    bool any_ext_removed = false;
-    if (table_ && !table_->external_files.empty()) {
-        std::unordered_set<std::string> checked_paths;
-        for (const auto& kv : table_->external_files) {
-            const uint32_t fi = kv.first;
-            const auto& emeta = kv.second;
-            if (emeta.is_seed) continue; // Never touch seed_dir
-            const std::string expected_path =
-                extstore::ext_file_path(cfg_.storage_dir, emeta.ext_name);
-            if (emeta.os_path != expected_path) continue;
-            if (!checked_paths.insert(emeta.os_path).second) continue;
-
-            const uint64_t expected_raw_size = table_->file_raw_size(fi);
-            std::error_code ec;
-            const fs::path p = fsutf8::path_from_utf8(emeta.os_path);
-            if (fs::exists(p, ec) && !ec) {
-                const uint64_t actual_size = fs::file_size(p, ec);
-                if (!ec && actual_size != expected_raw_size) {
-                    if (extstore::try_remove_ext_file(emeta.os_path)) {
-                        ++out_stats.ext_files_removed;
-                        any_ext_removed = true;
-                    }
-                }
+    // VolumeStore releases its own lock and checks the mutation epoch around this callback.
+    std::function<bool(const ScrubProgress&)> report;
+    if (progress_cb) {
+        report = [&](const ScrubProgress& p) {
+            session_lock.unlock();
+            update_lock.unlock();
+            const bool proceed = progress_cb(p);
+            update_lock.lock();
+            session_lock.lock();
+            if (in_update_session()) {
+                if (out_rejected_busy) *out_rejected_busy = true;
+                return false;
             }
-        }
-        if (any_ext_removed) {
-            ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel);
-            (void)VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir));
-        }
+            return proceed;
+        };
     }
-
-    clear_rebind_hints();
-    if (has_current_release_) {
-        (void)rebuild_file_table_locked();
-    }
-    return true;
+    const uint64_t before = store_.commit_epoch();
+    const bool ok = store_.scrub_volumes(out_stats, report, out_cancelled);
+    if (!ok && before == store_.commit_epoch()) return false;
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    return refresh_after_repair_locked(ok ? &out_stats : nullptr) && ok;
 }
 
 size_t CasVfs::indexed_chunk_count() const {

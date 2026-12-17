@@ -622,11 +622,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
 CASVFS_API int32_t CASVFS_CALL casvfs_rebuild_index(casvfs_engine_t* engine);
 
 /* Scans writable vol_XXXX.dat volumes, evicts corrupt chunks from local_index.bin while
- * preserving healthy data after damaged regions, cleans size-mismatched writable ext/ files,
+ * preserving healthy data after damaged regions, cleans corrupt writable ext/ files,
  * clears plaintext cache, and refreshes the mounted file table. Never modifies seed_dir.
+ * Nonempty external files without .auth.bin metadata (including legacy copies) cannot
+ * be verified and are evicted by scrub. They may need to be downloaded again.
  *
  * progress_cb may be NULL; when provided, returning 0 cancels safely without mutating the
- * store (returns CASVFS_ERR_CANCELLED). out_stats may be NULL.
+ * store (returns CASVFS_ERR_CANCELLED). out_stats may be NULL. The callback runs without
+ * engine locks. Concurrent writes invalidate the scan. After an I/O failure retry scrub
+ * successfully before appending more chunks.
  *
  * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG, CASVFS_ERR_BUSY, CASVFS_ERR_CANCELLED, or
  * CASVFS_ERR_IO. */

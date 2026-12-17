@@ -202,6 +202,27 @@ int main() {
     check(store.read_chunk_ciphertext(alive.chunk_id, got) && got == alive.ciphertext,
           "GC retry after sync failure lost live data");
 
+    // After a repair has resized the active volume, neither a failed volume sync nor
+    // a failed directory sync after the index rename may revive the old append offset.
+    for (bool fail_volume_sync : {false, true}) {
+        VolumeStore repair({(root / (fail_volume_sync ? "repair_file" : "repair_dir")).string(),
+                            4096, ""});
+        check(repair.init() && repair.append_and_commit_chunks({alive, dead}), "Repair setup failed");
+        fs::resize_file(repair.volume_path(1), kVolumeFrameHeaderSize + alive.ciphertext.size() + 1);
+        if (fail_volume_sync) next_file_error = EIO;
+        else fail_after_rename = repair.index_path();
+        ScrubStats stats{};
+        check(!repair.scrub_volumes(stats), "Repair ignored failed sync");
+        fail_after_rename.clear();
+        check(!repair.append_and_commit_chunks({dead}), "Append allowed before recovery");
+        events.clear();
+        check(repair.scrub_volumes(stats), "Repair retry failed");
+        if (fail_volume_sync) event_index("file-sync", repair.volume_path(1));
+        check(repair.append_and_commit_chunks({dead}) &&
+              repair.read_chunk_ciphertext(dead.chunk_id, got) && got == dead.ciphertext,
+              "Repair retry left a stale offset");
+    }
+
     // A failed new-volume directory sync must stop before the index is published.
     VolumeStore failed_append_store({(root / "failed_append").string(), 4096, ""});
     check(failed_append_store.init(), "Failed-append setup failed");

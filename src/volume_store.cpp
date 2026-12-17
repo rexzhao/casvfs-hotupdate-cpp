@@ -192,6 +192,7 @@ bool parse_index_file_raw(const std::string& path,
         e.vol_id   = get_le32(buf.data() + pos + 32);
         e.offset   = get_le64(buf.data() + pos + 36);
         e.comp_len = get_le32(buf.data() + pos + 44);
+        if (e.comp_len > kMaxChunkCipherBytes) return false;
         pos += 48;
     }
     return true;
@@ -546,9 +547,10 @@ bool VolumeStore::init() {
     }
 
     std::unique_lock<std::shared_mutex> lock(mu_);
+    ++mutation_epoch_;
     if (!create_directories_durable(cfg_.root_dir)) return false;
 
-    if (!load_index_file() || !index_matches_volumes_locked()) {
+    if (repair_pending_ || !load_index_file() || !index_matches_volumes_locked()) {
         // An intact old index can coexist with uncommitted/partial frames after
         // a crash. Recover those tails before allowing another append.
         lock.unlock();
@@ -616,6 +618,7 @@ void VolumeStore::update_cached_chunk_count_locked() const {
 
 void VolumeStore::unload_index() {
     std::unique_lock<std::shared_mutex> lock(mu_);
+    if (repair_pending_) return;
     if (index_loaded_ && (!seed_loaded_ || seed_index_loaded_)) {
         update_cached_chunk_count_locked();
     }
@@ -927,6 +930,7 @@ bool VolumeStore::load_seed_layer(std::string& err) {
 }
 
 bool VolumeStore::read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
+    if (rec.comp_len > kMaxChunkCipherBytes) return false;
     // No generation counter here: nothing ever deletes or compacts a seed volume, so a cached
     // handle stays valid for the life of the store. That is also why this cannot reuse
     // pread_volume(), which is built around invalidation.
@@ -953,6 +957,7 @@ bool VolumeStore::read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& 
 }
 
 bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
+    if (rec.comp_len > kMaxChunkCipherBytes) return false;
     out_cipher.resize(rec.comp_len);
     const uint64_t payload_offset = rec.offset + kVolumeFrameHeaderSize;
     return pread_volume(rec.vol_id, payload_offset, out_cipher.data(), rec.comp_len);
@@ -1102,17 +1107,16 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
     if (chunks.empty()) return true;
 
     // Verify hashes outside the exclusive lock to keep runtime reads unblocked
-    if (verify_hash) {
-        for (const auto& c : chunks) {
-            const Hash32 actual = blake3_hash(c.ciphertext.data(), c.ciphertext.size());
-            if (actual != c.chunk_id) {
-                return fail(CommitFailure::HashMismatch);
-            }
+    for (const auto& c : chunks) {
+        if (c.ciphertext.size() > kMaxChunkCipherBytes) return fail(CommitFailure::InvalidTarget);
+        if (verify_hash && blake3_hash(c.ciphertext.data(), c.ciphertext.size()) != c.chunk_id) {
+            return fail(CommitFailure::HashMismatch);
         }
     }
 
     std::unique_lock<std::shared_mutex> lock(mu_);
-    if (!ensure_index_loaded_locked()) return fail(CommitFailure::IndexPersist);
+    if (repair_pending_ || !ensure_index_loaded_locked()) return fail(CommitFailure::IndexPersist);
+    ++mutation_epoch_;
     std::unordered_set<uint32_t> touched_vols;
     std::unordered_set<Hash32, Hash32Hash> batch_seen;
     std::vector<std::pair<Hash32, IndexRecord>> new_entries;
@@ -1222,97 +1226,19 @@ bool VolumeStore::append_and_commit_chunks(const std::vector<PendingChunk>& chun
 }
 
 bool VolumeStore::rebuild_index_from_volumes() {
+    ScrubStats stats{};
+    return scrub_volumes(stats);
+}
+
+void VolumeStore::exclude_indexed_locations(
+    std::unordered_set<GcLocKey, GcLocKeyHash>& locations) const {
+    if (locations.empty()) return;
     std::unique_lock<std::shared_mutex> lock(mu_);
-    // This path truncates a partial tail, which needs the handles gone.
-    invalidate_read_handles();
-    close_write_stream_locked();
-    // Build into a fresh map and swap at the end: clearing in place would leave the store
-    // with a partial index if a volume fails to read halfway through, which reads back as
-    // "everything on disk after this point was lost".
-    CompactChunkMap rebuilt;
-    const auto vols = list_volume_ids_locked();
-    for (uint32_t vid : vols) {
-        const std::string vpath = volume_path(vid);
-        std::error_code size_ec;
-        const uint64_t fsize = fs::file_size(fsutf8::path_from_utf8(vpath), size_ec);
-        if (size_ec) return false;
-        uint64_t offset = 0;
-        {
-            std::ifstream ifs(fsutf8::path_from_utf8(vpath), std::ios::binary);
-            if (!ifs) return false;
-
-            while (true) {
-                uint8_t hdr[kVolumeFrameHeaderSize];
-                ifs.read(reinterpret_cast<char*>(hdr), kVolumeFrameHeaderSize);
-                if (ifs.bad()) return false; // I/O errors are not truncated tails.
-                if (ifs.gcount() != static_cast<std::streamsize>(kVolumeFrameHeaderSize)) {
-                    break; // Clean EOF or truncated tail frame after crash
-                }
-                const uint32_t magic = get_le32(hdr + 0);
-                if (magic != kVolumeMagic) {
-                    break;
-                }
-                Hash32 cid{};
-                std::memcpy(cid.data(), hdr + 4, 32);
-                const uint32_t comp_len   = get_le32(hdr + 36);
-                const uint32_t stored_crc = get_le32(hdr + 40);
-
-                if (comp_len > fsize - offset - kVolumeFrameHeaderSize) {
-                    break; // Truncated payload
-                }
-
-                std::vector<uint8_t> payload(comp_len);
-                if (comp_len > 0) {
-                    ifs.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(comp_len));
-                    if (ifs.bad()) return false;
-                    if (ifs.gcount() != static_cast<std::streamsize>(comp_len)) {
-                        break; // Truncated payload
-                    }
-                }
-                if (crc32(payload.data(), payload.size()) != stored_crc) {
-                    break; // Corrupt tail
-                }
-                // The CRC covers the payload, not the header that names it: a header whose
-                // chunk_id was corrupted carries a valid CRC for bytes it does not own. Without
-                // this check the index would be rebuilt pointing the wrong id at those bytes,
-                // and the corruption would only surface as a failed read much later. A frame
-                // that fails here is treated like a corrupt tail.
-                if (blake3_hash(payload.data(), payload.size()) != cid) {
-                    break;
-                }
-                IndexRecord rec{vid, offset, comp_len};
-                rebuilt.insert_or_assign(cid, rec);
-                offset += kVolumeFrameHeaderSize + comp_len;
-            }
-        }
-        // Truncate corrupt/partial tail so subsequent appends remain scannable after future crashes
-        if (offset < fsize) {
-            std::error_code ec;
-            fs::resize_file(fsutf8::path_from_utf8(vpath), offset, ec);
-            // Do not report recovery success and append behind an unrepaired tail.
-            if (ec || !fsync_file_path(vpath)) return false;
-        }
+    if (!ensure_index_loaded_locked()) return;
+    for (const auto& e : index_->entries()) {
+        locations.erase(GcLocKey{e.vol_id, e.offset});
+        if (locations.empty()) break;
     }
-    // Only now is the scan known to be complete; publish it.
-    *index_ = std::move(rebuilt);
-    index_loaded_ = true;
-    if (seed_loaded_ && !seed_index_loaded_) {
-        if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
-            return false;
-        }
-        seed_index_loaded_ = true;
-    }
-    update_cached_chunk_count_locked();
-    if (!vols.empty()) {
-        active_vol_id_   = vols.back();
-        active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
-    } else {
-        active_vol_id_   = 0;
-        active_vol_size_ = 0;
-    }
-    if (!save_index_file_locked()) return false;
-    commit_epoch_.fetch_add(1, std::memory_order_release);
-    return true;
 }
 
 bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
@@ -1369,7 +1295,12 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
         p.bytes_scanned  = stats.bytes_scanned;
         p.bytes_total    = bytes_total;
         p.chunks_corrupt = stats.chunks_corrupt;
-        if (!progress_cb(p)) {
+        const uint64_t epoch = mutation_epoch_;
+        lock.unlock();
+        const bool proceed = progress_cb(p);
+        lock.lock();
+        if (epoch != mutation_epoch_) return false;
+        if (!proceed) {
             if (out_cancelled != nullptr) *out_cancelled = true;
             out_stats = stats;
             return false;
@@ -1476,30 +1407,7 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
                             continue;
                         }
 
-                        // CRC32 or BLAKE3 failed: keep any earlier healthy copy of `cid` in
-                        // `rebuilt`, do not insert this corrupt frame. Check if `next_off` lands
-                        // cleanly on EOF or the next frame's magic.
-                        const uint64_t next_off = offset + frame_bytes;
-                        bool next_looks_aligned = (next_off == fsize);
-                        if (!next_looks_aligned && (fsize - next_off >= 4)) {
-                            uint8_t peek[4];
-                            if (!reader.read_exact(next_off, peek, 4)) {
-                                return false;
-                            }
-                            if (get_le32(peek) == kVolumeMagic) {
-                                next_looks_aligned = true;
-                            }
-                        }
-
-                        if (next_looks_aligned) {
-                            ++stats.chunks_corrupt;
-                            stats.bytes_corrupt += frame_bytes;
-                            offset = next_off;
-                            stats.bytes_scanned += frame_bytes;
-                            if (!report_progress(false)) return false;
-                            continue;
-                        }
-                        // Otherwise `comp_len` itself may be corrupted: fall through to resync.
+                        // Even a length ending exactly at EOF can span valid frames. Resync.
                     }
                 }
 
@@ -1597,11 +1505,10 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
                     ++stats.chunks_corrupt;
                     stats.bytes_corrupt += (fsize - corrupt_start);
                     stats.bytes_scanned = scan_base_bytes + (fsize - corrupt_start);
-                    pending_truncations.emplace_back(vid, last_clean_end);
-                    ++stats.volumes_truncated;
                     break;
                 }
             }
+            if (last_clean_end < fsize) pending_truncations.emplace_back(vid, last_clean_end);
         }
 
         ++stats.volumes_scanned;
@@ -1621,37 +1528,35 @@ bool VolumeStore::scrub_volumes(ScrubStats& out_stats,
         seed_index_loaded_ = true;
     }
 
-    // Atomic commit phase: only truncate unrecoverable tails after the full scan succeeded
-    // without cancellation, invalidating read handles only when truncation actually occurs.
-    if (!pending_truncations.empty()) {
-        close_write_stream_locked();
-        invalidate_read_handles();
-        for (const auto& tr : pending_truncations) {
-            const std::string vpath = volume_path(tr.first);
-            std::error_code ec;
-            fs::resize_file(fsutf8::path_from_utf8(vpath), tr.second, ec);
-            if (ec || !fsync_file_path(vpath)) return false;
+    // A previous resize may have succeeded without its fsync. A rescan alone would
+    // see a clean EOF and skip that durability barrier.
+    if (repair_pending_) {
+        for (const auto& vi : vol_infos) {
+            if (!fsync_file_path(vi.path)) return false;
         }
     }
-
-    CompactChunkMap old_index = std::move(*index_);
-    const bool old_loaded = index_loaded_;
+    // Rollback to the old index is unsafe once any volume is truncated. Pin the verified
+    // map and block appends/GC until a successful repair, even after a persistence failure.
+    ++mutation_epoch_;
+    repair_pending_ = true;
+    close_write_stream_locked();
+    invalidate_read_handles();
     *index_ = std::move(rebuilt);
     index_loaded_ = true;
-    if (!save_index_file_locked()) {
-        *index_ = std::move(old_index);
-        index_loaded_ = old_loaded;
-        return false;
-    }
     update_cached_chunk_count_locked();
-    if (!vols.empty()) {
-        active_vol_id_   = vols.back();
-        active_vol_size_ = get_file_size_bytes(volume_path(active_vol_id_));
-    } else {
-        active_vol_id_   = 0;
-        active_vol_size_ = 0;
-    }
     commit_epoch_.fetch_add(1, std::memory_order_release);
+    active_vol_id_   = vols.empty() ? 0 : vols.back();
+    active_vol_size_ = vol_infos.empty() ? 0 : vol_infos.back().fsize;
+    for (const auto& tr : pending_truncations) {
+        const std::string vpath = volume_path(tr.first);
+        std::error_code ec;
+        fs::resize_file(fsutf8::path_from_utf8(vpath), tr.second, ec);
+        if (ec || !fsync_file_path(vpath)) return false;
+        if (tr.first == active_vol_id_) active_vol_size_ = tr.second;
+        ++stats.volumes_truncated;
+    }
+    if (!save_index_file_locked()) return false;
+    repair_pending_ = false;
     out_stats = stats;
     return true;
 }
@@ -1673,7 +1578,8 @@ GcStats VolumeStore::run_gc_with_locs(
     std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs) {
     GcStats stats{};
     std::unique_lock<std::shared_mutex> lock(mu_);
-    if (!ensure_index_loaded_locked()) return stats;
+    if (repair_pending_ || !ensure_index_loaded_locked()) return stats;
+    ++mutation_epoch_;
     // Every cached read handle dies here: the volumes below are deleted, compacted and
     // truncated, and on Windows a handle to a deleted file still hands out its bytes.
     invalidate_read_handles();
