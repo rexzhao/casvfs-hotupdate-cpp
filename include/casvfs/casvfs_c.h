@@ -72,6 +72,23 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
     uint64_t max_volume_size_bytes,
     size_t lru_cache_bytes);
 
+typedef struct casvfs_key {
+    uint32_t key_id;
+    uint8_t  key32[32];
+} casvfs_key_t;
+
+/* Like casvfs_create_with_seed, registering all initial keys before the first mount so a
+ * restart reads the manifest and builds the file table only once. seed_dir is optional.
+ * Keys are copied during the call, in order (last key for an ID wins). NULL keys requires
+ * key_count == 0. Additional keys may still be registered later with casvfs_add_key. */
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_keys(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes,
+    const casvfs_key_t* keys,
+    size_t key_count);
+
 /* Releases the engine and everything it owns.
  *
  * Threading contract, stated because it cannot be enforced without reference counting every handle
@@ -270,7 +287,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
 /* Persistently activates a target: folds the patch chain via keyless shard merge into a single
  * canonical CMNF fmt 13 Manifest (enforcing BLAKE3 == target_manifest_blake3, requiring ZERO keys
  * for locked envelopes), atomically writes it to current_manifest.bin, and clears the runtime
- * patch overlay.
+ * patch overlay. For an unpatched target this may release the planning cache before mounting.
+ * Existing plans remain valid and the next plan rebuilds the cache on demand.
  *
  * The persisted current_manifest.bin is byte-for-byte identical (same BLAKE3) to the CDN's
  * manifest/<hash>.bin for tip_version(). After a restart, the engine boots directly at

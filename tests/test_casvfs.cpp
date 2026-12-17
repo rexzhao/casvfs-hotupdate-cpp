@@ -9170,6 +9170,16 @@ void test_readonly_seed_overlay_lifecycle() {
             casvfs_create_with_seed((dir / "storage_plain").string().c_str(), nullptr, 0, 0);
         check(plain != nullptr, "a NULL seed must behave like casvfs_create");
         casvfs_destroy(plain);
+
+        casvfs_key_t key{};
+        std::copy(key0.begin(), key0.end(), key.key32);
+        const auto seeded = (dir / "storage_keyed").string();
+        e = casvfs_create_with_keys(seeded.c_str(), seed_dir.string().c_str(), 0, 0, &key, 1);
+        check(e && casvfs_is_file_ready(e, "ab/starter.bin") == 1,
+              "initial key must unlock the seed on the first mount");
+        casvfs_destroy(e);
+        check(!casvfs_create_with_keys(seeded.c_str(), nullptr, 0, 0, nullptr, 1),
+              "nonzero key count requires an array");
     }
 
     // ---- CLI: --seed reaches every command that takes a store ----
@@ -11197,6 +11207,10 @@ void test_strict_update_session_and_target_cache() {
         check(run_plan_and_commit(nullptr, "dlc") > 0, "plan after release_cache must fetch dlc");
         check(run_plan_and_commit(nullptr, "dlc") == 0, "2nd dlc plan must be empty");
 
+        check(casvfs_activate_target_persist(eng, t) == CASVFS_OK, "persist planned base");
+        check(run_plan_and_commit("evt/boss.bin", nullptr) == 0,
+              "the target must remain usable after dropping the planning cache");
+
         // Patch invalidation: adding a patch removing dlc/map.bin resets TargetPlanCache.
         std::vector<FileEntry> kept_entries;
         check(open_key_shards(m, 0, key0, kept_entries), "strict open_key_shards failed");
@@ -11228,6 +11242,17 @@ void test_strict_update_session_and_target_cache() {
         check(casvfs_is_file_ready(eng, "evt/boss.bin") == 1,  "evt/boss.bin must be ready");
 
         casvfs_target_destroy(t);
+        casvfs_destroy(eng);
+
+        casvfs_key_t keys[2]{};
+        keys[1].key_id = 1;
+        std::copy(key0.begin(), key0.end(), keys[0].key32);
+        std::copy(key1.begin(), key1.end(), keys[1].key32);
+        eng = casvfs_create_with_keys((root / "cabi_store").string().c_str(), nullptr,
+                                      32 * 1024, 0, keys, 2);
+        check(eng && casvfs_is_file_ready(eng, "main/hero.bin") == 1 &&
+                  casvfs_is_file_ready(eng, "evt/boss.bin") == 1,
+              "restart must mount both keys without a second key registration");
         casvfs_destroy(eng);
     }
 

@@ -780,8 +780,12 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
     snap->multi_spans.reserve(est_multi_files + 1u);
     snap->multi_chunks.reserve(est_multi_chunks);
 
-    std::unordered_map<Hash32, uint32_t, Hash32Hash> chunk_bind_map;
-    chunk_bind_map.reserve(est_total_plan);
+    // Each distinct binding comes from a plan row. At most 2/3 of the slots can be
+    // occupied, so linear probing always finds an empty slot. The plans stay immutable
+    // throughout the build; only the encoded locations escape into the snapshot.
+    const size_t bind_slots = est_total_plan + est_total_plan / 2 + 1;
+    std::vector<const Hash32*> bind_keys(bind_slots);
+    std::vector<uint32_t> bind_values(bind_slots);
 
     const extstore::ExtDirSnapshot ext_snap =
         extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
@@ -789,8 +793,11 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
 
     auto bind_chunk = [&](const DownloadPlanEntry& dp) -> uint32_t {
-        auto it = chunk_bind_map.find(dp.chunk_id);
-        if (it != chunk_bind_map.end()) return it->second;
+        size_t slot = Hash32Hash{}(dp.chunk_id) % bind_slots;
+        while (bind_keys[slot]) {
+            if (*bind_keys[slot] == dp.chunk_id) return bind_values[slot];
+            if (++slot == bind_slots) slot = 0;
+        }
         bool is_seed = false;
         IndexRecord rec{};
         uint32_t encoded = 0;
@@ -805,7 +812,8 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
             snap->has_missing_chunks = true;
             encoded = CompactChunkRef::kMissingBit | miss_idx;
         }
-        chunk_bind_map.emplace(dp.chunk_id, encoded);
+        bind_keys[slot]   = &dp.chunk_id;
+        bind_values[slot] = encoded;
         return encoded;
     };
 
@@ -1662,6 +1670,7 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
 
 std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
     const ReleaseTarget& target,
+    Manifest& merged,
     const SyncFilter& filter,
     const ExternalRule& external_rule,
     std::string* why) const {
@@ -1671,7 +1680,6 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
         return missing;
     }
 
-    Manifest merged{};
     if (!target.resolve_merged(merged, why)) return missing;
 
     // Missing chunk IDs already scheduled for download. Important: chunks skipped for an external
@@ -1710,7 +1718,7 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
                 if (!store_.has_chunk(dp.chunk_id)) {
                     missing_seen.insert(dp.chunk_id);
                     missing.push_back(
-                        LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
+                        LocatedMissingChunk{&dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
                 }
             }
             continue;
@@ -1792,12 +1800,12 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
                     }
                     missing_seen.insert(dp.chunk_id);
                     missing.push_back(
-                        LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
+                        LocatedMissingChunk{&dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
                 } else {
                     if (store_.has_chunk(dp.chunk_id)) continue;
                     missing_seen.insert(dp.chunk_id);
                     missing.push_back(
-                        LocatedMissingChunk{dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
+                        LocatedMissingChunk{&dp, merged.pack_table[dp.remote_pack_idx].pack_hash});
                     if (fi != FrontCodedPaths::kNotFound) {
                         uint32_t slot = 0;
                         if (get_file_chunk_slot(*table_, fi, j, slot)) {
@@ -1835,10 +1843,11 @@ std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks_with_external_rule
     const SyncFilter& filter,
     const ExternalRule& external_rule,
     std::string* why) const {
-    auto located = compute_missing_located_chunks(target, filter, external_rule, why);
+    Manifest merged{};
+    auto located = compute_missing_located_chunks(target, merged, filter, external_rule, why);
     std::vector<DownloadPlanEntry> out;
     out.reserve(located.size());
-    for (auto& lc : located) out.push_back(std::move(lc.dp));
+    for (const auto& lc : located) out.push_back(*lc.dp);
     return out;
 }
 
@@ -1855,7 +1864,8 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_with_external_rule
     const ExternalRule& external_rule,
     const SyncPlanOptions& opts,
     std::string* why) const {
-    auto missing = compute_missing_located_chunks(target, filter, external_rule, why);
+    Manifest merged{};
+    auto missing = compute_missing_located_chunks(target, merged, filter, external_rule, why);
     if (why != nullptr && !why->empty()) return {};
     if (missing.empty()) return {};
     return merge_missing_into_ranges(std::move(missing), opts);
@@ -1981,11 +1991,11 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
                     continue;
                 }
                 missing_seen.insert(dp.chunk_id);
-                missing.push_back(LocatedMissingChunk{dp, ph});
+                missing.push_back(LocatedMissingChunk{&dp, ph});
             } else {
                 if (store_.has_chunk(dp.chunk_id)) continue;
                 missing_seen.insert(dp.chunk_id);
-                missing.push_back(LocatedMissingChunk{dp, ph});
+                missing.push_back(LocatedMissingChunk{&dp, ph});
                 if (table_fi != FrontCodedPaths::kNotFound) {
                     uint32_t slot = 0;
                     if (get_file_chunk_slot(*table_, table_fi, j, slot)) {
@@ -2052,7 +2062,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
             if (!store_.has_chunk(dp.chunk_id)) {
                 missing_seen.insert(dp.chunk_id);
                 missing.push_back(LocatedMissingChunk{
-                    dp, merged_m.pack_table[dp.remote_pack_idx].pack_hash});
+                    &dp, merged_m.pack_table[dp.remote_pack_idx].pack_hash});
             }
         }
     }
@@ -2071,6 +2081,9 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
     }
 
     if (missing.empty()) return {};
+    // The cache pins the plan rows until the merge copies them into the returned ranges.
+    // Release the deduplication buckets before allocating those ranges.
+    decltype(missing_seen){}.swap(missing_seen);
     return merge_missing_into_ranges(std::move(missing), opts);
 }
 
@@ -2147,9 +2160,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan(
     const SyncPlanOptions& opts) const {
     ReleaseTarget target{};
     target.base = target_manifest;
-    auto missing = compute_missing_located_chunks(target, filter, ExternalRule{});
-    if (missing.empty()) return {};
-    return merge_missing_into_ranges(std::move(missing), opts);
+    return build_range_sync_plan(target, filter, opts);
 }
 
 std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
@@ -2160,12 +2171,12 @@ std::vector<MergedRangeRequest> CasVfs::merge_missing_into_ranges(
                   if (a.pack_hash != b.pack_hash) {
                       return a.pack_hash < b.pack_hash;
                   }
-                  return a.dp.remote_offset < b.dp.remote_offset;
+                  return a.dp->remote_offset < b.dp->remote_offset;
               });
 
     std::vector<MergedRangeRequest> ranges;
     for (const auto& item : missing) {
-        const auto& c = item.dp;
+        const auto& c = *item.dp;
         if (c.comp_len == 0) continue;
         if (c.remote_offset > std::numeric_limits<uint64_t>::max() - c.comp_len) return {};
         const uint64_t c_start = c.remote_offset;

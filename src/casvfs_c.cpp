@@ -54,7 +54,7 @@ struct casvfs_target {
     // creating small streaming plans never deep-copies a 35 MB base Manifest.
     std::shared_ptr<casvfs::ReleaseTarget> value = std::make_shared<casvfs::ReleaseTarget>();
     // Lazily populated decoded file table reused across repeated casvfs_plan_build() calls on the
-    // same target. Cleared on add_patch, release_cache, and target destruction.
+    // same target. May be evicted on persist, add_patch or release_cache.
     std::shared_ptr<TargetPlanCacheBox>    cache_box = std::make_shared<TargetPlanCacheBox>();
 };
 
@@ -253,9 +253,31 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
     const char* seed_dir,
     uint64_t max_volume_size_bytes,
     size_t lru_cache_bytes) {
+    return casvfs_create_with_keys(storage_dir, seed_dir, max_volume_size_bytes,
+                                   lru_cache_bytes, nullptr, 0);
+}
+
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
+    const char* storage_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes) {
+    return casvfs_create_with_seed(storage_dir, nullptr, max_volume_size_bytes, lru_cache_bytes);
+}
+
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_keys(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes,
+    const casvfs_key_t* keys,
+    size_t key_count) {
     ErrorScope scope;
     if (!storage_dir || storage_dir[0] == '\0') {
         note_failure("storage_dir is NULL or empty");
+        return nullptr;
+    }
+    if (key_count && !keys) {
+        note_failure("keys is NULL with a nonzero key_count");
         return nullptr;
     }
     try {
@@ -269,45 +291,12 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
 
         auto engine = std::make_unique<casvfs_engine>();
         engine->impl = std::make_shared<casvfs::CasVfs>(cfg);
-        std::string why;
-        if (!engine->impl->init(&why)) {
-            // A host that gets a null engine with no reason has nothing to log, and an
-            // unwritable storage directory is exactly when the reason matters most.
-            note_failure(why.empty() ? "the engine could not be initialised" : why);
-            return nullptr;
+        for (size_t i = 0; i < key_count; ++i) {
+            casvfs::Key32 key{};
+            std::memcpy(key.data(), keys[i].key32, key.size());
+            engine->impl->add_key(keys[i].key_id, key);
+            casvfs::secure_zero(key.data(), key.size());
         }
-        return engine.release();
-    } catch (const std::bad_alloc&) {
-        note_failure("out of memory while creating the engine");
-        return nullptr;
-    } catch (const std::exception& e) {
-        note_failure(std::string("creating the engine failed: ") + e.what());
-        return nullptr;
-    } catch (...) {
-        note_failure("creating the engine failed for an unknown reason");
-        return nullptr;
-    }
-}
-
-CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create(
-    const char* storage_dir,
-    uint64_t max_volume_size_bytes,
-    size_t lru_cache_bytes) {
-    ErrorScope scope;
-    if (!storage_dir || storage_dir[0] == '\0') {
-        note_failure("storage_dir is NULL or empty");
-        return nullptr;
-    }
-    try {
-        casvfs::VfsConfig cfg{};
-        cfg.storage_dir     = storage_dir;
-        cfg.max_volume_size = max_volume_size_bytes > 0
-            ? max_volume_size_bytes : casvfs::kDefaultMaxVolumeSize;
-        cfg.lru_cache_bytes = lru_cache_bytes > 0
-            ? lru_cache_bytes : (32u * 1024u * 1024u);
-
-        auto engine = std::make_unique<casvfs_engine>();
-        engine->impl = std::make_shared<casvfs::CasVfs>(cfg);
         std::string why;
         if (!engine->impl->init(&why)) {
             // A host that gets a null engine with no reason has nothing to log, and an
@@ -607,6 +596,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
     CASVFS_GUARD_BEGIN
         int32_t err_code = CASVFS_ERR_INTERNAL;
         std::string why;
+        // Base-only planning retains a decoded table and a copy of the manifest without
+        // bytes. Drop them before allocating the mount table. A patch chain already has
+        // canonical bytes and must not be merged a second time.
+        if (target->cache_box && target->value->patches.empty()) {
+            auto& box = *target->cache_box;
+            std::lock_guard<std::mutex> guard(box.mu);
+            box.cache.reset();
+            if (box.resolved && !box.resolved->has_merged_bytes) box.resolved.reset();
+        }
         const bool ok = target->cache_box
             ? engine->impl->activate_target_persist_cached(
                   *target->value, target->cache_box->resolved, target->cache_box->mu, &why,

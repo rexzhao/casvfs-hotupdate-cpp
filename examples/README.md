@@ -53,8 +53,9 @@ A minimal update loop looks like this (needs `using System.Net.Http;`,
 `using System.Net.Http.Headers;` and `using System.Runtime.InteropServices;`):
 
 ```csharp
-var engine = Native.casvfs_create(Native.Utf8(storeDir), 256UL << 20, (UIntPtr)(32UL << 20));
-Native.ThrowIfFailed(Native.casvfs_add_key(engine, 0, publicKey32), "add_key");
+var engine = Native.casvfs_create_with_keys(Native.Utf8(storeDir), null, 256UL << 20,
+    (UIntPtr)(32UL << 20), new Native.InitialKey { KeyId = 0, Key32 = publicKey32 });
+if (engine == IntPtr.Zero) throw new InvalidOperationException(Native.LastError());
 
 var target = Native.casvfs_target_create(manifestBytes, (UIntPtr)manifestBytes.Length);
 Native.casvfs_begin_update_session(engine);

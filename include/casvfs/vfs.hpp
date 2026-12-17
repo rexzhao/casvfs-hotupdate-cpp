@@ -186,7 +186,8 @@ public:
     // Initializes VolumeStore and loads current_manifest.bin if present. Returns false when the
     // on-disk state exists but cannot be read: starting empty would let GC reclaim everything the
     // file still references. Keys are not on disk and never were, so init() knows nothing about
-    // them - the host calls add_key() before activating.
+    // them unless the host calls add_key() before init(). Register known keys up front to
+    // avoid reading the same manifest and rebuilding the file table for each key.
     // Opens the store and adopts whatever release is already present. `why`, when given, receives a
     // specific reason on failure - the C ABI surfaces it through casvfs_last_error(), and a host
     // that gets a null engine back with an empty reason has nothing to log or to act on.
@@ -606,8 +607,9 @@ public:
 
 private:
     struct LocatedMissingChunk {
-        DownloadPlanEntry dp;
-        PackHash16        pack_hash{};
+        // Borrowed until range construction finishes. Public results own their entries.
+        const DownloadPlanEntry* dp;
+        PackHash16               pack_hash{};
     };
     ExternalRule effective_external_rule_locked(const ExternalRule& rule) const;
     std::shared_ptr<TargetPlanCache> get_or_build_plan_cache_locked(
@@ -618,6 +620,7 @@ private:
         std::string* why) const;
     std::vector<LocatedMissingChunk> compute_missing_located_chunks(
         const ReleaseTarget& target,
+        Manifest& merged,
         const SyncFilter& filter,
         const ExternalRule& external_rule,
         std::string* why = nullptr) const;

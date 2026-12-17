@@ -702,10 +702,6 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     //     stores no whole-file hash - fmt 5 dropped it since chunks are authenticated individually;
     //   * a key for every envelope, so the entries can actually be read.
     std::unordered_map<std::string, PrevFile> prev_files;
-    // The previous release's salt. Chunk ids are derived from it, so a new salt makes every
-    // carried chunk id meaningless even when the content key is the same.
-    uint32_t prev_salt_id = 0;
-    bool     prev_salt_known = false;
     // path -> digest for the manifest this run publishes, written next to it as "<manifest>.md5".
     // The manifest itself deliberately stores no whole-file hash (fmt 5 dropped it: chunks are
     // authenticated individually), so this sidecar is where the next run finds the digests it
@@ -882,10 +878,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     };
     std::unordered_map<uint32_t, std::map<PrevShardReuseKey, const EnvelopeShard*>> prev_shard_cache;
     if (newest_prev != nullptr) {
-        prev_salt_id    = newest_prev->salt_id;
-        prev_salt_known = true;
         const bool can_reuse_shards = (newest_prev->salt_id == opts.salt_id);
+        const bool can_carry_files = !opts.expected_md5.empty() && !opts.previous_md5.empty() &&
+                                     (newest_prev->salt_id == 0 || can_reuse_shards) &&
+                                     (!opts.content_transform || opts.transform_unchanged_since_previous);
         for (const auto& sh : newest_prev->shards) {
+            if (!can_reuse_shards && !can_carry_files) break;
             const auto kit = opts.envelope_keys.find(sh.key_id);
             if (kit == opts.envelope_keys.end()) continue;
             std::vector<FileEntry> entries;
@@ -902,7 +900,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     prev_shard_cache[sh.key_id].emplace(rkey, &sh);
                 }
             }
-            if (!opts.expected_md5.empty()) {
+            if (can_carry_files) {
                 for (auto& fe : entries) {
                     const std::string path = fe.virtual_path;
                     prev_files.emplace(path, PrevFile{sh.key_id, std::move(fe)});
@@ -1012,9 +1010,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     // Carry-over pass, before any read starts: unchanged files with matching digest are copied
     // straight from the newest previous manifest without opening the source file.
-    if (!prev_files.empty() && !opts.previous_md5.empty()) {
-        const bool salt_matches = !prev_salt_known || prev_salt_id == 0 ||
-                                  prev_salt_id == opts.salt_id;
+    if (!prev_files.empty()) {
         std::vector<detail::InputFile> remaining;
         std::vector<std::vector<std::string>> remaining_tags;
         remaining.reserve(reads.size());
@@ -1031,10 +1027,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
             const bool same_digest = enrich && was != opts.previous_md5.end() &&
                                      !want->second.empty() && want->second == was->second;
-            const bool transform_ok = opts.content_transform == nullptr ||
-                                       opts.transform_unchanged_since_previous;
-            const bool reusable = same_digest && have != prev_files.end() && transform_ok &&
-                                  have->second.key_id == carried_key_id && salt_matches;
+            const bool reusable = same_digest && have != prev_files.end() &&
+                                  have->second.key_id == carried_key_id;
             if (!reusable) {
                 remaining.push_back(std::move(reads[i]));
                 remaining_tags.push_back(std::move(read_tags[i]));

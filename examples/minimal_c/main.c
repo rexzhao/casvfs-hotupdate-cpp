@@ -139,9 +139,8 @@ int main(int argc, char** argv) {
     const char* key_spec      = argv[4];
     const char* want_file     = argc > 5 ? argv[5] : NULL;
 
-    uint32_t key_id = 0;
-    uint8_t  key[32];
-    if (!parse_key(key_spec, &key_id, key)) {
+    casvfs_key_t key = {0};
+    if (!parse_key(key_spec, &key.key_id, key.key32)) {
         fprintf(stderr, "key must look like 0:<64 hex characters>\n");
         return 2;
     }
@@ -154,9 +153,9 @@ int main(int argc, char** argv) {
     }
 
     /* 1. An engine over an empty (or existing) store. Volumes are 256 MB, plaintext LRU 32 MB. */
-    casvfs_engine_t* engine = casvfs_create(store_dir, 256ull * 1024 * 1024, 32ull * 1024 * 1024);
-    if (engine == NULL) die("casvfs_create");
-    if (casvfs_add_key(engine, key_id, key) != CASVFS_OK) die("casvfs_add_key");
+    casvfs_engine_t* engine = casvfs_create_with_keys(
+        store_dir, NULL, 256ull * 1024 * 1024, 32ull * 1024 * 1024, &key, 1);
+    if (engine == NULL) die("casvfs_create_with_keys");
 
     /* 2. A target is "the version I want". Patches would be added here with
      *    casvfs_target_add_patch() before planning; this demo starts from a full manifest. */

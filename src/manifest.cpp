@@ -956,7 +956,6 @@ bool open_key_shards(const Manifest& manifest,
         if (sh.key_id != key_id) continue;
         std::vector<FileEntry> shard_entries;
         if (!open_shard(sh, key, shard_entries)) return false;
-        all.reserve(all.size() + shard_entries.size());
         for (auto& fe : shard_entries) {
             if (!seen_paths.insert(fe.virtual_path).second) {
                 return false; // duplicate virtual_path across shards of the same key_id

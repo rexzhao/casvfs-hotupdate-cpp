@@ -90,6 +90,27 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_create(byte[] storageDir, ulong maxVolumeBytes, UIntPtr cacheBytes);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct InitialKey
+        {
+            public uint KeyId;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+            public byte[] Key32;
+        }
+
+        public static IntPtr casvfs_create_with_keys(byte[] storageDir, byte[] seedDir,
+            ulong maxVolumeBytes, UIntPtr cacheBytes, params InitialKey[] keys)
+        {
+            if (keys == null) throw new ArgumentNullException(nameof(keys));
+            foreach (var key in keys) RequireBytes(key.Key32, 32, nameof(keys));
+            return casvfs_create_with_keys_native(storageDir, seedDir, maxVolumeBytes,
+                cacheBytes, keys, (UIntPtr)keys.Length);
+        }
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl, EntryPoint = "casvfs_create_with_keys")]
+        private static extern IntPtr casvfs_create_with_keys_native(byte[] storageDir, byte[] seedDir,
+            ulong maxVolumeBytes, UIntPtr cacheBytes, [In] InitialKey[] keys, UIntPtr keyCount);
+
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_destroy(IntPtr engine);
 
