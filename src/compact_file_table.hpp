@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -743,20 +744,38 @@ struct OpenEntryBox {
     }
 };
 
+struct TargetPlanCache;
+
 // Keyless merged CMNF fmt 13 Manifest (and canonical serialized bytes) cached on casvfs_target_t
 // so plan_build, casvfs_target_manifest (two-call idiom), and activate_target_persist reuse a
-// single keyless patch-chain merge. Immutable once published; cleared on add_patch,
-// casvfs_target_release_cache, and target destruction.
+// single keyless patch-chain merge. Manifest and bytes are immutable once published.
 struct ResolvedTargetCache {
     Hash32               base_digest{};
     uint32_t             base_version     = 0;
     uint32_t             tip_version      = 0;
     size_t               shard_count      = 0;
     size_t               patch_count      = 0;
-    Manifest             merged_manifest;
+    // C targets alias their owned base here. Stack-owned C++ targets and patch merges
+    // have their own snapshot. Serializing a snapshot never changes its address.
+    std::shared_ptr<const Manifest> merged_manifest;
     std::vector<uint8_t> merged_bytes;
     Hash32               merged_hash{};
     bool                 has_merged_bytes = false;
+
+    // The plan pins this snapshot. The reverse link must not extend the lifetime of
+    // decrypted data or form an ownership cycle.
+    void remember_plan(const std::shared_ptr<const TargetPlanCache>& decoded) const {
+        std::lock_guard<std::mutex> lock(plan_mu);
+        plan = decoded;
+    }
+    std::shared_ptr<const TargetPlanCache> decoded_plan() const {
+        std::lock_guard<std::mutex> lock(plan_mu);
+        return plan.lock();
+    }
+
+private:
+    mutable std::mutex plan_mu;
+    mutable std::weak_ptr<const TargetPlanCache> plan;
 };
 
 // Reusable decoded file table cached on casvfs_target_t during an active update/streaming window.
@@ -781,7 +800,7 @@ struct TargetPlanCache {
     // All unlocked files in `resolved->merged_manifest`, sorted strictly ascending by virtual_path.
     std::vector<MergedEntry>                   sorted_files;
 
-    const Manifest& merged_manifest() const noexcept { return resolved->merged_manifest; }
+    const Manifest& merged_manifest() const noexcept { return *resolved->merged_manifest; }
 
     std::string_view entry_path(const MergedEntry& me) const noexcept {
         const auto& env = envelopes[me.env_idx];

@@ -10604,6 +10604,16 @@ void test_incremental_rebind_and_offlock_fallback() {
         casvfs_plan_t* p1 = casvfs_plan_create(eng, t);
         check(p1 != nullptr, "cow plan1 create failed");
 
+        // Prime the shared base and serialize it while p1 still needs the old target.
+        casvfs_plan_t* warm = casvfs_plan_create(eng, t);
+        size_t warm_count = 0;
+        check(warm && casvfs_plan_build(warm, &warm_count, nullptr) == CASVFS_OK,
+              "cow warm plan failed");
+        casvfs_plan_destroy(warm);
+        size_t exported = 0;
+        check(casvfs_target_manifest(t, nullptr, 0, &exported) == CASVFS_OK &&
+                  exported == m_bytes.size(), "cow export after planning failed");
+
         // Add a patch deleting s/c.bin to `t` AFTER p1 was created from `t`.
         std::vector<FileEntry> kept_entries;
         check(open_key_shards(m, 0, key0, kept_entries), "cow open_key_shards failed");
@@ -11072,6 +11082,21 @@ void test_strict_update_session_and_target_cache() {
         const auto ranges_main = vfs.build_range_sync_plan(rt, f_main, SyncPlanOptions{}, &why);
         check(why.empty() && !ranges_main.empty(), "plan inside session must succeed");
 
+        // Exporting canonical bytes must keep the plan's borrowed rows alive without
+        // making the resolved snapshot a second owner of the decrypted file table.
+        std::mutex cache_mu;
+        std::shared_ptr<TargetPlanCache> plan;
+        std::shared_ptr<const ResolvedTargetCache> resolved;
+        check(!vfs.build_range_sync_plan_cached(rt, plan, resolved, cache_mu, f_main).empty(),
+              "warm plan for snapshot export");
+        const Manifest* planned = &plan->merged_manifest();
+        std::shared_ptr<const ResolvedTargetCache> exported;
+        check(resolve_target_cached(rt, true, resolved, cache_mu, exported, &why) &&
+                  exported->merged_manifest.get() == planned && exported->merged_bytes == m_bytes &&
+                  exported->decoded_plan() == plan, "export must share the planned snapshot");
+        plan.reset();
+        check(!exported->decoded_plan(), "released plan must not be pinned by the snapshot");
+
         std::vector<VolumeStore::PendingChunk> pending;
         for (const auto& r : ranges_main) {
             for (const auto& c : r.chunks) {
@@ -11207,6 +11232,32 @@ void test_strict_update_session_and_target_cache() {
         check(run_plan_and_commit(nullptr, "dlc") > 0, "plan after release_cache must fetch dlc");
         check(run_plan_and_commit(nullptr, "dlc") == 0, "2nd dlc plan must be empty");
 
+        // A plan decoded by another engine must not bypass this engine's keyring.
+        const auto other_path = root / "other_keyring";
+        auto* other = casvfs_create(other_path.string().c_str(), 0, 0);
+        check(other && casvfs_add_key(other, 0, key0.data()) == CASVFS_OK, "other engine");
+        check(casvfs_activate_target(other, t) == CASVFS_OK, "partial-key activation");
+        uint64_t size = 0;
+        check(casvfs_file_size_by_path(other, "evt/boss.bin", &size) == CASVFS_ERR_NOT_FOUND,
+              "a cached event must stay locked on another engine");
+        Key32 wrong = key1;
+        wrong[0] ^= 1;
+        check(casvfs_add_key(other, 1, wrong.data()) == CASVFS_OK, "replace event key");
+        check(casvfs_activate_target_persist(other, t) == CASVFS_ERR_CRYPTO,
+              "wrong key must fail even with a warm target");
+        casvfs_destroy(other);
+
+        check(run_plan_and_commit("evt/boss.bin", nullptr) == 0, "warm event plan");
+        check(casvfs_remove_key(eng, 1) == CASVFS_OK, "revoke planned key");
+        check(casvfs_activate_target_persist(eng, t) == CASVFS_OK, "persist with revoked key");
+        check(casvfs_file_size_by_path(eng, "evt/boss.bin", &size) == CASVFS_ERR_NOT_FOUND,
+              "revoked event must not reappear from the plan");
+        check(run_plan_and_commit("main/hero.bin", nullptr) == 0, "warm locked plan");
+        check(casvfs_add_key(eng, 1, key1.data()) == CASVFS_OK, "restore event key");
+        check(casvfs_activate_target(eng, t) == CASVFS_OK &&
+                  casvfs_is_file_ready(eng, "evt/boss.bin") == 1,
+              "newly unlocked event must be bound from the current store");
+        check(run_plan_and_commit("evt/boss.bin", nullptr) == 0, "warm unlocked plan");
         check(casvfs_activate_target_persist(eng, t) == CASVFS_OK, "persist planned base");
         check(run_plan_and_commit("evt/boss.bin", nullptr) == 0,
               "the target must remain usable after dropping the planning cache");

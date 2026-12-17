@@ -47,6 +47,21 @@ struct TargetPlanCacheBox {
     std::mutex                                        mu;
     std::shared_ptr<casvfs::TargetPlanCache>          cache;
     std::shared_ptr<const casvfs::ResolvedTargetCache> resolved;
+
+    // Seed only immutable, digest-bearing bases owned by the C handle. The alias pins
+    // the base even if a plan outlives its target.
+    void share_base(const std::shared_ptr<const casvfs::ReleaseTarget>& target) {
+        if (!target->patches.empty() || target->base_digest == casvfs::Hash32{}) return;
+        std::lock_guard<std::mutex> guard(mu);
+        if (resolved) return;
+        auto r = std::make_shared<casvfs::ResolvedTargetCache>();
+        r->base_digest     = target->base_digest;
+        r->base_version    = target->base.version;
+        r->tip_version     = target->base.version;
+        r->shard_count     = target->base.shards.size();
+        r->merged_manifest = std::shared_ptr<const casvfs::Manifest>(target, &target->base);
+        resolved = std::move(r);
+    }
 };
 
 struct casvfs_target {
@@ -378,10 +393,13 @@ CASVFS_API int32_t CASVFS_CALL casvfs_remove_key(
 namespace {
 
 void detach_target_for_mutation(casvfs_target* target) {
-    if (target->value.use_count() > 1) {
-        target->value     = std::make_shared<casvfs::ReleaseTarget>(*target->value);
-        target->cache_box = std::make_shared<TargetPlanCacheBox>();
-    } else if (target->cache_box) {
+    // Only live plans share the box. The resolved base itself also holds a reference
+    // to value, so value.use_count() would copy the whole base even after plan_destroy.
+    if (target->cache_box.use_count() > 1) {
+        auto box = std::make_shared<TargetPlanCacheBox>();
+        target->value = std::make_shared<casvfs::ReleaseTarget>(*target->value);
+        target->cache_box = std::move(box);
+    } else {
         std::lock_guard<std::mutex> cg(target->cache_box->mu);
         target->cache_box->cache.reset();
         target->cache_box->resolved.reset();
@@ -578,6 +596,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target(casvfs_engine_t* engine,
         return fail(CASVFS_ERR_INVALID_ARG, "engine or target is NULL");
     CASVFS_GUARD_BEGIN
         std::string why;
+        if (target->cache_box) target->cache_box->share_base(target->value);
         const bool ok = target->cache_box
             ? engine->impl->activate_target_cached(
                   *target->value, target->cache_box->resolved, target->cache_box->mu, &why)
@@ -596,14 +615,14 @@ CASVFS_API int32_t CASVFS_CALL casvfs_activate_target_persist(casvfs_engine_t* e
     CASVFS_GUARD_BEGIN
         int32_t err_code = CASVFS_ERR_INTERNAL;
         std::string why;
-        // Base-only planning retains a decoded table and a copy of the manifest without
-        // bytes. Drop them before allocating the mount table. A patch chain already has
-        // canonical bytes and must not be merged a second time.
+        // Keep the decoded plan alive for this mount only. Patched targets continue
+        // to cache the merged chain for subsequent planning and export.
+        std::shared_ptr<casvfs::TargetPlanCache> mounting;
         if (target->cache_box && target->value->patches.empty()) {
             auto& box = *target->cache_box;
+            box.share_base(target->value);
             std::lock_guard<std::mutex> guard(box.mu);
-            box.cache.reset();
-            if (box.resolved && !box.resolved->has_merged_bytes) box.resolved.reset();
+            mounting = std::move(box.cache);
         }
         const bool ok = target->cache_box
             ? engine->impl->activate_target_persist_cached(
@@ -629,6 +648,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_target_manifest(const casvfs_target_t* tar
         return fail(CASVFS_ERR_INVALID_ARG, "out_buf is NULL but cap is not zero");
     CASVFS_GUARD_BEGIN
         if (target->cache_box) {
+            target->cache_box->share_base(target->value);
             std::shared_ptr<const casvfs::ResolvedTargetCache> resolved;
             int32_t err_code = CASVFS_ERR_INTERNAL;
             if (!casvfs::resolve_target_cached(*target->value, true, target->cache_box->resolved,
@@ -839,6 +859,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         std::string why;
         std::vector<casvfs::MergedRangeRequest> ranges;
         if (plan->target_cache) {
+            plan->target_cache->share_base(plan->target);
             ranges = impl->build_range_sync_plan_cached_with_external_rule(
                 *plan->target, plan->target_cache->cache, plan->target_cache->resolved,
                 plan->target_cache->mu, plan->filter, plan->external_rule, plan->opts, &why);
@@ -920,6 +941,10 @@ namespace {
 // failed, and dropping the bytes would push the blame onto a later range that has nothing to do
 // with it. Retrying or destroying both keep the data accounted for.
 bool flush_pending(casvfs::CasVfs& impl, casvfs_plan& plan, bool finalize_local = false) {
+    // The host can release the target cache between planning and external writes.
+    if (plan.use_external_commit && plan.target && plan.target_cache) {
+        plan.target_cache->share_base(plan.target);
+    }
     if (!plan.pending.empty()) {
         bool ok = false;
         if (plan.use_external_commit && plan.target) {

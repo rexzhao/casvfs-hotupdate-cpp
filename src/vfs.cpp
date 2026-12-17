@@ -343,12 +343,16 @@ bool resolve_target_cached(const ReleaseTarget& target,
         return true;
     };
 
+    std::shared_ptr<const ResolvedTargetCache> base;
     {
         std::lock_guard<std::mutex> cg(cache_mu);
-        if (matches_target(cache_slot) && (!require_bytes || cache_slot->has_merged_bytes)) {
-            out = cache_slot;
-            if (out_err_code) *out_err_code = CASVFS_OK;
-            return true;
+        if (matches_target(cache_slot)) {
+            if (!require_bytes || cache_slot->has_merged_bytes) {
+                out = cache_slot;
+                if (out_err_code) *out_err_code = CASVFS_OK;
+                return true;
+            }
+            base = cache_slot; // Upgrade a planned base to include its canonical bytes.
         }
     }
 
@@ -370,16 +374,23 @@ bool resolve_target_cached(const ReleaseTarget& target,
             built->merged_bytes     = std::move(bytes);
             built->has_merged_bytes = true;
         }
-        built->merged_manifest = target.base;
+        if (base && base->base_digest == built->merged_hash) {
+            built->merged_manifest = base->merged_manifest;
+            built->remember_plan(base->decoded_plan());
+        } else {
+            built->merged_manifest = std::make_shared<Manifest>(target.base);
+        }
     } else {
         std::string mwhy;
-        if (!target.resolve_merged(built->merged_manifest, &mwhy, &built->merged_bytes)) {
+        auto merged = std::make_shared<Manifest>();
+        if (!target.resolve_merged(*merged, &mwhy, &built->merged_bytes)) {
             return fail(CASVFS_ERR_CORRUPT, std::move(mwhy));
         }
         if (built->merged_bytes.empty()) {
             return fail(CASVFS_ERR_INTERNAL,
                         "failed to serialize merged CMNF fmt 13 manifest");
         }
+        built->merged_manifest  = std::move(merged);
         built->merged_hash      = target.patches.back().target_manifest_blake3;
         built->has_merged_bytes = true;
     }
@@ -1173,6 +1184,70 @@ bool CasVfs::CompiledFilter::matches_compact(const EnvelopeMask& mask,
     return mask.exclude_only;
 }
 
+static Hash32 target_keyring_digest(const ReleaseTarget& target, const Keyring& keyring) {
+    std::set<uint32_t> target_key_ids;
+    for (const auto& sh : target.base.shards) target_key_ids.insert(sh.key_id);
+    for (const auto& p : target.patches) {
+        for (const auto& sh : p.new_shards) target_key_ids.insert(sh.key_id);
+    }
+    Blake3Hasher h;
+    for (uint32_t kid : target_key_ids) {
+        const uint8_t le[4] = {
+            static_cast<uint8_t>(kid & 0xFFu),
+            static_cast<uint8_t>((kid >> 8) & 0xFFu),
+            static_cast<uint8_t>((kid >> 16) & 0xFFu),
+            static_cast<uint8_t>((kid >> 24) & 0xFFu),
+        };
+        h.update(le, sizeof(le));
+        Key32 k{};
+        if (keyring.get_key(kid, k)) {
+            const uint8_t one = 1;
+            h.update(&one, 1);
+            h.update(k.data(), k.size());
+            secure_zero(k.data(), k.size());
+        } else {
+            const uint8_t zero = 0;
+            h.update(&zero, 1);
+        }
+    }
+    return h.finalize();
+}
+
+const std::vector<CompactEnvelopeData>* CasVfs::activation_shards_locked(
+    const ReleaseTarget& target, const Manifest& merged, const TargetPlanCache* plan,
+    CompactOpenedManifest& opened, std::string* why) const {
+    // Plan rows borrow pointers into this exact manifest. Check the active keys
+    // under state_mu_ even when the target was planned on a different engine.
+    if (plan && &plan->merged_manifest() == &merged &&
+        plan->keyring_digest == target_keyring_digest(target, keyring_)) {
+        for (const auto& sh : merged.shards) {
+            if (!keyring_.has_key(sh.key_id)) opened.locked_keys.insert(sh.key_id);
+        }
+        if (!plan->envelopes.empty() || merged.shards.empty()) return &plan->envelopes;
+    } else {
+        for (const auto& sh : merged.shards) {
+            Key32 key{};
+            if (!keyring_.get_key(sh.key_id, key)) {
+                opened.locked_keys.insert(sh.key_id);
+                continue;
+            }
+            CompactEnvelopeData data;
+            const bool ok = open_shard_compact(sh, merged.pack_table, key, data);
+            secure_zero(key.data(), key.size());
+            if (!ok) {
+                if (why) *why = "shard for key_id=" + std::to_string(sh.key_id) +
+                                " failed to authenticate";
+                return nullptr;
+            }
+            opened.shards.push_back(std::move(data));
+        }
+        if (!opened.shards.empty() || merged.shards.empty()) return &opened.shards;
+    }
+    if (why) *why = "no usable envelope key: none of the target's key ids (" +
+                    describe_key_ids(merged) + ") is in the keyring";
+    return nullptr;
+}
+
 bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     Manifest merged{};
     if (!target.resolve_merged(merged, why)) return false;
@@ -1187,12 +1262,14 @@ bool CasVfs::activate_target_cached(const ReleaseTarget& target,
     if (!resolve_target_cached(target, false, resolved_slot, cache_mu, resolved, why)) {
         return false;
     }
-    return activate_target_with_resolved(target, resolved->merged_manifest, why);
+    const auto plan = resolved->decoded_plan();
+    return activate_target_with_resolved(target, *resolved->merged_manifest, why, plan.get());
 }
 
 bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
                                            const Manifest& merged,
-                                           std::string* why) {
+                                           std::string* why,
+                                           const TargetPlanCache* plan) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
 
     const auto fail = [&](std::string message) {
@@ -1203,8 +1280,6 @@ bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
     CompactOpenedManifest opened{};
-    size_t shards_seen   = 0;
-    size_t shards_opened = 0;
 
     // The merge composes shards from the base manifest and from every patch in the chain, and the
     // per-manifest bounds each of those passed do not bound the sum. This is the last point before
@@ -1215,32 +1290,14 @@ bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
                     " MiB of plaintext across its shards");
     }
 
-    for (const auto& sh : merged.shards) {
-        ++shards_seen;
-        Key32 key{};
-        if (!keyring_.get_key(sh.key_id, key)) {
-            opened.locked_keys.insert(sh.key_id);
-            continue;
-        }
-        CompactEnvelopeData data;
-        if (!open_shard_compact(sh, merged.pack_table, key, data)) {
-            return fail("shard for key_id=" + std::to_string(sh.key_id) +
-                        " failed to authenticate");
-        }
-        ++shards_opened;
-        opened.shards.push_back(std::move(data));
-    }
-
-    if (shards_seen > 0 && shards_opened == 0) {
-        return fail("no usable envelope key: none of the target's key ids (" +
-                    describe_key_ids(merged) + ") is in the keyring");
-    }
+    const auto* shards = activation_shards_locked(target, merged, plan, opened, why);
+    if (!shards) return false;
 
     // Build and validate snapshot (including cross-shard duplicate virtual_path check) BEFORE
     // touching disk or mutating mounted state.
     std::map<uint32_t, Hash32> env_hashes;
     std::string dup_path;
-    auto snap = build_snapshot_from_shards(opened.shards, &env_hashes, &dup_path);
+    auto snap = build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
     if (!snap) {
         return fail("manifest contains duplicate virtual_path across shards: " + dup_path);
     }
@@ -1355,9 +1412,10 @@ bool CasVfs::activate_target_persist_cached(
                                out_err_code)) {
         return false;
     }
+    const auto plan = resolved->decoded_plan();
     return activate_target_persist_with_resolved(
-        target, resolved->merged_manifest, resolved->merged_bytes, resolved->merged_hash, why,
-        out_err_code);
+        target, *resolved->merged_manifest, resolved->merged_bytes, resolved->merged_hash, why,
+        out_err_code, plan.get());
 }
 
 bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
@@ -1365,8 +1423,8 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
                                                    const std::vector<uint8_t>& merged_bytes,
                                                    const Hash32& merged_hash,
                                                    std::string* why,
-                                                   int32_t* out_err_code) {
-    (void)target;
+                                                   int32_t* out_err_code,
+                                                   const TargetPlanCache* plan) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
 
     auto fail = [&](int32_t code, std::string msg) {
@@ -1378,35 +1436,15 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
     CompactOpenedManifest opened{};
-    size_t shards_seen   = 0;
-    size_t shards_opened = 0;
-
-    for (const auto& sh : merged.shards) {
-        ++shards_seen;
-        Key32 key{};
-        if (!keyring_.get_key(sh.key_id, key)) {
-            opened.locked_keys.insert(sh.key_id);
-            continue;
-        }
-        CompactEnvelopeData data;
-        if (!open_shard_compact(sh, merged.pack_table, key, data)) {
-            return fail(CASVFS_ERR_CRYPTO,
-                        "shard for key_id=" + std::to_string(sh.key_id) +
-                            " failed to authenticate");
-        }
-        ++shards_opened;
-        opened.shards.push_back(std::move(data));
-    }
-
-    if (shards_seen > 0 && shards_opened == 0) {
-        return fail(CASVFS_ERR_CRYPTO,
-                    "no usable envelope key: none of the target's key ids (" +
-                        describe_key_ids(merged) + ") is in the keyring");
+    const auto* shards = activation_shards_locked(target, merged, plan, opened, why);
+    if (!shards) {
+        if (out_err_code) *out_err_code = CASVFS_ERR_CRYPTO;
+        return false;
     }
 
     std::map<uint32_t, Hash32> env_hashes;
     std::string dup_path;
-    auto snap = build_snapshot_from_shards(opened.shards, &env_hashes, &dup_path);
+    auto snap = build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
     if (!snap) {
         return fail(CASVFS_ERR_CORRUPT,
                     "manifest contains duplicate virtual_path across shards: " + dup_path);
@@ -1562,36 +1600,7 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     };
     if (!patches_version_contiguous(target.base, target.patches, why)) return nullptr;
 
-    std::set<uint32_t> target_key_ids;
-    for (const auto& sh : target.base.shards) target_key_ids.insert(sh.key_id);
-    for (const auto& p : target.patches) {
-        for (const auto& sh : p.new_shards) target_key_ids.insert(sh.key_id);
-    }
-    Hash32 keyring_digest{};
-    {
-        Blake3Hasher h;
-        for (uint32_t kid : target_key_ids) {
-            const uint8_t le[4] = {
-                static_cast<uint8_t>(kid & 0xFFu),
-                static_cast<uint8_t>((kid >> 8) & 0xFFu),
-                static_cast<uint8_t>((kid >> 16) & 0xFFu),
-                static_cast<uint8_t>((kid >> 24) & 0xFFu),
-            };
-            h.update(le, sizeof(le));
-            Key32 k{};
-            if (keyring_.get_key(kid, k)) {
-                const uint8_t one = 1;
-                h.update(&one, 1);
-                h.update(k.data(), k.size());
-                secure_zero(k.data(), k.size());
-            } else {
-                const uint8_t zero = 0;
-                h.update(&zero, 1);
-            }
-        }
-        keyring_digest = h.finalize();
-    }
-
+    const Hash32 keyring_digest = target_keyring_digest(target, keyring_);
     const uint32_t tip_ver = target.tip_version();
     const Hash32 digest = base_image_digest(target);
     {
@@ -1664,6 +1673,7 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     {
         std::lock_guard<std::mutex> cg(cache_mu);
         cache_slot = built;
+        built->resolved->remember_plan(built);
     }
     return built;
 }

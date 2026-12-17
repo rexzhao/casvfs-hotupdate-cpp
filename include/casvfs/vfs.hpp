@@ -641,15 +641,21 @@ private:
         const SyncFilter& filter,
         const ExternalRule& external_rule,
         VolumeStore::CommitError* out_error);
+    // Requires state_mu_. Returns either the pinned plan's shards or freshly opened ones.
+    const std::vector<CompactEnvelopeData>* activation_shards_locked(
+        const ReleaseTarget& target, const Manifest& merged, const TargetPlanCache* plan,
+        CompactOpenedManifest& opened, std::string* why) const;
     bool activate_target_with_resolved(const ReleaseTarget& target,
                                        const Manifest& merged,
-                                       std::string* why);
+                                       std::string* why,
+                                       const TargetPlanCache* plan = nullptr);
     bool activate_target_persist_with_resolved(const ReleaseTarget& target,
                                                const Manifest& merged,
                                                const std::vector<uint8_t>& merged_bytes,
                                                const Hash32& merged_hash,
                                                std::string* why,
-                                               int32_t* out_err_code);
+                                               int32_t* out_err_code,
+                                               const TargetPlanCache* plan = nullptr);
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
