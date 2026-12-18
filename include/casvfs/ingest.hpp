@@ -198,6 +198,9 @@ struct IngestOptions {
     uint32_t patch_id = 0;
     // Output path templates under output_dir (pack/manifest/patch) and meta_dir (release/build/md5).
     PathLayout  path_layout{};
+    bool store_paths = true;
+    std::string previous_file_index{};
+    std::string export_file_index{}; // optional separate, version-bound path index
 };
 
 struct IngestReport {

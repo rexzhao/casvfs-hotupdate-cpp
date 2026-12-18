@@ -1174,6 +1174,184 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     delete plan;
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_id(casvfs_plan_t* plan, uint32_t id) {
+    ErrorScope scope;
+    if (!configure_allowed(plan) || id == casvfs::kInvalidFileId)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid plan or FileId");
+    CASVFS_GUARD_BEGIN
+        plan->filter.file_ids.push_back(id);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_load_file_index(casvfs_engine_t* engine, const uint8_t* data, size_t len) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !data || !len)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid load_file_index argument");
+    CASVFS_GUARD_BEGIN
+        if (!engine->impl->load_file_index(data, len))
+            return fail(CASVFS_ERR_CORRUPT, "invalid file index or mapping mismatch");
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_target_file_mapping_hash(const casvfs_target_t* target, uint8_t* out_hash32) {
+    ErrorScope scope;
+    if (!target || !out_hash32)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid target_file_mapping_hash argument");
+    CASVFS_GUARD_BEGIN
+        target->cache_box->share_base(target->value);
+        std::shared_ptr<const casvfs::ResolvedTargetCache> resolved;
+        int32_t code = CASVFS_ERR_INTERNAL;
+        if (!casvfs::resolve_target_cached(*target->value, false, target->cache_box->resolved,
+                                           target->cache_box->mu, resolved, nullptr, &code))
+            return fail(code, "cannot resolve target file mapping");
+        const auto hash = casvfs::file_mapping_hash(*resolved->merged_manifest);
+        if (hash == casvfs::Hash32{}) return fail(CASVFS_ERR_NOT_FOUND, "target lacks FileIds");
+        std::memcpy(out_hash32, hash.data(), hash.size());
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_current_file_mapping_hash(casvfs_engine_t* engine, uint8_t* out_hash32) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !out_hash32)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid current_file_mapping_hash argument");
+    CASVFS_GUARD_BEGIN
+        const auto hash = engine->impl->current_file_mapping_hash();
+        if (hash == casvfs::Hash32{}) return fail(CASVFS_ERR_NOT_FOUND, "no indexed release mounted");
+        std::memcpy(out_hash32, hash.data(), hash.size());
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_resolve_file_id(casvfs_engine_t* engine, const char* path, uint32_t* out_id) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !path || !out_id)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid resolve_file_id argument");
+    CASVFS_GUARD_BEGIN
+        *out_id = engine->impl->resolve_file_id(path);
+        if (*out_id == casvfs::kInvalidFileId) return fail(CASVFS_ERR_NOT_FOUND, "file or path index unavailable");
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id_checked(
+    casvfs_engine_t* engine, uint32_t id, const uint8_t* expected_hash32) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId) {
+        note_failure("invalid engine or FileId");
+        return nullptr;
+    }
+    try {
+        casvfs::Hash32 hash{};
+        if (expected_hash32) std::memcpy(hash.data(), expected_hash32, hash.size());
+        auto h = engine->impl->open(casvfs::FileRef(id, expected_hash32 ? &hash : nullptr));
+        if (!h) {
+            note_failure("unknown or locked FileId, or mapping mismatch");
+            return nullptr;
+        }
+        auto f = std::make_unique<casvfs_file>();
+        f->handle = std::move(h);
+        f->owner = engine;
+        f->impl_weak = engine->impl;
+        return f.release();
+    } catch (...) {
+        note_failure("failed to open FileId");
+        return nullptr;
+    }
+}
+
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id(casvfs_engine_t* engine, uint32_t id) {
+    ErrorScope scope;
+    return casvfs_open_by_id_checked(engine, id, nullptr);
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_id(casvfs_engine_t* engine, uint32_t id, uint64_t* out_size) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId || !out_size)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid file_size_by_id argument");
+    CASVFS_GUARD_BEGIN
+        if (!engine->impl->file_size(id, *out_size)) return fail(CASVFS_ERR_NOT_FOUND, "unknown FileId");
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_id(casvfs_engine_t* engine, uint32_t id) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid file_exists_by_id argument");
+    CASVFS_GUARD_BEGIN
+        return engine->impl->file_exists(id) ? 1 : 0;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready_by_id(casvfs_engine_t* engine, uint32_t id) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid is_file_ready_by_id argument");
+    CASVFS_GUARD_BEGIN
+        return engine->impl->is_file_ready(id) ? 1 : 0;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes_by_id(casvfs_engine_t* engine, uint32_t id, uint64_t* out_bytes) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId || !out_bytes)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid file_missing_bytes_by_id argument");
+    CASVFS_GUARD_BEGIN
+        *out_bytes = engine->impl->file_missing_bytes(id);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file_by_id(casvfs_engine_t* engine, uint32_t id, const char* dest_path) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId || !dest_path)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid extract_to_file_by_id argument");
+    CASVFS_GUARD_BEGIN
+        if (!engine->impl->extract_to_file(id, dest_path)) return fail(CASVFS_ERR_IO, "FileId extraction failed");
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path_by_id(casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId || !out_len || (!buf && cap))
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid get_external_path_by_id argument");
+    CASVFS_GUARD_BEGIN
+        std::string path;
+        if (!engine->impl->get_external_path(id, path)) {
+            *out_len = 0;
+            return fail(CASVFS_ERR_NOT_FOUND, "FileId not materialized");
+        }
+        return write_string(path, buf, cap, out_len);
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags_by_id(casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || id == casvfs::kInvalidFileId || !out_len || (!buf && cap))
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid file_tags_by_id argument");
+    CASVFS_GUARD_BEGIN
+        return write_list(engine->impl->file_tags(id), buf, cap, out_len);
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_list_file_ids(casvfs_engine_t* engine, const char* tag, uint32_t* buf, size_t cap, size_t* count) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !count || (!buf && cap))
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid list_file_ids argument");
+    CASVFS_GUARD_BEGIN
+        const auto ids = engine->impl->list_file_ids(tag ? tag : "");
+        *count = ids.size();
+        if (!buf) return CASVFS_OK;
+        if (cap < ids.size()) return fail(CASVFS_ERR_INVALID_ARG, "FileId buffer too small");
+        if (!ids.empty()) std::memcpy(buf, ids.data(), ids.size() * sizeof(uint32_t));
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
 CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
     casvfs_engine_t* engine,
     const char* virtual_path) {
@@ -1308,14 +1486,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path(
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    char* buf,
-    size_t cap,
-    size_t* out_len) {
+static int32_t ensure_external_impl(casvfs_engine_t* engine, casvfs::FileRef file,
+                                    char* buf, size_t cap, size_t* out_len) {
     ErrorScope scope;
-    if (!engine || !engine->impl || !virtual_path || !out_len)
+    if (!engine || !engine->impl || !out_len)
         return fail(CASVFS_ERR_INVALID_ARG, "engine, virtual_path or out_len is NULL");
     if (!buf && cap > 0)
         return fail(CASVFS_ERR_INVALID_ARG, "buf is NULL but cap is not zero");
@@ -1323,7 +1497,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
         std::string os_path;
         casvfs::VolumeStore::CommitError cerr{};
         std::string why;
-        if (!engine->impl->ensure_external(virtual_path, os_path, &cerr, &why)) {
+        if (!engine->impl->ensure_external(file, os_path, &cerr, &why)) {
             *out_len = 0;
             int32_t rc = CASVFS_ERR_NOT_FOUND;
             switch (cerr.reason) {
@@ -1347,12 +1521,28 @@ CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
                     break;
             }
             return fail(rc, why.empty()
-                                ? ("'" + std::string(virtual_path) +
+                                ? ("'" + std::string(file.path) +
                                    "' could not be materialized as an external file")
                                 : why);
         }
         return write_string(os_path, buf, cap, out_len);
     CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
+    casvfs_engine_t* engine,
+    const char* virtual_path,
+    char* buf,
+    size_t cap,
+    size_t* out_len) {
+    if (!virtual_path) return fail(CASVFS_ERR_INVALID_ARG, "virtual_path is NULL");
+    return ensure_external_impl(engine, virtual_path, buf, cap, out_len);
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_id(casvfs_engine_t* engine, uint32_t id,
+    char* buf, size_t cap, size_t* out_len) {
+    ErrorScope scope;
+    return ensure_external_impl(engine, id, buf, cap, out_len);
 }
 
 // ---- Manifest patch ----

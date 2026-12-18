@@ -5,6 +5,7 @@
 #include "casvfs/manifest.hpp"
 #include "casvfs/volume_store.hpp"
 #include "ingest_inputs.hpp"
+#include "manifest_internal.hpp"
 #include "ingest_json.hpp"
 #include "pack_name.hpp"
 #include <algorithm>
@@ -876,17 +877,29 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     // existing shard of the same key_id and salt_id, we reuse shard_version + cipher_blob verbatim
     // (zero re-encryption, stable nonce, identical ShardKey16 when pack locations are unchanged).
     struct PrevShardReuseKey {
+        Hash32   path_hash{};
         Hash32   plain_hash{};
         uint64_t plain_size = 0;
         Hash32   plan_meta_hash{};
 
         bool operator<(const PrevShardReuseKey& o) const {
+            if (path_hash != o.path_hash) return path_hash < o.path_hash;
             if (plain_hash != o.plain_hash) return plain_hash < o.plain_hash;
             if (plain_size != o.plain_size) return plain_size < o.plain_size;
             return plan_meta_hash < o.plan_meta_hash;
         }
     };
     std::unordered_map<uint32_t, std::map<PrevShardReuseKey, const EnvelopeShard*>> prev_shard_cache;
+    std::vector<std::string> previous_names;
+    if (!opts.previous_file_index.empty()) {
+        auto bytes = slurp(opts.previous_file_index);
+        Hash32 mapping{};
+        if (!newest_prev || !decode_file_index(bytes.data(), bytes.size(), mapping, previous_names) ||
+            mapping != file_mapping_hash(*newest_prev)) {
+            out_error = "Previous file index does not match the previous manifest";
+            return false;
+        }
+    }
     if (newest_prev != nullptr) {
         const bool can_reuse_shards = (newest_prev->salt_id == opts.salt_id);
         const bool can_carry_files = !opts.expected_md5.empty() && !opts.previous_md5.empty() &&
@@ -904,18 +917,21 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (!open_shard(sh, encrypted ? kit->second : no_key, entries)) {
                 continue;
             }
-            if (can_reuse_shards) {
+            if (can_reuse_shards && sh.stores_paths() == opts.store_paths && (sh.plain_flags & kFileOrdinals)) {
                 std::vector<uint8_t> plain_bytes;
-                if (serialize_file_entries(entries, sh.download_plan, plain_bytes)) {
+                if (detail::decrypt_raw_envelope_payload(sh, encrypted ? kit->second : no_key,
+                                                         sh.aad, 6, plain_bytes)) {
                     PrevShardReuseKey rkey{};
+                    rkey.path_hash = sh.path_hash;
                     rkey.plain_hash     = blake3_hash(plain_bytes.data(), plain_bytes.size());
                     rkey.plain_size     = plain_bytes.size();
                     rkey.plan_meta_hash = compute_plan_meta_hash(sh.download_plan);
                     prev_shard_cache[sh.key_id].emplace(rkey, &sh);
                 }
             }
-            if (can_carry_files) {
+            if (can_carry_files && (sh.stores_paths() || !previous_names.empty())) {
                 for (auto& fe : entries) {
+                    if (!sh.stores_paths()) fe.virtual_path = previous_names.at(fe.file_id);
                     const std::string path = fe.virtual_path;
                     prev_files.emplace(path, PrevFile{sh.key_id, std::move(fe)});
                 }
@@ -945,6 +961,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
     // The manifest that names this release; kept staged until every pack volume is published.
     StagedArtifact entry_artifact{};
+    StagedArtifact index_artifact{};
+    binio::BinWriter index_body;
+    const bool exporting = !opts.export_file_index.empty();
 
     FastCdcChunker chunker(opts.cdc_config);
     Manifest manifest{};
@@ -1248,6 +1267,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (!opts.enable_encryption || sh.key_id == kPlainKeyId) continue;
             if (opts.envelope_keys.find(sh.key_id) != opts.envelope_keys.end()) continue;
             if (env_groups.find(sh.key_id) != env_groups.end()) continue;
+            if (sh.stores_paths() != opts.store_paths || !(sh.plain_flags & kFileOrdinals)) {
+                out_error = "Changing path storage requires the keys of all carried shards";
+                return false;
+            }
+            if (exporting && previous_names.empty()) {
+                out_error = "Exporting locked shards requires --prev-file-index";
+                return false;
+            }
             carried_locked_shards[sh.key_id].push_back(&sh);
             for (const auto& dp : sh.download_plan) {
                 live_chunks.insert(dp.chunk_id);
@@ -1612,6 +1639,12 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (lit != carried_locked_shards.end()) {
                 for (const EnvelopeShard* prev_sh : lit->second) {
                     EnvelopeShard sh = *prev_sh;
+                    if (exporting) {
+                        index_body.write_u32(kid);
+                        index_body.write_u32(sh.file_count);
+                        for (uint32_t i = 0; i < sh.file_count; ++i)
+                            index_body.write_string(previous_names.at(sh.first_file_id + i));
+                    }
                     for (auto& dp : sh.download_plan) {
                         const auto fit = final_chunk_loc.find(dp.chunk_id);
                         if (fit == final_chunk_loc.end()) {
@@ -1635,6 +1668,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             std::vector<std::vector<FileEntry>> shard_groups =
                 split_entries_sorted_cdc(std::move(git->second));
             for (const auto& shard_entries : shard_groups) {
+                if (exporting) {
+                    index_body.write_u32(kid);
+                    index_body.write_u32(static_cast<uint32_t>(shard_entries.size()));
+                    for (const auto& e : shard_entries) index_body.write_string(e.virtual_path);
+                }
                 std::vector<DownloadPlanEntry> shard_plan;
                 std::unordered_set<Hash32, Hash32Hash> shard_chunk_seen;
                 for (const auto& fe : shard_entries) {
@@ -1657,8 +1695,9 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 EnvelopeShard sh{};
                 if (prev_cache_it != prev_shard_cache.end() && !prev_cache_it->second.empty()) {
                     std::vector<uint8_t> plain_bytes;
-                    if (serialize_file_entries(shard_entries, shard_plan, plain_bytes)) {
+                    if (serialize_file_entries(shard_entries, shard_plan, plain_bytes, opts.store_paths)) {
                         PrevShardReuseKey rkey{};
+                        rkey.path_hash = shard_path_hash(shard_entries);
                         rkey.plain_hash     = blake3_hash(plain_bytes.data(), plain_bytes.size());
                         rkey.plain_size     = plain_bytes.size();
                         rkey.plan_meta_hash = compute_plan_meta_hash(shard_plan);
@@ -1668,6 +1707,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                             sh.key_id        = prev_sh->key_id;
                             sh.shard_version = prev_sh->shard_version;
                             sh.aad           = shard_envelope_aad(sh.shard_version, sh.key_id);
+                            sh.file_count    = prev_sh->file_count;
+                            sh.path_hash     = prev_sh->path_hash;
                             sh.plain_flags   = prev_sh->plain_flags;
                             sh.plain_raw_len = prev_sh->plain_raw_len;
                             sh.download_plan = std::move(shard_plan);
@@ -1679,7 +1720,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
                 if (!reused) {
                     sh = seal_shard(kid, opts.version, env_key, shard_entries, shard_plan,
-                                    opts.compression_level, opts.enable_compression);
+                                    opts.compression_level, opts.enable_compression, opts.store_paths);
                     if (sh.cipher_blob.empty()) {
                         out_error = "EnvelopeShard cannot describe files of key_id=" +
                                     std::to_string(kid) +
@@ -1691,6 +1732,48 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             }
         }
 
+        if (!assign_file_ids(manifest)) {
+            out_error = "Inconsistent file ID layout";
+            return false;
+        }
+        if (!opts.store_paths) {
+            // The public content hash must be reproducible without the private path index.
+            std::map<uint32_t, std::vector<CompactEnvelopeData>> groups;
+            for (const auto& sh : manifest.shards) {
+                if (carried_locked_shards.count(sh.key_id)) continue;
+                const Key32& k = opts.enable_encryption ? opts.envelope_keys.at(sh.key_id) : no_key;
+                auto& data = groups[sh.key_id].emplace_back();
+                if (!open_shard_compact(sh, manifest.pack_table, k, data)) {
+                    out_error = "Cannot verify pathless shard";
+                    return false;
+                }
+            }
+            for (const auto& kv : groups) {
+                std::vector<CompactFileRef> refs;
+                for (const auto& env : kv.second)
+                    for (uint32_t i = 0; i < env.files.size(); ++i) refs.push_back({&env, i});
+                out_report.envelope_content_hashes[kv.first] = compute_compact_envelope_content_hash(kv.first, refs);
+            }
+            out_report.content_hash = compute_view_content_hash(out_report.envelope_content_hashes);
+        }
+        if (exporting) {
+            binio::BinWriter index;
+            index.write_u32(0x31494643u); // CFI1
+            index.write_u32(manifest.version);
+            index.write_u32(static_cast<uint32_t>(manifest.shards.size()));
+            const auto body = index_body.take();
+            if (!body.empty()) index.write_bytes(body.data(), body.size());
+            const auto digest = file_mapping_hash(manifest);
+            index.write_bytes(digest.data(), digest.size());
+            auto bytes = index.take();
+            index_artifact.final_path = opts.export_file_index;
+            index_artifact.stage_path = VolumeStore::staging_path_for(opts.export_file_index);
+            if (bytes.size() > kMaxManifestFileBytes || !ensure_parent_dir(opts.export_file_index, out_error) ||
+                !VolumeStore::atomic_write_file(index_artifact.stage_path, bytes.data(), bytes.size())) {
+                out_error = "Cannot stage file index: " + opts.export_file_index;
+                return false;
+            }
+        }
         const std::vector<uint8_t> man_bytes = serialize_manifest(manifest);
         if (man_bytes.empty()) {
             out_error = "Failed to serialize Manifest (CMNF fmt 13) for v" +
@@ -2088,6 +2171,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "Cannot check the digest sidecar: " + sidecar.final_path;
         return false;
     }
+    if (exporting && !commit_artifact(index_artifact, out_error)) return false;
     if (!VolumeStore::atomic_write_file(idx_path,
                                         reinterpret_cast<const uint8_t*>(idx_body.data()),
                                         idx_body.size())) {

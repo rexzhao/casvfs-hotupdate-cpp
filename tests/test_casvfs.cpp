@@ -4255,6 +4255,152 @@ int run_cli(const std::string& exe, const std::vector<std::string>& args,
 
 } // namespace
 
+void test_versioned_file_ids() {
+    const auto root = test_temp_root() / "casvfs_versioned_ids";
+    fs::remove_all(root);
+    for (const bool named : {false, true}) {
+        const auto dir = root / (named ? "named" : "stripped");
+        const auto input = dir / "src";
+        const auto cdn = dir / "cdn";
+        const Key32 base{11}, event{22};
+        const std::vector<uint8_t> payload(1024, 87);
+        write_file(input / "z.bin", {4, 5});
+        write_file(input / "event/a.bundle", payload);
+        IngestOptions o{};
+        o.input_dir = input.string();
+        o.output_dir = cdn.string();
+        o.global_salt = Key32{9};
+        o.envelope_keys = {{0, base}, {7, event}};
+        o.rules = {EnvelopeRule{"event/", 7, false, {}}};
+        // Keep the base pack sealed. Appending to an unsealed pack changes its hash
+        // and forces an unrelated shard rewrite even when its plaintext is identical.
+        o.max_pack_size = 1;
+        o.store_paths = named;
+        o.export_file_index = (dir / "one.idx").string();
+        IngestReport rep{};
+        std::string err;
+        Manifest a, b;
+        check(run_ingest(o, rep, err) && load_manifest_file(rep.manifest_path, a), "ID ingest A");
+        auto first = read_file(o.export_file_index);
+        check(a.shards.size() == 2 && a.shards[1].first_file_id == 1, "ID layout A");
+        std::vector<FileEntry> decoded;
+        check(open_shard(a.shards[1], event, decoded) && decoded.size() == 1 &&
+              decoded[0].file_id == 1 && decoded[0].virtual_path.empty() != named, "ID wire mode");
+        VfsConfig cfg{(dir / "client").string(), 65536, 1024, {}};
+        CasVfs v(cfg);
+        v.add_key(7, event);
+        check(v.init() && v.activate_manifest(a), "activate with only second key");
+        const auto digest = v.current_file_mapping_hash();
+        check(digest == file_mapping_hash(a) && digest != Hash32{}, "ID digest A");
+        check(!v.file_exists(0) && v.file_exists(1u) &&
+              v.list_file_ids() == std::vector<FileId>{1}, "locked prefix moved IDs");
+        check(v.resolve_file_id("event/a.bundle") == (named ? 1u : kInvalidFileId), "ID path visibility");
+        check(v.load_file_index(first.data(), first.size()) && v.resolve_file_id("event/a.bundle") == 1,
+              "attach external path index");
+        check(v.list_files() == std::vector<std::string>{"event/a.bundle"} &&
+              v.list_files_by_tag(kDefaultTag) == v.list_files(), "index exposed locked names");
+        v.add_key(0, base);
+        check(v.resolve_file_id("z.bin") == 0 && v.resolve_file_id("event/a.bundle") == 1,
+              "unlock changed FileId");
+        Hash32 content{};
+        check(v.current_content_hash(content) && content == rep.content_hash, "ID content digest");
+        v.remove_key(0);
+        check(!v.file_exists(0u) && v.file_exists(1u), "lock changed FileId");
+        v.add_key(0, base);
+        SyncFilter filter;
+        filter.file_ids = {1};
+        {
+            CasVfs::UpdateSessionGuard session(v);
+            std::vector<VolumeStore::PendingChunk> batch;
+            for (const auto& range : v.build_range_sync_plan(a, filter)) {
+                const auto pack = read_file(cdn / "pack" / (pack_hash_hex(range.remote_pack_hash) + ".bin"));
+                for (const auto& c : range.chunks) {
+                    const auto begin = pack.begin() + c.remote_offset;
+                    batch.push_back({c.chunk_id, {begin, begin + c.comp_len}});
+                }
+            }
+            check(batch.size() == 1 && v.commit_downloaded_chunks(batch), "ID download filter");
+        }
+        auto old_handle = v.open(FileRef(1u, &digest));
+        std::vector<uint8_t> got(payload.size());
+        check(old_handle && v.read_at(*old_handle, 0, got.data(), got.size()) == 1024 &&
+              got == payload && !v.is_file_ready(0u), "ID read");
+        write_file(input / "b.bin", {1});
+        o.version = 2;
+        o.previous_manifests = {a};
+        o.previous_file_index = o.export_file_index;
+        o.export_file_index = (dir / "two.idx").string();
+        check(run_ingest(o, rep, err) && load_manifest_file(rep.manifest_path, b), "ID ingest B");
+        auto second = read_file(o.export_file_index);
+        PatchManifest patch;
+        PatchBuildReport report{};
+        check(build_patch_in_memory(a, b, 1, 0, patch, report, err) && report.shards_reused == 1,
+              "ID patch should reuse shifted event shard");
+        auto wire = serialize_patch_manifest(patch);
+        Manifest merged;
+        check(deserialize_patch_manifest(wire.data(), wire.size(), patch) &&
+              merge_patch(a, patch, merged, &err) && serialize_manifest(merged) == serialize_manifest(b) &&
+              merged.shards[1].first_file_id == 2, "ID patch offsets");
+        check(v.apply_patch(patch) && v.current_file_mapping_hash() == file_mapping_hash(b),
+              "ID overlay digest");
+        check(!v.load_file_index(first.data(), first.size()) && !v.open(FileRef(1u, &digest)),
+              "stale mapping accepted");
+        if (!named) check(v.resolve_file_id("event/a.bundle") == kInvalidFileId, "old index still active");
+        auto corrupt = second;
+        corrupt.at(0) ^= 1;
+        check(!v.load_file_index(corrupt.data(), corrupt.size()) &&
+              v.load_file_index(second.data(), second.size()) && v.resolve_file_id("event/a.bundle") == 2,
+              "ID mapping validation");
+        // Same version and counts with another path ordering must also be rejected.
+        auto other = b;
+        other.shards[0].path_hash[0] ^= 1;
+        check(file_mapping_hash(other) != file_mapping_hash(b), "ID same-version path hash");
+        check(v.revert_patch() && v.current_file_mapping_hash() == digest, "ID revert");
+        if (!named) check(v.list_files().empty(), "reverted index must be detached");
+        ReleaseTarget target{};
+        target.base = a;
+        target.patches.push_back(patch);
+        check(v.activate_target_persist(target, &err), "persist ID patch");
+        CasVfs reopened(cfg);
+        reopened.add_key(7, event);
+        check(reopened.init() && reopened.list_file_ids() == std::vector<FileId>{2} &&
+              reopened.current_file_mapping_hash() == file_mapping_hash(b), "restart ID assignment");
+        std::string ext;
+        check(reopened.ensure_external(2u, ext) && fs::path(ext).extension() == ".bundle" &&
+              read_file(ext) == payload, "external by ID");
+        auto engine = casvfs_create(cfg.storage_dir.c_str(), 0, 0);
+        check(engine && casvfs_add_key(engine, 7, event.data()) == CASVFS_OK, "ID C init");
+        uint32_t id = 0;
+        check(casvfs_load_file_index(engine, second.data(), second.size()) == CASVFS_OK &&
+              casvfs_resolve_file_id(engine, "event/a.bundle", &id) == CASVFS_OK && id == 2 &&
+              !casvfs_open_by_id_checked(engine, id, digest.data()), "ID C binding");
+        auto base_bytes = serialize_manifest(a);
+        auto t = casvfs_target_create(base_bytes.data(), base_bytes.size());
+        Hash32 target_hash{};
+        check(t && casvfs_target_file_mapping_hash(t, target_hash.data()) == CASVFS_OK &&
+              target_hash == digest && casvfs_target_add_patch(t, wire.data(), wire.size()) == CASVFS_OK &&
+              casvfs_target_file_mapping_hash(t, target_hash.data()) == CASVFS_OK &&
+              target_hash == file_mapping_hash(b), "ID target cache invalidation");
+        check(casvfs_add_key(engine, 0, base.data()) == CASVFS_OK &&
+              casvfs_begin_update_session(engine) == CASVFS_OK, "ID plan session");
+        auto plan = casvfs_plan_create(engine, t);
+        size_t ranges = 0;
+        check(plan && casvfs_plan_add_file_id(plan, 0) == CASVFS_OK &&
+              casvfs_plan_build(plan, &ranges, nullptr) == CASVFS_OK && ranges == 1,
+              "ID cached download plan");
+        casvfs_plan_destroy(plan);
+        casvfs_target_destroy(t);
+        check(casvfs_end_update_session(engine) == CASVFS_OK, "ID plan close");
+        auto f = casvfs_open_by_id(engine, id);
+        check(f && casvfs_read_at(engine, f, 0, got.data(), got.size()) == 1024 && got == payload,
+              "ID C read");
+        casvfs_close(f);
+        casvfs_destroy(engine);
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_versioned_file_ids\n";
+}
+
 void test_chunk_storage_modes() {
     const fs::path root = test_temp_root() / "casvfs_storage_modes";
     fs::remove_all(root);
@@ -7660,6 +7806,8 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         raw.insert(raw.end(), dp_tail_bytes.begin(), dp_tail_bytes.end());
         // envelope: plain_flags, plain_raw_len, cipher_blob
         raw.push_back(env.plain_flags);
+        push_u32(raw, env.file_count);
+        raw.insert(raw.end(), env.path_hash.begin(), env.path_hash.end());
         push_u32(raw, env.plain_raw_len);
         push_u32(raw, static_cast<uint32_t>(env.cipher_blob.size()));
         raw.insert(raw.end(), env.cipher_blob.begin(), env.cipher_blob.end());
@@ -20469,6 +20617,7 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
+    test_versioned_file_ids();
     test_chunk_storage_modes();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();

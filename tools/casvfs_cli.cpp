@@ -336,6 +336,9 @@ void print_pack_help(std::ostream& os, const char* prog) {
     print_opt(os, "--avg <bytes>", "FastCDC average chunk size [default: 131072]");
     print_opt(os, "--max <bytes>", "FastCDC maximum chunk size [default: 524288]");
     print_opt(os, "--encryption <mode>", "chacha20-poly1305 (default) or none (public files and metadata)");
+    print_opt(os, "--store-paths <true|false>", "Store virtual paths in the manifest (default true)");
+    print_opt(os, "--export-file-index <file>", "Write a separate version-bound path to FileId index");
+    print_opt(os, "--prev-file-index <file>", "Previous version's exported index for pathless carry-over");
     print_opt(os, "--compression <mode>", "Resource chunks: zstd (default) or none (skip compression)");
     print_opt(os, "--level <N>", "Zstd compression level [default: 3]");
     os << "\n";
@@ -369,6 +372,7 @@ void print_plan_help(std::ostream& os, const char* prog) {
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
     print_opt(os, "--tag <tag>", "Include files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
     print_opt(os, "--file <vpath>", "Include specific virtual file path (encrypted shards require --key) [repeatable]");
     print_opt(os, "--locked-key-id <id>", "Plan locked envelope wholesale without its key [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables for --tag/--file [repeatable]");
@@ -394,6 +398,7 @@ void print_sync_help(std::ostream& os, const char* prog) {
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
     print_opt(os, "--tag <tag>", "Download only files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
     print_opt(os, "--file <vpath>", "Download specific virtual file path (encrypted shards require --key) [repeatable]");
     print_opt(os, "--locked-key-id <id>", "Pre-download locked envelope wholesale without its key [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables [repeatable]");
@@ -412,6 +417,7 @@ void print_dump_help(std::ostream& os, const char* prog) {
        << "Extract a virtual file from the local CAS store to disk or stdout.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
     print_opt(os, "--file <vpath>", "Virtual file path to extract [required]");
     print_opt(os, "--out <path|->", "Destination file path, or '-' to write raw bytes to stdout [required]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock the file's envelope [repeatable]");
@@ -444,6 +450,7 @@ void print_activate_help(std::ostream& os, const char* prog) {
     print_opt(os, "--seed <dir>", "Read-only seed store directory");
     print_opt(os, "--tag <tag>", "Require files with this tag to be ready before activating [repeatable]");
     print_opt(os, "--exclude-tag <tag>", "Exclude files with this tag from readiness check [repeatable]");
+    print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
     print_opt(os, "--file <vpath>", "Require specific virtual file path to be ready [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key for unlocking and authenticating envelopes [repeatable]");
     os << "\n";
@@ -460,6 +467,7 @@ void print_gc_help(std::ostream& os, const char* prog) {
     print_opt(os, "--max-volumes <N>", "Max volumes to compact in a single pass [default: 3]");
     print_opt(os, "--tag <tag>", "Keep only files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--exclude-tag <tag>", "Do not keep files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
     print_opt(os, "--file <vpath>", "Keep specific virtual file path (encrypted shards require --key) [repeatable]");
     print_opt(os, "--keep-manifest <path>", "Protect all chunks referenced by an unmounted manifest [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables for selective GC [repeatable]");
@@ -893,6 +901,14 @@ int cmd_pack(int argc, char** argv) {
             if (std::string(v) == "none") opts.enable_encryption = false;
             else if (std::string(v) == "chacha20-poly1305") opts.enable_encryption = true;
             else { std::cerr << "Invalid --encryption (expected chacha20-poly1305 or none)\n"; return 1; }
+        } else if (a == "--store-paths") {
+            const char* v = need_val(); if (!v) return 1;
+            if (std::string(v) == "false") opts.store_paths = false;
+            else if (std::string(v) == "true") opts.store_paths = true;
+            else { std::cerr << "Invalid --store-paths (expected true or false)\n"; return 1; }
+        } else if (a == "--export-file-index" || a == "--prev-file-index") {
+            const char* v = need_val(); if (!v || !*v) return 1;
+            (a == "--export-file-index" ? opts.export_file_index : opts.previous_file_index) = v;
         } else if (a == "--compression") {
             const char* v = need_val(); if (!v) return 1;
             if (std::string(v) == "none") opts.enable_compression = false;
@@ -1636,6 +1652,11 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.filter.locked_key_ids.push_back(
             static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
+    } else if (a == "--file-id") {
+        const char* v = value();
+        uint32_t id;
+        if (!v || !parse_u32(v, id) || id == casvfs::kInvalidFileId) return ArgOutcome::bad_value;
+        out.filter.file_ids.push_back(id);
     } else if (a == "--file") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.filter.virtual_paths.emplace_back(v);
@@ -1818,7 +1839,7 @@ int cmd_plan(int argc, char** argv) {
     for (const auto& c : missing) missing_bytes += c.comp_len;
     uint64_t range_bytes = 0;
     for (const auto& r : ranges) range_bytes += (r.end_offset - r.start_offset + 1);
-    const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty();
+    const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty() || !filter.file_ids.empty();
 
     // A filtered plan can legitimately be empty, but the common cause is a filter that matched
     // nothing because the target's envelopes are not openable here.
@@ -2229,7 +2250,7 @@ int cmd_sync(int argc, char** argv) {
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
-              << "  Unlocked Files:        " << vfs.list_files().size() << "\n";
+              << "  Unlocked Files:        " << vfs.unlocked_file_count() << "\n";
     if (delay_ms > 0) {
         std::cout << "  Simulated Latency:     " << delay_ms << " ms/range x " << ranges.size()
                   << " (transfer took " << elapsed_ms << " ms)\n";
@@ -2244,6 +2265,7 @@ int cmd_dump(int argc, char** argv) {
     }
     std::string store_dir;
     std::string vpath;
+    uint32_t id = casvfs::kInvalidFileId;
     std::string out_path;
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
 
@@ -2259,6 +2281,9 @@ int cmd_dump(int argc, char** argv) {
         } else if (a == "--file") {
             const char* v = need_val(); if (!v) return 1;
             vpath = v;
+        } else if (a == "--file-id") {
+            const char* v = need_val();
+            if (!v || !parse_u32(v, id) || id == casvfs::kInvalidFileId) return 1;
         } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             out_path = v;
@@ -2279,8 +2304,8 @@ int cmd_dump(int argc, char** argv) {
         }
     }
 
-    if (store_dir.empty() || vpath.empty() || out_path.empty()) {
-        std::cerr << "Missing required arguments (--store, --file, --out)\n\n";
+    if (store_dir.empty() || (vpath.empty() == (id == casvfs::kInvalidFileId)) || out_path.empty()) {
+        std::cerr << "Expected --store, exactly one of --file / --file-id, and --out\n\n";
         print_dump_help(std::cerr, argv[0]);
         return 1;
     }
@@ -2296,7 +2321,9 @@ int cmd_dump(int argc, char** argv) {
         vfs.add_key(kv.first, kv.second);
     }
 
-    auto h = vfs.open(vpath);
+    const casvfs::FileRef file = vpath.empty() ? casvfs::FileRef(id) : casvfs::FileRef(vpath);
+    if (vpath.empty()) vpath = "FileId " + std::to_string(id);
+    auto h = vfs.open(file);
     if (!h) {
         std::cerr << "Virtual file not found (or envelope locked): " << vpath << "\n";
         return 1;
@@ -2331,7 +2358,7 @@ int cmd_dump(int argc, char** argv) {
         return 0;
     }
 
-    if (!vfs.extract_to_file(vpath, out_path)) {
+    if (!vfs.extract_to_file(file, out_path)) {
         std::cerr << "Failed to dump file (read/decrypt/integrity/IO error): " << vpath << "\n";
         return 1;
     }
@@ -2391,18 +2418,20 @@ int cmd_ls(int argc, char** argv) {
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     const auto files = has_tag ? vfs.list_files_by_tag(tag_filter) : vfs.list_files();
+    const auto ids = files.empty() ? vfs.list_file_ids(has_tag ? tag_filter : "") : std::vector<uint32_t>{};
     std::cout << "Store: " << store_dir << " (active v" << vfs.current_version()
               << ", indexed chunks=" << vfs.indexed_chunk_count()
-              << ", " << (has_tag ? "listed" : "unlocked") << " files=" << files.size()
+              << ", " << (has_tag ? "listed" : "unlocked") << " files=" << (files.size() + ids.size())
               << ")\n";
     if (has_tag) std::cout << "  Tag filter:       " << tag_filter << "\n";
 
-    for (const auto& f : files) {
+    for (size_t i = 0; i < files.size() + ids.size(); ++i) {
+        const auto f = ids.empty() ? casvfs::FileRef(files[i]) : casvfs::FileRef(ids[i]);
         auto h = vfs.open(f);
         if (!h) continue; // lost a race with a key removal
         // No per-file digest to show any more (fmt 5): the chunk count is the useful
         // per-file figure, and the flags below say whether it is readable.
-        std::cout << "  " << f << "  (" << h->entry->raw_size << " B, "
+        std::cout << "  " << (ids.empty() ? files[i] : "#" + std::to_string(ids[i])) << "  (" << h->entry->raw_size << " B, "
                   << h->entry->chunks.size() << " chunks";
         if (show_status) {
             // Availability is per file, not per tag: a file the caller cares about can still
@@ -2453,6 +2482,10 @@ int cmd_activate(int argc, char** argv) {
             if (tag == ArgOutcome::bad_value) return 1;
         } else if (a == "--file" && i + 1 < argc) {
             filter.virtual_paths.emplace_back(argv[++i]);
+        } else if (a == "--file-id" && i + 1 < argc) {
+            uint32_t id;
+            if (!parse_u32(argv[++i], id) || id == casvfs::kInvalidFileId) return 1;
+            filter.file_ids.push_back(id);
         } else if (const ArgOutcome co = consume_channel_option(argc, argv, i, channel);
                    co != ArgOutcome::not_mine) {
             if (co == ArgOutcome::bad_value) return 1;
@@ -2520,7 +2553,7 @@ int cmd_activate(int argc, char** argv) {
         if (!missing.empty()) {
             std::cerr << "Cannot activate v" << m.version << ": " << missing.size()
                       << " chunk(s) of "
-                      << (filter.tags.empty() && filter.virtual_paths.empty()
+                      << (filter.tags.empty() && filter.virtual_paths.empty() && filter.file_ids.empty()
                               ? std::string("the release")
                               : std::string("the files this filter wants"))
                       << " are missing.\n"
@@ -2536,7 +2569,7 @@ int cmd_activate(int argc, char** argv) {
         return 1;
     }
     std::cout << "Activated manifest v" << m.version
-              << " (unlocked files: " << vfs.list_files().size() << ")\n";
+              << " (unlocked files: " << vfs.unlocked_file_count() << ")\n";
     return 0;
 }
 
@@ -2567,6 +2600,10 @@ int cmd_gc(int argc, char** argv) {
             if (tag == ArgOutcome::bad_value) return 1;
         } else if (a == "--file" && i + 1 < argc) {
             keep_filter.virtual_paths.emplace_back(argv[++i]);
+        } else if (a == "--file-id" && i + 1 < argc) {
+            uint32_t id;
+            if (!parse_u32(argv[++i], id) || id == casvfs::kInvalidFileId) return 1;
+            keep_filter.file_ids.push_back(id);
         } else if (a == "--keep-manifest" && i + 1 < argc) {
             keep_manifest_paths.emplace_back(argv[++i]);
         } else if (a == "--key" && i + 1 < argc) {
@@ -2621,8 +2658,8 @@ int cmd_gc(int argc, char** argv) {
     // Say it out loud rather than quietly keeping everything: a selective GC whose key is missing
     // looks like it worked (nothing is reclaimed, which is "safe") while actually reclaiming
     // nothing at all.
-    if (keys.empty() && (!keep_filter.tags.empty() || !keep_filter.virtual_paths.empty()) &&
-        vfs.list_files().empty()) {
+    if (keys.empty() && (!keep_filter.tags.empty() || !keep_filter.virtual_paths.empty() || !keep_filter.file_ids.empty()) &&
+        vfs.unlocked_file_count() == 0) {
         std::cerr << "warning: --tag/--file without --key keeps every visible file, because no\n"
                      "  envelope can be opened. Pass --key (or --keep-manifest instead).\n";
     }
@@ -2825,7 +2862,7 @@ int cmd_inspect(int argc, char** argv) {
                         if (casvfs::open_shard(sh, k, entries)) {
                             std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
                             for (const auto& fe : entries) {
-                                std::cout << "    - " << fe.virtual_path << " (" << fe.raw_size
+                                std::cout << "    - " << (fe.virtual_path.empty() ? "#" + std::to_string(fe.file_id) : fe.virtual_path) << " (" << fe.raw_size
                                           << " B, " << fe.chunks.size() << " chunks)\n";
                             }
                         } else {
@@ -2859,7 +2896,7 @@ int cmd_inspect(int argc, char** argv) {
             if (casvfs::open_shard(sh, k, entries)) {
                 std::cout << " [UNLOCKED: " << entries.size() << " files]\n";
                 for (const auto& fe : entries) {
-                    std::cout << "    - " << fe.virtual_path
+                    std::cout << "    - " << (fe.virtual_path.empty() ? "#" + std::to_string(fe.file_id) : fe.virtual_path)
                               << " (" << fe.raw_size << " B, "
                               << fe.chunks.size() << " chunks)\n";
                 }

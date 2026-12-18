@@ -18,6 +18,12 @@ namespace casvfs {
 // Compact intermediate representation of a decrypted envelope, avoiding per-file heap allocations
 // (250k FileEntry/string/vector nodes) during mount and rebuild.
 struct CompactEnvelopeData {
+    FileId first_file_id = kInvalidFileId;
+    bool stores_paths = true;
+    Hash32 path_hash{};
+    FileId id(uint32_t i) const noexcept {
+        return first_file_id == kInvalidFileId ? kInvalidFileId : first_file_id + i;
+    }
     struct RawChunkRef {
         uint32_t plan_pos = 0;
         uint32_t raw_len  = 0;
@@ -579,6 +585,21 @@ static_assert(sizeof(CompactFileRecord) == 12, "CompactFileRecord must be 12 byt
 
 // Runtime immutable file table snapshot held by CasVfs.
 struct FileTableSnapshot {
+    Hash32 mapping_hash{};
+    // The common all-unlocked, ordinal-ordered layout needs neither indirection.
+    bool has_ids = false;
+    std::vector<FileId> index_to_id;
+    std::vector<uint32_t> id_to_index;
+
+    uint32_t index_of(FileId id) const noexcept {
+        if (!has_ids) return kInvalidFileId;
+        if (!id_to_index.empty()) return id < id_to_index.size() ? id_to_index[id] : kInvalidFileId;
+        return id < files.size() ? id : kInvalidFileId;
+    }
+    FileId file_id(uint32_t index) const noexcept {
+        if (!has_ids || index >= files.size()) return kInvalidFileId;
+        return index_to_id.empty() ? index : index_to_id[index];
+    }
     FrontCodedPaths                    paths;
     std::vector<CompactFileRecord>     files;
     std::vector<uint32_t>              multi_spans;

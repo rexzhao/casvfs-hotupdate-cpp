@@ -260,6 +260,54 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_open(IntPtr engine, byte[] virtualPath);
 
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_load_file_index(IntPtr engine, byte[] data, UIntPtr len);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_current_file_mapping_hash(IntPtr engine, [Out] byte[] hash32);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_target_file_mapping_hash(IntPtr target, [Out] byte[] hash32);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_resolve_file_id(IntPtr engine, byte[] path, out uint id);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr casvfs_open_by_id(IntPtr engine, uint id);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr casvfs_open_by_id_checked(IntPtr engine, uint id, byte[] hash32);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_file_size_by_id(IntPtr engine, uint id, out ulong size);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_file_exists_by_id(IntPtr engine, uint id);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_is_file_ready_by_id(IntPtr engine, uint id);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_file_missing_bytes_by_id(IntPtr engine, uint id, out ulong bytes);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_extract_to_file_by_id(IntPtr engine, uint id, byte[] destination);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_plan_add_file_id(IntPtr plan, uint id);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_list_file_ids(IntPtr engine, byte[] tag, [Out] uint[] ids, UIntPtr cap, out UIntPtr count);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_ensure_external_by_id(IntPtr engine, uint id, [Out] byte[] buf, UIntPtr cap, out UIntPtr len);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_get_external_path_by_id(IntPtr engine, uint id, [Out] byte[] buf, UIntPtr cap, out UIntPtr len);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_file_tags_by_id(IntPtr engine, uint id, [Out] byte[] buf, UIntPtr cap, out UIntPtr len);
+
         // uint64_t on the C side. A virtual file is bounded by the store, so it always fits a long,
         // but declare it honestly and convert at the call site.
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]

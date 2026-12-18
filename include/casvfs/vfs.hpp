@@ -38,6 +38,18 @@ bool external_rule_matches(const ExternalRule& rule,
                            std::string_view virtual_path,
                            const std::vector<std::string>& tags) noexcept;
 
+// A raw ID is scoped to one target mapping. Pass the mapping too when retaining
+// an ID across an activation, so lookup and validation occur under the same lock.
+struct FileRef {
+    std::string_view path;
+    FileId id = kInvalidFileId;
+    const Hash32* expected_mapping = nullptr;
+    FileRef(const std::string& name) : path(name) {}
+    FileRef(const char* name) : path(name ? name : "") {}
+    FileRef(int value) : id(value < 0 ? kInvalidFileId : static_cast<FileId>(value)) {}
+    FileRef(FileId value, const Hash32* mapping = nullptr) : id(value), expected_mapping(mapping) {}
+};
+
 struct VfsConfig {
     std::string storage_dir;
     uint64_t    max_volume_size = kDefaultMaxVolumeSize; // 256MB
@@ -66,9 +78,8 @@ struct SyncPlanOptions {
     uint64_t max_range_bytes = 4ULL * 1024ULL * 1024ULL; // Cap single HTTP Range request at 4MB
 };
 
-// Which files of a manifest a call is about. Tags and virtual_paths are a union (a file matching
-// either is included); with no selector set (empty tags, virtual_paths, and locked_key_ids), the
-// filter always matches everything.
+// Tags, virtual paths and target FileIds form a union. Without selectors all files match.
+// For targets without embedded paths, use FileIds or tags when planning downloads.
 //
 // Stateless and passed per call: what an install owns is the host's business, not the VFS's. The
 // same filter drives planning, activation readiness and GC, so the three cannot disagree about
@@ -96,11 +107,12 @@ struct SyncFilter {
     // pre-downloaded an event would keep pulling files it deliberately excluded (an hd_tex tag)
     // for as long as it kept passing the same argument.
     std::vector<uint32_t> locked_key_ids;
+    std::vector<FileId> file_ids{};
 
     // A filter that names something, regardless of which selector did.
     bool has_selector() const {
         return !tags.empty() || !exclude_tags.empty() || !virtual_paths.empty() ||
-               !locked_key_ids.empty();
+               !locked_key_ids.empty() || !file_ids.empty();
     }
 };
 
@@ -398,9 +410,9 @@ public:
     // Only files whose envelope is currently unlocked are visible: a locked file
     // reports "not found" by returning false / 0 / an empty tag list, exactly like
     // open() would.
-    bool     is_file_ready(const std::string& virtual_path) const;
-    uint64_t file_missing_bytes(const std::string& virtual_path) const;
-    std::vector<std::string> file_tags(const std::string& virtual_path) const;
+    bool     is_file_ready(FileRef file) const;
+    uint64_t file_missing_bytes(FileRef file) const;
+    std::vector<std::string> file_tags(FileRef file) const;
     std::vector<std::string> list_files_by_tag(const std::string& tag) const;
 
     // Writes verified ciphertext chunks: append to volume + fsync, then commit the index. One
@@ -460,32 +472,39 @@ public:
     // Read-only query: returns true and the OS path if `virtual_path` is unlocked in the mounted
     // table and already fully materialized under <storage_dir>/ext/ or <seed_dir>/ext/.
     // Callers MUST open the returned file read-only (mutating it corrupts VFS content).
-    bool get_external_path(const std::string& virtual_path, std::string& out_os_path) const;
+    bool get_external_path(FileRef file, std::string& out_os_path) const;
 
     // On-demand materialization: if already ready under ext/, returns its path immediately;
     // otherwise if all chunks exist in vol_XXXX.dat / seed_dir, streams plaintext into .part and
     // atomically promotes it to <storage_dir>/ext/ before returning its path.
     // On failure, `out_error` distinguishes I/O/crypto failures from "not found / not ready"
     // (CommitFailure::None), and `why` receives a diagnostic message when provided.
-    bool ensure_external(const std::string& virtual_path,
+    bool ensure_external(FileRef file,
                          std::string& out_os_path,
                          VolumeStore::CommitError* out_error = nullptr,
                          std::string* why = nullptr);
 
+    // Optional CFI1 index for pathless releases. The index never unlocks files.
+    bool load_file_index(const uint8_t* bytes, size_t len);
+    Hash32 current_file_mapping_hash() const;
+    size_t unlocked_file_count() const;
+    FileId resolve_file_id(const std::string& path) const;
+    std::vector<FileId> list_file_ids(const std::string& tag = {}) const;
+
     // Runtime VFS read API (thread-safe, suitable for Unity background loading threads)
-    std::shared_ptr<VirtualFileHandle> open(const std::string& virtual_path) const;
+    std::shared_ptr<VirtualFileHandle> open(FileRef file) const;
     // Graceful EOF truncation: returns 0 at/past EOF, clamps to raw_size - pos, <0 on error
     int64_t read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst, size_t len) const;
-    bool file_exists(const std::string& virtual_path) const;
+    bool file_exists(FileRef file) const;
     // Size of a served file, without opening it. Returns false for a path this engine does not
     // serve - the same answer open() gives by returning null, but without the handle allocation.
     // Callers that poll for readiness do this thousands of times per frame; open() there would be
     // a make_shared per file for a value the table already holds.
-    bool file_size(const std::string& virtual_path, uint64_t& out_size) const;
+    bool file_size(FileRef file, uint64_t& out_size) const;
     std::vector<std::string> list_files() const;
 
     // Exception helper for VideoPlayer / SQLite native plugins requiring a physical file path
-    bool extract_to_file(const std::string& virtual_path, const std::string& dest_path) const;
+    bool extract_to_file(FileRef file, const std::string& dest_path) const;
 
     // Mark-Sweep-Compact GC.
     //
@@ -572,6 +591,7 @@ private:
     bool ensure_fresh_binding_for_missing() const;
     // Already-decrypted shards of a single unified CMNF fmt 13 Manifest.
     struct CompactOpenedManifest {
+        Hash32 mapping_hash{};
         std::vector<CompactEnvelopeData> shards;
         // key_ids for which at least one shard had a key and failed to authenticate.
         std::unordered_set<uint32_t>     unreadable_keys;
@@ -700,8 +720,12 @@ private:
         std::unordered_set<std::string> tags;
         std::unordered_set<std::string> exclude;
         std::unordered_set<std::string> paths;
+        std::unordered_set<FileId> ids;
     };
 
+    uint32_t lookup_locked(FileRef ref) const;
+    struct LoadedIndex;
+    mutable std::shared_ptr<const LoadedIndex> file_index_;
     VfsConfig cfg_;
     mutable VolumeStore store_;
     mutable ChunkLruCache cache_;

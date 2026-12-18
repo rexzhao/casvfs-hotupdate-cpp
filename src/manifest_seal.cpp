@@ -23,11 +23,11 @@ bool seal_raw_envelope_payload(const std::vector<uint8_t>& plain,
                                ManifestEnvelope& env) {
     if (plain.size() > kMaxEnvelopePlainBytes) return false;
     const CompressResult cr = smart_compress(plain.data(), plain.size(), compression_level);
-    env.plain_flags   = cr.flags | (env.plain_flags & kNoChunkCompression);
+    env.plain_flags   = cr.flags | (env.plain_flags & (kNoChunkCompression | kFileOrdinals | kOmitPaths));
     env.plain_raw_len = static_cast<uint32_t>(plain.size());
 
     const std::string meta_aad =
-        envelope_aad_with_meta(env.aad, env.plain_flags, env.plain_raw_len, env.download_plan);
+        envelope_aad_with_meta(indexed_aad(env), env.plain_flags, env.plain_raw_len, env.download_plan);
 
     if (env.key_id == kPlainKeyId) {
         const auto digest = public_payload_hash(meta_aad, cr.payload.data(), cr.payload.size());
@@ -64,15 +64,19 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
                                const Key32& key,
                                const std::vector<FileEntry>& entries,
                                const std::vector<DownloadPlanEntry>& download_plan,
-                               int compression_level, bool compress_chunks) {
+                               int compression_level, bool compress_chunks, bool store_paths) {
     ManifestEnvelope env{};
     env.key_id        = key_id;
     if (!compress_chunks) env.plain_flags = kNoChunkCompression;
+    env.plain_flags |= kFileOrdinals;
+    if (!store_paths) env.plain_flags |= kOmitPaths;
+    env.file_count = static_cast<uint32_t>(entries.size());
+    env.path_hash = shard_path_hash(entries);
     env.aad           = aad;
     env.download_plan = download_plan;
 
     std::vector<uint8_t> plain;
-    if (!serialize_file_entries(entries, env.download_plan, plain)) return env;
+    if (!serialize_file_entries(entries, env.download_plan, plain, store_paths)) return env;
     if (!detail::seal_raw_envelope_payload(plain, key, compression_level, env)) {
         env.cipher_blob.clear();
     }
@@ -84,9 +88,9 @@ EnvelopeShard seal_shard(uint32_t key_id,
                          const Key32& key,
                          const std::vector<FileEntry>& entries,
                          const std::vector<DownloadPlanEntry>& download_plan,
-                         int compression_level, bool compress_chunks) {
+                         int compression_level, bool compress_chunks, bool store_paths) {
     EnvelopeShard sh = seal_envelope(key_id, shard_envelope_aad(shard_version, key_id),
-                                     key, entries, download_plan, compression_level, compress_chunks);
+                                     key, entries, download_plan, compression_level, compress_chunks, store_paths);
     sh.shard_version = shard_version;
     return sh;
 }

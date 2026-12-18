@@ -17,6 +17,7 @@ struct PatchManifest;
 namespace detail {
 
 // Authenticates the envelope header fields and its download_plan alongside the AEAD payload.
+std::string indexed_aad(const ManifestEnvelope& env);
 std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
                                    uint32_t plain_raw_len,
                                    const std::vector<DownloadPlanEntry>& download_plan);
@@ -92,7 +93,7 @@ bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
 // Compact file-entry decoder used by open_shard_compact.
 bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
                                       const std::vector<DownloadPlanEntry>& download_plan,
-                                      CompactEnvelopeData& out);
+                                      CompactEnvelopeData& out, bool store_paths = true);
 
 } // namespace detail
 } // namespace casvfs

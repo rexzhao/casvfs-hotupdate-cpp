@@ -447,7 +447,7 @@ bool EnvelopeExternalMatcher::matches(const ExternalRule& rule,
             }
         }
     }
-    if (has_path_globs) {
+    if (env.stores_paths && has_path_globs) {
         for (const auto& pg : rule.path_globs) {
             if (glob_match_path(pg, virtual_path)) return true;
         }

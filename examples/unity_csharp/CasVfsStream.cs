@@ -27,23 +27,123 @@ namespace CasVfs
         /// is unknown or its envelope is locked - check IsFileReady first to distinguish.
         /// </summary>
         public CasVfsStream(IntPtr engine, string virtualPath)
+            : this(engine, virtualPath ?? throw new ArgumentNullException(nameof(virtualPath)), 0, null) { }
+
+        /// <summary>Pass a cached mapping hash to reject stale IDs atomically during open.</summary>
+        public CasVfsStream(IntPtr engine, uint fileId, byte[] expectedMapping = null)
+            : this(engine, null, fileId, expectedMapping) { }
+
+        private CasVfsStream(IntPtr engine, string path, uint id, byte[] mapping)
         {
             if (engine == IntPtr.Zero) throw new ArgumentNullException(nameof(engine));
+            if (mapping != null && mapping.Length != 32) throw new ArgumentException("Expected 32 bytes.", nameof(mapping));
             _engine = engine;
-            _path = virtualPath;
-
-            var pathBytes = Native.Utf8(virtualPath);
-            _file = Native.casvfs_open(engine, pathBytes);
+            _path = path;
+            _fileId = id;
+            _file = path != null ? Native.casvfs_open(engine, Native.Utf8(path))
+                : mapping == null ? Native.casvfs_open_by_id(engine, id)
+                : Native.casvfs_open_by_id_checked(engine, id, mapping);
             if (_file == IntPtr.Zero)
-            {
-                throw new CasVfsException(Native.ERR_NOT_FOUND,
-                    "cannot open '" + virtualPath + "': " + Native.LastError());
-            }
+                throw new CasVfsException(Native.ERR_NOT_FOUND, "cannot open '" + Name + "': " + Native.LastError());
             var size = Native.casvfs_file_size(_file);
-            if (size > long.MaxValue) throw new CasVfsException(Native.ERR_CORRUPT,
-                "file '" + virtualPath + "' reports " + size + " bytes, beyond what a Stream can address");
+            if (size > long.MaxValue)
+            {
+                Native.casvfs_close(_file);
+                throw new CasVfsException(Native.ERR_CORRUPT, "file '" + Name + "' exceeds Stream size");
+            }
             _length = (long)size;
         }
+
+        private readonly uint _fileId;
+        private string Name => _path ?? ("FileId " + _fileId);
+
+        public static void LoadFileIndex(IntPtr engine, byte[] index)
+        {
+            if (index == null) throw new ArgumentNullException(nameof(index));
+            Native.ThrowIfFailed(Native.casvfs_load_file_index(engine, index, (UIntPtr)index.Length), "load_file_index");
+        }
+
+        public static byte[] CurrentFileMappingHash(IntPtr engine)
+        {
+            var hash = new byte[32];
+            Native.ThrowIfFailed(Native.casvfs_current_file_mapping_hash(engine, hash), "current_file_mapping_hash");
+            return hash;
+        }
+
+        public static byte[] TargetFileMappingHash(IntPtr target)
+        {
+            var hash = new byte[32];
+            Native.ThrowIfFailed(Native.casvfs_target_file_mapping_hash(target, hash), "target_file_mapping_hash");
+            return hash;
+        }
+
+        public static uint ResolveFileId(IntPtr engine, string path)
+        {
+            Native.ThrowIfFailed(Native.casvfs_resolve_file_id(engine, Native.Utf8(path), out var id), "resolve_file_id");
+            return id;
+        }
+
+        public static uint[] ListFileIds(IntPtr engine, string tag = null)
+        {
+            var name = Native.Utf8(tag);
+            Native.ThrowIfFailed(Native.casvfs_list_file_ids(engine, name, null, UIntPtr.Zero, out var count), "list_file_ids");
+            var ids = new uint[checked((int)count.ToUInt64())];
+            if (ids.Length == 0) return ids;
+            Native.ThrowIfFailed(Native.casvfs_list_file_ids(engine, name, ids, count, out var n), "list_file_ids");
+            if (n != count) Array.Resize(ref ids, checked((int)n.ToUInt64()));
+            return ids;
+        }
+
+        public static bool FileExists(IntPtr engine, uint id)
+        {
+            int rc = Native.casvfs_file_exists_by_id(engine, id);
+            if (rc < 0) Native.ThrowIfFailed(rc, "file_exists_by_id");
+            return rc == 1;
+        }
+
+        public static bool IsFileReady(IntPtr engine, uint id)
+        {
+            int rc = Native.casvfs_is_file_ready_by_id(engine, id);
+            if (rc < 0) Native.ThrowIfFailed(rc, "is_file_ready_by_id");
+            return rc == 1;
+        }
+
+        public static ulong FileSize(IntPtr engine, uint id)
+        {
+            Native.ThrowIfFailed(Native.casvfs_file_size_by_id(engine, id, out var size), "file_size_by_id");
+            return size;
+        }
+
+        public static ulong MissingBytes(IntPtr engine, uint id)
+        {
+            Native.ThrowIfFailed(Native.casvfs_file_missing_bytes_by_id(engine, id, out var size), "file_missing_bytes_by_id");
+            return size;
+        }
+
+        public static void AddPlanFileId(IntPtr plan, uint id) =>
+            Native.ThrowIfFailed(Native.casvfs_plan_add_file_id(plan, id), "plan_add_file_id");
+
+        public static void ExtractToFile(IntPtr engine, uint id, string destination) =>
+            Native.ThrowIfFailed(Native.casvfs_extract_to_file_by_id(engine, id, Native.Utf8(destination)), "extract_to_file_by_id");
+
+        private delegate int StringQuery(IntPtr engine, uint id, byte[] buf, UIntPtr cap, out UIntPtr length);
+
+        private static string Query(IntPtr engine, uint id, StringQuery query)
+        {
+            Native.ThrowIfFailed(query(engine, id, null, UIntPtr.Zero, out var size), "FileId query");
+            var bytes = new byte[checked((int)size.ToUInt64() + 1)];
+            Native.ThrowIfFailed(query(engine, id, bytes, (UIntPtr)bytes.Length, out size), "FileId query");
+            return System.Text.Encoding.UTF8.GetString(bytes, 0, checked((int)size.ToUInt64()));
+        }
+
+        public static string EnsureExternal(IntPtr engine, uint id) =>
+            Query(engine, id, Native.casvfs_ensure_external_by_id);
+
+        public static string GetExternalPath(IntPtr engine, uint id) =>
+            Query(engine, id, Native.casvfs_get_external_path_by_id);
+
+        public static string[] FileTags(IntPtr engine, uint id) =>
+            Query(engine, id, Native.casvfs_file_tags_by_id).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
         /// <summary>True when every chunk the file needs is already in the store.</summary>
         /// <remarks>
@@ -139,7 +239,7 @@ namespace CasVfs
             if (got < 0)
             {
                 throw new CasVfsException((int)got,
-                    "read '" + _path + "' at " + position + ": " + Native.LastError());
+                    "read '" + Name + "' at " + position + ": " + Native.LastError());
             }
             return (int)got;
         }
@@ -155,7 +255,7 @@ namespace CasVfs
                 case SeekOrigin.End: target = _length + offset; break;
                 default: throw new ArgumentOutOfRangeException(nameof(origin));
             }
-            if (target < 0) throw new IOException("seek before the beginning of '" + _path + "'");
+            if (target < 0) throw new IOException("seek before the beginning of '" + Name + "'");
             _position = target;
             return _position;
         }

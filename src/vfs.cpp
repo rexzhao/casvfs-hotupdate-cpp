@@ -226,6 +226,7 @@ bool decode_chunk(bool unencrypted, const Key32& content_key,
 struct ExtFileTarget {
     uint32_t              key_id = 0;
     Key32                 content_key{};
+    FileId                file_id = kInvalidFileId;
     std::string           virtual_path;
     uint64_t              raw_size = 0;
     extstore::FileFp16    fp16{};
@@ -238,6 +239,7 @@ struct ExtFileTarget {
 };
 
 struct PromotedExtFile {
+    FileId                file_id = kInvalidFileId;
     std::string           virtual_path;
     uint64_t              raw_size = 0;
     uint32_t              key_id   = 0;
@@ -271,7 +273,7 @@ bool ReleaseTarget::resolve_merged(Manifest& out,
             *out_bytes = std::move(bytes);
         }
         out = base;
-        return true;
+        return assign_file_ids(out);
     }
     Manifest cur{};
     std::vector<uint8_t> scratch_bytes;
@@ -371,7 +373,9 @@ bool resolve_target_cached(const ReleaseTarget& target,
             built->merged_manifest = base->merged_manifest;
             built->remember_plan(base->decoded_plan());
         } else {
-            built->merged_manifest = std::make_shared<Manifest>(target.base);
+            auto copy = std::make_shared<Manifest>(target.base);
+            if (!assign_file_ids(*copy)) return fail(CASVFS_ERR_CORRUPT, "inconsistent file ID layout");
+            built->merged_manifest = std::move(copy);
         }
     } else {
         std::string mwhy;
@@ -586,6 +590,7 @@ void CasVfs::remove_key(uint32_t key_id) {
 void CasVfs::discard_file_table_locked() {
     // Fail closed until the manifest can be reopened. GC must not sweep an unknown live set.
     table_.reset();
+    file_index_.reset();
     current_envelope_content_hashes_.clear();
     has_current_content_hash_ = false;
     clear_rebind_hints();
@@ -630,6 +635,7 @@ bool CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manife
             if (!t.resolve_merged(active_storage, nullptr)) return false;
             active = &active_storage;
         }
+        opened.mapping_hash = file_mapping_hash(*active);
         for (const auto& sh : active->shards) {
             Key32 k{};
             if (!keyring_.get_key(sh.key_id, k)) {
@@ -683,21 +689,48 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
 
     if (final_files.empty()) return snap;
 
-    std::sort(final_files.begin(), final_files.end(),
-              [](const CompactFileRef& a, const CompactFileRef& b) {
-                  return a.env->file_path(a.env->files[a.file_idx]) <
-                         b.env->file_path(b.env->files[b.file_idx]);
-              });
+    const bool named = shards.front().stores_paths;
+    if (named) {
+        std::sort(final_files.begin(), final_files.end(),
+                  [](const CompactFileRef& a, const CompactFileRef& b) {
+                      return a.env->file_path(a.env->files[a.file_idx]) <
+                             b.env->file_path(b.env->files[b.file_idx]);
+                  });
 
-    // Enforce zero duplicate virtual_path across shards (and within any shard).
-    for (size_t i = 1; i < final_files.size(); ++i) {
-        const std::string_view prev =
-            final_files[i - 1].env->file_path(final_files[i - 1].env->files[final_files[i - 1].file_idx]);
-        const std::string_view cur =
-            final_files[i].env->file_path(final_files[i].env->files[final_files[i].file_idx]);
-        if (prev == cur) {
-            if (out_dup_path) out_dup_path->assign(cur.data(), cur.size());
-            return nullptr;
+        // Enforce zero duplicate virtual_path across shards (and within any shard).
+        for (size_t i = 1; i < final_files.size(); ++i) {
+            const std::string_view prev =
+                final_files[i - 1].env->file_path(final_files[i - 1].env->files[final_files[i - 1].file_idx]);
+            const std::string_view cur =
+                final_files[i].env->file_path(final_files[i].env->files[final_files[i].file_idx]);
+            if (prev == cur) {
+                if (out_dup_path) out_dup_path->assign(cur.data(), cur.size());
+                return nullptr;
+            }
+        }
+    }
+
+    // Visible files may have gaps (locked shards) or be sorted globally by path.
+    // Keep identity mapping allocation-free for fully unlocked, ordinal-ordered tables.
+    snap->has_ids = shards.front().first_file_id != kInvalidFileId;
+    if (snap->has_ids) {
+        uint32_t max_id = 0;
+        bool identity = true;
+        for (uint32_t i = 0; i < final_files.size(); ++i) {
+            const auto& ref = final_files[i];
+            const auto id = ref.env->id(ref.file_idx);
+            if (id == kInvalidFileId) return nullptr;
+            max_id = std::max(max_id, id);
+            if (id != i) identity = false;
+        }
+        if (!identity) {
+            snap->id_to_index.assign(size_t(max_id) + 1, kInvalidFileId);
+            snap->index_to_id.reserve(final_files.size());
+            for (const auto& ref : final_files) {
+                const auto id = ref.env->id(ref.file_idx);
+                snap->id_to_index[id] = static_cast<uint32_t>(snap->index_to_id.size());
+                snap->index_to_id.push_back(id);
+            }
         }
     }
 
@@ -727,8 +760,8 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         }
     }
 
-    // 2. Build P1 Front-Coded sorted path store.
-    {
+    // 2. Build the optional front-coded path table.
+    if (named) {
         std::vector<std::string_view> path_views;
         path_views.reserve(final_files.size());
         for (const auto& ref : final_files) {
@@ -944,6 +977,7 @@ void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened) const
         auto empty_snap = std::make_shared<FileTableSnapshot>();
         empty_snap->table_generation   = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
         empty_snap->bound_commit_epoch = store_.commit_epoch();
+        file_index_.reset();
         table_ = std::move(empty_snap);
         return;
     }
@@ -968,7 +1002,9 @@ void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened) const
         has_current_content_hash_ = true;
     }
     snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    snap->mapping_hash = opened.mapping_hash;
     const bool has_files = !snap->files.empty();
+    if (!table_ || table_->mapping_hash != snap->mapping_hash) file_index_.reset();
     table_ = std::move(snap);
 
     if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
@@ -1032,6 +1068,7 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
 
     // Pure chunk-location rebind: manifest content did not change, so skip recomputing content hashes.
     auto new_snap = build_snapshot_from_shards(shards, nullptr, nullptr);
+    if (new_snap) new_snap->mapping_hash = file_mapping_hash(*active);
     if (!new_snap) return false;
 
     {
@@ -1106,6 +1143,23 @@ bool CasVfs::current_envelope_content_hash(uint32_t key_id, Hash32& out) const {
     return true;
 }
 
+static bool valid_file_selectors(const Manifest& m, const SyncFilter& filter, std::string* why) {
+    if (!filter.virtual_paths.empty() && !m.shards.empty() && !m.shards.front().stores_paths()) {
+        if (why) *why = "pathless target requires FileId or tag selectors";
+        return false;
+    }
+    if (filter.file_ids.empty()) return true;
+    const auto* last = m.shards.empty() ? nullptr : &m.shards.back();
+    for (FileId id : filter.file_ids) {
+        if (!last || last->first_file_id == kInvalidFileId ||
+            id >= last->first_file_id + last->file_count) {
+            if (why) *why = "FileId outside the target's mapping";
+            return false;
+        }
+    }
+    return true;
+}
+
 CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
     if (!filter.has_selector()) {
         all = true;
@@ -1114,12 +1168,15 @@ CasVfs::CompiledFilter::CompiledFilter(const SyncFilter& filter) {
     tags.insert(filter.tags.begin(), filter.tags.end());
     exclude.insert(filter.exclude_tags.begin(), filter.exclude_tags.end());
     paths.insert(filter.virtual_paths.begin(), filter.virtual_paths.end());
-    exclude_only = tags.empty() && paths.empty() && !exclude.empty();
+    ids.insert(filter.file_ids.begin(), filter.file_ids.end());
+    ids.erase(kInvalidFileId);
+    exclude_only = tags.empty() && paths.empty() && filter.file_ids.empty() && !exclude.empty();
 }
 
 bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     if (all) return true;
-    if (paths.find(entry.virtual_path) != paths.end()) return true;
+    if (ids.count(entry.file_id)) return true;
+    if (!entry.virtual_path.empty() && paths.find(entry.virtual_path) != paths.end()) return true;
 
     const auto tag_present = [&](const std::unordered_set<std::string>& set) {
         if (entry.tags.empty()) return set.find(kDefaultTag) != set.end();
@@ -1159,7 +1216,8 @@ bool CasVfs::CompiledFilter::matches_compact(const EnvelopeMask& mask,
                                              const CompactEnvelopeData& env,
                                              uint32_t file_idx) const {
     if (mask.all) return true;
-    if (mask.has_paths && paths.find(virtual_path) != paths.end()) return true;
+    if (!ids.empty() && ids.count(env.id(file_idx))) return true;
+    if (env.stores_paths && mask.has_paths && paths.find(virtual_path) != paths.end()) return true;
 
     const auto& rf = env.files[file_idx];
     bool excluded = false;
@@ -1296,6 +1354,7 @@ bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
     std::map<uint32_t, Hash32> env_hashes;
     std::string dup_path;
     auto snap = build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
+    if (snap) snap->mapping_hash = file_mapping_hash(merged);
     if (!snap) {
         return fail("manifest contains duplicate virtual_path across shards: " + dup_path);
     }
@@ -1354,6 +1413,7 @@ bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
     }
     snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     const bool has_files = !snap->files.empty();
+    if (!table_ || table_->mapping_hash != snap->mapping_hash) file_index_.reset();
     table_ = std::move(snap);
     if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
         store_.unload_index();
@@ -1443,6 +1503,7 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
     std::map<uint32_t, Hash32> env_hashes;
     std::string dup_path;
     auto snap = build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
+    if (snap) snap->mapping_hash = file_mapping_hash(merged);
     if (!snap) {
         return fail(CASVFS_ERR_CORRUPT,
                     "manifest contains duplicate virtual_path across shards: " + dup_path);
@@ -1500,6 +1561,7 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
     }
     snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
     const bool has_files = !snap->files.empty();
+    if (!table_ || table_->mapping_hash != snap->mapping_hash) file_index_.reset();
     table_ = std::move(snap);
     if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
         store_.unload_index();
@@ -1551,6 +1613,10 @@ bool CasVfs::merge_target_locked(const ReleaseTarget& target, std::vector<Target
                         " failed to authenticate");
         }
         for (auto& fe : entries) {
+            if (!sh.stores_paths()) {
+                out.push_back(TargetEntry{sh.key_id, std::move(fe)});
+                continue;
+            }
             const std::string path = fe.virtual_path;
             auto ins = merged.emplace(path, TargetEntry{sh.key_id, std::move(fe)});
             if (!ins.second) {
@@ -1654,17 +1720,19 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
         }
     }
 
-    std::sort(built->sorted_files.begin(), built->sorted_files.end(),
-              [&](const TargetPlanCache::MergedEntry& a, const TargetPlanCache::MergedEntry& b) {
-                  return built->entry_path(a) < built->entry_path(b);
-              });
+    if (!built->envelopes.empty() && built->envelopes.front().stores_paths) {
+        std::sort(built->sorted_files.begin(), built->sorted_files.end(),
+                  [&](const TargetPlanCache::MergedEntry& a, const TargetPlanCache::MergedEntry& b) {
+                      return built->entry_path(a) < built->entry_path(b);
+                  });
 
-    for (size_t i = 1; i < built->sorted_files.size(); ++i) {
-        if (built->entry_path(built->sorted_files[i - 1]) ==
-            built->entry_path(built->sorted_files[i])) {
-            const std::string_view dup = built->entry_path(built->sorted_files[i]);
-            return fail("manifest contains duplicate virtual_path across shards: " +
-                        std::string(dup.data(), dup.size()));
+        for (size_t i = 1; i < built->sorted_files.size(); ++i) {
+            if (built->entry_path(built->sorted_files[i - 1]) ==
+                built->entry_path(built->sorted_files[i])) {
+                const std::string_view dup = built->entry_path(built->sorted_files[i]);
+                return fail("manifest contains duplicate virtual_path across shards: " +
+                            std::string(dup.data(), dup.size()));
+            }
         }
     }
 
@@ -1688,7 +1756,7 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
         return missing;
     }
 
-    if (!target.resolve_merged(merged, why)) return missing;
+    if (!target.resolve_merged(merged, why) || !valid_file_selectors(merged, filter, why)) return missing;
 
     // Missing chunk IDs already scheduled for download. Important: chunks skipped for an external
     // file (via .part.meta or old ext/ reuse) are NOT inserted here, so a normal/locked file that
@@ -1758,7 +1826,7 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
             const auto& rf = data.files[fi_in_env];
             const std::string_view psv = data.file_path(rf);
             path_probe.assign(psv.data(), psv.size());
-            if (!seen_paths.insert(path_probe).second) {
+            if (data.stores_paths && !seen_paths.insert(path_probe).second) {
                 if (why) *why = "manifest contains duplicate virtual_path across shards: " + path_probe;
                 missing.clear();
                 return missing;
@@ -1791,7 +1859,7 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
             }
 
             uint32_t fi = FrontCodedPaths::kNotFound;
-            if (can_record_hints && !is_ext_rule) fi = table_->paths.find(psv);
+            if (can_record_hints && !is_ext_rule) fi = data.stores_paths ? table_->paths.find(psv) : table_->index_of(data.id(fi_in_env));
 
             for (uint32_t j = 0; j < rf.chunk_count; ++j) {
                 const auto& rc = data.chunks[rf.chunk_begin + j];
@@ -1920,7 +1988,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     auto cache = get_or_build_plan_cache_locked(target, cache_slot, resolved_slot, cache_mu, why);
-    if (!cache) return {};
+    if (!cache || !valid_file_selectors(cache->merged_manifest(), filter, why)) return {};
 
     // Query the warm TargetPlanCache.
     std::vector<LocatedMissingChunk> missing;
@@ -1980,7 +2048,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
         }
 
         uint32_t table_fi = FrontCodedPaths::kNotFound;
-        if (can_record_hints && !is_ext_rule) table_fi = table_->paths.find(psv);
+        if (can_record_hints && !is_ext_rule) table_fi = env.stores_paths ? table_->paths.find(psv) : table_->index_of(env.id(me.file_idx));
 
         for (uint32_t j = 0; j < rf.chunk_count; ++j) {
             const auto& rc = env.chunks[rf.chunk_begin + j];
@@ -2016,9 +2084,21 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
 
     const bool pure_path_query =
         has_selector && !compiled.all && compiled.tags.empty() &&
-        compiled.exclude.empty() && !compiled.paths.empty();
+        compiled.exclude.empty() && compiled.ids.empty() && !compiled.paths.empty() &&
+        !cache->envelopes.empty() && cache->envelopes.front().stores_paths;
 
-    if (pure_path_query) {
+    if (!compiled.ids.empty() && compiled.paths.empty() && compiled.tags.empty()) {
+        // Unlocked envelopes remain in manifest order even if sorted_files is path-sorted.
+        for (FileId id : compiled.ids) {
+            auto it = std::upper_bound(cache->envelopes.begin(), cache->envelopes.end(), id,
+                [](FileId value, const CompactEnvelopeData& env) { return value < env.first_file_id; });
+            if (it == cache->envelopes.begin()) continue;
+            --it;
+            const uint32_t fi = id - it->first_file_id;
+            if (fi < it->files.size())
+                collect_file_chunks({static_cast<uint32_t>(it - cache->envelopes.begin()), fi});
+        }
+    } else if (pure_path_query) {
         // O(K * log N) binary search over sorted_files: < 0.05 ms for 1-50 files!
         for (const auto& vp : filter.virtual_paths) {
             const std::string_view q(vp);
@@ -2349,6 +2429,7 @@ bool assemble_external_file(
     const std::string final_path = extstore::ext_file_path(storage_dir, ef.ext_name);
     if (extstore::verify_external_file_size(final_path, ef.raw_size)) {
         if (out_promoted) {
+            out_promoted->file_id = ef.file_id;
             out_promoted->virtual_path = ef.virtual_path;
             out_promoted->raw_size     = ef.raw_size;
             out_promoted->key_id       = ef.key_id;
@@ -2364,6 +2445,7 @@ bool assemble_external_file(
         const std::string seed_path = extstore::ext_file_path(seed_dir, ef.ext_name);
         if (extstore::verify_external_file_size(seed_path, ef.raw_size)) {
             if (out_promoted) {
+                out_promoted->file_id = ef.file_id;
                 out_promoted->virtual_path = ef.virtual_path;
                 out_promoted->raw_size     = ef.raw_size;
                 out_promoted->key_id       = ef.key_id;
@@ -2384,6 +2466,7 @@ bool assemble_external_file(
             return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
         }
         if (out_promoted) {
+            out_promoted->file_id = ef.file_id;
             out_promoted->virtual_path = ef.virtual_path;
             out_promoted->raw_size     = ef.raw_size;
             out_promoted->key_id       = ef.key_id;
@@ -2586,6 +2669,7 @@ bool assemble_external_file(
             return set_err(VolumeStore::CommitFailure::ExternalWrite, err);
         }
         if (out_promoted) {
+            out_promoted->file_id = ef.file_id;
             out_promoted->virtual_path = ef.virtual_path;
             out_promoted->raw_size     = ef.raw_size;
             out_promoted->key_id       = ef.key_id;
@@ -2783,6 +2867,7 @@ bool CasVfs::commit_for_target_with_cache(
                 ExtFileTarget eft{};
                 eft.key_id       = env.key_id;
                 eft.content_key  = env.content_key;
+                eft.file_id      = env.id(static_cast<uint32_t>(&rf - env.files.data()));
                 eft.virtual_path.assign(psv.data(), psv.size());
                 eft.raw_size     = rf.raw_size;
                 eft.fp16         = extstore::compute_file_fp16_compact(env, rf);
@@ -2909,7 +2994,7 @@ bool CasVfs::commit_for_target_with_cache(
             std::unique_lock<std::shared_mutex> lock(state_mu_);
             if (table_ && view_epoch_ == expected_view_epoch) {
                 for (auto& pef : promoted) {
-                    const uint32_t fi = table_->paths.find(pef.virtual_path);
+                    const uint32_t fi = pef.file_id != kInvalidFileId ? table_->index_of(pef.file_id) : table_->paths.find(pef.virtual_path);
                     if (fi == FrontCodedPaths::kNotFound) continue;
                     if (table_->file_raw_size(fi) != pef.raw_size ||
                         table_->file_key_id(fi) != pef.key_id) {
@@ -3008,6 +3093,7 @@ bool CasVfs::materialize_external_with_cache(
                 ExtFileTarget eft{};
                 eft.key_id       = env.key_id;
                 eft.content_key  = env.content_key;
+                eft.file_id      = env.id(static_cast<uint32_t>(&rf - env.files.data()));
                 eft.virtual_path.assign(psv.data(), psv.size());
                 eft.raw_size     = rf.raw_size;
                 eft.fp16         = fp16;
@@ -3038,7 +3124,7 @@ bool CasVfs::materialize_external_with_cache(
             std::unique_lock<std::shared_mutex> lock(state_mu_);
             if (table_ && view_epoch_ == expected_view_epoch) {
                 for (auto& pef : promoted) {
-                    const uint32_t fi = table_->paths.find(pef.virtual_path);
+                    const uint32_t fi = pef.file_id != kInvalidFileId ? table_->index_of(pef.file_id) : table_->paths.find(pef.virtual_path);
                     if (fi == FrontCodedPaths::kNotFound) continue;
                     if (table_->file_raw_size(fi) != pef.raw_size ||
                         table_->file_key_id(fi) != pef.key_id) {
@@ -3059,13 +3145,78 @@ bool CasVfs::materialize_external_with_cache(
     return true;
 }
 
-std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path) const {
+struct CasVfs::LoadedIndex {
+    Hash32 digest{};
+    FrontCodedPaths paths;
+    std::vector<FileId> ids;
+};
+
+bool CasVfs::load_file_index(const uint8_t* bytes, size_t len) {
+    auto index = std::make_shared<LoadedIndex>();
+    std::vector<std::string> names;
+    if (!decode_file_index(bytes, len, index->digest, names)) return false;
+    auto& ids = index->ids;
+    ids.reserve(names.size());
+    for (FileId i = 0; i < names.size(); ++i) ids.push_back(i);
+    std::sort(ids.begin(), ids.end(), [&](FileId a, FileId b) { return names[a] < names[b]; });
+    std::vector<std::string_view> sorted;
+    sorted.reserve(names.size());
+    for (auto id : ids) {
+        if (!sorted.empty() && sorted.back() == names[id]) return false;
+        sorted.push_back(names[id]);
+    }
+    index->paths.build(sorted);
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    if (!table_ || table_->mapping_hash != index->digest) return false;
+    if (table_->paths.empty()) file_index_ = std::move(index);
+    return true;
+}
+
+uint32_t CasVfs::lookup_locked(FileRef ref) const {
+    if (!table_ || (ref.expected_mapping && table_->mapping_hash != *ref.expected_mapping))
+        return kInvalidFileId;
+    if (ref.path.empty()) return table_->index_of(ref.id);
+    if (!table_->paths.empty()) return table_->paths.find(ref.path);
+    if (!file_index_ || file_index_->digest != table_->mapping_hash) return kInvalidFileId;
+    auto i = file_index_->paths.find(ref.path);
+    return i == kInvalidFileId ? i : table_->index_of(file_index_->ids[i]);
+}
+
+Hash32 CasVfs::current_file_mapping_hash() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return table_ ? table_->mapping_hash : Hash32{};
+}
+
+size_t CasVfs::unlocked_file_count() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return table_ ? table_->files.size() : 0;
+}
+
+FileId CasVfs::resolve_file_id(const std::string& path) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return table_ ? table_->file_id(lookup_locked(path)) : kInvalidFileId;
+}
+
+std::vector<FileId> CasVfs::list_file_ids(const std::string& tag) const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    std::vector<FileId> ids;
+    if (!table_ || !table_->has_ids) return ids;
+    const auto mask = table_->tags.build_single_tag_mask(tag);
+    for (uint32_t i = 0; i < table_->files.size(); ++i) {
+        const auto sid = table_->tags.resolve_set_id(i, table_->files[i].tag_set_id);
+        if (tag.empty() || (sid < mask.size() && mask[sid])) ids.push_back(table_->file_id(i));
+    }
+    if (!table_->index_to_id.empty()) std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+std::shared_ptr<VirtualFileHandle> CasVfs::open(FileRef file) const {
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool need_rebind = false;
         {
             std::shared_lock<std::shared_mutex> lock(state_mu_);
-            if (!table_ || table_->paths.empty()) return nullptr;
-            const uint32_t fi = table_->paths.find(virtual_path);
+            if (!table_ || table_->files.empty()) return nullptr;
+            const uint32_t fi = lookup_locked(file);
             if (fi == FrontCodedPaths::kNotFound) return nullptr;
 
             const auto ext_it = table_->external_files.find(fi);
@@ -3085,7 +3236,8 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
             }
             if (!need_rebind) {
                 auto box = std::make_shared<OpenEntryBox>();
-                box->entry.virtual_path = virtual_path;
+                box->entry.file_id = table_->file_id(fi);
+                if (!file.path.empty()) box->entry.virtual_path.assign(file.path.data(), file.path.size());
                 box->entry.raw_size     = table_->file_raw_size(fi);
                 box->entry.tags         = table_->tags.get_tags(fi, table_->files[fi].tag_set_id);
                 box->entry.content_key  = table_->file_content_key(fi);
@@ -3157,16 +3309,16 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
     return nullptr;
 }
 
-bool CasVfs::file_exists(const std::string& virtual_path) const {
+bool CasVfs::file_exists(FileRef file) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    if (!table_ || table_->paths.empty()) return false;
-    return table_->paths.find(virtual_path) != FrontCodedPaths::kNotFound;
+    if (!table_ || table_->files.empty()) return false;
+    return lookup_locked(file) != FrontCodedPaths::kNotFound;
 }
 
-bool CasVfs::file_size(const std::string& virtual_path, uint64_t& out_size) const {
+bool CasVfs::file_size(FileRef file, uint64_t& out_size) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    if (!table_ || table_->paths.empty()) return false;
-    const uint32_t fi = table_->paths.find(virtual_path);
+    if (!table_ || table_->files.empty()) return false;
+    const uint32_t fi = lookup_locked(file);
     if (fi == FrontCodedPaths::kNotFound) return false;
     out_size = table_->file_raw_size(fi);
     return true;
@@ -3175,22 +3327,25 @@ bool CasVfs::file_size(const std::string& virtual_path, uint64_t& out_size) cons
 std::vector<std::string> CasVfs::list_files() const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     std::vector<std::string> out;
-    if (!table_ || table_->paths.empty()) return out;
-    out.reserve(table_->paths.size());
-    table_->paths.for_each_path([&](uint32_t, std::string_view p) {
-        out.emplace_back(p.data(), p.size());
+    if (!table_ || table_->files.empty()) return out;
+    const auto* index = table_->paths.empty() ? file_index_.get() : nullptr;
+    const auto& paths = index ? index->paths : table_->paths;
+    if (!paths.empty()) out.reserve(table_->files.size());
+    paths.for_each_path([&](uint32_t i, std::string_view p) {
+        if (!index || table_->index_of(index->ids[i]) != kInvalidFileId)
+            out.emplace_back(p.data(), p.size());
     });
     return out;
 }
 
-bool CasVfs::is_file_ready(const std::string& virtual_path) const {
+bool CasVfs::is_file_ready(FileRef file) const {
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool ready = true;
         bool need_rebind = false;
         {
             std::shared_lock<std::shared_mutex> lock(state_mu_);
-            if (!table_ || table_->paths.empty()) return false;
-            const uint32_t fi = table_->paths.find(virtual_path);
+            if (!table_ || table_->files.empty()) return false;
+            const uint32_t fi = lookup_locked(file);
             if (fi == FrontCodedPaths::kNotFound) return false;
 
             if (table_->external_files.find(fi) != table_->external_files.end()) {
@@ -3217,14 +3372,14 @@ bool CasVfs::is_file_ready(const std::string& virtual_path) const {
     return false;
 }
 
-uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
+uint64_t CasVfs::file_missing_bytes(FileRef file) const {
     for (int attempt = 0; attempt < 2; ++attempt) {
         uint64_t missing = 0;
         bool need_rebind = false;
         {
             std::shared_lock<std::shared_mutex> lock(state_mu_);
-            if (!table_ || table_->paths.empty()) return 0;
-            const uint32_t fi = table_->paths.find(virtual_path);
+            if (!table_ || table_->files.empty()) return 0;
+            const uint32_t fi = lookup_locked(file);
             if (fi == FrontCodedPaths::kNotFound) return 0;
 
             if (table_->external_files.find(fi) != table_->external_files.end()) {
@@ -3283,10 +3438,10 @@ uint64_t CasVfs::file_missing_bytes(const std::string& virtual_path) const {
     return 0;
 }
 
-std::vector<std::string> CasVfs::file_tags(const std::string& virtual_path) const {
+std::vector<std::string> CasVfs::file_tags(FileRef file) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    if (!table_ || table_->paths.empty()) return {};
-    const uint32_t fi = table_->paths.find(virtual_path);
+    if (!table_ || table_->files.empty()) return {};
+    const uint32_t fi = lookup_locked(file);
     if (fi == FrontCodedPaths::kNotFound) return {};
     return table_->tags.get_tags(fi, table_->files[fi].tag_set_id);
 }
@@ -3294,7 +3449,7 @@ std::vector<std::string> CasVfs::file_tags(const std::string& virtual_path) cons
 std::vector<std::string> CasVfs::list_files_by_tag(const std::string& tag) const {
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     std::vector<std::string> out;
-    if (!table_ || table_->paths.empty()) return out;
+    if (!table_ || table_->files.empty()) return out;
     const auto mask = table_->tags.build_single_tag_mask(tag);
     if (mask.empty()) return out;
 
@@ -3307,7 +3462,11 @@ std::vector<std::string> CasVfs::list_files_by_tag(const std::string& tag) const
     }
     if (!any_match) return out;
 
-    table_->paths.for_each_path([&](uint32_t fi, std::string_view p) {
+    const auto* index = table_->paths.empty() ? file_index_.get() : nullptr;
+    const auto& paths = index ? index->paths : table_->paths;
+    paths.for_each_path([&](uint32_t i, std::string_view p) {
+        const auto fi = index ? table_->index_of(index->ids[i]) : i;
+        if (fi == kInvalidFileId) return;
         const uint32_t sid = table_->tags.resolve_set_id(fi, table_->files[fi].tag_set_id);
         if (sid < mask.size() && mask[sid]) {
             out.emplace_back(p.data(), p.size());
@@ -3433,7 +3592,8 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
                 // Refuse cross-version rebind: if another release/patch/key view was published
                 // since this handle was opened, the path in `table_` may point to different bytes.
                 if (!table_ || view_epoch_ != box->view_epoch) return -1;
-                const uint32_t fi = table_->paths.find(box->entry.virtual_path);
+                const uint32_t fi = box->entry.file_id == kInvalidFileId
+                    ? table_->paths.find(box->entry.virtual_path) : table_->index_of(box->entry.file_id);
                 if (fi == FrontCodedPaths::kNotFound) return -1;
                 bool found = false;
                 size_t cur_ci = 0;
@@ -3496,8 +3656,8 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
     return static_cast<int64_t>(to_read - remaining);
 }
 
-bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string& dest_path) const {
-    auto h = open(virtual_path);
+bool CasVfs::extract_to_file(FileRef file, const std::string& dest_path) const {
+    auto h = open(file);
     if (!h) return false;
 
     std::error_code ec;
@@ -3547,7 +3707,7 @@ bool CasVfs::extract_to_file(const std::string& virtual_path, const std::string&
     return VolumeStore::atomic_replace_file(tmp_path, dest_path);
 }
 
-bool CasVfs::get_external_path(const std::string& virtual_path, std::string& out_os_path) const {
+bool CasVfs::get_external_path(FileRef file, std::string& out_os_path) const {
     out_os_path.clear();
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool need_rebind = false;
@@ -3555,8 +3715,8 @@ bool CasVfs::get_external_path(const std::string& virtual_path, std::string& out
         uint64_t expected_size = 0;
         {
             std::shared_lock<std::shared_mutex> lock(state_mu_);
-            if (!table_ || table_->paths.empty()) return false;
-            const uint32_t fi = table_->paths.find(virtual_path);
+            if (!table_ || table_->files.empty()) return false;
+            const uint32_t fi = lookup_locked(file);
             if (fi == FrontCodedPaths::kNotFound) return false;
             const auto it = table_->external_files.find(fi);
             if (it != table_->external_files.end()) {
@@ -3581,7 +3741,7 @@ bool CasVfs::get_external_path(const std::string& virtual_path, std::string& out
     return false;
 }
 
-bool CasVfs::ensure_external(const std::string& virtual_path,
+bool CasVfs::ensure_external(FileRef file,
                              std::string& out_os_path,
                              VolumeStore::CommitError* out_error,
                              std::string* why) {
@@ -3596,7 +3756,7 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
         return false;
     };
 
-    if (get_external_path(virtual_path, out_os_path)) {
+    if (get_external_path(file, out_os_path)) {
         return true;
     }
 
@@ -3607,6 +3767,8 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
     }
 
     uint64_t expected_view_epoch = 0;
+    const auto virtual_path = file.path.empty() ? "FileId " + std::to_string(file.id) : std::string(file.path);
+    FileId requested = kInvalidFileId;
     uint32_t file_key_id = 0;
     uint64_t raw_size = 0;
     Hash32 expected_hash{};
@@ -3616,10 +3778,10 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
 
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
-        if (!has_current_release_ || !table_ || table_->paths.empty()) {
+        if (!has_current_release_ || !table_ || table_->files.empty()) {
             return fail(VolumeStore::CommitFailure::None, 0, "no release is mounted");
         }
-        const uint32_t fi = table_->paths.find(virtual_path);
+        const uint32_t fi = lookup_locked(file);
         if (fi == FrontCodedPaths::kNotFound) {
             return fail(VolumeStore::CommitFailure::None, 0,
                         "no readable file at path: " + virtual_path);
@@ -3649,6 +3811,7 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
         }
 
         expected_view_epoch = view_epoch_;
+        requested = table_->file_id(fi);
         file_key_id         = table_->file_key_id(fi);
         manifest_source     = current_manifest_source_path_;
         expected_hash       = current_manifest_image_hash_;
@@ -3692,21 +3855,23 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
     bool found = false;
     for (const auto& sh : active->shards) {
         if (sh.key_id != file_key_id) continue;
+        if (requested != kInvalidFileId &&
+            (requested < sh.first_file_id || requested - sh.first_file_id >= sh.file_count)) continue;
         CompactEnvelopeData data;
         if (!open_shard_compact(sh, active->pack_table, env_key, data)) continue;
-        // Entries inside a shard are sorted strictly ascending by virtual_path.
-        auto it = std::lower_bound(
-            data.files.begin(), data.files.end(), std::string_view(virtual_path),
-            [&](const CompactEnvelopeData::RawFile& rf, std::string_view target_sv) {
-                return data.file_path(rf) < target_sv;
-            });
-        if (it != data.files.end() && data.file_path(*it) == virtual_path) {
+        auto it = requested != kInvalidFileId
+            ? data.files.begin() + (requested - sh.first_file_id)
+            : std::lower_bound(data.files.begin(), data.files.end(), file.path,
+                [&](const CompactEnvelopeData::RawFile& rf, std::string_view path) {
+                    return data.file_path(rf) < path;
+                });
+        if (it != data.files.end() && (requested != kInvalidFileId || data.file_path(*it) == file.path)) {
             eft.key_id       = data.key_id;
             eft.content_key  = data.content_key;
             eft.virtual_path = virtual_path;
             eft.raw_size     = it->raw_size;
             eft.fp16         = extstore::compute_file_fp16_compact(data, *it);
-            eft.ext_name     = extstore::make_external_filename(data.key_id, eft.fp16, virtual_path);
+            eft.ext_name     = extstore::make_external_filename(data.key_id, eft.fp16, data.file_path(*it));
             eft.chunks       = build_compact_file_chunks(data, *it);
             found = true;
             break;
@@ -3753,7 +3918,7 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         if (table_ && view_epoch_ == expected_view_epoch) {
-            const uint32_t fi = table_->paths.find(virtual_path);
+            const uint32_t fi = lookup_locked(file);
             if (fi != FrontCodedPaths::kNotFound && table_->file_raw_size(fi) == pef.raw_size) {
                 FileTableSnapshot::ExternalFileMeta meta{};
                 meta.ext_name = std::move(pef.ext_name);
@@ -3787,7 +3952,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         return {};
     }
 
-    const CompiledFilter compiled(keep_filter);
+    CompiledFilter compiled(keep_filter);
     std::unordered_set<Hash32, Hash32Hash> live_hashes;
     std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> live_locs;
     std::unordered_map<std::string, uint64_t> live_ext_sizes;
@@ -3817,17 +3982,24 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             const auto tag_mask = table_->tags.build_filter_mask(
                 compiled.tags, compiled.exclude, compiled.all, compiled.exclude_only);
 
+            // Never reclaim data based on a selector this view cannot resolve.
+            for (FileId id : keep_filter.file_ids)
+                if (table_->index_of(id) == kInvalidFileId) return {};
+            if (!compiled.paths.empty() && table_->paths.empty() && !file_index_) return {};
             std::unordered_set<uint32_t> explicit_path_indices;
             if (!compiled.all && !compiled.paths.empty()) {
                 for (const auto& p : compiled.paths) {
-                    const uint32_t fi = table_->paths.find(p);
-                    if (fi != FrontCodedPaths::kNotFound) explicit_path_indices.insert(fi);
+                    const uint32_t fi = lookup_locked(p);
+                    if (fi != FrontCodedPaths::kNotFound) {
+                        explicit_path_indices.insert(fi);
+                        if (table_->paths.empty()) compiled.ids.insert(table_->file_id(fi));
+                    }
                 }
             }
 
             const uint32_t nfiles = static_cast<uint32_t>(table_->files.size());
             for (uint32_t fi = 0; fi < nfiles; ++fi) {
-                bool keep = compiled.all;
+                bool keep = compiled.all || compiled.ids.count(table_->file_id(fi));
                 if (!keep && !explicit_path_indices.empty() &&
                     explicit_path_indices.find(fi) != explicit_path_indices.end()) {
                     keep = true;
@@ -3915,7 +4087,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                         const auto fp16 = extstore::compute_file_fp16(
                             fe.raw_size, fe.chunks.data(), fe.chunks.size());
                         const std::string ename =
-                            extstore::make_external_filename(sh.key_id, fp16, fe.virtual_path);
+                            extstore::make_external_filename(sh.key_id, fp16, sh.stores_paths() ? fe.virtual_path : "_" + fe.external_suffix);
                         if (ext_snap.part_meta_names.find(ename) != ext_snap.part_meta_names.end() &&
                             live_ext_sizes.find(ename) == live_ext_sizes.end()) {
                             pending_ext_names.insert(ename);
@@ -3946,12 +4118,14 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                         continue;
                     }
                     for (const auto& fe : entries) {
-                        if (!compiled.matches(fe)) continue;
+                        // Target IDs cannot be applied to the rollback base. Keep it intact
+                        // until the overlay has been persisted or reverted.
+                        if (compiled.ids.empty() && !compiled.matches(fe)) continue;
                         if (ext_snap.has_any_ready()) {
                             const auto fp16 = extstore::compute_file_fp16(
                                 fe.raw_size, fe.chunks.data(), fe.chunks.size());
                             const std::string ename =
-                                extstore::make_external_filename(sh.key_id, fp16, fe.virtual_path);
+                                extstore::make_external_filename(sh.key_id, fp16, sh.stores_paths() ? fe.virtual_path : "_" + fe.external_suffix);
                             if (ext_snap.find_ready(ename, fe.raw_size) != nullptr) {
                                 live_ext_sizes[ename] = fe.raw_size;
                                 continue;

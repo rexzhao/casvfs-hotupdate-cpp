@@ -21,6 +21,23 @@ namespace CasVfs.Tests
             throw new Exception("Expected " + typeof(T).Name);
         }
 
+        public static void RunById(IntPtr engine, string path, byte[] expected)
+        {
+            var hash = CasVfsStream.CurrentFileMappingHash(engine);
+            var id = CasVfsStream.ResolveFileId(engine, path);
+            Check(CasVfsStream.FileExists(engine, id) && CasVfsStream.IsFileReady(engine, id));
+            Check(CasVfsStream.FileSize(engine, id) == (ulong)expected.Length);
+            Check(CasVfsStream.MissingBytes(engine, id) == 0);
+            using (var stream = new CasVfsStream(engine, id, hash))
+            {
+                var bytes = new byte[expected.Length];
+                Check(stream.Read(bytes, 0, bytes.Length) == bytes.Length);
+                for (int i = 0; i < bytes.Length; ++i) Check(bytes[i] == expected[i]);
+            }
+            hash[0] ^= 1;
+            Throws<CasVfsException>(() => new CasVfsStream(engine, id, hash).Dispose());
+        }
+
         public static void Run(IntPtr engine, string path, byte[] expected)
         {
             var stream = new CasVfsStream(engine, path);

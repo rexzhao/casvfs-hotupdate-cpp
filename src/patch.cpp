@@ -331,6 +331,7 @@ bool merge_patch_step(const Manifest& base,
         return fail("merged manifest BLAKE3 mismatch (tampered or mismatched target_manifest_blake3)");
     }
 
+    if (!assign_file_ids(merged)) return fail("inconsistent target file ID layout");
     out = std::move(merged);
     if (out_bytes) {
         *out_bytes = std::move(merged_bytes);
@@ -369,6 +370,10 @@ bool load_release_snapshot(const std::string& manifest_path,
 
     std::unordered_set<uint32_t> seen_kids;
     for (const auto& sh : m.shards) {
+        if (!sh.stores_paths()) {
+            err = "a path-keyed release snapshot requires a manifest with paths";
+            return false;
+        }
         if (!seen_kids.insert(sh.key_id).second) continue;
         const auto kit = keys.find(sh.key_id);
         if (sh.key_id != kPlainKeyId && kit == keys.end()) {

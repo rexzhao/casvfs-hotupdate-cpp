@@ -38,6 +38,10 @@ using ShardKey16Hash = PackHash16Hash;
 constexpr uint32_t kPlainKeyId = UINT32_MAX;
 // Stored in the envelope flags, independently of compression of the file table.
 // Distinguishes forced raw chunks from Zstd's per-chunk raw fallback for carry-over.
+using FileId = uint32_t;
+constexpr FileId kInvalidFileId = UINT32_MAX;
+constexpr uint8_t kFileOrdinals = 0x40; // public shard count and ordered path digest
+constexpr uint8_t kOmitPaths = 0x20;
 constexpr uint8_t kNoChunkCompression = 0x80;
 
 constexpr uint8_t kChunkFlagCompressed = 0x01; // bit0: 1=Compressed, 0=Raw
@@ -128,6 +132,10 @@ struct ManifestEnvelope {
     // hand-built envelope carries).
     uint8_t              plain_flags   = 0;
     uint32_t             plain_raw_len = 0; // decompressed plaintext size (bomb guard)
+    uint32_t file_count = 0;      // Includes locked files. No absolute ID on the wire.
+    Hash32   path_hash{};         // BLAKE3 of length-prefixed paths in this shard
+    FileId   first_file_id = kInvalidFileId; // derived only after target ordering
+    bool stores_paths() const noexcept { return !(plain_flags & kOmitPaths); }
     std::vector<uint8_t> cipher_blob; // nonce + AEAD, or BLAKE3 checksum + public payload
 };
 
@@ -158,6 +166,8 @@ struct FileEntry {
     Key32                 content_key{};
     std::vector<ChunkRef> chunks;
     bool                  unencrypted = false; // runtime only, inherited from the shard
+    FileId                file_id = kInvalidFileId;
+    std::string           external_suffix{}; // only populated for entries without paths
 };
 
 // Complete release manifest ("CMNF" fmt 13) -- shared verbatim by CDN manifest/<32hex>.bin

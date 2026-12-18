@@ -74,9 +74,17 @@ constexpr uint32_t kShardMaxFiles = 512u;
 // The per-file tags are written as one shared, sorted tag table at the head of the
 // payload and referenced by index, so a repeated tag costs 2 bytes, not its length.
 // Returns false when a chunk_id is missing from the plan.
+// Derive dense ordinals from the final shard order, before filtering by key or tag.
+bool assign_file_ids(Manifest& manifest);
+Hash32 file_mapping_hash(const Manifest& manifest);
+// Ordered by FileId. Compare the recomputed digest with the mounted version before use.
+bool decode_file_index(const uint8_t* data, size_t len, Hash32& digest,
+                       std::vector<std::string>& paths);
+Hash32 shard_path_hash(const std::vector<FileEntry>& entries);
+
 bool serialize_file_entries(const std::vector<FileEntry>& entries,
                             const std::vector<DownloadPlanEntry>& download_plan,
-                            std::vector<uint8_t>& out);
+                            std::vector<uint8_t>& out, bool store_paths = true);
 
 // Rebuilds the in-memory FileEntries from a plaintext payload: chunk_id and
 // comp_len come from download_plan[plan_index], raw_offset accumulates raw_len and
@@ -85,7 +93,7 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
 // remaining bytes, and a raw_size mismatch.
 bool deserialize_file_entries(const uint8_t* data, size_t len,
                               const std::vector<DownloadPlanEntry>& download_plan,
-                              std::vector<FileEntry>& out);
+                              std::vector<FileEntry>& out, bool store_paths = true);
 
 // Seal (encrypt) an envelope: serialize FileEntries against `download_plan`, compress inside the
 // AEAD boundary and record the codec in plain_flags. The plan is copied into the returned envelope
@@ -96,7 +104,8 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
                                const Key32& key,
                                const std::vector<FileEntry>& entries,
                                const std::vector<DownloadPlanEntry>& download_plan,
-                               int compression_level = 3, bool compress_chunks = true);
+                               int compression_level = 3, bool compress_chunks = true,
+                         bool store_paths = true);
 
 // Open an envelope: verify env.aad == expected_aad, prove the plan matches the AAD, bound
 // plain_raw_len, decrypt, decompress and rehydrate against env.download_plan. Self-contained by
@@ -134,7 +143,8 @@ EnvelopeShard seal_shard(uint32_t key_id,
                          const Key32& key,
                          const std::vector<FileEntry>& entries,
                          const std::vector<DownloadPlanEntry>& download_plan,
-                         int compression_level = 3, bool compress_chunks = true);
+                         int compression_level = 3, bool compress_chunks = true,
+                         bool store_paths = true);
 
 // Open a single CMNF fmt 13 EnvelopeShard using shard_envelope_aad(shard.shard_version, shard.key_id).
 bool open_shard(const EnvelopeShard& shard,

@@ -115,3 +115,21 @@ finally
 ```
 
 `casvfs_plan_destroy` writes anything still buffered, so call it before `end_update_session`.
+
+### Unity FileIds
+
+When the game owns its asset catalog, store the 32-byte mapping hash alongside its uint IDs.
+Compare it with `CasVfsStream.TargetFileMappingHash(target)` before selecting downloads via
+`CasVfsStream.AddPlanFileId(plan, id)`. Pass the catalog hash when opening a cached ID.
+
+```csharp
+using (var stream = new CasVfsStream(engine, id, catalogMappingHash))
+{
+    stream.ReadAt(0, destination, length);
+}
+```
+
+For path lookup with a stripped manifest, call `CasVfsStream.LoadFileIndex(engine, indexBytes)`
+after mounting. This is optional and adds an in-memory name table. While activation is paused,
+use `ResolveFileId(engine, path)` and `CurrentFileMappingHash(engine)` together to cache IDs.
+`ListFileIds(engine)` enumerates only unlocked files. Always use the target release's IDs.

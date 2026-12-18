@@ -106,6 +106,20 @@ That is all of it. No subscription file, no pending list, no rollback copy.
 
 ---
 
+### FileIds and optional paths
+
+`pack` keeps paths by default. Add `--store-paths false --export-file-index private/v42.cfi`
+to omit them and export a separate index. The export is optional in both modes. Keep this
+plaintext file private if names should be hidden. Pass `--prev-file-index private/v42.cfi`
+on the next pack for path-based MD5 reuse or to re-export names for locked carried shards.
+Switching path mode requires the keys for all carried shards.
+
+CFI1 contains the four ASCII magic bytes, version and shard count, followed by each shard's
+key ID, file count and length-prefixed UTF-8 paths, then the 32-byte mapping hash. Integers
+and lengths are little-endian uint32. Entry order gives the FileId starting at zero.
+Use `--file-id 0` with plan, sync, activate, gc or dump. For a pathless target use IDs or
+tags in plans and tag globs for automatic external files. The ls command shows IDs as `#0`, etc.
+
 ## 3. Commands
 
 ### 3.1 `pack` — build one release

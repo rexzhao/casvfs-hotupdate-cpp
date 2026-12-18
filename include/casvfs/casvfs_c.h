@@ -520,6 +520,30 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 // nothing may be inserted above without a documented version bump on the binding side.
 
 /* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */
+/* Zero-based IDs are local to one mapping. UINT32_MAX is invalid. Locked
+ * shards reserve IDs. The 32-byte mapping digest includes the release version.
+ * Use checked open for cached IDs. list_file_ids measures cap/count in IDs,
+ * and accepts a NULL tag for all accessible files. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_id(casvfs_plan_t* plan, uint32_t id);
+CASVFS_API int32_t CASVFS_CALL casvfs_load_file_index(casvfs_engine_t* engine, const uint8_t* data, size_t len);
+/* Includes all patches and locked shards. Both hash queries write exactly 32 bytes. */
+CASVFS_API int32_t CASVFS_CALL casvfs_target_file_mapping_hash(const casvfs_target_t* target, uint8_t* out_hash32);
+CASVFS_API int32_t CASVFS_CALL casvfs_current_file_mapping_hash(casvfs_engine_t* engine, uint8_t* out_hash32);
+CASVFS_API int32_t CASVFS_CALL casvfs_resolve_file_id(casvfs_engine_t* engine, const char* path, uint32_t* out_id);
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id_checked(
+    casvfs_engine_t* engine, uint32_t id, const uint8_t* expected_hash32);
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id(casvfs_engine_t* engine, uint32_t id);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_id(casvfs_engine_t* engine, uint32_t id, uint64_t* out_size);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_id(casvfs_engine_t* engine, uint32_t id);
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready_by_id(casvfs_engine_t* engine, uint32_t id);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes_by_id(casvfs_engine_t* engine, uint32_t id, uint64_t* out_bytes);
+CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file_by_id(casvfs_engine_t* engine, uint32_t id, const char* dest_path);
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path_by_id(casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags_by_id(casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_list_file_ids(casvfs_engine_t* engine, const char* tag, uint32_t* buf, size_t cap, size_t* count);
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_id(casvfs_engine_t* engine, uint32_t id,
+    char* buf, size_t cap, size_t* out_len);
+
 CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
     casvfs_engine_t* engine,
     const char* virtual_path);

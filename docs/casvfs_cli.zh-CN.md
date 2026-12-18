@@ -94,6 +94,12 @@ casvfs_cli pack @deploy/casvfs/v0201.args --version 261205   # 临时覆盖一�
 
 ---
 
+### FileId 与可选路径表
+
+`pack` 默认保留路径。添加 `--store-paths false --export-file-index private/v42.cfi` 可去掉路径并单独导出索引。两种模式均可省略导出。索引包含明文路径，如需隐藏名称，请勿上传到公开 CDN。下次打包传入 `--prev-file-index private/v42.cfi`，可按路径复用 MD5 缓存，或在沿用锁定分片时重新导出其路径。切换路径模式需要提供所有沿用分片的密钥。
+
+CFI1 依次存储四字节 ASCII 标识、版本号、分片数、每个分片的密钥 ID 和文件数及逐条带长度的 UTF-8 路径，末尾是 32 字节映射摘要。整数和长度均为小端 uint32。按记录顺序从 0 编号即为 FileId。plan、sync、activate、gc、dump 可传 `--file-id 0`。无路径模式下 ls 显示 `#0` 等编号，下载筛选用 ID 或标签，自动外部落盘用标签规则。
+
 ## 3. 命令参考
 
 ### 3.1 `pack` — 打一个版本
