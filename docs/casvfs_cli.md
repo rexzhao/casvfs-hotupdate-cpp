@@ -492,11 +492,21 @@ Boundary semantics:
 ```bash
 casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...] \
                 [--key id:64hex...] [--tag T...] [--file P...] [--locked-key-id N...] \
-                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms]
+                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms] [--activate] [--prepare-seed]
 ```
 
-**`sync` only downloads; it never mounts.** Chunks land on disk and the index is updated; the mounted
-version is untouched. Mounting is `activate`'s job.
+By default, `sync --manifest` downloads chunks and updates the index. Add `--activate` to attempt activation after downloading.
+
+**Prepare a read-only seed** in a separate step after `pack`. This example includes the files tagged `core`.
+
+```bash
+casvfs_cli sync --prepare-seed --store ./seed --cdn ./cdn --meta-dir ./meta \
+    --manifest 100 --tag core --key 0:env:BASE_KEY
+```
+
+`--prepare-seed` uses `--store` as the output directory. After syncing, it atomically replaces the index with a full snapshot sorted by chunk ID, then activates the complete manifest. Filters select the downloaded content and preserve CDN FileIds. Omit filters to download everything. Repeat `--key` for multiple keys.
+
+Use a dedicated staging directory. Rerunning the command resumes downloads and retains previous chunks. Start with an empty directory for an exact subset. This option cannot be combined with `--seed` or `--patch`. Ship `local_index.bin`, `vol_*.dat` and `current_manifest.bin` only after success. On failure, committed batches remain available for retry.
 
 `--patch` is repeatable, and several patches **form one chain** on top of the mounted version:
 

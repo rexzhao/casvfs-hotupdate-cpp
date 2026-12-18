@@ -320,6 +320,20 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
     const casvfs_key_t* keys,
     size_t key_count,
     const casvfs_read_options_t* options) {
+    return casvfs_create_with_mount_mode(storage_dir, seed_dir, max_volume_size_bytes,
+                                         lru_cache_bytes, keys, key_count, options,
+                                         CASVFS_MOUNT_BALANCED);
+}
+
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_mount_mode(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes,
+    const casvfs_key_t* keys,
+    size_t key_count,
+    const casvfs_read_options_t* options,
+    int mount_mode) {
     ErrorScope scope;
     if (!storage_dir || storage_dir[0] == '\0') {
         note_failure("storage_dir is NULL or empty");
@@ -331,6 +345,11 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
     }
     try {
         casvfs::VfsConfig cfg{};
+        if (mount_mode < CASVFS_MOUNT_BALANCED || mount_mode > CASVFS_MOUNT_SERIAL) {
+            note_failure("invalid mount mode");
+            return nullptr;
+        }
+        cfg.mount_mode = static_cast<casvfs::MountMode>(mount_mode);
         if (options) {
             if (options->backend < CASVFS_READ_AUTO || options->backend > CASVFS_READ_MMAP) {
                 note_failure("invalid read backend");

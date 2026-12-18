@@ -376,10 +376,21 @@ tag 在那种方案下永远无法表达。一个选项一个值，就没有这�
 ```bash
 casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...] \
                 [--key id:64hex...] [--tag T...] [--file P...] [--locked-key-id N...] \
-                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms]
+                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms] [--activate] [--prepare-seed]
 ```
 
-**`sync` 只下载，不挂载。** 块落盘、索引更新，当前挂载版本不受影响。挂载是 `activate` 的事。
+默认情况下，`sync --manifest` 下载内容并更新索引。用 `--activate` 同时尝试激活目标版本。
+
+**制作只读 Seed** 可在 `pack` 完成后单独运行。例如只内置带有 `core` 标签的资源。
+
+```bash
+casvfs_cli sync --prepare-seed --store ./seed --cdn ./cdn --meta-dir ./meta \
+    --manifest 100 --tag core --key 0:env:BASE_KEY
+```
+
+`--prepare-seed` 将 `--store` 作为输出目录。同步完成后，它将索引原子替换为按 Chunk ID 排序的完整快照，再激活完整目标清单。过滤只影响下载内容，FileId 与 CDN 保持一致。省略筛选参数可下载全部资源。可重复传入 `--key`。
+
+请使用独立制作目录。重复运行可续传和补充资源，也会保留先前下载的块。若需精确控制出包范围，应使用空目录。此选项不能与 `--seed` 或 `--patch` 同用。只有命令成功后才分发目录中的 `local_index.bin`、`vol_*.dat` 和 `current_manifest.bin`。失败时已提交的批次可供重试。
 
 `--patch` 可以重复，多条会**串成一条链**叠在已挂载版本上：
 

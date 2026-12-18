@@ -102,11 +102,17 @@ For Unity, put `local_index.bin`, `vol_*.dat` and optionally `current_manifest.b
 `Assets/StreamingAssets/seed/`. Call this on the Unity main thread using the relative prefix
 `seed`. The StreamingAssets URL is unsuitable here. Omit the initial key array for a plaintext seed.
 
+Use `sync --prepare-seed` to build the sorted directory. Select a mount mode with C++ `VfsConfig::mount_mode`, C `casvfs_create_with_mount_mode` or Unity `ReadOptions.Mount`. All modes return synchronously. Supply known keys together at creation.
+
+- `Balanced` (default) binds pathless files in order while one worker decrypts later shards and computes per-key digests. The queue holds up to eight shards within a 2 MiB plaintext budget, plus in-flight shards and decoding overhead. A single unlocked shard or an unlocked shard larger than the budget triggers serial binding.
+- `Parallel` also overlaps index and manifest loading at a higher memory peak.
+- `Serial` stays on the calling thread to minimize peak memory.
+
 ```csharp
 #if UNITY_ANDROID && !UNITY_EDITOR
 var engine = Native.CreateWithAndroidSeed(
     UnityEngine.Application.persistentDataPath + "/casvfs", "seed",
-    0, UIntPtr.Zero, new Native.ReadOptions(), keys);
+    0, UIntPtr.Zero, new Native.ReadOptions { Mount = Native.MountMode.Parallel }, keys);
 #endif
 ```
 

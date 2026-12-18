@@ -407,6 +407,7 @@ void print_sync_help(std::ostream& os, const char* prog) {
     print_opt(os, "--max-range <bytes>", "Max bytes per merged HTTP range request [default: 4194304]");
     print_opt(os, "--delay <ms>", "Simulated per-range latency in ms (0..600000) [default: 0]");
     print_opt(os, "--activate", "Activate target manifest immediately after download completes");
+    print_opt(os, "--prepare-seed", "Prepare --store as a standalone seed (sorted index + manifest; excludes --seed and --patch)");
     print_opt(os, "--progress", "Display live download progress bar");
     os << "\n";
     print_global_options(os, true);
@@ -2017,13 +2018,16 @@ int cmd_sync(int argc, char** argv) {
     // Artificial per-Range latency, so slow-link and crash/resume behaviour can be exercised
     // against a local pack file.
     uint32_t delay_ms = 0;
+    bool prepare_seed = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const ArgOutcome outcome = parse_target_option(argc, argv, i, targs);
         if (outcome == ArgOutcome::bad_value) return 1;
         if (outcome == ArgOutcome::consumed) continue;
-        if (a == "--max-vol") {
+        if (a == "--prepare-seed") {
+            prepare_seed = true;
+        } else if (a == "--max-vol") {
             if (i + 1 >= argc) { std::cerr << "Missing value for --max-vol\n"; return 1; }
             if (!parse_u64(argv[++i], max_volume_size)) {
                 std::cerr << "Invalid --max-vol\n";
@@ -2070,6 +2074,11 @@ int cmd_sync(int argc, char** argv) {
         }
     }
 
+    if (prepare_seed && (!targs.seed_dir.empty() || !patch_paths.empty())) {
+        std::cerr << "--prepare-seed needs a standalone --manifest without --seed or --patch\n";
+        return 1;
+    }
+
     // Pure hotfix: no release to sync, just the patch on top of what is already mounted. Kept as
     // its own short path because everything below assumes a release was loaded.
     if (patch_only) {
@@ -2091,11 +2100,11 @@ int cmd_sync(int argc, char** argv) {
         return sync_patch_chain(vfs, cdn_dir, targs.path_layout, patch_paths, filter, plan_opts);
     }
 
-    casvfs::Manifest release{};
+    casvfs::ReleaseTarget target{};
+    auto& release = target.base;
     // A bare version number is resolved through the layout templates against --cdn, so the caller
     // names a release instead of reproducing where this particular project files its manifests.
     if (!load_manifest_arg(manifest_path, cdn_dir, targs.meta_dir, targs.path_layout, release)) return 1;
-    casvfs::Manifest target = release;
 
     casvfs::VfsConfig cfg{};
     cfg.storage_dir        = store_dir;
@@ -2120,14 +2129,13 @@ int cmd_sync(int argc, char** argv) {
     // download before committing meant peak RSS equal to the release size.
     ChunkBatchCommitter batcher(vfs, "the downloaded chunks", size_t(64) << 20);
 
-    // sync downloads; it does not mount. Mounting is all-or-nothing in the library, so an implicit
-    // switch here could only ever succeed for a client that fetched the whole release - and for
-    // anyone downloading a tag at a time it would look like a failure of the download. `--activate`
-    // asks for it explicitly, and even then a refusal is reported as "not ready yet", not as an
-    // error, because the bytes really are on disk.
     const bool first_install = vfs.current_version() == 0;
-    const std::vector<casvfs::MergedRangeRequest> ranges =
-        vfs.build_range_sync_plan(target, filter, plan_opts);
+    std::string plan_error;
+    const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts, &plan_error);
+    if (!plan_error.empty()) {
+        std::cerr << "Cannot plan sync: " << plan_error << "\n";
+        return 1;
+    }
     uint64_t bytes_fetched_from_cdn = 0;
     uint64_t chunk_payload_bytes = 0;
     uint64_t data_chunks = 0;
@@ -2213,11 +2221,21 @@ int cmd_sync(int argc, char** argv) {
     //
     // A refusal is reported as "not ready", not as a failure of the download: the bytes really did
     // land, and the usual cause is a filter that fetched only part of the release.
+    // Publish the manifest last. A failed seed checkpoint leaves the previous
+    // manifest and the downloaded batches available for a retry.
+    if (prepare_seed && !vfs.store().prepare_seed_index()) {
+        std::cerr << "Failed to persist sorted seed index in " << store_dir << "\n";
+        return 1;
+    }
     bool activated = false;
-    if (targs.activate_after) {
+    if (targs.activate_after || prepare_seed) {
         std::string why;
-        if (vfs.activate_manifest(target, &why)) {
+        if (vfs.activate_target(target, &why)) {
             activated = true;
+            if (prepare_seed) std::cout << "Seed prepared in " << store_dir << "\n";
+        } else if (prepare_seed) {
+            std::cerr << "Failed to activate seed manifest: " << why << "\n";
+            return 1;
         } else {
             std::cerr << "Downloaded, but not mounted: " << why << "\n"
                       << "  The chunks are on disk; run activate once the rest is in.\n";

@@ -10,7 +10,10 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/path_layout.hpp"
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -461,45 +464,46 @@ bool CasVfs::load_current_manifest_locked(Manifest& out) const {
 }
 
 bool CasVfs::init(std::string* why) {
-    const bool store_ok = store_.init();
-
     std::lock_guard<std::mutex> update_lock(update_mu_);
-    auto fail = [this, why](std::string reason) {
-        init_failed_ = true;
+    init_failed_ = true;
+    auto fail = [why](std::string reason) {
         if (why != nullptr) *why = std::move(reason);
         return false;
     };
-    if (!store_ok) {
+
+    Manifest next_release{}, seed_release{};
+    Hash32 next_hash{}, seed_hash{};
+    const auto p = current_manifest_path(cfg_.storage_dir);
+    const auto seed_p = (cfg_.reads.packaged_seed() ? "asset://" : "") +
+                        current_manifest_path(store_.seed_dir());
+    ImageLoad st = ImageLoad::Missing, seed_st = ImageLoad::Missing;
+    auto load_images = [&] {
+        st = read_manifest_file_with_hash(cfg_, p, next_release, next_hash);
+        if (st != ImageLoad::Unreadable && !store_.seed_dir().empty())
+            seed_st = read_manifest_file_with_hash(cfg_, seed_p, seed_release, seed_hash);
+    };
+
+    // Only speculate on reads. Keep seed selection, recovery errors and publication ordered.
+    // A deferred launch also works when the platform cannot start another thread.
+    std::future<void> images;
+    if (cfg_.mount_mode == MountMode::Parallel)
+        images = std::async(std::launch::async | std::launch::deferred, load_images);
+    if (!store_.init()) {
         if (!store_.last_init_error().empty()) return fail(store_.last_init_error());
         return fail("cannot open the storage directory '" + cfg_.storage_dir +
                     "' for writing; check that it exists and is writable");
     }
-
-    Manifest next_release{};
-    Hash32 next_hash{};
-    std::string next_source_path;
-    bool has_next_release = false;
-    bool persistence_uncertain = false;
-    {
-        const std::string p = current_manifest_path(cfg_.storage_dir);
-        const ImageLoad st = read_manifest_file_with_hash(cfg_, p, next_release, next_hash);
-        if (st == ImageLoad::Unreadable) {
-            return fail("'" + p +
-                        "' is present but cannot be read as a manifest; it is damaged or was "
-                        "written by an incompatible build");
-        }
-        if (st == ImageLoad::Loaded) {
-            has_next_release = true;
-            next_source_path = p;
-        }
+    if (images.valid()) images.get();
+    else load_images();
+    if (st == ImageLoad::Unreadable) {
+        return fail("'" + p +
+                    "' is present but cannot be read as a manifest; it is damaged or was "
+                    "written by an incompatible build");
     }
-
+    bool has_next_release = st == ImageLoad::Loaded;
+    std::string next_source_path = has_next_release ? p : std::string{};
+    bool persistence_uncertain = false;
     if (!store_.seed_dir().empty()) {
-        Manifest seed_release{};
-        Hash32 seed_hash{};
-        const std::string seed_p = (cfg_.reads.packaged_seed() ? "asset://" : "") +
-                                   current_manifest_path(store_.seed_dir());
-        const ImageLoad seed_st = read_manifest_file_with_hash(cfg_, seed_p, seed_release, seed_hash);
         if (seed_st == ImageLoad::Unreadable) {
             return fail("'" + seed_p +
                         "' is present but cannot be read as a manifest; the seed directory is "
@@ -550,6 +554,7 @@ bool CasVfs::init(std::string* why) {
         }
     }
 
+    seed_release = {};
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         ++view_epoch_;
@@ -818,6 +823,69 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
     return snap;
 }
 
+namespace {
+
+// One ordered producer owns authentication and per-key digests. Only the caller
+// touches the snapshot. Either side must wake its peer on cancellation or exception.
+template<class Produce, class Consume>
+bool pipeline_shards(size_t capacity, Produce produce, Consume consume) {
+    std::mutex mu;
+    std::condition_variable ready;
+    std::deque<CompactEnvelopeData> queue;
+    bool closed = false;
+    auto close = [&] {
+        std::lock_guard<std::mutex> lock(mu);
+        closed = true;
+        ready.notify_one();
+    };
+    auto push = [&](CompactEnvelopeData&& env) {
+        std::unique_lock<std::mutex> lock(mu);
+        ready.wait(lock, [&] { return closed || queue.size() < capacity; });
+        if (closed) return false;
+        queue.push_back(std::move(env));
+        ready.notify_one();
+        return true;
+    };
+
+    std::future<bool> worker;
+    try {
+        worker = std::async(std::launch::async, [&] {
+            try {
+                const bool ok = produce(push);
+                close();
+                return ok;
+            } catch (...) {
+                close();
+                throw;
+            }
+        });
+    } catch (const std::system_error&) {
+        return produce(consume);
+    }
+
+    try {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mu);
+            ready.wait(lock, [&] { return closed || !queue.empty(); });
+            if (queue.empty()) break;
+            auto env = std::move(queue.front());
+            queue.pop_front();
+            lock.unlock();
+            ready.notify_one();
+            if (!consume(std::move(env))) {
+                close();
+                return false;
+            }
+        }
+    } catch (...) {
+        close();
+        throw;
+    }
+    return worker.get();
+}
+
+} // namespace
+
 // Pathless manifests are already in file ID order. Counts and plans are authenticated
 // when each shard is opened. Do not publish any records before all selected shards pass.
 std::shared_ptr<FileTableSnapshot> CasVfs::build_pathless_snapshot(
@@ -1026,39 +1094,67 @@ bool CasVfs::bind_snapshot(FileTableSnapshot& table, size_t est_total_plan,
     if (stream) {
         uint32_t fi = 0;
         const auto& groups = stream->shards;
-        for (size_t begin = 0; begin < groups.size();) {
-            const uint32_t kid = groups[begin].key_id;
-            size_t end = begin;
-            uint64_t count = 0;
-            while (end < groups.size() && groups[end].key_id == kid)
-                count += groups[end++].file_count;
-            if (keys.has_key(kid)) {
-                CompactContentHasher digest(kid, count);
-                for (size_t i = begin; i < end; ++i) {
-                    Key32 key{};
-                    CompactEnvelopeData env;
-                    const bool ok = keys.get_key(kid, key) &&
-                        open_shard_compact(groups[i], stream->pack_table, key, env);
-                    secure_zero(key.data(), key.size());
-                    if (!ok) {
-                        if (why) *why = "shard for key_id=" + std::to_string(kid) +
-                                        " failed to authenticate";
-                        return false;
-                    }
-                    Binding binding{};
-                    if (!register_shard(env, binding)) return false;
-                    for (uint32_t j = 0; j < env.files.size(); ++j, ++fi) {
-                        if (!snap->id_to_index.empty()) {
-                            snap->id_to_index[env.id(j)] = fi;
-                            snap->index_to_id.push_back(env.id(j));
-                        }
-                        if (hashes) digest.append(env, j);
-                        if (!add_file(fi, env, j, binding)) return false;
-                    }
+        auto consume = [&](CompactEnvelopeData&& env) {
+            Binding binding{};
+            if (!register_shard(env, binding)) return false;
+            for (uint32_t j = 0; j < env.files.size(); ++j, ++fi) {
+                if (!snap->id_to_index.empty()) {
+                    snap->id_to_index[env.id(j)] = fi;
+                    snap->index_to_id.push_back(env.id(j));
                 }
-                if (hashes && count) (*hashes)[kid] = digest.hash.finalize();
+                if (!add_file(fi, env, j, binding)) return false;
             }
-            begin = end;
+            return true;
+        };
+        auto produce = [&](auto& emit) {
+            for (size_t begin = 0; begin < groups.size();) {
+                const uint32_t kid = groups[begin].key_id;
+                size_t end = begin;
+                uint64_t count = 0;
+                while (end < groups.size() && groups[end].key_id == kid)
+                    count += groups[end++].file_count;
+                if (keys.has_key(kid)) {
+                    CompactContentHasher digest(kid, count);
+                    for (size_t i = begin; i < end; ++i) {
+                        Key32 key{};
+                        CompactEnvelopeData env;
+                        const bool ok = keys.get_key(kid, key) &&
+                            open_shard_compact(groups[i], stream->pack_table, key, env);
+                        secure_zero(key.data(), key.size());
+                        if (!ok) {
+                            if (why) *why = "shard for key_id=" + std::to_string(kid) +
+                                            " failed to authenticate";
+                            return false;
+                        }
+                        if (hashes) {
+                            for (uint32_t j = 0; j < env.files.size(); ++j) digest.append(env, j);
+                        }
+                        if (!emit(std::move(env))) return false;
+                    }
+                    if (hashes && count) (*hashes)[kid] = digest.hash.finalize();
+                }
+                begin = end;
+            }
+            return true;
+        };
+
+        // Budget the queued plaintext separately from the two in-flight shards.
+        // Never queue an oversized shard or start a worker for just one unlocked shard.
+        size_t capacity = 0;
+        if (cfg_.mount_mode != MountMode::Serial && groups.size() > 1) {
+            size_t unlocked = 0;
+            size_t largest = 1;
+            for (const auto& sh : groups) {
+                if (!keys.has_key(sh.key_id)) continue;
+                ++unlocked;
+                largest = std::max<size_t>(largest, sh.plain_raw_len);
+            }
+            if (unlocked > 1) capacity = std::min<size_t>(8, (2u << 20) / largest);
+        }
+        if (capacity) {
+            if (!pipeline_shards(capacity, produce, consume)) return false;
+        } else if (!produce(consume)) {
+            return false;
         }
     } else {
         std::vector<Binding> bindings(shards.size());

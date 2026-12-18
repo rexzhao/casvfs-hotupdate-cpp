@@ -68,11 +68,17 @@ FileId 是目标 Manifest 中从 0 开始的 uint32 序号，UINT32_MAX 表示�
 `Assets/StreamingAssets/seed/` 下。在 Unity 主线程调用下方示例，`keys` 为初始密钥数组，明文包可省略。
 传入相对目录 `seed`，不要传 `Application.streamingAssetsPath` 返回的 URL。
 
+使用 `sync --prepare-seed` 制作预排序的只读目录。可通过 C++ 的 `VfsConfig::mount_mode`、C 的 `casvfs_create_with_mount_mode` 或 Unity 的 `ReadOptions.Mount` 选择挂载模式。三种模式都同步返回，建议创建时一次传入已知密钥。
+
+- `Balanced`（默认）在无路径表时按顺序绑定文件，同时用一个工作线程解密后续分片并计算各密钥的摘要。队列最多 8 个分片，总明文预算 2 MiB，另计正在处理的分片和解码开销。只有一个可读分片或单个可读分片超过预算时使用串行路径。
+- `Parallel` 还会并行加载索引和清单，峰值内存较高。
+- `Serial` 全程在调用线程执行，适合峰值内存受限的设备。
+
 ```csharp
 #if UNITY_ANDROID && !UNITY_EDITOR
 var engine = Native.CreateWithAndroidSeed(
     UnityEngine.Application.persistentDataPath + "/casvfs", "seed",
-    0, UIntPtr.Zero, new Native.ReadOptions(), keys);
+    0, UIntPtr.Zero, new Native.ReadOptions { Mount = Native.MountMode.Parallel }, keys);
 #endif
 ```
 

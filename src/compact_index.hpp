@@ -25,6 +25,10 @@ struct CompactIndexEntry {
 };
 static_assert(sizeof(CompactIndexEntry) == 48, "CompactIndexEntry must stay packed at 48 bytes");
 
+inline bool chunk_id_less(const CompactIndexEntry& a, const CompactIndexEntry& b) {
+    return a.chunk_id < b.chunk_id;
+}
+
 // Compact open-addressing hash map for VolumeStore's writable chunk index.
 //
 // Entries live densely in `entries_` (48 B each, zero per-node heap overhead, swap-with-last on
@@ -208,11 +212,10 @@ public:
             release_memory();
             return;
         }
-        // Stable sort preserves last-write-wins order for duplicate keys.
-        std::stable_sort(raw.begin(), raw.end(),
-                         [](const CompactIndexEntry& a, const CompactIndexEntry& b) {
-                             return std::memcmp(a.chunk_id.data(), b.chunk_id.data(), 32) < 0;
-                         });
+        // A prepared seed is already ordered. Preserve last-write-wins for unsorted
+        // snapshots and stores with appended deltas.
+        if (!std::is_sorted(raw.begin(), raw.end(), chunk_id_less))
+            std::stable_sort(raw.begin(), raw.end(), chunk_id_less);
         // Keep the last entry of any duplicate run.
         size_t w = 0;
         for (size_t i = 0; i < raw.size(); ++i) {

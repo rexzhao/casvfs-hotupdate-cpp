@@ -50,6 +50,9 @@ struct FileRef {
     FileRef(FileId value, const Hash32* mapping = nullptr) : id(value), expected_mapping(mapping) {}
 };
 
+// Balanced pipelines pathless shards. Parallel also overlaps index and manifest loading.
+enum class MountMode { Balanced, Parallel, Serial };
+
 struct VfsConfig {
     std::string storage_dir;
     uint64_t    max_volume_size = kDefaultMaxVolumeSize; // 256MB
@@ -71,6 +74,7 @@ struct VfsConfig {
     // opts out of direct partial reads. Downloads and scrub always verify IDs.
     bool verify_plaintext_reads = false;
     ReadOptions reads{};
+    MountMode mount_mode = MountMode::Balanced;
 };
 
 struct SyncPlanOptions {

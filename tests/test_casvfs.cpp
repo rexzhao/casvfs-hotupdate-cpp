@@ -4291,6 +4291,69 @@ void test_packed_locations_and_rebinding() {
     std::cout << "[PASS] test_packed_locations_and_rebinding\n";
 }
 
+void test_mount_modes() {
+    const auto root = test_temp_root() / "casvfs_mount_modes";
+    fs::remove_all(root);
+    const Key32 first{11}, second{22};
+    Manifest release{};
+    release.version = 10;
+    for (unsigned i = 0; i < 32; ++i) {
+        FileEntry file{};
+        file.virtual_path = "file_" + std::to_string(100 + i);
+        const bool event = i >= 16;
+        release.shards.push_back(seal_shard(event ? 7 : 0, 10, event ? second : first,
+                                            {file}, {}, 3, true, false));
+    }
+    const auto bytes = serialize_manifest(release);
+    check(!bytes.empty() && deserialize_manifest(bytes.data(), bytes.size(), release), "mount fixture");
+    const auto mapping = file_mapping_hash(release);
+    Hash32 expected{};
+    for (const auto mode : {MountMode::Serial, MountMode::Balanced, MountMode::Parallel}) {
+        VfsConfig cfg{};
+        cfg.mount_mode = mode;
+        const auto dir = root / std::to_string(static_cast<int>(mode));
+        cfg.storage_dir = dir.string();
+        const auto current = dir / "current_manifest.bin";
+        write_file(current, bytes);
+        CasVfs v(cfg);
+        v.add_key(7, second);
+        check(v.init() && !v.file_exists(0u) && v.file_exists(16u) &&
+              v.list_file_ids().size() == 16 && v.current_file_mapping_hash() == mapping,
+              "pipeline renumbered a locked prefix");
+        v.add_key(0, first);
+        Hash32 content{};
+        check(v.current_content_hash(content) && v.list_file_ids().size() == 32,
+              "pipeline did not unlock all files");
+        if (mode == MountMode::Serial) expected = content;
+        check(content == expected, "pipeline changed per-key content hash");
+        for (FileId id = 0; id < 32; ++id)
+            check(v.file_exists(FileRef(id, &mapping)), "pipeline lost a FileId");
+        auto bad = release;
+        ++bad.version;
+        bad.shards.back().cipher_blob.back() ^= 1;
+        std::string why;
+        check(!v.activate_manifest(bad, &why) && !why.empty() && read_file(current) == bytes &&
+              v.current_content_hash(content) && content == expected && v.file_exists(31u),
+              "late authentication failure published a partial snapshot");
+        v.remove_key(0);
+        check(!v.file_exists(0u) && v.file_exists(31u), "revocation lost locked gap");
+        v.add_key(0, first);
+        write_file(current, {1});
+        check(!v.init(&why) && read_file(current).size() == 1, "bad manifest accepted or replaced");
+        write_file(current, bytes);
+        check(v.init() && v.current_content_hash(content) && content == expected,
+              "mount retry did not recover");
+    }
+    const auto store = root.string();
+    check(!casvfs_create_with_mount_mode(store.c_str(), nullptr, 0, 0, nullptr, 0, nullptr, 99),
+          "unknown mount mode accepted");
+    const auto* data = reinterpret_cast<const uint8_t*>("123456789");
+    check(crc32(data, 9) == 0xcbf43926u && crc32(data + 1, 8, crc32(data, 1)) == 0xcbf43926u,
+          "CRC32 split or unaligned input mismatch");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_mount_modes\n";
+}
+
 void test_versioned_file_ids() {
     const auto root = test_temp_root() / "casvfs_versioned_ids";
     fs::remove_all(root);
@@ -4728,6 +4791,52 @@ void test_cli_filtered_sync_end_to_end() {
           ("ls after a filtered sync failed: " + out).c_str());
     check(out.find("active v0") != std::string::npos,
           ("a filtered sync must leave the store unmounted: " + out).c_str());
+
+    // A prepared seed is standalone and can be extended and checkpointed again.
+    {
+        const auto seed = root / "prepared";
+        const std::vector<std::string> args{"sync", "--prepare-seed", "--store", seed.string(),
+                                            "--cdn", cdn, "--manifest", manifest, "--key", "0:" + key_hex};
+        for (const auto& incompatible : {"--seed", "--patch"}) {
+            auto invalid = args;
+            invalid.insert(invalid.end(), {incompatible, store});
+            check(run_cli(exe, invalid, &out, false) != 0 && !fs::exists(seed),
+                  "dependent seed accepted");
+        }
+        auto invalid_key = args;
+        invalid_key.back() = "0:" + salt_hex;
+        check(run_cli(exe, invalid_key, &out, false) != 0 && !fs::exists(seed / "current_manifest.bin"),
+              "failed seed activation reported success or published a manifest");
+        fs::remove_all(seed);
+        auto partial = args;
+        partial.insert(partial.end(), {"--tag", "core"});
+        check(run_cli(exe, partial, &out, false) == 0, "filtered seed sync");
+        VfsConfig cfg{};
+        cfg.storage_dir = (root / "upper").string();
+        cfg.seed_dir = seed.string();
+        cfg.mount_mode = MountMode::Parallel;
+        const auto key = blake3_hash(reinterpret_cast<const uint8_t*>("CliKey"), 6);
+        {
+            CasVfs reader(cfg);
+            reader.add_key(0, key);
+            check(reader.init() && reader.current_version() == 12 && reader.is_file_ready("ab/core.ab") &&
+                  !reader.is_file_ready("ab/ch3.ab"), "filtered seed mount");
+        }
+        check(run_cli(exe, args, &out, false) == 0, "extend seed sync");
+        const auto index = read_file(seed / "local_index.bin");
+        check(index.size() >= 16 + 2 * 48 && (index.size() - 16) % 48 == 0, "seed snapshot");
+        for (size_t pos = 12 + 48; pos < index.size() - 4; pos += 48)
+            check(std::memcmp(index.data() + pos - 48, index.data() + pos, 32) < 0, "seed order");
+        check(run_cli(exe, args, &out, false) == 0 && index == read_file(seed / "local_index.bin"),
+              "seed rebuild should be deterministic");
+        CasVfs reader(cfg);
+        reader.add_key(0, key);
+        check(reader.init() && reader.is_file_ready("ab/ch3.ab"), "extended seed mount");
+        auto file = reader.open("ab/core.ab");
+        std::vector<uint8_t> raw(48 * 1024);
+        check(file && reader.read_at(*file, 0, raw.data(), raw.size()) == 48 * 1024 &&
+              raw == std::vector<uint8_t>(raw.size(), 0x11), "sorted seed payload mismatch");
+    }
 
     // 1b. --activate mounts once the bytes are down, so the caller does not need a second command
     //     for the common "fetch this tag and use it" case.
@@ -9641,8 +9750,10 @@ void test_readonly_seed_overlay_lifecycle() {
         VfsConfig bad{};
         bad.storage_dir = (dir / "storage_bad").string();
         bad.seed_dir    = (dir / "bad_seed").string();
+        bad.mount_mode = MountMode::Parallel;
         CasVfs v(bad);
-        check(!v.init(), "a seed_dir without local_index.bin must fail init");
+        check(!v.init() && !fs::exists(bad.storage_dir),
+              "parallel mount created writable state before seed validation");
     }
     {
         // A missing seed directory is a configuration error, not "no seed".
@@ -9889,6 +10000,7 @@ void test_seed_rebinding_across_cover_installs() {
         VfsConfig cfg{};
         cfg.storage_dir = storage.string();
         cfg.seed_dir    = seed_b.string();
+        cfg.mount_mode  = MountMode::Parallel;
         auto vfs = std::make_unique<CasVfs>(cfg);
         check(vfs->init(), "downgrade to seed_v100 failed");
         vfs->add_key(0, key0);
@@ -20699,6 +20811,7 @@ int main() {
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
     test_packed_locations_and_rebinding();
+    test_mount_modes();
     test_versioned_file_ids();
     test_chunk_storage_modes();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();

@@ -796,8 +796,20 @@ bool VolumeStore::is_index_loaded() const {
     return index_loaded_ && (!seed_loaded_ || seed_index_loaded_);
 }
 
-VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked(size_t added) {
-    const auto& entries = index_->entries();
+bool VolumeStore::prepare_seed_index() {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!cfg_.seed_dir.empty() || repair_pending_ || !ensure_index_loaded_locked()) return false;
+    return save_index_file_detailed_locked(0, true) == PersistResult::Ok;
+}
+
+VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked(size_t added, bool prepare_seed) {
+    // Leave the live map and its slot indices untouched even if persistence fails.
+    std::vector<CompactIndexEntry> sorted;
+    if (prepare_seed) {
+        sorted = index_->entries();
+        std::sort(sorted.begin(), sorted.end(), chunk_id_less);
+    }
+    const auto& entries = prepare_seed ? sorted : index_->entries();
     if (entries.size() > (kMaxIndexFileBytes - kIndexBlockOverhead) / kIndexEntryBytes) {
         return PersistResult::FailedBeforeRename;
     }

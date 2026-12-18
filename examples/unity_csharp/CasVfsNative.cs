@@ -99,6 +99,8 @@ namespace CasVfs
         }
 
         public enum ReadBackend { Auto, Pread, Mmap }
+        // Parallel trades peak memory for faster startup. Serial uses no mount worker.
+        public enum MountMode { Balanced, Parallel, Serial }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct ReadOptions
@@ -108,6 +110,8 @@ namespace CasVfs
             public UIntPtr MmapCacheBytes;
             internal IntPtr AndroidJavaVm;
             internal IntPtr AndroidAssetManager;
+            // Passed separately to preserve the native read-options ABI.
+            public MountMode Mount;
         }
 
         public static IntPtr casvfs_create_with_options(byte[] storageDir, byte[] seedDir,
@@ -116,13 +120,13 @@ namespace CasVfs
             if (keys == null) throw new ArgumentNullException(nameof(keys));
             foreach (var key in keys) RequireBytes(key.Key32, 32, nameof(keys));
             return casvfs_create_with_options_native(storageDir, seedDir, maxVolumeBytes,
-                cacheBytes, keys, (UIntPtr)keys.Length, ref options);
+                cacheBytes, keys, (UIntPtr)keys.Length, ref options, options.Mount);
         }
 
-        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl, EntryPoint = "casvfs_create_with_options")]
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl, EntryPoint = "casvfs_create_with_mount_mode")]
         private static extern IntPtr casvfs_create_with_options_native(byte[] storageDir, byte[] seedDir,
             ulong maxVolumeBytes, UIntPtr cacheBytes, [In] InitialKey[] keys, UIntPtr keyCount,
-            ref ReadOptions options);
+            ref ReadOptions options, MountMode mountMode);
 
 #if UNITY_ANDROID && !UNITY_EDITOR
         // For Assets/StreamingAssets/seed pass "seed", without the jar URL or assets/ prefix.

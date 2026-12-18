@@ -1,6 +1,11 @@
 #include "casvfs/crypto.hpp"
 #include <algorithm>
 #include <cstring>
+#if defined(__aarch64__) && defined(__linux__)
+#include <arm_acle.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -445,7 +450,34 @@ bool from_hex(const std::string& hex, Hash32& out) {
 // ============================================================================
 // CRC32
 // ============================================================================
+#if defined(__aarch64__) && defined(__linux__)
+#if defined(__clang__)
+__attribute__((target("crc")))
+#else
+__attribute__((target("+crc")))
+#endif
+static uint32_t crc32_arm(const uint8_t* data, size_t len, uint32_t init) noexcept {
+    uint32_t c = ~init;
+    while (len >= 8) {
+        uint64_t word;
+        std::memcpy(&word, data, sizeof(word));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        word = __builtin_bswap64(word);
+#endif
+        c = __crc32d(c, word);
+        data += 8;
+        len -= 8;
+    }
+    while (len--) c = __crc32b(c, *data++);
+    return ~c;
+}
+#endif
+
 uint32_t crc32(const uint8_t* data, size_t len, uint32_t init) noexcept {
+#if defined(__aarch64__) && defined(__linux__)
+    static const bool has_crc = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+    if (has_crc) return crc32_arm(data, len, init);
+#endif
     static uint32_t table[256];
     static bool initialized = []() {
         for (uint32_t i = 0; i < 256; ++i) {

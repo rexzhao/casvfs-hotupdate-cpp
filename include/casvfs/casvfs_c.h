@@ -112,6 +112,21 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
     size_t key_count,
     const casvfs_read_options_t* options);
 
+/* Existing create functions use BALANCED (bounded pathless shard pipeline).
+ * PARALLEL also overlaps store initialization with manifest loading.
+ * SERIAL uses no mount worker. All three complete synchronously. */
+enum { CASVFS_MOUNT_BALANCED = 0, CASVFS_MOUNT_PARALLEL = 1, CASVFS_MOUNT_SERIAL = 2 };
+
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_mount_mode(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes,
+    const casvfs_key_t* keys,
+    size_t key_count,
+    const casvfs_read_options_t* options,
+    int mount_mode);
+
 /* Releases the engine and everything it owns.
  *
  * Threading contract, stated because it cannot be enforced without reference counting every handle

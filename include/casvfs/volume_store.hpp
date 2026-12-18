@@ -131,6 +131,8 @@ public:
 
     // Rebuild index from scratch by scanning all vol_XXXX.dat 44-byte frame headers + CRC32
     bool rebuild_index_from_volumes();
+    // Offline seed preparation. Atomically checkpoint the deduplicated index in ID order.
+    bool prepare_seed_index();
 
     // Scan writable vol_XXXX.dat volumes, evict corrupt chunks from local_index.bin while
     // preserving all healthy chunks after damaged regions, and truncate only unrecoverable
@@ -238,7 +240,7 @@ private:
                              const std::function<bool(const ScrubProgress&)>& progress_cb,
                              bool* out_cancelled, bool use_prefix, bool torn_tail);
     enum class PersistResult { Ok, FailedBeforeRename, Unconfirmed };
-    PersistResult save_index_file_detailed_locked(size_t added = 0);
+    PersistResult save_index_file_detailed_locked(size_t added = 0, bool prepare_seed = false);
     bool save_index_file_locked();
     bool ensure_active_volume_locked(uint64_t incoming_frame_bytes);
     bool append_frame_locked(const Hash32& chunk_id, const uint8_t* cipher, uint32_t comp_len,
