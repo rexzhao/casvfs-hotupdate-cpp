@@ -111,7 +111,8 @@ That is all of it. No subscription file, no pending list, no rollback copy.
 ### 3.1 `pack` — build one release
 
 ```bash
-casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex> --key 0:<64hex> \
+casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N [--salt <64hex>] [--key 0:<64hex>] \
+                [--encryption chacha20-poly1305|none] [--compression zstd|none] \
                 [--channel <name>] [--meta-dir <dir>] [--prev-pack-dir <dir>] \
                 [--max-pack-size <bytes>] [--reuse-same-version] \
                 [--compact-dead-ratio R] [--max-compact-volumes N] [--force-compact-all] \
@@ -120,6 +121,28 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
                 [--file-list F] [--tags T...] [--tag-prefix P...] [--exclude-tags T...] \
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
 ```
+
+**Encryption and chunk compression are independent.** Defaults are
+`--encryption chacha20-poly1305 --compression zstd --level 3`. Encryption requires
+`--salt` and `--key`. With `--encryption none` both content and file tables are public.
+This excludes `--rule` and `--domain-rule`. With `--compression none` the packer skips
+resource compression. File tables and MD5 sidecars can still use Zstd.
+
+```bash
+casvfs_cli pack --in ./assets --out ./cdn --version 1 --encryption none --compression none
+```
+
+- Readers detect the mode from the manifest. Public shards reserve `key_id = 4294967295`
+  and checksum the file table, chunk IDs and stored lengths using BLAKE3. Obtain the
+  release digest through a trusted channel.
+- ChunkID hashes stored bytes. With both options off this is the hash of the raw chunk
+  after any input transform. Changing modes invalidates affected MD5 carry-over and
+  clients download changed representations again. Supply the complete input when
+  switching to public mode. Old encrypted shards are excluded.
+- Public raw chunks, including Zstd fallbacks, support direct range reads without an
+  LRU entry or whole-chunk verification. C++ hosts can set `VfsConfig::verify_plaintext_reads = true`
+  to verify public chunks against the frame ID on cache misses. Download verification,
+  volume repair and GC checks are unchanged.
 
 **Every CDN object is content-addressed; `pack` is strictly append-only.**
 

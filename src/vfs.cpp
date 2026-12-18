@@ -216,14 +216,14 @@ std::vector<ChunkRef> build_compact_file_chunks(const CompactEnvelopeData& env,
     return chunks;
 }
 
-bool decrypt_and_decompress_chunk(const Key32& content_key,
-                                  const uint8_t* cipher_data,
-                                  size_t cipher_len,
-                                  uint8_t flags,
-                                  uint32_t expected_raw_len,
-                                  std::vector<uint8_t>& out_raw) {
+bool decode_chunk(bool unencrypted, const Key32& content_key,
+                  const uint8_t* stored, size_t stored_len, uint8_t flags,
+                  uint32_t expected_raw_len, std::vector<uint8_t>& out_raw) {
+    if (unencrypted) {
+        return smart_decompress(stored, stored_len, flags, expected_raw_len, out_raw, kMaxChunkRawBytes);
+    }
     std::vector<uint8_t> payload;
-    if (!mle_decrypt_chunk(content_key, cipher_data, cipher_len, payload)) {
+    if (!mle_decrypt_chunk(content_key, stored, stored_len, payload)) {
         return false;
     }
     return smart_decompress(payload.data(), payload.size(), flags, expected_raw_len,
@@ -2473,12 +2473,9 @@ bool assemble_external_file(
             if (it == incoming_map->end()) continue;
             const auto& first_ref = ef.chunks[kv.second.front()];
             plain.clear();
-            if (!decrypt_and_decompress_chunk(ef.content_key,
-                                              it->second->ciphertext.data(),
-                                              it->second->ciphertext.size(),
-                                              first_ref.flags,
-                                              first_ref.raw_len,
-                                              plain) ||
+            if (!decode_chunk(ef.key_id == kPlainKeyId, ef.content_key,
+                              it->second->ciphertext.data(), it->second->ciphertext.size(),
+                              first_ref.flags, first_ref.raw_len, plain) ||
                 plain.size() != first_ref.raw_len) {
                 return set_err(VolumeStore::CommitFailure::CryptoOrCodec, 0);
             }
@@ -2519,10 +2516,9 @@ bool assemble_external_file(
                 if (!store.read_chunk_ciphertext(kv.first, cipher)) {
                     return set_err(VolumeStore::CommitFailure::ExternalWrite, EIO);
                 }
-                if (!decrypt_and_decompress_chunk(ef.content_key,
-                                                  cipher.data(), cipher.size(),
-                                                  first_ref.flags, first_ref.raw_len,
-                                                  plain) ||
+                if ((ef.key_id == kPlainKeyId && blake3_hash(cipher.data(), cipher.size()) != kv.first) ||
+                    !decode_chunk(ef.key_id == kPlainKeyId, ef.content_key,
+                                  cipher.data(), cipher.size(), first_ref.flags, first_ref.raw_len, plain) ||
                     plain.size() != first_ref.raw_len) {
                     return set_err(VolumeStore::CommitFailure::CryptoOrCodec, 0);
                 }
@@ -3098,7 +3094,8 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(const std::string& virtual_path)
                 box->bound_commit_epoch = table_->bound_commit_epoch;
                 box->view_epoch         = view_epoch_;
                 box->key_id             = table_->file_key_id(fi);
-                box->has_key_id         = true;
+                box->entry.unencrypted  = box->key_id == kPlainKeyId;
+                box->has_key_id         = !box->entry.unencrypted;
                 const auto ke_it        = key_epochs_.find(box->key_id);
                 box->key_epoch          = (ke_it != key_epochs_.end()) ? ke_it->second : 0u;
 
@@ -3321,34 +3318,44 @@ std::vector<std::string> CasVfs::list_files_by_tag(const std::string& tag) const
     return out;
 }
 
-std::shared_ptr<const std::vector<uint8_t>> CasVfs::load_plaintext_chunk_by_loc(
-    bool is_seed, uint32_t vol_id, uint64_t offset, uint32_t comp_len,
-    uint32_t raw_len, uint8_t flags, const Key32& content_key) const {
+bool CasVfs::read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_id,
+                              uint64_t offset, uint32_t comp_len, uint32_t raw_len, uint8_t flags,
+                              size_t start, uint8_t* dst, size_t len) const {
+    if (start > raw_len || len > raw_len - start || !comp_len || raw_len > kMaxChunkRawBytes ||
+        comp_len > kMaxChunkCipherBytes || offset > UINT64_MAX - kVolumeFrameHeaderSize - comp_len) {
+        return false;
+    }
+    if (file.unencrypted && !(flags & kChunkFlagCompressed) && !cfg_.verify_plaintext_reads) {
+        // Raw frames are already in caller format. Don't allocate or populate the LRU.
+        return raw_len == comp_len && store_.read_stored_range(
+            is_seed, vol_id, offset + kVolumeFrameHeaderSize + start, dst, len);
+    }
+
+    // The same stored bytes may have different decoding rules in different releases.
     const ChunkLruCache::Key cache_key{offset, vol_id, raw_len,
-                                       static_cast<uint8_t>(is_seed ? 1 : 0), flags};
-    if (auto cached = cache_.get(cache_key)) {
-        return cached;
+                                       static_cast<uint8_t>(is_seed ? 1 : 0),
+                                       static_cast<uint8_t>(flags | (file.unencrypted ? 0x80 : 0))};
+    auto plain = cache_.get(cache_key);
+    if (!plain) {
+        std::vector<uint8_t> stored;
+        const size_t header = file.unencrypted && cfg_.verify_plaintext_reads ? kVolumeFrameHeaderSize : 0;
+        stored.resize(header + comp_len);
+        if (!store_.read_stored_range(is_seed, vol_id, offset + kVolumeFrameHeaderSize - header,
+                                      stored.data(), stored.size())) return false;
+        const auto* payload = stored.data() + header;
+        if (header) {
+            const auto id = blake3_hash(payload, comp_len);
+            if (std::memcmp(id.data(), stored.data() + 4, id.size()) != 0) return false;
+        }
+        auto raw = std::make_shared<std::vector<uint8_t>>();
+        if (!decode_chunk(file.unencrypted, file.content_key, payload, comp_len,
+                          flags, raw_len, *raw)) return false;
+        cache_.put(cache_key, raw);
+        plain = std::move(raw);
     }
-
-    std::vector<uint8_t> cipher;
-    if (!store_.read_chunk_by_loc(is_seed, vol_id, offset, comp_len, cipher) ||
-        cipher.size() != comp_len) {
-        return nullptr;
-    }
-
-    std::vector<uint8_t> payload;
-    if (!mle_decrypt_chunk(content_key, cipher.data(), cipher.size(), payload)) {
-        return nullptr;
-    }
-
-    auto raw = std::make_shared<std::vector<uint8_t>>();
-    if (!smart_decompress(payload.data(), payload.size(), flags, raw_len, *raw,
-                          kMaxChunkRawBytes)) {
-        return nullptr;
-    }
-
-    cache_.put(cache_key, raw);
-    return raw;
+    if (plain->size() != raw_len) return false;
+    std::memcpy(dst, plain->data() + start, len);
+    return true;
 }
 
 int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst, size_t len) const {
@@ -3399,10 +3406,8 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
 
         size_t chunk_idx = static_cast<size_t>(it - box->chunks.begin());
         while (remaining > 0 && chunk_idx < box->chunks.size()) {
-            std::shared_ptr<const std::vector<uint8_t>> plain;
-            uint64_t c_raw_offset = 0;
-            uint32_t c_raw_len    = 0;
-
+            size_t in_chunk_off = 0;
+            size_t copy_n = 0;
             bool need_rebind = false;
             {
                 // Shared lock against GC relocating box->chunks or deleting volumes mid-read,
@@ -3410,15 +3415,12 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
                 std::shared_lock<std::shared_mutex> lock(state_mu_);
                 if (!key_still_valid_locked(*box)) return -1;
                 const auto& c = box->chunks[chunk_idx];
-                c_raw_offset = c.raw_offset;
-                c_raw_len    = c.raw_len;
-                if (cur_pos < c_raw_offset || cur_pos >= c_raw_offset + c_raw_len) {
-                    return -1;
-                }
+                if (cur_pos < c.raw_offset || cur_pos - c.raw_offset >= c.raw_len) return -1;
+                in_chunk_off = static_cast<size_t>(cur_pos - c.raw_offset);
+                copy_n = std::min<size_t>(remaining, c.raw_len - in_chunk_off);
                 if (c.present) {
-                    plain = load_plaintext_chunk_by_loc(c.is_seed, c.vol_id, c.offset,
-                                                        c.comp_len, c.raw_len, c.flags,
-                                                        box->entry.content_key);
+                    if (!read_chunk_slice(box->entry, c.is_seed, c.vol_id, c.offset, c.comp_len,
+                                          c.raw_len, c.flags, in_chunk_off, out_ptr, copy_n)) return -1;
                 } else if (view_epoch_ == box->view_epoch &&
                            store_.commit_epoch() != box->bound_commit_epoch) {
                     need_rebind = true;
@@ -3451,17 +3453,10 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
                         found = p;
                     }
                 });
-                if (!found) return -1;
-                plain = load_plaintext_chunk_by_loc(s, vid, off, clen, rlen, flg,
-                                                    box->entry.content_key);
+                if (!found || rlen != box->chunks[chunk_idx].raw_len ||
+                    !read_chunk_slice(box->entry, s, vid, off, clen, rlen, flg,
+                                      in_chunk_off, out_ptr, copy_n)) return -1;
             }
-
-            if (!plain || plain->size() != c_raw_len) {
-                return -1;
-            }
-            const size_t in_chunk_off = static_cast<size_t>(cur_pos - c_raw_offset);
-            const size_t copy_n = std::min<size_t>(remaining, c_raw_len - in_chunk_off);
-            std::memcpy(out_ptr, plain->data() + in_chunk_off, copy_n);
 
             out_ptr   += copy_n;
             cur_pos   += copy_n;
@@ -3489,15 +3484,10 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
         if (!store_.lookup_any(c.chunk_id, is_seed, rec) || rec.comp_len != c.comp_len) {
             return -1;
         }
-        auto plain = load_plaintext_chunk_by_loc(is_seed, rec.vol_id, rec.offset,
-                                                 rec.comp_len, c.raw_len, c.flags,
-                                                 fe.content_key);
-        if (!plain || plain->size() != c.raw_len) {
-            return -1;
-        }
         const size_t in_chunk_off = static_cast<size_t>(cur_pos - c.raw_offset);
         const size_t copy_n = std::min<size_t>(remaining, c.raw_len - in_chunk_off);
-        std::memcpy(out_ptr, plain->data() + in_chunk_off, copy_n);
+        if (!read_chunk_slice(fe, is_seed, rec.vol_id, rec.offset, rec.comp_len,
+                              c.raw_len, c.flags, in_chunk_off, out_ptr, copy_n)) return -1;
 
         out_ptr   += copy_n;
         cur_pos   += copy_n;

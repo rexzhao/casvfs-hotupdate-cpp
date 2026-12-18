@@ -55,6 +55,9 @@ struct VfsConfig {
     // or use the legacy overloads. Kept at the end with default member initializer so existing
     // brace-initialisation stays warning-free under -Wextra.
     ExternalRule default_external_rule{};
+    // Check public chunks against their on-disk frame ID on cache misses. This
+    // opts out of direct partial reads. Downloads and scrub always verify IDs.
+    bool verify_plaintext_reads = false;
 };
 
 struct SyncPlanOptions {
@@ -588,9 +591,9 @@ private:
     // under the same lock.
     bool merge_target_locked(const ReleaseTarget& target, std::vector<TargetEntry>& out,
                              std::string* why) const;
-    std::shared_ptr<const std::vector<uint8_t>> load_plaintext_chunk_by_loc(
-        bool is_seed, uint32_t vol_id, uint64_t offset, uint32_t comp_len,
-        uint32_t raw_len, uint8_t flags, const Key32& content_key) const;
+    bool read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_id,
+                          uint64_t offset, uint32_t comp_len, uint32_t raw_len, uint8_t flags,
+                          size_t start, uint8_t* dst, size_t len) const;
 
     // Digest of what the currently published table serves, valid only when has_current_release_.
     mutable std::map<uint32_t, Hash32> current_envelope_content_hashes_;

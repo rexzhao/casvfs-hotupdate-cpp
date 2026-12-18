@@ -78,6 +78,8 @@ struct IngestOptions {
     std::vector<EnvelopeRule> rules;
     FastCdcConfig cdc_config{};
     int         compression_level = 3;
+    bool        enable_encryption = true;  // covers both chunks and file tables
+    bool        enable_compression = true; // resource chunks only
     // Optional previous manifests for deduplication against historical CDN packs of THIS channel.
     std::vector<Manifest> previous_manifests;
     // Optional read-only manifests from OTHER channels sharing the same CDN pack pool.

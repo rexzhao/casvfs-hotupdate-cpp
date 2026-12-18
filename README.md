@@ -177,7 +177,9 @@ $CLI dump --store ./store --file ab/scene_01.ab --out ./scene_01.ab --key "0:$PU
 `sync` only downloads and `activate` only mounts. They are separate because "is it ready yet" is the
 host's call, not the library's.
 
-**Keys are never written to disk**, so every command that reads file contents must be given `--key`
+[Pack options](docs/casvfs_cli.md#31-pack--build-one-release) allow public files with `--encryption none` and direct raw reads with `--compression none` in public mode.
+
+**Keys are never written to disk**, so every command that reads encrypted files must be given `--key`
 again. Mounting records "this version was chosen", not "this process may now read plaintext". The
 host holds its keys for its own lifetime and hands them down each time — which is also why the
 library has no `add-key` command: without persistence the command would be meaningless.

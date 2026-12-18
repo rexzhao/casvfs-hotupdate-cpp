@@ -297,14 +297,14 @@ void print_top_help(std::ostream& os, const char* prog) {
 
 void print_pack_help(std::ostream& os, const char* prog) {
     os << "Usage: " << prog
-       << " pack --in <dir> --out <dir> --version <N> --salt <secret> --key <id>:<secret> [options]\n"
+       << " pack --in <dir> --out <dir> --version <N> [options]\n"
        << "Package input directories into content-addressed CDN packs, manifest, patch, and release index.\n\n"
        << "Options:\n";
     print_opt(os, "--in <dir>", "Input asset directory; later dirs overlay earlier ones [required, repeatable]");
     print_opt(os, "--out, --delta-out <dir>", "Output CDN directory for packs, manifests, and patches [required]");
     print_opt(os, "--version <N>", "Release version integer (>= 1) [required]");
-    print_opt(os, "--salt <secret>", "Global 32-byte salt (64hex | env:NAME | file:PATH) [required]");
-    print_opt(os, "--key <id>:<secret>", "Envelope key (id:64hex | id:env:NAME | id:file:PATH) [required, repeatable]");
+    print_opt(os, "--salt <secret>", "Global 32-byte salt (64hex | env:NAME | file:PATH) [required for encryption]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key (id:64hex | id:env:NAME | id:file:PATH) [required for encryption, repeatable]");
     print_opt(os, "--meta-dir <dir>", "Directory for release_*.json and md5 sidecars [default: --out]");
     print_opt(os, "--channel <name>", "Channel name for release/md5 path isolation");
     print_opt(os, "--prev-version <N>", "Explicit same-channel parent version (< --version) for branching/hotfix/reparenting");
@@ -335,6 +335,8 @@ void print_pack_help(std::ostream& os, const char* prog) {
     print_opt(os, "--min <bytes>", "FastCDC minimum chunk size [default: 32768]");
     print_opt(os, "--avg <bytes>", "FastCDC average chunk size [default: 131072]");
     print_opt(os, "--max <bytes>", "FastCDC maximum chunk size [default: 524288]");
+    print_opt(os, "--encryption <mode>", "chacha20-poly1305 (default) or none (public files and metadata)");
+    print_opt(os, "--compression <mode>", "Resource chunks: zstd (default) or none (skip compression)");
     print_opt(os, "--level <N>", "Zstd compression level [default: 3]");
     os << "\n";
     print_global_options(os, true);
@@ -365,9 +367,9 @@ void print_plan_help(std::ostream& os, const char* prog) {
     print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
     print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
-    print_opt(os, "--tag <tag>", "Include files carrying this tag (requires --key) [repeatable]");
-    print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (requires --key) [repeatable]");
-    print_opt(os, "--file <vpath>", "Include specific virtual file path (requires --key) [repeatable]");
+    print_opt(os, "--tag <tag>", "Include files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--file <vpath>", "Include specific virtual file path (encrypted shards require --key) [repeatable]");
     print_opt(os, "--locked-key-id <id>", "Plan locked envelope wholesale without its key [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables for --tag/--file [repeatable]");
     print_opt(os, "--max-gap <bytes>", "Max gap bytes to coalesce adjacent HTTP ranges [default: 65536]");
@@ -390,9 +392,9 @@ void print_sync_help(std::ostream& os, const char* prog) {
     print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
     print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
-    print_opt(os, "--tag <tag>", "Download only files carrying this tag (requires --key) [repeatable]");
-    print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (requires --key) [repeatable]");
-    print_opt(os, "--file <vpath>", "Download specific virtual file path (requires --key) [repeatable]");
+    print_opt(os, "--tag <tag>", "Download only files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--file <vpath>", "Download specific virtual file path (encrypted shards require --key) [repeatable]");
     print_opt(os, "--locked-key-id <id>", "Pre-download locked envelope wholesale without its key [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables [repeatable]");
     print_opt(os, "--max-vol <bytes>", "Maximum local store volume file size [default: 268435456]");
@@ -456,9 +458,9 @@ void print_gc_help(std::ostream& os, const char* prog) {
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
     print_opt(os, "--threshold <ratio>", "Dead-byte ratio threshold to compact a volume [default: 0.35]");
     print_opt(os, "--max-volumes <N>", "Max volumes to compact in a single pass [default: 3]");
-    print_opt(os, "--tag <tag>", "Keep only files carrying this tag (requires --key) [repeatable]");
-    print_opt(os, "--exclude-tag <tag>", "Do not keep files carrying this tag (requires --key) [repeatable]");
-    print_opt(os, "--file <vpath>", "Keep specific virtual file path (requires --key) [repeatable]");
+    print_opt(os, "--tag <tag>", "Keep only files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--exclude-tag <tag>", "Do not keep files carrying this tag (encrypted shards require --key) [repeatable]");
+    print_opt(os, "--file <vpath>", "Keep specific virtual file path (encrypted shards require --key) [repeatable]");
     print_opt(os, "--keep-manifest <path>", "Protect all chunks referenced by an unmounted manifest [repeatable]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock file tables for selective GC [repeatable]");
     os << "\n";
@@ -886,6 +888,16 @@ int cmd_pack(int argc, char** argv) {
         } else if (a == "--max") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.cdc_config.max_size)) { std::cerr << "Invalid --max\n"; return 1; }
+        } else if (a == "--encryption") {
+            const char* v = need_val(); if (!v) return 1;
+            if (std::string(v) == "none") opts.enable_encryption = false;
+            else if (std::string(v) == "chacha20-poly1305") opts.enable_encryption = true;
+            else { std::cerr << "Invalid --encryption (expected chacha20-poly1305 or none)\n"; return 1; }
+        } else if (a == "--compression") {
+            const char* v = need_val(); if (!v) return 1;
+            if (std::string(v) == "none") opts.enable_compression = false;
+            else if (std::string(v) == "zstd") opts.enable_compression = true;
+            else { std::cerr << "Invalid --compression (expected zstd or none)\n"; return 1; }
         } else if (a == "--level") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_int(v, opts.compression_level)) { std::cerr << "Invalid --level\n"; return 1; }
@@ -916,8 +928,8 @@ int cmd_pack(int argc, char** argv) {
     }
 
     if (opts.input_dirs.empty() || opts.output_dir.empty() || !has_version ||
-        !has_salt || opts.envelope_keys.empty()) {
-        std::cerr << "Missing required arguments (--in, --out, --version, --salt, --key)\n\n";
+        (opts.enable_encryption && (!has_salt || opts.envelope_keys.empty()))) {
+        std::cerr << "Missing required arguments (--in, --out, --version, and for encryption --salt and --key)\n\n";
         print_pack_help(std::cerr, argv[0]);
         return 1;
     }
@@ -1814,7 +1826,7 @@ int cmd_plan(int argc, char** argv) {
         const auto key_ids = vfs.key_ids();
         bool target_openable = false;
         for (const auto& sh : target.shards) {
-            if (std::find(key_ids.begin(), key_ids.end(), sh.key_id) != key_ids.end()) {
+            if (sh.key_id == casvfs::kPlainKeyId || std::find(key_ids.begin(), key_ids.end(), sh.key_id) != key_ids.end()) {
                 target_openable = true;
                 break;
             }
@@ -2211,9 +2223,9 @@ int cmd_sync(int argc, char** argv) {
               << release.version << ")\n"
               << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
               << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
-              << batcher.committed_bytes() << " B ciphertext)\n"
+              << batcher.committed_bytes() << " B stored)\n"
               << "  Data Chunks:           " << data_chunks << " (" << chunk_payload_bytes
-              << " B ciphertext)\n"
+              << " B stored)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
@@ -2609,7 +2621,8 @@ int cmd_gc(int argc, char** argv) {
     // Say it out loud rather than quietly keeping everything: a selective GC whose key is missing
     // looks like it worked (nothing is reclaimed, which is "safe") while actually reclaiming
     // nothing at all.
-    if (keys.empty() && (!keep_filter.tags.empty() || !keep_filter.virtual_paths.empty())) {
+    if (keys.empty() && (!keep_filter.tags.empty() || !keep_filter.virtual_paths.empty()) &&
+        vfs.list_files().empty()) {
         std::cerr << "warning: --tag/--file without --key keeps every visible file, because no\n"
                      "  envelope can be opened. Pass --key (or --keep-manifest instead).\n";
     }

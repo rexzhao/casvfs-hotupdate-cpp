@@ -371,13 +371,13 @@ bool load_release_snapshot(const std::string& manifest_path,
     for (const auto& sh : m.shards) {
         if (!seen_kids.insert(sh.key_id).second) continue;
         const auto kit = keys.find(sh.key_id);
-        if (kit == keys.end()) {
+        if (sh.key_id != kPlainKeyId && kit == keys.end()) {
             err = "missing key for key_id=" + std::to_string(sh.key_id) +
                   " in " + manifest_path;
             return false;
         }
         std::vector<FileEntry> entries;
-        if (!open_key_shards(m, sh.key_id, kit->second, entries)) {
+        if (!open_key_shards(m, sh.key_id, sh.key_id == kPlainKeyId ? Key32{} : kit->second, entries)) {
             err = "cannot open shards for key_id=" + std::to_string(sh.key_id) +
                   " in " + manifest_path;
             return false;

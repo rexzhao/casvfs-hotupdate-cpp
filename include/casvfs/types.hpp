@@ -34,6 +34,12 @@ using ShardKey16Hash = PackHash16Hash;
 
 // Chunk flags bit definitions. These bits are also written into ManifestEnvelope::plain_flags,
 // so a reader that lacks a codec loses more than a chunk: it cannot decrypt a single envelope.
+// Reserved shard identity. Its file table and chunks are readable without keys.
+constexpr uint32_t kPlainKeyId = UINT32_MAX;
+// Stored in the envelope flags, independently of compression of the file table.
+// Distinguishes forced raw chunks from Zstd's per-chunk raw fallback for carry-over.
+constexpr uint8_t kNoChunkCompression = 0x80;
+
 constexpr uint8_t kChunkFlagCompressed = 0x01; // bit0: 1=Compressed, 0=Raw
 constexpr uint8_t kChunkFlagCodecMask  = 0x06; // bits 1..2: codec ID
 constexpr uint8_t kChunkCodecZstd      = 0x00; // 00 = Zstd, the only compressed form
@@ -58,7 +64,7 @@ struct PackVolumeEntry {
 // either: the plan names every chunk of the release, and a client that wants fewer of them passes
 // a SyncFilter. That keeps the plan a pure location table.
 struct DownloadPlanEntry {
-    Hash32   chunk_id{};        // BLAKE3(ciphertext)
+    Hash32   chunk_id{};        // BLAKE3(stored bytes)
     uint32_t remote_pack_idx = 0; // index into Manifest::pack_table
     uint64_t remote_offset   = 0;
     uint32_t comp_len        = 0;
@@ -122,7 +128,7 @@ struct ManifestEnvelope {
     // hand-built envelope carries).
     uint8_t              plain_flags   = 0;
     uint32_t             plain_raw_len = 0; // decompressed plaintext size (bomb guard)
-    std::vector<uint8_t> cipher_blob; // 12B nonce + AEAD(serialized FileEntries, aad) + 16B tag
+    std::vector<uint8_t> cipher_blob; // nonce + AEAD, or BLAKE3 checksum + public payload
 };
 
 using EnvelopeShard = ManifestEnvelope;
@@ -132,7 +138,7 @@ using EnvelopeShard = ManifestEnvelope;
 // download_plan when the envelope is opened, and the key needed to decrypt the chunk is
 // derived from the envelope key that opened it (FileEntry::content_key).
 struct ChunkRef {
-    Hash32   chunk_id{};    // BLAKE3(ciphertext)
+    Hash32   chunk_id{};    // BLAKE3(stored bytes)
     uint64_t raw_offset = 0;
     uint32_t raw_len    = 0;
     uint32_t comp_len   = 0;
@@ -151,6 +157,7 @@ struct FileEntry {
     // so the manifest does not have to publish (or store) a key per chunk.
     Key32                 content_key{};
     std::vector<ChunkRef> chunks;
+    bool                  unencrypted = false; // runtime only, inherited from the shard
 };
 
 // Complete release manifest ("CMNF" fmt 13) -- shared verbatim by CDN manifest/<32hex>.bin

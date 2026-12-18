@@ -284,6 +284,10 @@ public:
     const std::string& last_init_error() const noexcept { return last_init_error_; }
 
 private:
+    // Called under the VFS binding lock, so GC cannot relocate the frame.
+    bool read_stored_range(bool seed, uint32_t vol_id, uint64_t offset,
+                           uint8_t* dst, size_t len) const;
+    bool pread_seed_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const;
     bool read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
     mutable std::atomic<uint32_t> volume_generation_{0};
     mutable std::atomic<uint64_t> commit_epoch_{0};

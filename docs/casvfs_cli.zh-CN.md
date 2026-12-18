@@ -99,7 +99,8 @@ casvfs_cli pack @deploy/casvfs/v0201.args --version 261205   # 临时覆盖一�
 ### 3.1 `pack` — 打一个版本
 
 ```bash
-casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex> --key 0:<64hex> \
+casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N [--salt <64hex>] [--key 0:<64hex>] \
+                [--encryption chacha20-poly1305|none] [--compression zstd|none] \
                 [--channel <name>] [--meta-dir <dir>] [--prev-pack-dir <dir>] \
                 [--max-pack-size <bytes>] [--reuse-same-version] \
                 [--compact-dead-ratio R] [--max-compact-volumes N] [--force-compact-all] \
@@ -108,6 +109,18 @@ casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N --salt <64hex
                 [--file-list F] [--tags T...] [--tag-prefix P...] [--exclude-tags T...] \
                 [--min N] [--avg N] [--max N] [--level N] [--read-threads N]
 ```
+
+**加密和压缩可独立配置。** 默认使用 `--encryption chacha20-poly1305 --compression zstd --level 3`。
+加密时需要 `--salt` 和 `--key`。`--encryption none` 会公开资源和文件表，不能同时指定 `--rule` 或 `--domain-rule`。
+`--compression none` 跳过资源块压缩，文件表和 MD5 旁路文件仍可压缩。
+
+```bash
+casvfs_cli pack --in ./assets --out ./cdn --version 1 --encryption none --compression none
+```
+
+- 运行时从清单识别格式，无需额外开关。公开分片保留 `key_id = 4294967295`，BLAKE3 校验覆盖文件表及下载计划中的块 ID 和长度。宿主仍须从可信渠道取得发布摘要。
+- ChunkID 始终是存储字节的 BLAKE3。两项全关时即分块原文的哈希（如有打包变换，取变换后的字节）。切换模式会使相关 MD5 继承失效，存储字节变化的块需重新下载。切换到公开模式时应提供完整输入，旧的加密分片不会自动带入。
+- 未加密且未压缩的块默认按需直接读取，包括 Zstd 回退的原样块。此路径绕过 LRU，日常读取不做整块校验。C++ 可设置 `VfsConfig::verify_plaintext_reads = true`，在缓存未命中时按卷帧头中的 ID 校验整个公开块。下载、卷修复和 GC 的块校验保持原样。
 
 **全对象内容寻址（CAS）与目录隔离**
 

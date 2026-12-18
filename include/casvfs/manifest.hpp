@@ -24,6 +24,7 @@ public:
     Keyring(const Keyring&)            = default;
     Keyring& operator=(const Keyring&) = default;
 
+    // kPlainKeyId is always readable and has no registered secret.
     void set_key(uint32_t key_id, const Key32& key);
     bool has_key(uint32_t key_id) const;
     bool get_key(uint32_t key_id, Key32& out) const;
@@ -95,7 +96,7 @@ ManifestEnvelope seal_envelope(uint32_t key_id,
                                const Key32& key,
                                const std::vector<FileEntry>& entries,
                                const std::vector<DownloadPlanEntry>& download_plan,
-                               int compression_level = 3);
+                               int compression_level = 3, bool compress_chunks = true);
 
 // Open an envelope: verify env.aad == expected_aad, prove the plan matches the AAD, bound
 // plain_raw_len, decrypt, decompress and rehydrate against env.download_plan. Self-contained by
@@ -133,7 +134,7 @@ EnvelopeShard seal_shard(uint32_t key_id,
                          const Key32& key,
                          const std::vector<FileEntry>& entries,
                          const std::vector<DownloadPlanEntry>& download_plan,
-                         int compression_level = 3);
+                         int compression_level = 3, bool compress_chunks = true);
 
 // Open a single CMNF fmt 13 EnvelopeShard using shard_envelope_aad(shard.shard_version, shard.key_id).
 bool open_shard(const EnvelopeShard& shard,

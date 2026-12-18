@@ -75,6 +75,15 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
     return with_meta;
 }
 
+// Bind the public file table to its plan and encoding. This detects damage,
+// but authenticity still requires the host to trust the release digest.
+Hash32 public_payload_hash(const std::string& meta, const uint8_t* payload, size_t len) {
+    Blake3Hasher h;
+    h.update(reinterpret_cast<const uint8_t*>(meta.data()), meta.size());
+    h.update(payload, len);
+    return h.finalize();
+}
+
 void write_varint_u64(BinWriter& w, uint64_t v) {
     while (v >= 0x80u) {
         w.write_u8(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
@@ -283,6 +292,17 @@ bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
         envelope_aad_with_meta(expected_aad, env.plain_flags, env.plain_raw_len,
                                env.download_plan);
 
+    if (env.key_id == kPlainKeyId) {
+        constexpr size_t digest_size = Hash32{}.size();
+        if (env.cipher_blob.size() <= digest_size) return false;
+        const uint8_t* data = env.cipher_blob.data() + digest_size;
+        const size_t len = env.cipher_blob.size() - digest_size;
+        const auto digest = public_payload_hash(meta_aad, data, len);
+        if (std::memcmp(digest.data(), env.cipher_blob.data(), digest.size()) != 0) return false;
+        return smart_decompress(data, len, env.plain_flags, env.plain_raw_len,
+                                out_plain, kMaxEnvelopePlainBytes);
+    }
+
     std::vector<uint8_t> payload;
     if (!chacha20_poly1305_decrypt(
             key, nonce,
@@ -308,14 +328,18 @@ bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
 // Keyring
 // ============================================================================
 void Keyring::set_key(uint32_t key_id, const Key32& key) {
-    keys_[key_id] = key;
+    if (key_id != kPlainKeyId) keys_[key_id] = key;
 }
 
 bool Keyring::has_key(uint32_t key_id) const {
-    return keys_.find(key_id) != keys_.end();
+    return key_id == kPlainKeyId || keys_.find(key_id) != keys_.end();
 }
 
 bool Keyring::get_key(uint32_t key_id, Key32& out) const {
+    if (key_id == kPlainKeyId) {
+        out = {};
+        return true;
+    }
     auto it = keys_.find(key_id);
     if (it == keys_.end()) return false;
     out = it->second;
@@ -647,8 +671,11 @@ bool open_envelope(const ManifestEnvelope& env,
     if (!deserialize_file_entries(plain.data(), plain.size(), env.download_plan, out_entries)) {
         return false;
     }
-    const Key32 content_key = derive_content_key(key);
-    for (auto& fe : out_entries) fe.content_key = content_key;
+    const Key32 content_key = env.key_id == kPlainKeyId ? Key32{} : derive_content_key(key);
+    for (auto& fe : out_entries) {
+        fe.content_key = content_key;
+        fe.unencrypted = env.key_id == kPlainKeyId;
+    }
     return true;
 }
 
@@ -801,7 +828,7 @@ bool open_envelope_compact(const ManifestEnvelope& env,
         return false;
     }
     out.key_id        = env.key_id;
-    out.content_key   = derive_content_key(key);
+    out.content_key   = env.key_id == kPlainKeyId ? Key32{} : derive_content_key(key);
     out.download_plan = &env.download_plan;
     return true;
 }

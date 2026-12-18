@@ -646,6 +646,16 @@ void build_chain_from_release(const std::string& output_dir,
 
 bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string& out_error) {
     out_report = IngestReport{};
+    if (opts.envelope_keys.count(kPlainKeyId)) {
+        out_error = "key_id UINT32_MAX is reserved for unencrypted shards";
+        return false;
+    }
+    if (!opts.enable_encryption && !opts.rules.empty()) {
+        out_error = "Encryption rules cannot be used with --encryption none";
+        return false;
+    }
+    const uint32_t default_key_id = opts.enable_encryption ? 0u : kPlainKeyId;
+    const Key32 no_key{};
     if (!validate_layout(opts.path_layout, out_error)) return false;
     if (opts.version == 0) {
         out_error = "IngestOptions::version must be >= 1 (version 0 is reserved for unmounted state)";
@@ -884,10 +894,14 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                                      (!opts.content_transform || opts.transform_unchanged_since_previous);
         for (const auto& sh : newest_prev->shards) {
             if (!can_reuse_shards && !can_carry_files) break;
+            // Equal source MD5 does not imply equal stored bytes across policy changes.
+            const bool encrypted = sh.key_id != kPlainKeyId;
+            const bool compress_chunks = (sh.plain_flags & kNoChunkCompression) == 0;
+            if (encrypted != opts.enable_encryption || compress_chunks != opts.enable_compression) continue;
             const auto kit = opts.envelope_keys.find(sh.key_id);
-            if (kit == opts.envelope_keys.end()) continue;
+            if (encrypted && kit == opts.envelope_keys.end()) continue;
             std::vector<FileEntry> entries;
-            if (!open_shard(sh, kit->second, entries)) {
+            if (!open_shard(sh, encrypted ? kit->second : no_key, entries)) {
                 continue;
             }
             if (can_reuse_shards) {
@@ -1023,7 +1037,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             const bool enrich = want != opts.expected_md5.end();
 
             const EnvelopeRule* carried_rule = match_rule(vpath, opts.rules);
-            const uint32_t carried_key_id = carried_rule ? carried_rule->key_id : 0u;
+            const uint32_t carried_key_id = carried_rule ? carried_rule->key_id : default_key_id;
 
             const bool same_digest = enrich && was != opts.previous_md5.end() &&
                                      !want->second.empty() && want->second == was->second;
@@ -1082,14 +1096,15 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (!normalize_tags(tags, vpath, out_error)) return false;
 
             const EnvelopeRule* rule = match_rule(vpath, opts.rules);
-            const uint32_t key_id = rule ? rule->key_id : 0u;
+            const uint32_t key_id = rule ? rule->key_id : default_key_id;
             const Key32& chunk_salt = (rule && rule->use_domain_salt) ? rule->domain_salt : opts.global_salt;
 
-            if (opts.envelope_keys.find(key_id) == opts.envelope_keys.end()) {
+            if (opts.enable_encryption && opts.envelope_keys.find(key_id) == opts.envelope_keys.end()) {
                 out_error = "Missing envelope key for key_id=" + std::to_string(key_id);
                 return false;
             }
-            const Key32 content_key = derive_content_key(opts.envelope_keys.at(key_id));
+            const Key32 content_key = opts.enable_encryption
+                ? derive_content_key(opts.envelope_keys.at(key_id)) : no_key;
 
             FileEntry fe{};
             fe.virtual_path = vpath;
@@ -1101,37 +1116,48 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 out_report.total_raw_bytes += len;
                 out_report.total_chunks++;
 
-                CompressResult cr = smart_compress(data, len, opts.compression_level);
-                if ((cr.flags & kChunkFlagCompressed) == 0) {
-                    out_report.raw_fallback_chunks++;
+                CompressResult cr{};
+                if (opts.enable_compression) {
+                    cr = smart_compress(data, len, opts.compression_level);
+                    data = cr.payload.data();
+                    if (!(cr.flags & kChunkFlagCompressed)) ++out_report.raw_fallback_chunks;
                 }
-
-                MleEncryptedChunk mle = mle_encrypt_chunk(content_key, chunk_salt,
-                                                          cr.payload.data(), cr.payload.size());
-                const auto comp_len = static_cast<uint32_t>(mle.ciphertext.size());
+                // Raw, public input goes straight from the chunker to the staging file.
+                size_t stored_len = opts.enable_compression ? cr.payload.size() : len;
+                MleEncryptedChunk encrypted{};
+                Hash32 id{};
+                if (opts.enable_encryption) {
+                    encrypted = mle_encrypt_chunk(content_key, chunk_salt, data, stored_len);
+                    data = encrypted.ciphertext.data();
+                    stored_len = encrypted.ciphertext.size();
+                    id = encrypted.chunk_id;
+                } else {
+                    id = blake3_hash(data, stored_len);
+                }
+                const auto comp_len = static_cast<uint32_t>(stored_len);
 
                 ChunkRef cref{};
-                cref.chunk_id   = mle.chunk_id;
+                cref.chunk_id   = id;
                 cref.raw_offset = raw_off;
                 cref.raw_len    = static_cast<uint32_t>(len);
                 cref.comp_len   = comp_len;
                 cref.flags      = cr.flags;
                 fe.chunks.push_back(cref);
 
-                live_chunks.insert(mle.chunk_id);
+                live_chunks.insert(id);
 
-                if (known_chunks.find(mle.chunk_id) != known_chunks.end() ||
-                    staged_new_ids.find(mle.chunk_id) != staged_new_ids.end()) {
+                if (known_chunks.find(id) != known_chunks.end() ||
+                    staged_new_ids.find(id) != staged_new_ids.end()) {
                     out_report.reused_chunks++;
                     return true;
                 }
-                if (shared_pool_chunks.find(mle.chunk_id) != shared_pool_chunks.end()) {
+                if (shared_pool_chunks.find(id) != shared_pool_chunks.end()) {
                     out_report.reused_chunks++;
                     out_report.shared_pool_reused_chunks++;
                     return true;
                 }
 
-                // Brand-new chunk: append ciphertext to Stage 1 staging file.
+                // Brand-new chunk: append stored bytes to Stage 1 staging file.
                 if (!new_chunks_ofs.is_open()) {
                     new_chunks_stage.stage_path =
                         VolumeStore::staging_path_for(join_layout_path(opts.output_dir, "new_chunks.stage"));
@@ -1143,16 +1169,16 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                     }
                 }
                 if (comp_len > 0) {
-                    new_chunks_ofs.write(reinterpret_cast<const char*>(mle.ciphertext.data()),
+                    new_chunks_ofs.write(reinterpret_cast<const char*>(data),
                                          static_cast<std::streamsize>(comp_len));
                     if (!new_chunks_ofs) {
                         write_err = "Failed to write new-chunks staging file: " + new_chunks_stage.stage_path;
                         return false;
                     }
                 }
-                new_chunks.push_back(StagedNewChunk{mle.chunk_id, new_chunks_offset, comp_len});
+                new_chunks.push_back(StagedNewChunk{id, new_chunks_offset, comp_len});
                 new_chunks_offset += comp_len;
-                staged_new_ids.insert(mle.chunk_id);
+                staged_new_ids.insert(id);
                 out_report.new_unique_chunks++;
                 out_report.new_pack_bytes += comp_len;
                 return true;
@@ -1218,6 +1244,8 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     std::map<uint32_t, std::vector<const EnvelopeShard*>> carried_locked_shards;
     if (newest_prev != nullptr) {
         for (const auto& sh : newest_prev->shards) {
+            // A change of encryption mode replaces the previous file namespace.
+            if (!opts.enable_encryption || sh.key_id == kPlainKeyId) continue;
             if (opts.envelope_keys.find(sh.key_id) != opts.envelope_keys.end()) continue;
             if (env_groups.find(sh.key_id) != env_groups.end()) continue;
             carried_locked_shards[sh.key_id].push_back(&sh);
@@ -1602,7 +1630,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (git == env_groups.end() || git->second.empty()) continue;
 
             const auto prev_cache_it = prev_shard_cache.find(kid);
-            const Key32& env_key = opts.envelope_keys.at(kid);
+            const Key32& env_key = opts.enable_encryption ? opts.envelope_keys.at(kid) : no_key;
 
             std::vector<std::vector<FileEntry>> shard_groups =
                 split_entries_sorted_cdc(std::move(git->second));
@@ -1651,7 +1679,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
 
                 if (!reused) {
                     sh = seal_shard(kid, opts.version, env_key, shard_entries, shard_plan,
-                                    opts.compression_level);
+                                    opts.compression_level, opts.enable_compression);
                     if (sh.cipher_blob.empty()) {
                         out_error = "EnvelopeShard cannot describe files of key_id=" +
                                     std::to_string(kid) +

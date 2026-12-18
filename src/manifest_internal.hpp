@@ -21,6 +21,8 @@ std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
                                    uint32_t plain_raw_len,
                                    const std::vector<DownloadPlanEntry>& download_plan);
 
+Hash32 public_payload_hash(const std::string& meta, const uint8_t* payload, size_t len);
+
 void write_varint_u64(binio::BinWriter& w, uint64_t v);
 size_t varint_size_u64(uint64_t v) noexcept;
 bool read_varint_u64(binio::BinReader& r, uint64_t& out);

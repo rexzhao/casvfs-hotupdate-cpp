@@ -937,29 +937,39 @@ bool VolumeStore::load_seed_layer(std::string& err) {
 
 bool VolumeStore::read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
     if (rec.comp_len > kMaxChunkCipherBytes) return false;
+    out_cipher.resize(rec.comp_len);
+    return pread_seed_volume(rec.vol_id, rec.offset + kVolumeFrameHeaderSize,
+                             out_cipher.data(), rec.comp_len);
+}
+
+bool VolumeStore::read_stored_range(bool seed, uint32_t vol_id, uint64_t offset,
+                                    uint8_t* dst, size_t len) const {
+    if (seed) return pread_seed_volume(vol_id, offset, dst, len);
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    return pread_volume(vol_id, offset, dst, len);
+}
+
+bool VolumeStore::pread_seed_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const {
+    if (!len) return true;
     // No generation counter here: nothing ever deletes or compacts a seed volume, so a cached
     // handle stays valid for the life of the store. That is also why this cannot reuse
     // pread_volume(), which is built around invalidation.
     std::shared_ptr<ReadHandle> slot;
     {
         std::lock_guard<std::mutex> guard(seed_read_handles_mu_);
-        auto it = seed_read_handles_.find(rec.vol_id);
+        auto it = seed_read_handles_.find(vol_id);
         if (it != seed_read_handles_.end()) {
             slot = it->second;
         } else {
             std::shared_ptr<ReadHandle> fresh =
-                open_read_handle(volume_path_in(cfg_.seed_dir, rec.vol_id));
+                open_read_handle(volume_path_in(cfg_.seed_dir, vol_id));
             if (!fresh) return false;
-            seed_read_handles_[rec.vol_id] = fresh;
+            seed_read_handles_[vol_id] = fresh;
             slot = std::move(fresh);
         }
     }
 
-    out_cipher.resize(rec.comp_len);
-    if (rec.comp_len == 0) return true;
-    const uint64_t payload_offset = rec.offset + kVolumeFrameHeaderSize;
-    return pread_handle(*slot, payload_offset, out_cipher.data(), rec.comp_len,
-                        std::numeric_limits<uint32_t>::max());
+    return pread_handle(*slot, offset, dst, len, std::numeric_limits<uint32_t>::max());
 }
 
 bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {

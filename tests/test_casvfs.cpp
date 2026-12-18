@@ -4255,6 +4255,156 @@ int run_cli(const std::string& exe, const std::vector<std::string>& args,
 
 } // namespace
 
+void test_chunk_storage_modes() {
+    const fs::path root = test_temp_root() / "casvfs_storage_modes";
+    fs::remove_all(root);
+    const auto src = root / "src";
+    const auto cdn = root / "cdn";
+    std::vector<uint8_t> data(800000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i / 101);
+    write_file(src / "asset.bin", data);
+    IngestOptions o{};
+    o.input_dir = src.string();
+    o.output_dir = cdn.string();
+    const Key32 key{42};
+    o.global_salt = Key32{73};
+    o.expected_md5["asset.bin"] = std::string(32, 'a');
+    Manifest previous;
+    // Keep the input and digest identical across policy changes. The last two
+    // releases check normal carry-over and switching back to encryption.
+    for (uint32_t version = 1; version <= 6; ++version) {
+        o.version = version;
+        if (version > 1) {
+            o.enable_encryption = version == 2 || version == 6;
+            o.enable_compression = version == 3 || version == 6;
+            o.previous_manifests = {previous};
+            o.previous_md5 = o.expected_md5;
+        }
+        o.envelope_keys.clear();
+        if (o.enable_encryption) o.envelope_keys[0] = key;
+        IngestReport rep{};
+        std::string err;
+        check(run_ingest(o, rep, err), "Storage mode ingest failed");
+        check(rep.files_skipped == (version == 5 ? 1u : 0u), "Wrong storage policy carry-over");
+        Manifest m;
+        check(load_manifest_file(rep.manifest_path, m) && m.shards.size() == 1, "Wrong shard count");
+        const auto& sh = m.shards.front();
+        check((sh.key_id != kPlainKeyId) == o.enable_encryption, "Wrong encryption mode");
+        std::vector<FileEntry> entries;
+        check(open_shard(sh, key, entries) && entries.size() == 1 && entries[0].chunks.size() > 1,
+              "Storage mode shard failed");
+        const auto& refs = entries[0].chunks;
+        check(bool(refs[0].flags & kChunkFlagCompressed) == o.enable_compression, "Wrong codec");
+        if (!o.enable_encryption) {
+            auto bad = sh;
+            bad.cipher_blob.back() ^= 1;
+            std::vector<FileEntry> ignored;
+            check(!open_shard(bad, {}, ignored), "Public file table checksum ignored");
+            bad = sh;
+            bad.download_plan.front().chunk_id[0] ^= 1;
+            check(!open_shard(bad, {}, ignored), "Public plan checksum ignored");
+            if (!o.enable_compression) {
+                for (const auto& c : refs) {
+                    check(!c.flags && c.comp_len == c.raw_len &&
+                          c.chunk_id == blake3_hash(data.data() + c.raw_offset, c.raw_len),
+                          "Raw chunk ID differs from source bytes");
+                }
+            }
+        }
+        if (version > 1) {
+            PatchManifest patch{};
+            PatchBuildReport report{};
+            Manifest merged;
+            check(build_patch_in_memory(previous, m, 1, 0, patch, report, err),
+                  "Storage policy patch build failed");
+            if (version == 5) {
+                check(report.identical, "Identical policy did not reuse public shard");
+            } else {
+                PatchManifest decoded;
+                const auto wire = serialize_patch_manifest(patch);
+                check(deserialize_patch_manifest(wire.data(), wire.size(), decoded) &&
+                      merge_patch(previous, decoded, merged, &err) &&
+                      serialize_manifest(merged) == serialize_manifest(m), "Storage policy patch failed");
+            }
+        }
+        const auto dir = root / std::to_string(version);
+        VfsConfig cfg{dir.string(), 65536, 4u << 20, {}};
+        auto verify = [&](CasVfs& v) {
+            auto h = v.open("asset.bin");
+            check(h != nullptr, "Keyless or keyed open failed");
+            std::vector<uint8_t> buf(4096);
+            const size_t start = refs.front().raw_len - 11;
+            check(v.read_at(*h, start, buf.data(), buf.size()) == 4096 &&
+                  std::equal(buf.begin(), buf.end(), data.begin() + start), "Cross-frame read failed");
+            check(v.read_at(*h, data.size() - 7, buf.data(), buf.size()) == 7 &&
+                  std::equal(buf.begin(), buf.begin() + 7, data.end() - 7), "EOF read failed");
+            buf.resize(data.size());
+            check(v.read_at(*h, 0, buf.data(), buf.size()) == static_cast<int64_t>(buf.size()) &&
+                  buf == data, "Full storage mode read failed");
+        };
+        {
+            CasVfs v(cfg);
+            check(v.init(), "Storage mode init failed");
+            if (o.enable_encryption) v.add_key(0, key);
+            {
+                CasVfs::UpdateSessionGuard session(v);
+                std::vector<VolumeStore::PendingChunk> batch;
+                for (const auto& r : v.build_range_sync_plan(m)) {
+                    const auto pack = read_file(cdn / "pack" / (pack_hash_hex(r.remote_pack_hash) + ".bin"));
+                    for (const auto& c : r.chunks) {
+                        const auto begin = pack.begin() + c.remote_offset;
+                        batch.push_back({c.chunk_id, {begin, begin + c.comp_len}});
+                    }
+                }
+                check(!batch.empty() && v.commit_downloaded_chunks(batch) && v.activate_manifest(m),
+                      "Storage mode commit/activation failed");
+            }
+            verify(v);
+            if (version == 4) check(v.cache().current_bytes() == 0, "Raw data entered LRU");
+        }
+        if (version == 4) {
+            CasVfs seeded({(root / "upper").string(), 65536, 1u << 20, cfg.storage_dir});
+            check(seeded.init(), "Raw seed failed");
+            verify(seeded);
+            check(seeded.cache().current_bytes() == 0, "Raw seed entered LRU");
+            cfg.verify_plaintext_reads = true;
+            CasVfs strict(cfg);
+            check(strict.init(), "Strict raw reopen failed");
+            verify(strict);
+            check(strict.cache().current_bytes() > 0, "Expected verified whole-chunk reads");
+            std::string ext;
+            check(strict.ensure_external("asset.bin", ext) && read_file(ext) == data,
+                  "Public external materialization failed");
+        }
+        previous = std::move(m);
+    }
+    const auto exe = cli_bin();
+    if (!exe.empty()) {
+        std::string log;
+        const auto out = root / "public";
+        const auto store = root / "client";
+        check(run_cli(exe, {"pack", "--in", src.string(), "--delta-out", out.string(),
+                            "--version", "10", "--encryption", "none", "--compression", "none"},
+                      &log, false) == 0, "Keyless CLI pack failed");
+        check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", out.string(),
+                            "--manifest", manifest_path_of(out, 10).string(), "--activate"}, &log, false) == 0,
+              "Keyless CLI sync failed");
+        auto* engine = casvfs_create(store.string().c_str(), 65536, 0);
+        check(engine != nullptr, "Keyless C ABI init failed");
+        auto* file = casvfs_open(engine, "asset.bin");
+        std::vector<uint8_t> sample(1000);
+        check(file && casvfs_read_at(engine, file, 4567, sample.data(), sample.size()) == 1000 &&
+              std::equal(sample.begin(), sample.end(), data.begin() + 4567), "Keyless C ABI read failed");
+        casvfs_close(file);
+        casvfs_destroy(engine);
+        CasVfs client({store.string(), 65536, 0, {}});
+        check(client.init() && client.extract_to_file("asset.bin", (root / "out.bin").string()) &&
+              read_file(root / "out.bin") == data, "Keyless CLI output mismatch");
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_chunk_storage_modes\n";
+}
+
 void test_cli_filtered_sync_end_to_end() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -20265,6 +20415,7 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
+    test_chunk_storage_modes();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
     test_security_and_crash_hardening();
     test_non_ascii_storage_path();
