@@ -71,6 +71,14 @@ bool open_shard_compact(const EnvelopeShard& shard,
 
 // Streams canonical envelope content hash directly from CompactEnvelopeData slices without
 // materializing FileEntry vectors or a giant contiguous byte buffer. Implemented in src/manifest.cpp.
+// Incremental form of the same canonical digest for already ordered shards.
+struct CompactContentHasher {
+    Blake3Hasher hash;
+    std::vector<std::string_view> tags;
+    CompactContentHasher(uint32_t key_id, uint64_t count);
+    void append(const CompactEnvelopeData& env, uint32_t file_idx);
+};
+
 struct CompactFileRef {
     const CompactEnvelopeData* env = nullptr;
     uint32_t                   file_idx = 0;
@@ -487,49 +495,28 @@ private:
     std::unordered_map<uint32_t, uint32_t>  file_tag_set_overflow_;
 };
 
-// 12-byte direct disk location for a unique local chunk (merging writable & seed layers).
+// Offset within a 256 MiB segment (28), stored length (22), segment slot (12),
+// seed and presence bits. Segment IDs are local to a snapshot, including after GC.
 struct CompactChunkLoc {
-    static constexpr uint32_t kPresentBit    = 1u << 31;
-    static constexpr uint32_t kSeedBit       = 1u << 30;
-    static constexpr uint32_t kVolIdMask     = 0x000FFFFFu; // 20 bits -> up to 1,048,574 volumes
-    static constexpr uint32_t kOffsetHiShift = 20u;
-    static constexpr uint32_t kOffsetHiMask  = 0x3FFu;      // 10 bits -> 42-bit offset = 4 TiB
-    static constexpr uint32_t kOverflowMeta  = 0x3FFFFFFFu; // vol_id=0xFFFFF & offset_hi=0x3FF
+    static constexpr uint64_t kPresentBit = uint64_t{1} << 63;
+    static constexpr uint64_t kSeedBit = uint64_t{1} << 62;
+    static constexpr uint32_t kOverflow = 4095;
+    static constexpr uint32_t kOffsetMask = (1u << 28) - 1;
+    static constexpr uint32_t kLengthMask = (1u << 22) - 1;
+    uint64_t bits = 0;
 
-    uint32_t offset_lo = 0;
-    uint32_t comp_len  = 0;
-    uint32_t meta      = 0;
-
-    bool is_present() const noexcept { return (meta & kPresentBit) != 0; }
-    bool is_seed() const noexcept { return (meta & kSeedBit) != 0; }
-    bool is_overflow() const noexcept { return (meta & kOverflowMeta) == kOverflowMeta; }
-    uint32_t vol_id() const noexcept { return meta & kVolIdMask; }
-    uint64_t offset() const noexcept {
-        const uint64_t hi = static_cast<uint64_t>((meta >> kOffsetHiShift) & kOffsetHiMask);
-        return (hi << 32) | static_cast<uint64_t>(offset_lo);
-    }
-
-    static bool fits_inline(uint32_t vol_id, uint64_t offset) noexcept {
-        return vol_id < kVolIdMask && (offset >> 32) < kOffsetHiMask;
-    }
-
-    void set_inline(bool present, bool seed, uint32_t vol_id, uint64_t offset, uint32_t clen) noexcept {
-        offset_lo = static_cast<uint32_t>(offset & 0xFFFFFFFFull);
-        comp_len  = clen;
-        meta = (present ? kPresentBit : 0u) |
-               (seed ? kSeedBit : 0u) |
-               ((static_cast<uint32_t>(offset >> 32) & kOffsetHiMask) << kOffsetHiShift) |
-               (vol_id & kVolIdMask);
-    }
-
-    void mark_missing() noexcept { meta &= ~kPresentBit; }
+    bool is_present() const noexcept { return (bits & kPresentBit) != 0; }
+    bool is_seed() const noexcept { return (bits & kSeedBit) != 0; }
+    uint32_t segment() const noexcept { return (bits >> 50) & kOverflow; }
+    uint32_t length() const noexcept { return (bits >> 28) & kLengthMask; }
+    void mark_missing() noexcept { bits &= ~kPresentBit; }
 };
-static_assert(sizeof(CompactChunkLoc) == 12, "CompactChunkLoc must be 12 bytes");
+static_assert(sizeof(CompactChunkLoc) == 8, "CompactChunkLoc must be 8 bytes");
 
 struct OverflowChunkLoc {
-    uint32_t vol_id  = 0;
-    uint64_t offset  = 0;
-    bool     is_seed = false;
+    uint64_t offset;
+    uint32_t vol_id;
+    uint32_t comp_len;
 };
 
 // 8-byte compact chunk reference for multi-chunk files (no Hash32, no raw_offset, no comp_len).
@@ -605,7 +592,7 @@ struct FileTableSnapshot {
     std::vector<uint32_t>              multi_spans;
     std::vector<CompactChunkRef>       multi_chunks;
     std::vector<CompactChunkLoc>       chunk_locs;
-    std::vector<uint32_t>              missing_comp_lens;
+    std::vector<uint32_t>              missing_slots;
     std::vector<Key32>                 envelope_content_keys;
     std::vector<uint32_t>              envelope_key_ids;
     CompactTagStore                    tags;
@@ -620,11 +607,9 @@ struct FileTableSnapshot {
     std::unordered_map<uint32_t, uint64_t>         raw_size_overflow;
     std::unordered_map<uint32_t, uint32_t>         key_slot_overflow;
     std::unordered_map<uint32_t, OverflowChunkLoc> loc_overflow;
-
-    // Incremental runtime binding overlay: maps a missing_comp_lens index -> newly appended
-    // chunk_locs index when chunks are downloaded at runtime without rebuilding the whole table.
-    // Empty at mount (0 bytes), grows only for chunks downloaded after mount.
-    std::unordered_map<uint32_t, uint32_t>         missing_to_loc;
+    // A segment stores vol_id in its upper half and offset >> 28 in its lower half.
+    std::vector<uint64_t> segments;
+    std::unordered_map<uint64_t, uint32_t> segment_ids;
 
     // Sparse table of files backed by physical plaintext files under <storage_dir>/ext/ or
     // <seed_dir>/ext/. Empty (0 bytes) when no external files are present.
@@ -641,7 +626,9 @@ struct FileTableSnapshot {
     uint64_t bound_ext_epoch    = 0;
     bool     has_missing_chunks = false;
 
-    // Resolves a stored chunk reference (`loc_or_missing`) through missing_to_loc.
+    // A missing slot starts as a byte length. On delivery the high bit marks a
+    // location index, shared by all references and stable across GC and redownload.
+    static_assert(kMaxChunkCipherBytes < CompactChunkRef::kMissingBit);
     // Returns true if mapped to `chunk_locs[out_loc_idx]` (caller still checks is_present());
     // returns false if still missing and writes its compressed byte length to `out_missing_comp_len`.
     bool resolve_chunk_slot(uint32_t loc_or_missing,
@@ -652,14 +639,12 @@ struct FileTableSnapshot {
             return true;
         }
         const uint32_t midx = loc_or_missing & ~CompactChunkRef::kMissingBit;
-        if (!missing_to_loc.empty()) {
-            const auto it = missing_to_loc.find(midx);
-            if (it != missing_to_loc.end()) {
-                out_loc_idx = it->second;
-                return true;
-            }
+        const auto value = missing_slots[midx];
+        if (value & CompactChunkRef::kMissingBit) {
+            out_loc_idx = value & ~CompactChunkRef::kMissingBit;
+            return true;
         }
-        out_missing_comp_len = missing_comp_lens[midx];
+        out_missing_comp_len = value;
         return false;
     }
 
@@ -694,40 +679,63 @@ struct FileTableSnapshot {
     void resolve_loc(uint32_t loc_idx, bool& present, bool& is_seed,
                      uint32_t& vol_id, uint64_t& offset, uint32_t& comp_len) const noexcept {
         const auto& cl = chunk_locs[loc_idx];
-        present  = cl.is_present();
-        comp_len = cl.comp_len;
-        if (!cl.is_overflow()) {
-            is_seed = cl.is_seed();
-            vol_id  = cl.vol_id();
-            offset  = cl.offset();
+        present = cl.is_present();
+        is_seed = cl.is_seed();
+        if (cl.segment() == CompactChunkLoc::kOverflow) {
+            const auto& loc = loc_overflow.at(loc_idx);
+            vol_id = loc.vol_id;
+            offset = loc.offset;
+            comp_len = loc.comp_len;
         } else {
-            const auto it = loc_overflow.find(loc_idx);
-            if (it != loc_overflow.end()) {
-                is_seed = it->second.is_seed;
-                vol_id  = it->second.vol_id;
-                offset  = it->second.offset;
-            } else {
-                present = false;
-                is_seed = false;
-                vol_id  = 0;
-                offset  = 0;
-            }
+            const auto segment = segments[cl.segment()];
+            vol_id = static_cast<uint32_t>(segment >> 32);
+            offset = (uint64_t{static_cast<uint32_t>(segment)} << 28) |
+                     (cl.bits & CompactChunkLoc::kOffsetMask);
+            comp_len = cl.length();
         }
+    }
+
+    uint32_t stored_length(uint32_t idx) const {
+        const auto& loc = chunk_locs[idx];
+        return loc.segment() == CompactChunkLoc::kOverflow ? loc_overflow.at(idx).comp_len
+                                                           : loc.length();
     }
 
     void set_loc(uint32_t loc_idx, bool present, bool is_seed,
                  uint32_t vol_id, uint64_t offset, uint32_t comp_len) {
+        using Loc = CompactChunkLoc;
         auto& cl = chunk_locs[loc_idx];
-        if (CompactChunkLoc::fits_inline(vol_id, offset)) {
-            cl.set_inline(present, is_seed, vol_id, offset, comp_len);
-            if (!loc_overflow.empty()) loc_overflow.erase(loc_idx);
-        } else {
-            cl.offset_lo = 0;
-            cl.comp_len  = comp_len;
-            cl.meta      = (present ? CompactChunkLoc::kPresentBit : 0u) |
-                           (is_seed ? CompactChunkLoc::kSeedBit : 0u) |
-                           CompactChunkLoc::kOverflowMeta;
-            loc_overflow[loc_idx] = OverflowChunkLoc{vol_id, offset, is_seed};
+        uint32_t slot = Loc::kOverflow;
+        if (comp_len <= Loc::kLengthMask && (offset >> 28) <= UINT32_MAX) {
+            const uint64_t segment = (uint64_t{vol_id} << 32) | (offset >> 28);
+            const auto it = segment_ids.find(segment);
+            if (it != segment_ids.end()) {
+                slot = it->second;
+            } else if (segments.size() < Loc::kOverflow) {
+                slot = static_cast<uint32_t>(segments.size());
+                segments.push_back(segment);
+                segment_ids.emplace(segment, slot);
+            }
+        }
+        if (slot == Loc::kOverflow) {
+            loc_overflow[loc_idx] = {offset, vol_id, comp_len};
+        } else if (cl.segment() == Loc::kOverflow) {
+            loc_overflow.erase(loc_idx);
+        }
+        cl.bits = (present ? Loc::kPresentBit : 0) | (is_seed ? Loc::kSeedBit : 0) |
+                  (uint64_t{slot} << 50) | (uint64_t{comp_len & Loc::kLengthMask} << 28) |
+                  (offset & Loc::kOffsetMask);
+    }
+
+    void bind_download(uint32_t slot, bool seed, const IndexRecord& rec) {
+        uint32_t loc = 0, len = 0;
+        if (!resolve_chunk_slot(slot, loc, len)) {
+            loc = static_cast<uint32_t>(chunk_locs.size());
+            chunk_locs.emplace_back();
+            set_loc(loc, true, seed, rec.vol_id, rec.offset, rec.comp_len);
+            missing_slots[slot & ~CompactChunkRef::kMissingBit] = loc | CompactChunkRef::kMissingBit;
+        } else if (loc < chunk_locs.size()) {
+            set_loc(loc, true, seed, rec.vol_id, rec.offset, rec.comp_len);
         }
     }
 };
@@ -817,6 +825,9 @@ struct TargetPlanCache {
     // `envelopes[*].pack_table` pointers remain valid for the lifetime of this cache without
     // duplicating `merged_manifest` across plan, manifest export, and activation.
     std::shared_ptr<const ResolvedTargetCache> resolved;
+    // A single-shard query can serve nearby IDs but never a full activation.
+    FileId                                    first_id = kInvalidFileId;
+    uint32_t                                  id_count = 0;
     std::vector<CompactEnvelopeData>           envelopes;
     // All unlocked files in `resolved->merged_manifest`, sorted strictly ascending by virtual_path.
     std::vector<MergedEntry>                   sorted_files;

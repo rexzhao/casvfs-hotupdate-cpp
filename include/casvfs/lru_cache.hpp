@@ -63,11 +63,10 @@ public:
     }
 
     void put(const Key& key, BufferPtr data) {
-        if (!data || max_bytes_ == 0) return;
+        if (!data) return;
         const size_t sz = data->size();
-        if (sz > max_bytes_) return;
-
         std::lock_guard<std::mutex> lock(mu_);
+        if (max_bytes_ == 0 || sz > max_bytes_) return;
         auto it = map_.find(key);
         if (it != map_.end()) {
             current_bytes_ -= it->second->data->size();
@@ -82,10 +81,16 @@ public:
         evict_locked();
     }
 
+    void set_capacity(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mu_);
+        max_bytes_ = bytes;
+        evict_locked();
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lock(mu_);
         lru_.clear();
-        map_.clear();
+        decltype(map_){}.swap(map_);
         current_bytes_ = 0;
     }
 

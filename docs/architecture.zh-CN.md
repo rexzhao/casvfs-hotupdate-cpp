@@ -48,6 +48,14 @@ FileId 是目标 Manifest 中从 0 开始的 uint32 序号，UINT32_MAX 表示�
 
 分片标志 0x40 表示携带文件数和有序路径摘要，0x20 表示省略路径。省略路径时保留外部落盘需要的安全扩展名。映射摘要覆盖版本号、各分片的密钥 ID、文件数及有序路径摘要。同版本只改文件内容时映射摘要可能不变，校验完整发布物仍使用 Manifest 哈希。缓存 ID 跨挂载使用时调用 `vfs.open(FileRef(id, &mapping))` 或 `casvfs_open_by_id_checked`。切换到不同映射会自动卸载外部路径索引。
 
+### 挂载和增量绑定
+
+无路径挂载可以按 FileId 顺序逐分片解密、累计每个密钥的内容摘要并填充文件表。验证完成后才发布快照。仅按单个 FileId 查询下载计划时，按目标分片范围定位并缓存该分片。密钥变化、目标变化或切换到其他分片时重新验证。完整激活和标签计划只能复用完整的解密缓存。
+
+常规块定位记录占 8 字节，分别使用 28 位段内偏移、22 位存储长度、12 位分段编号和两个状态位。每段覆盖一个卷中的 256 MiB。超大记录或段号耗尽时使用溢出表。缺失块槽先保存存储长度，下载完成后改存最高位置位的定位下标。GC 移动或回收块后仍可通过同一槽重新绑定。
+
+`casvfs_set_cache_capacity` 立即执行新的明文缓存预算，传 0 可以禁用缓存。创建引擎时传 0 仍选择默认的 32 MiB。`casvfs_clear_read_cache` 清空明文缓存并保留预算。`casvfs_trim_memory` 还会释放空闲映射，并在 Android 28+ 和 glibc 上请求进程分配器归还空闲内存页，适用于低内存通知。目标缓存单独通过 `casvfs_target_release_cache` 释放。
+
 ## 移动端读取与 Android Seed
 
 `VfsConfig::reads` 和 C 接口 `casvfs_create_with_options` 可选 `Auto`、`Pread`、`Mmap`。

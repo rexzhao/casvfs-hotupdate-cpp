@@ -143,6 +143,15 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
  * The short version: share the engine between threads, not the target or the plan. */
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine);
 
+/* Adjust the plaintext LRU budget (zero disables it), clear its contents, or
+ * trim both plaintext and idle mmap windows. Open handles and plans stay valid.
+ * trim_memory also requests process-wide unused heap page reclamation on glibc
+ * and Android API 28+. Use it on memory pressure, outside latency-sensitive code.
+ * A target owns a separate decoded cache, released by casvfs_target_release_cache. */
+CASVFS_API int32_t CASVFS_CALL casvfs_set_cache_capacity(casvfs_engine_t* engine, size_t bytes);
+CASVFS_API int32_t CASVFS_CALL casvfs_clear_read_cache(casvfs_engine_t* engine);
+CASVFS_API int32_t CASVFS_CALL casvfs_trim_memory(casvfs_engine_t* engine);
+
 /* Reports the library version, for a host that logs what it loaded. */
 CASVFS_API const char* CASVFS_CALL casvfs_version(void);
 

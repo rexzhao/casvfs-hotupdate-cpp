@@ -165,6 +165,7 @@ bool serialize_release_target_manifest(const ReleaseTarget& target,
 struct FileTableSnapshot;
 struct OpenEntryBox;
 struct CompactEnvelopeData;
+struct CompactFileRef;
 struct ResolvedTargetCache;
 struct TargetPlanCache;
 
@@ -575,6 +576,10 @@ public:
     // Low-level access: callers must externally serialize direct store mutations
     // with VFS updates/GC. Prefer the coordinated CasVfs methods below/above.
     VolumeStore& store() noexcept { return store_; }
+    // These operations retain the mounted table, live file handles and active download state.
+    void set_cache_capacity(size_t bytes) { cache_.set_capacity(bytes); }
+    void clear_read_cache();
+    void trim_memory();
     const ChunkLruCache& cache() const noexcept { return cache_; }
 
 private:
@@ -592,13 +597,16 @@ private:
     // Already-decrypted shards of a single unified CMNF fmt 13 Manifest.
     struct CompactOpenedManifest {
         Hash32 mapping_hash{};
+        const Manifest* stream = nullptr; // borrowed only during synchronous table construction
         std::vector<CompactEnvelopeData> shards;
         // key_ids for which at least one shard had a key and failed to authenticate.
         std::unordered_set<uint32_t>     unreadable_keys;
         // key_ids for which no key was held (locked).
         std::unordered_set<uint32_t>     locked_keys;
     };
-    void publish_compact_manifest_locked(CompactOpenedManifest opened) const;
+    void publish_compact_manifest_locked(CompactOpenedManifest opened,
+        std::shared_ptr<FileTableSnapshot> snap = {},
+        std::map<uint32_t, Hash32> hashes = {}) const;
     // Builds a FileTableSnapshot from already-opened shards of one CMNF fmt 13 Manifest without
     // requiring state_mu_. Rejects cross-shard duplicate virtual_path (returns nullptr and sets
     // `out_dup_path` if provided).
@@ -606,6 +614,14 @@ private:
         const std::vector<CompactEnvelopeData>& shards,
         std::map<uint32_t, Hash32>* out_env_hashes,
         std::string* out_dup_path = nullptr) const;
+    std::shared_ptr<FileTableSnapshot> build_pathless_snapshot(
+        const Manifest& manifest, const Keyring& keys,
+        std::map<uint32_t, Hash32>* hashes, std::string* why) const;
+    bool bind_snapshot(FileTableSnapshot& table, size_t plan_count,
+                       const std::vector<CompactEnvelopeData>& shards,
+                       const std::vector<CompactFileRef>& ordered,
+                       const Manifest* stream, const Keyring& keys,
+                       std::map<uint32_t, Hash32>* hashes, std::string* why) const;
     // Clears transient plan-to-table rebind hints.
     void clear_rebind_hints() const;
     // merge_target's body. Requires state_mu_: it reads keyring_, which add_key/remove_key mutate
@@ -641,7 +657,7 @@ private:
         std::shared_ptr<TargetPlanCache>& cache_slot,
         std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
         std::mutex& cache_mu,
-        std::string* why) const;
+        std::string* why, FileId only = kInvalidFileId) const;
     std::vector<LocatedMissingChunk> compute_missing_located_chunks(
         const ReleaseTarget& target,
         Manifest& merged,
@@ -751,7 +767,7 @@ private:
     Hash32      current_manifest_image_hash_{};
     std::string current_manifest_source_path_;
     bool        has_current_release_ = false;
-    // Compact runtime file table (P1 Front-Coding + 12B CompactFileRecord + 12B CompactChunkLoc).
+    // Compact runtime file table (P1 Front-Coding + 12B CompactFileRecord + 8B CompactChunkLoc).
     mutable std::shared_ptr<FileTableSnapshot> table_;
     mutable std::unordered_set<uint32_t> current_unreadable_keys_;
     mutable std::unordered_set<uint32_t> current_locked_keys_;

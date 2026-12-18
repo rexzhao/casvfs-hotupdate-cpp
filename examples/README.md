@@ -133,3 +133,22 @@ For path lookup with a stripped manifest, call `CasVfsStream.LoadFileIndex(engin
 after mounting. This is optional and adds an in-memory name table. While activation is paused,
 use `ResolveFileId(engine, path)` and `CurrentFileMappingHash(engine)` together to cache IDs.
 `ListFileIds(engine)` enumerates only unlocked files. Always use the target release's IDs.
+
+### Unity memory pressure
+
+Keep the engine alive throughout these calls. Subscribe while the engine is active and
+unsubscribe before destroying it. Choose the budget according to the working set.
+
+```csharp
+CasVfsStream.SetCacheCapacity(engine, 16u << 20);
+void OnLowMemory() => CasVfsStream.TrimMemory(engine);
+Application.lowMemory += OnLowMemory;
+// Later, before shutdown
+Application.lowMemory -= OnLowMemory;
+```
+
+`ClearReadCache(engine)` evicts decoded chunks while preserving capacity. Setting capacity
+to zero disables caching. `TrimMemory(engine)` also releases idle mappings and may request
+process-wide page reclamation. Avoid calling it every frame. Call `ReleaseTargetCache(target)`
+when keeping a target between updates. Destroy the plan and end the session when idle to
+release the local index. Dispose the target when the manifest is no longer needed.

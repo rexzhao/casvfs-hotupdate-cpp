@@ -18,6 +18,12 @@
 #include <set>
 #include <sstream>
 #include <unordered_set>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -587,6 +593,32 @@ void CasVfs::remove_key(uint32_t key_id) {
     if (has_current_release_ && !rebuild_file_table_locked()) discard_file_table_locked();
 }
 
+void CasVfs::clear_read_cache() {
+    // Wait for in-flight decoders before clearing so they cannot repopulate stale data.
+    std::unique_lock<std::shared_mutex> lock(state_mu_);
+    cache_.clear();
+}
+
+void CasVfs::trim_memory() {
+    {
+        std::lock_guard<std::mutex> session_lock(session_mu_);
+        std::unique_lock<std::shared_mutex> lock(state_mu_);
+        cache_.clear();
+        store_.release_read_mappings();
+        if (!in_update_session() && table_ && !table_->files.empty()) store_.unload_index();
+    }
+    // Explicit memory pressure only. Never call the process allocator under VFS locks.
+#if defined(__ANDROID__) && defined(M_PURGE)
+    if (__builtin_available(android 28, *)) {
+        // Keep the library loadable on API 21, where mallopt is not exported.
+        auto purge = reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_DEFAULT, "mallopt"));
+        if (purge) purge(M_PURGE, 0);
+    }
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 void CasVfs::discard_file_table_locked() {
     // Fail closed until the manifest can be reopened. GC must not sweep an unknown live set.
     table_.reset();
@@ -636,6 +668,17 @@ bool CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manife
             active = &active_storage;
         }
         opened.mapping_hash = file_mapping_hash(*active);
+        if (!scrub && !active->shards.empty() && !active->shards.front().stores_paths()) {
+            std::map<uint32_t, Hash32> hashes;
+            auto snap = build_pathless_snapshot(*active, keyring_, &hashes, nullptr);
+            if (snap) {
+                for (const auto& sh : active->shards)
+                    if (!keyring_.has_key(sh.key_id)) opened.locked_keys.insert(sh.key_id);
+                publish_compact_manifest_locked(std::move(opened), std::move(snap), std::move(hashes));
+                return true;
+            }
+            // Reload tolerates unreadable shards. Recover the readable subset below.
+        }
         for (const auto& sh : active->shards) {
             Key32 k{};
             if (!keyring_.get_key(sh.key_id, k)) {
@@ -770,14 +813,52 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         snap->paths.build(path_views);
     }
 
-    // 3. Map each unique envelope key_id -> content_key slot, and pre-remap each shard's
-    //    local tag IDs into the global CompactTagStore (zero per-file string hashing).
-    std::unordered_map<uint32_t, uint32_t> key_id_to_slot;
-    std::unordered_map<const CompactEnvelopeData*, uint32_t> env_to_key_slot;
-    std::unordered_map<const CompactEnvelopeData*, std::vector<uint16_t>> env_tag_remaps;
-    CompactTagStore::Builder tag_builder(snap->tags);
+    if (!bind_snapshot(*snap, est_total_plan, shards, final_files, nullptr, keyring_, nullptr, nullptr))
+        return nullptr;
+    return snap;
+}
 
-    for (const auto& env : shards) {
+// Pathless manifests are already in file ID order. Counts and plans are authenticated
+// when each shard is opened. Do not publish any records before all selected shards pass.
+std::shared_ptr<FileTableSnapshot> CasVfs::build_pathless_snapshot(
+    const Manifest& manifest, const Keyring& keys,
+    std::map<uint32_t, Hash32>* hashes, std::string* why) const {
+    auto snap = std::make_shared<FileTableSnapshot>();
+    snap->bound_commit_epoch = store_.commit_epoch();
+    snap->bound_ext_epoch = ext_commit_epoch_.load(std::memory_order_acquire);
+    size_t plan_count = 0;
+    size_t count = 0;
+    bool identity = true;
+    for (const auto& sh : manifest.shards) {
+        if (!keys.has_key(sh.key_id)) continue;
+        if (sh.first_file_id != count) identity = false;
+        plan_count += sh.download_plan.size();
+        count += sh.file_count;
+    }
+    snap->has_ids = count != 0;
+    if (!identity) {
+        const auto& last = manifest.shards.back();
+        snap->id_to_index.assign(last.first_file_id + last.file_count, kInvalidFileId);
+        snap->index_to_id.reserve(count);
+    }
+    snap->files.resize(count);
+    if (!bind_snapshot(*snap, plan_count, {}, {}, &manifest, keys, hashes, why)) return nullptr;
+    return snap;
+}
+
+bool CasVfs::bind_snapshot(FileTableSnapshot& table, size_t est_total_plan,
+                           const std::vector<CompactEnvelopeData>& shards,
+                           const std::vector<CompactFileRef>& final_files,
+                           const Manifest* stream, const Keyring& keys,
+                           std::map<uint32_t, Hash32>* hashes, std::string* why) const {
+    auto* snap = &table;
+    struct Binding {
+        uint32_t slot;
+        std::vector<uint16_t> tags;
+    };
+    std::unordered_map<uint32_t, uint32_t> key_id_to_slot;
+    CompactTagStore::Builder tag_builder(snap->tags);
+    auto register_shard = [&](const CompactEnvelopeData& env, Binding& binding) {
         auto kit = key_id_to_slot.find(env.key_id);
         uint32_t slot = 0;
         if (kit == key_id_to_slot.end()) {
@@ -788,27 +869,26 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         } else {
             slot = kit->second;
         }
-        env_to_key_slot.emplace(&env, slot);
+        binding.slot = slot;
 
-        std::vector<uint16_t> remap;
+        auto& remap = binding.tags;
         remap.reserve(env.tag_names.size());
         for (const auto& t : env.tag_names) {
             uint16_t id = 0;
             // Exhausting the 16-bit id space has to fail the mount. Wrapping here would give the
             // next tag the id of an earlier one, so every later lookup would answer with the
             // wrong file's tags - silently, because both ids are valid.
-            if (!snap->tags.intern_tag(t, id)) return nullptr;
+            if (!snap->tags.intern_tag(t, id)) return false;
             remap.push_back(id);
         }
-        env_tag_remaps.emplace(&env, std::move(remap));
-    }
+        return true;
+    };
 
-    // 4. Bind chunks directly to VolumeStore locations (or missing_comp_lens) and pack files.
+    // 4. Bind chunks directly to VolumeStore locations (or missing_slots) and pack files.
     // Ensure the volume index is loaded before looking up chunk locations (callers unload it
     // after publishing the snapshot when no update session is active).
     (void)store_.ensure_index_loaded();
-    const uint32_t nfiles = static_cast<uint32_t>(final_files.size());
-    snap->files.resize(nfiles);
+    if (!stream) snap->files.resize(final_files.size());
 
     size_t est_multi_files = 0;
     size_t est_multi_chunks = 0;
@@ -849,8 +929,8 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
             snap->set_loc(loc_idx, true, is_seed, rec.vol_id, rec.offset, dp.comp_len);
             encoded = loc_idx;
         } else {
-            const uint32_t miss_idx = static_cast<uint32_t>(snap->missing_comp_lens.size());
-            snap->missing_comp_lens.push_back(dp.comp_len);
+            const uint32_t miss_idx = static_cast<uint32_t>(snap->missing_slots.size());
+            snap->missing_slots.push_back(dp.comp_len);
             snap->has_missing_chunks = true;
             encoded = CompactChunkRef::kMissingBit | miss_idx;
         }
@@ -860,10 +940,9 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
     };
 
     std::vector<uint16_t> tag_scratch;
-    for (uint32_t fi = 0; fi < nfiles; ++fi) {
-        const auto& ref = final_files[fi];
-        const auto& env = *ref.env;
-        const auto& rf  = env.files[ref.file_idx];
+    auto add_file = [&](uint32_t fi, const CompactEnvelopeData& env, uint32_t index,
+                        const Binding& binding) {
+        const auto& rf = env.files[index];
         const auto& plan = *env.download_plan;
 
         CompactFileRecord out{};
@@ -878,7 +957,7 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
             snap->raw_size_overflow[fi] = rf.raw_size;
         }
 
-        const uint32_t kslot = env_to_key_slot[&env];
+        const uint32_t kslot = binding.slot;
         uint8_t kslot_field = 0;
         if (kslot < CompactFileRecord::kKeySlotMask) {
             kslot_field = static_cast<uint8_t>(kslot);
@@ -889,7 +968,7 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
 
         tag_scratch.clear();
         if (rf.tag_count > 0) {
-            const auto& remap = env_tag_remaps[&env];
+            const auto& remap = binding.tags;
             tag_scratch.reserve(rf.tag_count);
             for (uint16_t j = 0; j < rf.tag_count; ++j) {
                 tag_scratch.push_back(remap[env.tag_indices[rf.tag_begin + j]]);
@@ -897,7 +976,7 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
         }
         {
             uint16_t set_id = 0;
-            if (!tag_builder.assign_file_tags(fi, tag_scratch, set_id)) return nullptr;
+            if (!tag_builder.assign_file_tags(fi, tag_scratch, set_id)) return false;
             out.tag_set_id = set_id;
         }
 
@@ -941,25 +1020,77 @@ std::shared_ptr<FileTableSnapshot> CasVfs::build_snapshot_from_shards(
                 snap->external_files.emplace(fi, std::move(emeta));
             }
         }
+        return true;
+    };
+
+    if (stream) {
+        uint32_t fi = 0;
+        const auto& groups = stream->shards;
+        for (size_t begin = 0; begin < groups.size();) {
+            const uint32_t kid = groups[begin].key_id;
+            size_t end = begin;
+            uint64_t count = 0;
+            while (end < groups.size() && groups[end].key_id == kid)
+                count += groups[end++].file_count;
+            if (keys.has_key(kid)) {
+                CompactContentHasher digest(kid, count);
+                for (size_t i = begin; i < end; ++i) {
+                    Key32 key{};
+                    CompactEnvelopeData env;
+                    const bool ok = keys.get_key(kid, key) &&
+                        open_shard_compact(groups[i], stream->pack_table, key, env);
+                    secure_zero(key.data(), key.size());
+                    if (!ok) {
+                        if (why) *why = "shard for key_id=" + std::to_string(kid) +
+                                        " failed to authenticate";
+                        return false;
+                    }
+                    Binding binding{};
+                    if (!register_shard(env, binding)) return false;
+                    for (uint32_t j = 0; j < env.files.size(); ++j, ++fi) {
+                        if (!snap->id_to_index.empty()) {
+                            snap->id_to_index[env.id(j)] = fi;
+                            snap->index_to_id.push_back(env.id(j));
+                        }
+                        if (hashes) digest.append(env, j);
+                        if (!add_file(fi, env, j, binding)) return false;
+                    }
+                }
+                if (hashes && count) (*hashes)[kid] = digest.hash.finalize();
+            }
+            begin = end;
+        }
+    } else {
+        std::vector<Binding> bindings(shards.size());
+        for (size_t i = 0; i < shards.size(); ++i)
+            if (!register_shard(shards[i], bindings[i])) return false;
+        for (uint32_t fi = 0; fi < final_files.size(); ++fi) {
+            const auto& ref = final_files[fi];
+            if (!add_file(fi, *ref.env, ref.file_idx, bindings[ref.env - shards.data()])) return false;
+        }
     }
     snap->multi_spans.push_back(static_cast<uint32_t>(snap->multi_chunks.size()));
 
+    // No more lookups. Free the temporary hash table before compacting growing vectors.
+    decltype(bind_keys){}.swap(bind_keys);
+    decltype(bind_values){}.swap(bind_values);
     snap->files.shrink_to_fit();
     snap->multi_spans.shrink_to_fit();
     snap->multi_chunks.shrink_to_fit();
     snap->chunk_locs.shrink_to_fit();
-    snap->missing_comp_lens.shrink_to_fit();
+    snap->missing_slots.shrink_to_fit();
     snap->envelope_content_keys.shrink_to_fit();
     snap->envelope_key_ids.shrink_to_fit();
     snap->tags.shrink_to_fit();
 
     // Keep bound_commit_epoch and bound_ext_epoch captured BEFORE scanning volumes/ext/ so any
     // concurrent commit or external promotion during snapshot construction stays observable.
-    return snap;
+    return true;
 }
 
-void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened) const {
-    current_envelope_content_hashes_.clear();
+void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened,
+    std::shared_ptr<FileTableSnapshot> snap, std::map<uint32_t, Hash32> hashes) const {
+    current_envelope_content_hashes_ = std::move(hashes);
     current_content_hash_     = Hash32{};
     has_current_content_hash_ = false;
     current_locked_keys_.clear();
@@ -986,8 +1117,8 @@ void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened) const
     current_unreadable_keys_ = std::move(opened.unreadable_keys);
 
     std::string dup_path;
-    auto snap = build_snapshot_from_shards(opened.shards, &current_envelope_content_hashes_,
-                                           &dup_path);
+    if (!snap) snap = build_snapshot_from_shards(opened.shards, &current_envelope_content_hashes_,
+                                                  &dup_path);
     if (!snap) {
         // Cross-shard duplicate virtual_path detected during reload: refuse to serve partial/ambiguous
         // files and mark every opened key_id unreadable so GC conservatively preserves their chunks.
@@ -1056,18 +1187,23 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
         active = &active_storage;
     }
 
-    std::vector<CompactEnvelopeData> shards;
-    shards.reserve(active->shards.size());
-    for (const auto& sh : active->shards) {
-        Key32 k{};
-        if (!snap_keyring.get_key(sh.key_id, k)) continue;
-        CompactEnvelopeData data;
-        if (!open_shard_compact(sh, active->pack_table, k, data)) continue;
-        shards.push_back(std::move(data));
-    }
+    std::shared_ptr<FileTableSnapshot> new_snap;
+    if (!active->shards.empty() && !active->shards.front().stores_paths())
+        new_snap = build_pathless_snapshot(*active, snap_keyring, nullptr, nullptr);
+    if (!new_snap) {
+        std::vector<CompactEnvelopeData> shards;
+        shards.reserve(active->shards.size());
+        for (const auto& sh : active->shards) {
+            Key32 k{};
+            if (!snap_keyring.get_key(sh.key_id, k)) continue;
+            CompactEnvelopeData data;
+            if (!open_shard_compact(sh, active->pack_table, k, data)) continue;
+            shards.push_back(std::move(data));
+        }
 
-    // Pure chunk-location rebind: manifest content did not change, so skip recomputing content hashes.
-    auto new_snap = build_snapshot_from_shards(shards, nullptr, nullptr);
+        // Pure chunk-location rebind: manifest content did not change, so skip recomputing content hashes.
+        new_snap = build_snapshot_from_shards(shards, nullptr, nullptr);
+    }
     if (new_snap) new_snap->mapping_hash = file_mapping_hash(*active);
     if (!new_snap) return false;
 
@@ -1141,6 +1277,19 @@ bool CasVfs::current_envelope_content_hash(uint32_t key_id, Hash32& out) const {
     if (it == current_envelope_content_hashes_.end()) return false;
     out = it->second;
     return true;
+}
+
+static FileId single_file_selector(const SyncFilter& filter) {
+    return filter.file_ids.size() == 1 && filter.tags.empty() && filter.virtual_paths.empty() &&
+           filter.locked_key_ids.empty() ? filter.file_ids.front() : kInvalidFileId;
+}
+
+static const EnvelopeShard* shard_for_id(const Manifest& m, FileId id) {
+    auto it = std::upper_bound(m.shards.begin(), m.shards.end(), id,
+        [](FileId value, const EnvelopeShard& sh) { return value < sh.first_file_id; });
+    if (it == m.shards.begin()) return nullptr;
+    --it;
+    return id - it->first_file_id < it->file_count ? &*it : nullptr;
 }
 
 static bool valid_file_selectors(const Manifest& m, const SyncFilter& filter, std::string* why) {
@@ -1280,6 +1429,16 @@ const std::vector<CompactEnvelopeData>* CasVfs::activation_shards_locked(
             if (!keyring_.has_key(sh.key_id)) opened.locked_keys.insert(sh.key_id);
         }
         if (!plan->envelopes.empty() || merged.shards.empty()) return &plan->envelopes;
+    } else if (!merged.shards.empty() && !merged.shards.front().stores_paths()) {
+        bool unlocked = false;
+        for (const auto& sh : merged.shards) {
+            if (keyring_.has_key(sh.key_id)) unlocked = true;
+            else opened.locked_keys.insert(sh.key_id);
+        }
+        if (unlocked) {
+            opened.stream = &merged;
+            return &opened.shards;
+        }
     } else {
         for (const auto& sh : merged.shards) {
             Key32 key{};
@@ -1353,9 +1512,12 @@ bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
     // touching disk or mutating mounted state.
     std::map<uint32_t, Hash32> env_hashes;
     std::string dup_path;
-    auto snap = build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
+    auto snap = opened.stream
+        ? build_pathless_snapshot(*opened.stream, keyring_, &env_hashes, why)
+        : build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
     if (snap) snap->mapping_hash = file_mapping_hash(merged);
     if (!snap) {
+        if (opened.stream) return false;
         return fail("manifest contains duplicate virtual_path across shards: " + dup_path);
     }
 
@@ -1502,9 +1664,15 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
 
     std::map<uint32_t, Hash32> env_hashes;
     std::string dup_path;
-    auto snap = build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
+    auto snap = opened.stream
+        ? build_pathless_snapshot(*opened.stream, keyring_, &env_hashes, why)
+        : build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
     if (snap) snap->mapping_hash = file_mapping_hash(merged);
     if (!snap) {
+        if (opened.stream) {
+            if (out_err_code) *out_err_code = CASVFS_ERR_CRYPTO;
+            return false;
+        }
         return fail(CASVFS_ERR_CORRUPT,
                     "manifest contains duplicate virtual_path across shards: " + dup_path);
     }
@@ -1657,7 +1825,7 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     std::shared_ptr<TargetPlanCache>& cache_slot,
     std::shared_ptr<const ResolvedTargetCache>& resolved_slot,
     std::mutex& cache_mu,
-    std::string* why) const {
+    std::string* why, FileId only) const {
     auto fail = [&](std::string msg) -> std::shared_ptr<TargetPlanCache> {
         if (why) *why = std::move(msg);
         return nullptr;
@@ -1677,7 +1845,10 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
             cache_slot->tip_version == tip_ver &&
             cache_slot->shard_count == target.base.shards.size() &&
             cache_slot->patch_count == target.patches.size() &&
-            cache_slot->keyring_digest == keyring_digest) {
+            cache_slot->keyring_digest == keyring_digest &&
+            (cache_slot->first_id == kInvalidFileId ||
+             (only != kInvalidFileId && only >= cache_slot->first_id &&
+              only - cache_slot->first_id < cache_slot->id_count))) {
             return cache_slot;
         }
     }
@@ -1696,8 +1867,19 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     built->resolved       = std::move(resolved);
 
     const Manifest& merged_m = built->merged_manifest();
-    built->envelopes.reserve(merged_m.shards.size());
-    for (const auto& sh : merged_m.shards) {
+    auto begin = merged_m.shards.begin();
+    auto end = merged_m.shards.end();
+    if (only != kInvalidFileId) {
+        const auto* sh = shard_for_id(merged_m, only);
+        if (!sh) return fail("FileId outside the target's mapping");
+        built->first_id = sh->first_file_id;
+        built->id_count = sh->file_count;
+        begin += sh - merged_m.shards.data();
+        end = begin + 1;
+    }
+    built->envelopes.reserve(end - begin);
+    for (auto it = begin; it != end; ++it) {
+        const auto& sh = *it;
         Key32 k{};
         if (!keyring_.get_key(sh.key_id, k)) continue;
         CompactEnvelopeData data;
@@ -1739,7 +1921,7 @@ std::shared_ptr<TargetPlanCache> CasVfs::get_or_build_plan_cache_locked(
     {
         std::lock_guard<std::mutex> cg(cache_mu);
         cache_slot = built;
-        built->resolved->remember_plan(built);
+        if (only == kInvalidFileId) built->resolved->remember_plan(built);
     }
     return built;
 }
@@ -1782,7 +1964,17 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
     std::vector<std::pair<Hash32, uint32_t>> new_hints;
 
     std::unordered_set<std::string> seen_paths;
-    for (const auto& sh : merged.shards) {
+    auto begin = merged.shards.begin();
+    auto end = merged.shards.end();
+    const auto only = single_file_selector(filter);
+    if (only != kInvalidFileId) {
+        const auto* sh = shard_for_id(merged, only);
+        if (!sh) return missing;
+        begin += sh - merged.shards.data();
+        end = begin + 1;
+    }
+    for (auto it = begin; it != end; ++it) {
+        const auto& sh = *it;
         Key32 key{};
         if (!keyring_.get_key(sh.key_id, key)) {
             const bool take_locked =
@@ -1987,7 +2179,8 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
     if (!in_update_session()) return fail("update session is not active");
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
-    auto cache = get_or_build_plan_cache_locked(target, cache_slot, resolved_slot, cache_mu, why);
+    auto cache = get_or_build_plan_cache_locked(target, cache_slot, resolved_slot, cache_mu, why,
+                                                single_file_selector(filter));
     if (!cache || !valid_file_selectors(cache->merged_manifest(), filter, why)) return {};
 
     // Query the warm TargetPlanCache.
@@ -2141,6 +2334,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
     // named in locked_key_ids). Deleted locked files are already absent from merged_manifest.
     const Manifest& merged_m = cache->merged_manifest();
     for (const auto& sh : merged_m.shards) {
+        if (has_selector && locked_wanted.empty()) break;
         Key32 key{};
         if (keyring_.get_key(sh.key_id, key)) continue;
         if (has_selector && locked_wanted.find(sh.key_id) == locked_wanted.end()) continue;
@@ -2359,23 +2553,7 @@ bool CasVfs::commit_downloaded_chunks(const std::vector<VolumeStore::PendingChun
             if (table_ && table_->table_generation == hints_gen) {
                 for (const auto& op : patch_ops) {
                     if (op.slot == CompactFileRecord::kEmptyChunks) continue;
-                    if ((op.slot & CompactChunkRef::kMissingBit) != 0) {
-                        const uint32_t midx = op.slot & ~CompactChunkRef::kMissingBit;
-                        const auto mit = table_->missing_to_loc.find(midx);
-                        if (mit != table_->missing_to_loc.end()) {
-                            table_->set_loc(mit->second, true, op.is_seed,
-                                            op.rec.vol_id, op.rec.offset, op.rec.comp_len);
-                        } else {
-                            const uint32_t loc_idx = static_cast<uint32_t>(table_->chunk_locs.size());
-                            table_->chunk_locs.push_back(CompactChunkLoc{});
-                            table_->set_loc(loc_idx, true, op.is_seed,
-                                            op.rec.vol_id, op.rec.offset, op.rec.comp_len);
-                            table_->missing_to_loc[midx] = loc_idx;
-                        }
-                    } else if (op.slot < table_->chunk_locs.size()) {
-                        table_->set_loc(op.slot, true, op.is_seed,
-                                        op.rec.vol_id, op.rec.offset, op.rec.comp_len);
-                    }
+                    table_->bind_download(op.slot, op.is_seed, op.rec);
                 }
                 if (all_covered && table_->bound_commit_epoch == prev_epoch) {
                     table_->bound_commit_epoch = new_epoch;
@@ -2938,24 +3116,7 @@ bool CasVfs::commit_for_target_with_cache(
                     if (table_ && table_->table_generation == hints_gen) {
                         for (const auto& op : patch_ops) {
                             if (op.slot == CompactFileRecord::kEmptyChunks) continue;
-                            if ((op.slot & CompactChunkRef::kMissingBit) != 0) {
-                                const uint32_t midx = op.slot & ~CompactChunkRef::kMissingBit;
-                                const auto mit = table_->missing_to_loc.find(midx);
-                                if (mit != table_->missing_to_loc.end()) {
-                                    table_->set_loc(mit->second, true, op.is_seed,
-                                                    op.rec.vol_id, op.rec.offset, op.rec.comp_len);
-                                } else {
-                                    const uint32_t loc_idx =
-                                        static_cast<uint32_t>(table_->chunk_locs.size());
-                                    table_->chunk_locs.push_back(CompactChunkLoc{});
-                                    table_->set_loc(loc_idx, true, op.is_seed,
-                                                    op.rec.vol_id, op.rec.offset, op.rec.comp_len);
-                                    table_->missing_to_loc[midx] = loc_idx;
-                                }
-                            } else if (op.slot < table_->chunk_locs.size()) {
-                                table_->set_loc(op.slot, true, op.is_seed,
-                                                op.rec.vol_id, op.rec.offset, op.rec.comp_len);
-                            }
+                            table_->bind_download(op.slot, op.is_seed, op.rec);
                         }
                         if (all_covered && table_->bound_commit_epoch == prev_epoch) {
                             table_->bound_commit_epoch = new_epoch;
@@ -3420,7 +3581,7 @@ uint64_t CasVfs::file_missing_bytes(FileRef file) const {
                     clen = miss_clen;
                 } else if (!table_->chunk_locs[loc_idx].is_present()) {
                     is_miss = true;
-                    clen = table_->chunk_locs[loc_idx].comp_len;
+                    clen = table_->stored_length(loc_idx);
                 }
                 if (!is_miss) return;
                 if (already_counted(loc_or_miss)) return;

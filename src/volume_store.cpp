@@ -529,10 +529,14 @@ bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
     return pread_handle(*slot, offset, dst, len, vol_id);
 }
 
-void VolumeStore::invalidate_read_handles() const {
+void VolumeStore::release_read_mappings() const {
 #if !defined(_WIN32)
     if (mappings_) mappings_->invalidate();
 #endif
+}
+
+void VolumeStore::invalidate_read_handles() const {
+    release_read_mappings();
     // Bumping the generation is what makes every cached handle stale; clearing the map drops the
     // cache's references. Neither closes a descriptor that a reader still holds: ReadHandle's
     // destructor does that when the last reference goes, which is the whole point of caching

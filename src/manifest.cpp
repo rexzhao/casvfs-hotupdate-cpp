@@ -1347,49 +1347,51 @@ Hash32 compute_compact_envelope_content_hash(uint32_t key_id,
                b.env->file_path(b.env->files[b.file_idx]);
     });
 
-    Blake3Hasher h;
-    HashDomain(h, kEnvelopeContentHashDomain);
-    HashU32(h, key_id);
-    HashU64(h, static_cast<uint64_t>(sorted.size()));
+    CompactContentHasher digest(key_id, sorted.size());
+    for (const auto& ref : sorted) digest.append(*ref.env, ref.file_idx);
+    return digest.hash.finalize();
+}
 
-    std::vector<std::string_view> tags;
-    for (const auto& ref : sorted) {
-        const auto& env = *ref.env;
-        const auto& f   = env.files[ref.file_idx];
-        if (!env.stores_paths && ref.file_idx == 0) HashBytes(h, env.path_hash.data(), env.path_hash.size());
-        HashString(h, env.file_path(f));
-        HashU64(h, f.raw_size);
+CompactContentHasher::CompactContentHasher(uint32_t key_id, uint64_t count) {
+    HashDomain(hash, kEnvelopeContentHashDomain);
+    HashU32(hash, key_id);
+    HashU64(hash, count);
+}
 
-        tags.clear();
-        if (f.tag_count == 0) {
-            tags.emplace_back(kDefaultTag);
-        } else {
-            tags.reserve(f.tag_count);
-            for (uint16_t j = 0; j < f.tag_count; ++j) {
-                tags.emplace_back(env.tag_names[env.tag_indices[f.tag_begin + j]]);
-            }
-            std::sort(tags.begin(), tags.end());
-            tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+void CompactContentHasher::append(const CompactEnvelopeData& env, uint32_t file_idx) {
+    auto& h = hash;
+    const auto& f = env.files[file_idx];
+    if (!env.stores_paths && file_idx == 0) HashBytes(h, env.path_hash.data(), env.path_hash.size());
+    HashString(h, env.file_path(f));
+    HashU64(h, f.raw_size);
+
+    tags.clear();
+    if (f.tag_count == 0) {
+        tags.emplace_back(kDefaultTag);
+    } else {
+        tags.reserve(f.tag_count);
+        for (uint16_t j = 0; j < f.tag_count; ++j) {
+            tags.emplace_back(env.tag_names[env.tag_indices[f.tag_begin + j]]);
         }
-        HashU32(h, static_cast<uint32_t>(tags.size()));
-        for (const auto& t : tags) HashString(h, t);
-
-        HashU32(h, f.chunk_count);
-        uint64_t raw_offset = 0;
-        const auto& plan = *env.download_plan;
-        for (uint32_t j = 0; j < f.chunk_count; ++j) {
-            const auto& rc = env.chunks[f.chunk_begin + j];
-            const auto& dp = plan[rc.plan_pos];
-            HashBytes(h, dp.chunk_id.data(), dp.chunk_id.size());
-            HashU64(h, raw_offset);
-            HashU32(h, rc.raw_len);
-            HashU32(h, dp.comp_len);
-            HashU8(h, rc.flags);
-            raw_offset += rc.raw_len;
-        }
+        std::sort(tags.begin(), tags.end());
+        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
     }
+    HashU32(h, static_cast<uint32_t>(tags.size()));
+    for (const auto& t : tags) HashString(h, t);
 
-    return h.finalize();
+    HashU32(h, f.chunk_count);
+    uint64_t raw_offset = 0;
+    const auto& plan = *env.download_plan;
+    for (uint32_t j = 0; j < f.chunk_count; ++j) {
+        const auto& rc = env.chunks[f.chunk_begin + j];
+        const auto& dp = plan[rc.plan_pos];
+        HashBytes(h, dp.chunk_id.data(), dp.chunk_id.size());
+        HashU64(h, raw_offset);
+        HashU32(h, rc.raw_len);
+        HashU32(h, dp.comp_len);
+        HashU8(h, rc.flags);
+        raw_offset += rc.raw_len;
+    }
 }
 
 Hash32 compute_view_content_hash(const std::map<uint32_t, Hash32>& envelope_hashes) {

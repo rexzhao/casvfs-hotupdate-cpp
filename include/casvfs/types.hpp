@@ -69,9 +69,14 @@ struct PackVolumeEntry {
 // a SyncFilter. That keeps the plan a pure location table.
 struct DownloadPlanEntry {
     Hash32   chunk_id{};        // BLAKE3(stored bytes)
-    uint32_t remote_pack_idx = 0; // index into Manifest::pack_table
     uint64_t remote_offset   = 0;
+    uint32_t remote_pack_idx = 0; // index into Manifest::pack_table
     uint32_t comp_len        = 0;
+
+    // Keep the public initializer order while avoiding padding around remote_offset.
+    DownloadPlanEntry() = default;
+    DownloadPlanEntry(const Hash32& id, uint32_t pack = 0, uint64_t offset = 0, uint32_t len = 0)
+        : chunk_id(id), remote_offset(offset), remote_pack_idx(pack), comp_len(len) {}
 };
 
 // Manifest wire format ("CMNF"). Only this version is read; anything else is reported as a

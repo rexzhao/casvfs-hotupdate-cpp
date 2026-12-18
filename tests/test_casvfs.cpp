@@ -4255,6 +4255,42 @@ int run_cli(const std::string& exe, const std::vector<std::string>& args,
 
 } // namespace
 
+void test_packed_locations_and_rebinding() {
+    static_assert(sizeof(CompactChunkLoc) == 8);
+    FileTableSnapshot table;
+    const auto missing = CompactChunkRef::kMissingBit;
+    table.missing_slots.push_back(kMaxChunkCipherBytes);
+    uint32_t index = 0, length = 0;
+    check(!table.resolve_chunk_slot(missing, index, length) && length == kMaxChunkCipherBytes,
+          "initial missing length");
+
+    auto verify = [&](IndexRecord rec, bool seed) {
+        table.bind_download(missing, seed, rec);
+        check(table.resolve_chunk_slot(missing, index, length) && index == 0 &&
+              table.chunk_locs.size() == 1, "reuse bound location");
+        bool present, actual_seed;
+        uint32_t volume;
+        uint64_t offset;
+        table.resolve_loc(index, present, actual_seed, volume, offset, length);
+        check(present && actual_seed == seed && volume == rec.vol_id && offset == rec.offset &&
+              length == rec.comp_len && table.stored_length(index) == length, "packed location");
+        table.chunk_locs[index].mark_missing();
+        check(!table.chunk_locs[index].is_present() && table.stored_length(index) == rec.comp_len,
+              "GC lost stored length");
+    };
+    verify({0, (1ull << 28) - 1, (1u << 22) - 1}, false);
+    verify({UINT32_MAX, (1ull << 45) + 11, 55}, true);
+    verify({9, 1ull << 61, kMaxChunkCipherBytes}, false);
+    verify({11, 0, 1u << 22}, true);
+    verify({0, 0, 64}, false);
+    check(table.loc_overflow.empty(), "obsolete overflow not removed");
+    for (uint32_t i = 0; i < 4100; ++i) verify({i, 9, 64}, false);
+    check(!table.loc_overflow.empty(), "expected overflow after 4095 segments");
+    verify({0, 0, 64}, true);
+    check(table.loc_overflow.empty(), "overflow to inline relocation");
+    std::cout << "[PASS] test_packed_locations_and_rebinding\n";
+}
+
 void test_versioned_file_ids() {
     const auto root = test_temp_root() / "casvfs_versioned_ids";
     fs::remove_all(root);
@@ -4311,6 +4347,33 @@ void test_versioned_file_ids() {
         filter.file_ids = {1};
         {
             CasVfs::UpdateSessionGuard session(v);
+            ReleaseTarget target{};
+            target.base = a;
+            std::shared_ptr<TargetPlanCache> cache;
+            std::shared_ptr<const ResolvedTargetCache> resolved;
+            std::mutex mu;
+            auto query = [&](const SyncFilter& sel) {
+                err.clear();
+                return v.build_range_sync_plan_cached(target, cache, resolved, mu, sel, {}, &err);
+            };
+            check(!query(filter).empty() && cache && cache->envelopes.size() == 1 &&
+                  cache->envelopes[0].key_id == 7 && !resolved->decoded_plan(), "partial ID cache");
+            const auto partial = cache;
+            check(!query(filter).empty() && cache == partial, "reuse same shard");
+            v.remove_key(7);
+            check(query(filter).empty() && err.empty() && cache->envelopes.empty(),
+                  "revoked key reused cached shard");
+            v.add_key(7, Key32{99});
+            check(query(filter).empty() && !err.empty(), "wrong key accepted by ID plan");
+            SyncFilter other;
+            other.file_ids = {0};
+            check(!query(other).empty() && err.empty(), "ID plan opened unrelated shard");
+            check(query({}).empty() && !err.empty(), "partial plan reused as complete plan");
+            v.add_key(7, event);
+            check(!query({}).empty() && cache->envelopes.size() == 2 &&
+                  resolved->decoded_plan() == cache, "upgrade to full plan");
+            v.trim_memory();
+            check(v.in_update_session(), "trim ended active session");
             std::vector<VolumeStore::PendingChunk> batch;
             for (const auto& range : v.build_range_sync_plan(a, filter)) {
                 const auto pack = read_file(cdn / "pack" / (pack_hash_hex(range.remote_pack_hash) + ".bin"));
@@ -4325,6 +4388,20 @@ void test_versioned_file_ids() {
         std::vector<uint8_t> got(payload.size());
         check(old_handle && v.read_at(*old_handle, 0, got.data(), got.size()) == 1024 &&
               got == payload && !v.is_file_ready(0u), "ID read");
+        check(v.cache().current_bytes() == payload.size(), "expected cached chunk");
+        v.set_cache_capacity(0);
+        check(!v.cache().current_bytes() &&
+              v.read_at(*old_handle, 0, got.data(), got.size()) == 1024 &&
+              !v.cache().current_bytes(), "disable plaintext cache");
+        v.set_cache_capacity(payload.size());
+        check(v.read_at(*old_handle, 0, got.data(), got.size()) == 1024 &&
+              v.cache().current_bytes() == payload.size(), "resume plaintext cache");
+        v.trim_memory();
+        check(!v.cache().current_bytes() && v.resolve_file_id("event/a.bundle") == 1 &&
+              v.read_at(*old_handle, 0, got.data(), got.size()) == 1024 && got == payload,
+              "trim invalidated index or handle");
+        v.clear_read_cache();
+        check(!v.cache().current_bytes(), "clear read cache");
         write_file(input / "b.bin", {1});
         o.version = 2;
         o.previous_manifests = {a};
@@ -4388,6 +4465,10 @@ void test_versioned_file_ids() {
         check(plan && casvfs_plan_add_file_id(plan, 0) == CASVFS_OK &&
               casvfs_plan_build(plan, &ranges, nullptr) == CASVFS_OK && ranges == 1,
               "ID cached download plan");
+        casvfs_target_release_cache(t);
+        check(casvfs_set_cache_capacity(engine, 0) == CASVFS_OK &&
+              casvfs_clear_read_cache(engine) == CASVFS_OK && casvfs_trim_memory(engine) == CASVFS_OK &&
+              casvfs_plan_range_count(plan) == 1, "trim discarded live C plan");
         casvfs_plan_destroy(plan);
         casvfs_target_destroy(t);
         check(casvfs_end_update_session(engine) == CASVFS_OK, "ID plan close");
@@ -10866,7 +10947,7 @@ void test_front_coded_paths_edge_cases() {
 }
 
 // High-frequency small-granularity runtime downloads:
-//   - Incremental rebind via missing_to_loc (plan -> commit -> ready -> GC -> re-download)
+//   - Incremental rebind via missing slots (plan -> commit -> ready -> GC -> re-download)
 //   - Off-lock fallback rebind when chunks commit without a prior plan (concurrent readers stay safe)
 //   - casvfs_target COW safety when add_patch mutates a target shared with an unbuilt plan
 void test_incremental_rebind_and_offlock_fallback() {
@@ -10960,7 +11041,7 @@ void test_incremental_rebind_and_offlock_fallback() {
               got == *pair.second, "read incrementally bound file mismatch");
     }
 
-    // 2. GC keeping main + stream_a must keep s/a.bin (via missing_to_loc!) and reclaim s/b.bin.
+    // 2. GC keeping main + stream_a must keep s/a.bin (via its rebound slot!) and reclaim s/b.bin.
     SyncFilter keep{};
     keep.tags = {"main", "stream_a"};
     vfs.run_gc(0.1, 10, keep);
@@ -20617,6 +20698,7 @@ int main() {
     test_crypto_vectors();
     test_fastcdc_and_codec();
     test_end_to_end_lifecycle();
+    test_packed_locations_and_rebinding();
     test_versioned_file_ids();
     test_chunk_storage_modes();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();

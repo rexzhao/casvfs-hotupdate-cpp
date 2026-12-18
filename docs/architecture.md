@@ -70,6 +70,24 @@ same version and mapping may retain that hash. Use the manifest hash for byte id
 For cached IDs use `vfs.open(FileRef(id, &mapping))` or `casvfs_open_by_id_checked`.
 A successful mount with a different mapping detaches the optional path index.
 
+### Mounting and rebinding
+
+Pathless mounts can decode shards in FileId order while hashing each key group and binding
+files to the snapshot. Publication follows validation. A single-ID plan can resolve and cache
+one shard by ordinal range. Its cache is scoped to the target, keyring and shard. Only complete
+plans can supply decoded data to activation or tag filtering.
+
+The common 8-byte location encodes a 28-bit offset within a 256 MiB segment, 22-bit length,
+12-bit segment slot and two state bits. Exceptional locations use a separate overflow table.
+Missing slots initially hold stored lengths. On delivery the high bit identifies a location
+index that survives GC relocation and redownload.
+
+Use `casvfs_set_cache_capacity` to resize the plaintext LRU immediately. Zero disables it,
+whereas zero at engine creation retains the 32 MiB default. `casvfs_clear_read_cache` keeps
+the budget. `casvfs_trim_memory` also drops idle mappings and asks the process allocator to
+release unused pages on glibc and Android API 28+. Reserve it for memory pressure. Release
+the target's decoded cache separately with `casvfs_target_release_cache`.
+
 ## Mobile reads and Android seeds
 
 Select `Auto`, `Pread`, or `Mmap` through `VfsConfig::reads` or `casvfs_create_with_options`.

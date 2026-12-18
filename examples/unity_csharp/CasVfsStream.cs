@@ -57,6 +57,19 @@ namespace CasVfs
         private readonly uint _fileId;
         private string Name => _path ?? ("FileId " + _fileId);
 
+        public static void SetCacheCapacity(IntPtr engine, uint bytes) =>
+            Native.ThrowIfFailed(Native.casvfs_set_cache_capacity(engine, (UIntPtr)bytes), "set_cache_capacity");
+
+        public static void ClearReadCache(IntPtr engine) =>
+            Native.ThrowIfFailed(Native.casvfs_clear_read_cache(engine), "clear_read_cache");
+
+        /// <summary>For memory pressure. May ask the process allocator to return unused pages.</summary>
+        public static void TrimMemory(IntPtr engine) =>
+            Native.ThrowIfFailed(Native.casvfs_trim_memory(engine), "trim_memory");
+
+        public static void ReleaseTargetCache(IntPtr target) =>
+            Native.casvfs_target_release_cache(target);
+
         public static void LoadFileIndex(IntPtr engine, byte[] index)
         {
             if (index == null) throw new ArgumentNullException(nameof(index));

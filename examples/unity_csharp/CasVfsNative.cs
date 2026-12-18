@@ -157,6 +157,18 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_destroy(IntPtr engine);
 
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_set_cache_capacity(IntPtr engine, UIntPtr bytes);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_clear_read_cache(IntPtr engine);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int casvfs_trim_memory(IntPtr engine);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void casvfs_target_release_cache(IntPtr target);
+
         // Fixed-size byte[] arguments are checked before the call. The native side writes exactly
         // the declared number of bytes, so a short array is not a clean failure at the boundary -
         // it is an overwrite of whatever follows it in the GC heap.

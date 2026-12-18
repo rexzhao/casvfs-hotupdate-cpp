@@ -30,6 +30,10 @@ namespace CasVfs.Tests
             Check(CasVfsStream.MissingBytes(engine, id) == 0);
             using (var stream = new CasVfsStream(engine, id, hash))
             {
+                CasVfsStream.SetCacheCapacity(engine, 0);
+                CasVfsStream.ClearReadCache(engine);
+                CasVfsStream.TrimMemory(engine);
+                CasVfsStream.SetCacheCapacity(engine, 16u << 20);
                 var bytes = new byte[expected.Length];
                 Check(stream.Read(bytes, 0, bytes.Length) == bytes.Length);
                 for (int i = 0; i < bytes.Length; ++i) Check(bytes[i] == expected[i]);

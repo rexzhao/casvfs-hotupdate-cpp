@@ -387,6 +387,33 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
     }
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_set_cache_capacity(casvfs_engine_t* engine, size_t bytes) {
+    ErrorScope scope;
+    if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL");
+    CASVFS_GUARD_BEGIN
+        engine->impl->set_cache_capacity(bytes);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_clear_read_cache(casvfs_engine_t* engine) {
+    ErrorScope scope;
+    if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL");
+    CASVFS_GUARD_BEGIN
+        engine->impl->clear_read_cache();
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_trim_memory(casvfs_engine_t* engine) {
+    ErrorScope scope;
+    if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL");
+    CASVFS_GUARD_BEGIN
+        engine->impl->trim_memory();
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
 CASVFS_API void CASVFS_CALL casvfs_destroy(casvfs_engine_t* engine) {
     ErrorScope scope;
     if (engine == nullptr) return;

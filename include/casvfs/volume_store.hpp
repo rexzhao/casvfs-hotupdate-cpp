@@ -80,6 +80,7 @@ public:
     // hash-based lookups, commits or GC transparently reload local_index.bin on demand.
     // Direct reads via read_chunk_by_loc() never trigger a reload.
     void unload_index();
+    void release_read_mappings() const;
     // Eagerly loads local_index.bin (and seed/local_index.bin if configured). Returns false if
     // an existing index file on disk cannot be parsed.
     bool ensure_index_loaded() const;
