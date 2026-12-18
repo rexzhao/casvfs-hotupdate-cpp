@@ -50,10 +50,41 @@ refuse a release the runtime serves. They are for tooling and inspection, not fo
 | **Streaming VFS and LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`, a thread-safe byte-budgeted plaintext LRU (32 MB default), HTTP-Range coalescing plans, graceful EOF truncation, and `extract_to_file` on demand |
 | **Volume garbage collection** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact, marked **per shard**: unlocked shards are judged by the filter, shards that cannot be authenticated stay live wholesale (that shard only — nothing else is implicated). `DeadRatio==100%` updates the index before deleting, `>35%` relocates live chunks with a per-run volume cap |
 | **Keyless shard patch** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4: one shard-delta patch covering every `key_id`. **Building, rolling up and client-side merge-to-disk need no key at all** — no decryption, no re-encryption, and no plaintext tombstones (a deleted file is simply absent from every shard). Unchanged shards are matched by a 16 B content identity `ShardKey16`; a merge enforces `BLAKE3 == target_manifest_blake3`, so the result is byte-identical to the server's full `CMNF` fmt 13 pack. Read/apply lives in `patch.cpp`, building in `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | Internal symbols hidden; exactly 55 `CASVFS_API` entry points (including `casvfs_activate_target_persist`, keyless `casvfs_target_manifest`, and the 5 external materialization entry points). Download plans are an opaque `casvfs_plan_t`: the host gets "which volume, which ranges" and hands bytes back; slicing and verification stay inside the library |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | Internal symbols hidden; exactly 58 `CASVFS_API` entry points (including `casvfs_activate_target_persist`, keyless `casvfs_target_manifest`, and the 5 external materialization entry points). Download plans are an opaque `casvfs_plan_t`: the host gets "which volume, which ranges" and hands bytes back; slicing and verification stay inside the library |
 | **CLI toolchain** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **Read-only seed layer** | `VolumeStore`'s `seed_dir`; `casvfs_create_with_seed` | A store shipped inside the game package mounts read-only underneath the writable one. Existing chunks are read in place, never copied; a newer seed takes over the mount, and `gc` reclaims hot-update residue it superseded |
 | **Content transform plugin** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | Before packing, source files go to a shared library loaded at run time (`casvfs_transform.dll` / `libcasvfs_transform.so` next to the CLI) that decides what bytes are stored. Without it, files are packed verbatim. What to transform is project-specific and does not live in this repository |
+
+## Mobile reads and Android seeds
+
+Select `Auto`, `Pread`, or `Mmap` through `VfsConfig::reads` or `casvfs_create_with_options`.
+Auto enables read-only mappings on Android and iOS. Linux supports explicit Mmap. Windows uses
+`ReadFile`. Eligible reads include seed volumes and direct plaintext Raw reads from sealed
+volumes. The append target uses positional reads. Verification, decryption and decoding still apply.
+Each engine defaults to 16 MiB windows aligned to the system page size and a 64 MiB mapping budget.
+Resident memory depends on page use and reclamation. A failed mapping or a busy cache falls back
+to positional reads. Keep seeds immutable and never externally truncate a mapped volume.
+
+For Unity, put `local_index.bin`, `vol_*.dat` and optionally `current_manifest.bin` in
+`Assets/StreamingAssets/seed/`. Call this on the Unity main thread using the relative prefix
+`seed`. The StreamingAssets URL is unsuitable here. Omit the initial key array for a plaintext seed.
+
+```csharp
+#if UNITY_ANDROID && !UNITY_EDITOR
+var engine = Native.CreateWithAndroidSeed(
+    UnityEngine.Application.persistentDataPath + "/casvfs", "seed",
+    0, UIntPtr.Zero, new Native.ReadOptions(), keys);
+#endif
+```
+
+Configure Android `noCompress` for `dat` to make volumes directly addressable by descriptor, offset
+and length. ZIP-compressed entries use `AAsset_seek64` and `AAsset_read`, which may repeatedly
+inflate data on random access. Chunk-level zstd is independent. Use `ensure_external` for files
+that require an OS path in writable storage. Extracted seeds still use the normal directory API.
+Unity's `CasVfsStream.Read(byte[], offset, count)` pins the destination for the synchronous call.
+Use `Read(IntPtr dst, int count)` for existing native buffers or `ReadAt(long position, IntPtr dst, int count)`
+to preserve the stream position. See the [Unity examples](../examples/README.md#unity_csharp--pinvoke-and-a-stream)
+for pointer lifetimes and the optional `NativeArray<byte>` extensions.
 
 ## Library layering
 
@@ -63,5 +94,5 @@ refuse a release the runtime serves. They are for tooling and inspection, not fo
 | `casvfs_static` | The above plus `fastcdc` `ingest` `patch_build` | CLI, tests, the packing machine |
 
 The client does not pack, so neither the chunker nor the ingest pipeline goes into the `.so`.
-Verified on the build output: the runtime `.so` exports the 55 declared `CASVFS_API` entry points and
+Verified on the build output: the runtime `.so` exports the 58 declared `CASVFS_API` entry points and
 zero offline symbols.

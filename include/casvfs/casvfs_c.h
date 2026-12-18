@@ -89,6 +89,29 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_keys(
     const casvfs_key_t* keys,
     size_t key_count);
 
+enum { CASVFS_READ_AUTO = 0, CASVFS_READ_PREAD = 1, CASVFS_READ_MMAP = 2 };
+
+/* Zero-init for defaults (Auto, 16 MiB windows, 64 MiB per engine).
+ * Android only: supply both JavaVM* and an AssetManager jobject on a JNI-attached
+ * thread to read seed_dir relative to assets/. The engine retains a global ref.
+ * Leave both NULL for ordinary filesystem paths on all platforms. */
+typedef struct casvfs_read_options {
+    int backend;
+    size_t mmap_window_bytes;
+    size_t mmap_cache_bytes;
+    void* android_java_vm;
+    void* android_asset_manager;
+} casvfs_read_options_t;
+
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes,
+    const casvfs_key_t* keys,
+    size_t key_count,
+    const casvfs_read_options_t* options);
+
 /* Releases the engine and everything it owns.
  *
  * Threading contract, stated because it cannot be enforced without reference counting every handle

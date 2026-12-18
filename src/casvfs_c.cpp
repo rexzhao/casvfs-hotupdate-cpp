@@ -10,6 +10,9 @@
 #include <memory>
 #include <mutex>
 #include <unordered_set>
+#if defined(__ANDROID__)
+#include <android/asset_manager_jni.h>
+#endif
 
 struct casvfs_plan; // defined below; the engine only holds pointers
 
@@ -251,6 +254,25 @@ casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
 
 } // namespace
 
+#if defined(__ANDROID__)
+static std::shared_ptr<AAssetManager> retain_android_assets(const casvfs_read_options_t& opts) {
+    auto* vm = static_cast<JavaVM*>(opts.android_java_vm);
+    JNIEnv* env = nullptr;
+    if (!vm || !opts.android_asset_manager ||
+        vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return {};
+    jobject ref = env->NewGlobalRef(static_cast<jobject>(opts.android_asset_manager));
+    if (!ref) return {};
+    // File handles may keep the VFS alive beyond engine destruction, even on another thread.
+    return std::shared_ptr<AAssetManager>(AAssetManager_fromJava(env, ref), [vm, ref](AAssetManager*) {
+        JNIEnv* current = nullptr;
+        const int rc = vm->GetEnv(reinterpret_cast<void**>(&current), JNI_VERSION_1_6);
+        if (rc == JNI_EDETACHED && vm->AttachCurrentThread(&current, nullptr) != JNI_OK) return;
+        if (current) current->DeleteGlobalRef(ref);
+        if (rc == JNI_EDETACHED) vm->DetachCurrentThread();
+    });
+}
+#endif
+
 extern "C" {
 
 CASVFS_API const char* CASVFS_CALL casvfs_version(void) {
@@ -286,6 +308,18 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_keys(
     size_t lru_cache_bytes,
     const casvfs_key_t* keys,
     size_t key_count) {
+    return casvfs_create_with_options(storage_dir, seed_dir, max_volume_size_bytes,
+                                      lru_cache_bytes, keys, key_count, nullptr);
+}
+
+CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
+    const char* storage_dir,
+    const char* seed_dir,
+    uint64_t max_volume_size_bytes,
+    size_t lru_cache_bytes,
+    const casvfs_key_t* keys,
+    size_t key_count,
+    const casvfs_read_options_t* options) {
     ErrorScope scope;
     if (!storage_dir || storage_dir[0] == '\0') {
         note_failure("storage_dir is NULL or empty");
@@ -297,6 +331,27 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_keys(
     }
     try {
         casvfs::VfsConfig cfg{};
+        if (options) {
+            if (options->backend < CASVFS_READ_AUTO || options->backend > CASVFS_READ_MMAP) {
+                note_failure("invalid read backend");
+                return nullptr;
+            }
+            cfg.reads.backend = static_cast<casvfs::ReadBackend>(options->backend);
+            if (options->mmap_window_bytes) cfg.reads.mmap_window_bytes = options->mmap_window_bytes;
+            if (options->mmap_cache_bytes) cfg.reads.mmap_cache_bytes = options->mmap_cache_bytes;
+            if (options->android_java_vm || options->android_asset_manager) {
+#if defined(__ANDROID__)
+                cfg.reads.android_assets = retain_android_assets(*options);
+                if (!cfg.reads.android_assets) {
+                    note_failure("expected JavaVM and AssetManager on a JNI-attached thread");
+                    return nullptr;
+                }
+#else
+                note_failure("packaged Android assets require Android");
+                return nullptr;
+#endif
+            }
+        }
         cfg.storage_dir     = storage_dir;
         if (seed_dir != nullptr && seed_dir[0] != '\0') cfg.seed_dir = seed_dir;
         cfg.max_volume_size = max_volume_size_bytes > 0

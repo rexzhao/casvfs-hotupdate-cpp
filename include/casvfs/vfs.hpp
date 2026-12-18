@@ -42,8 +42,8 @@ struct VfsConfig {
     std::string storage_dir;
     uint64_t    max_volume_size = kDefaultMaxVolumeSize; // 256MB
     size_t      lru_cache_bytes = 32u * 1024u * 1024u;   // 32MB plaintext cache
-    // Read-only lower layer shipped inside the installer, mounted underneath storage_dir. Last so
-    // that existing brace-initialisation keeps its meaning.
+    // Read-only lower layer shipped inside the installer, mounted underneath storage_dir.
+    // With reads.android_assets, use an assets-relative prefix such as "seed".
     //
     // Two things it buys: a fresh install reads its starter content without copying anything, and
     // a store that was hot-updated to a version the installer now also ships is superseded by it
@@ -58,6 +58,7 @@ struct VfsConfig {
     // Check public chunks against their on-disk frame ID on cache misses. This
     // opts out of direct partial reads. Downloads and scrub always verify IDs.
     bool verify_plaintext_reads = false;
+    ReadOptions reads{};
 };
 
 struct SyncPlanOptions {

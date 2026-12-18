@@ -4329,6 +4329,21 @@ void test_chunk_storage_modes() {
         }
         const auto dir = root / std::to_string(version);
         VfsConfig cfg{dir.string(), 65536, 4u << 20, {}};
+        cfg.reads.backend = ReadBackend::Mmap;
+        cfg.reads.mmap_window_bytes = 64u << 10;
+        cfg.reads.mmap_cache_bytes = 128u << 10;
+#if defined(__linux__)
+        auto check_windows = [&](bool expected) {
+            std::ifstream maps("/proc/self/maps");
+            if (!maps) return;
+            size_t count = 0;
+            std::string line;
+            while (std::getline(maps, line)) {
+                if (line.find("casvfs_storage_modes/4/vol_") != std::string::npos) ++count;
+            }
+            check(expected ? count > 0 && count <= 2 : count == 0, "Unexpected mapping count");
+        };
+#endif
         auto verify = [&](CasVfs& v) {
             auto h = v.open("asset.bin");
             check(h != nullptr, "Keyless or keyed open failed");
@@ -4360,13 +4375,47 @@ void test_chunk_storage_modes() {
                       "Storage mode commit/activation failed");
             }
             verify(v);
-            if (version == 4) check(v.cache().current_bytes() == 0, "Raw data entered LRU");
+            if (version == 4) {
+                check(v.cache().current_bytes() == 0, "Raw data entered LRU");
+#if defined(__linux__)
+                check_windows(true);
+#endif
+                v.run_gc();
+#if defined(__linux__)
+                check_windows(false);
+#endif
+                verify(v);
+            }
         }
         if (version == 4) {
-            CasVfs seeded({(root / "upper").string(), 65536, 1u << 20, cfg.storage_dir});
+            VfsConfig seed_cfg{(root / "upper").string(), 65536, 1u << 20, cfg.storage_dir};
+            seed_cfg.reads = cfg.reads;
+            CasVfs seeded(seed_cfg);
             check(seeded.init(), "Raw seed failed");
             verify(seeded);
             check(seeded.cache().current_bytes() == 0, "Raw seed entered LRU");
+#if defined(__linux__)
+            check_windows(true);
+#endif
+            std::atomic<bool> good{true};
+            auto reader = [&](size_t start) {
+                auto h = seeded.open("asset.bin");
+                std::vector<uint8_t> buf(8192);
+                for (size_t i = 0; i < 250; ++i) {
+                    const size_t pos = (start + i * 65713) % (data.size() - buf.size());
+                    if (!h || seeded.read_at(*h, pos, buf.data(), buf.size()) != 8192 ||
+                        !std::equal(buf.begin(), buf.end(), data.begin() + pos)) good = false;
+                }
+            };
+            std::thread first(reader, 0), second(reader, 12345);
+            reader(67890);
+            first.join();
+            second.join();
+            check(good, "Concurrent window eviction corrupted a read");
+            seed_cfg.reads.mmap_cache_bytes = 1;
+            CasVfs fallback(seed_cfg);
+            check(fallback.init(), "Seed fallback init failed");
+            verify(fallback);
             cfg.verify_plaintext_reads = true;
             CasVfs strict(cfg);
             check(strict.init(), "Strict raw reopen failed");
@@ -4389,7 +4438,12 @@ void test_chunk_storage_modes() {
         check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", out.string(),
                             "--manifest", manifest_path_of(out, 10).string(), "--activate"}, &log, false) == 0,
               "Keyless CLI sync failed");
-        auto* engine = casvfs_create(store.string().c_str(), 65536, 0);
+        casvfs_read_options_t opts{};
+        opts.backend = -1;
+        check(!casvfs_create_with_options(store.string().c_str(), nullptr, 65536, 0, nullptr, 0, &opts),
+              "Invalid read backend accepted");
+        opts.backend = CASVFS_READ_MMAP;
+        auto* engine = casvfs_create_with_options(store.string().c_str(), nullptr, 65536, 0, nullptr, 0, &opts);
         check(engine != nullptr, "Keyless C ABI init failed");
         auto* file = casvfs_open(engine, "asset.bin");
         std::vector<uint8_t> sample(1000);

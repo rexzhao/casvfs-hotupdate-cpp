@@ -28,6 +28,7 @@
     <RestoreRootConfigDirectory>$(MSBuildThisFileDirectory)</RestoreRootConfigDirectory>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="StreamReadTests.cs" />
     <Compile Include="../../examples/unity_csharp/CasVfsNative.cs" Link="CasVfsNative.cs" />
     <Compile Include="../../examples/unity_csharp/CasVfsStream.cs" Link="CasVfsStream.cs" />
   </ItemGroup>

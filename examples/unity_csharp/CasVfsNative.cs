@@ -98,6 +98,49 @@ namespace CasVfs
             public byte[] Key32;
         }
 
+        public enum ReadBackend { Auto, Pread, Mmap }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct ReadOptions
+        {
+            public ReadBackend Backend;
+            public UIntPtr MmapWindowBytes;
+            public UIntPtr MmapCacheBytes;
+            internal IntPtr AndroidJavaVm;
+            internal IntPtr AndroidAssetManager;
+        }
+
+        public static IntPtr casvfs_create_with_options(byte[] storageDir, byte[] seedDir,
+            ulong maxVolumeBytes, UIntPtr cacheBytes, ReadOptions options, params InitialKey[] keys)
+        {
+            if (keys == null) throw new ArgumentNullException(nameof(keys));
+            foreach (var key in keys) RequireBytes(key.Key32, 32, nameof(keys));
+            return casvfs_create_with_options_native(storageDir, seedDir, maxVolumeBytes,
+                cacheBytes, keys, (UIntPtr)keys.Length, ref options);
+        }
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl, EntryPoint = "casvfs_create_with_options")]
+        private static extern IntPtr casvfs_create_with_options_native(byte[] storageDir, byte[] seedDir,
+            ulong maxVolumeBytes, UIntPtr cacheBytes, [In] InitialKey[] keys, UIntPtr keyCount,
+            ref ReadOptions options);
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        // For Assets/StreamingAssets/seed pass "seed", without the jar URL or assets/ prefix.
+        public static IntPtr CreateWithAndroidSeed(string storageDir, string seedDir,
+            ulong maxVolumeBytes, UIntPtr cacheBytes, ReadOptions options, params InitialKey[] keys)
+        {
+            using (var player = new UnityEngine.AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+            using (var activity = player.GetStatic<UnityEngine.AndroidJavaObject>("currentActivity"))
+            using (var assets = activity.Call<UnityEngine.AndroidJavaObject>("getAssets"))
+            {
+                options.AndroidJavaVm = UnityEngine.AndroidJNI.GetJavaVM();
+                options.AndroidAssetManager = assets.GetRawObject();
+                return casvfs_create_with_options(Utf8(storageDir), Utf8(seedDir), maxVolumeBytes,
+                    cacheBytes, options, keys);
+            }
+        }
+#endif
+
         public static IntPtr casvfs_create_with_keys(byte[] storageDir, byte[] seedDir,
             ulong maxVolumeBytes, UIntPtr cacheBytes, params InitialKey[] keys)
         {
@@ -224,6 +267,9 @@ namespace CasVfs
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern long casvfs_read_at(IntPtr engine, IntPtr file, ulong pos, byte[] dst, UIntPtr len);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long casvfs_read_at(IntPtr engine, IntPtr file, ulong pos, IntPtr dst, UIntPtr len);
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_close(IntPtr file);

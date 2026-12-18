@@ -1,6 +1,7 @@
 #include "casvfs/volume_store.hpp"
 #include "compact_index.hpp"
 #include "fs_utf8.hpp"
+#include "seed_io.hpp"
 #include "casvfs/crypto.hpp"
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,11 @@
   #include <cerrno>
   #include <fcntl.h>
   #include <sys/stat.h>
+  #include <sys/mman.h>
+  #include <list>
+  #if defined(__APPLE__)
+    #include <TargetConditionals.h>
+  #endif
   #include <unistd.h>
 #endif
 
@@ -164,14 +170,11 @@ bool parse_volume_filename(const std::string& name, uint32_t& out_id) {
 
 bool parse_index_file_raw(const std::string& path,
                           std::vector<CompactIndexEntry>& out,
-                          Hash32* out_image_hash, size_t& valid_bytes, bool* torn_tail) {
-    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
-    const std::streamoff sz = ifs.tellg();
-    if (sz < 16 || static_cast<uint64_t>(sz) > kMaxIndexFileBytes) return false;
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) return false;
+                          Hash32* out_image_hash, size_t& valid_bytes, bool* torn_tail,
+                          const ReadOptions* seed = nullptr) {
+    std::vector<uint8_t> buf;
+    if (read_image(path, kMaxIndexFileBytes, buf, seed) != ImageLoad::Loaded ||
+        buf.size() < kIndexBlockOverhead) return false;
 
     // A v1 image remains a complete snapshot. Only startup may salvage a torn final
     // delta. Lazy reload and read-only seed loading require the entire file to validate.
@@ -225,12 +228,12 @@ bool parse_index_into_map(const std::string& path, CompactChunkMap& out,
     return out.size() == raw.size();
 }
 
-bool parse_index_into_seed(const std::string& path,
+bool parse_index_into_seed(const std::string& path, const ReadOptions& reads,
                            CompactSeedIndex& out,
                            Hash32* out_image_hash = nullptr) {
     std::vector<CompactIndexEntry> raw;
     size_t valid_bytes = 0;
-    if (!parse_index_file_raw(path, raw, out_image_hash, valid_bytes, nullptr)) return false;
+    if (!parse_index_file_raw(path, raw, out_image_hash, valid_bytes, nullptr, &reads)) return false;
     out.build(std::move(raw));
     return true;
 }
@@ -342,6 +345,95 @@ AtomicReplaceStatus atomic_write_file_status(const std::string& path,
 
 } // namespace
 
+// A mapping never escapes the copy. Only idle windows can be evicted, so the budget
+// also bounds concurrent reads. A busy cache or a failed mapping falls back to pread.
+struct VolumeStore::MappingCache {
+#if !defined(_WIN32)
+    struct Window {
+        std::shared_ptr<ReadHandle> owner;
+        uint64_t start = 0;
+        size_t length = 0;
+        void* data = MAP_FAILED;
+        ~Window() { if (data != MAP_FAILED) ::munmap(data, length); }
+    };
+
+    size_t width = 0, capacity = 0;
+    std::mutex mu;
+    std::list<std::shared_ptr<Window>> windows;
+
+    explicit MappingCache(const ReadOptions& opts) {
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) return;
+        width = opts.mmap_window_bytes / page * page;
+        if (width) capacity = opts.mmap_cache_bytes / width;
+    }
+
+    std::shared_ptr<Window> acquire(const std::shared_ptr<ReadHandle>& h, uint64_t start) {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto it = windows.begin(); it != windows.end(); ++it) {
+            if ((*it)->owner == h && (*it)->start == start) {
+                windows.splice(windows.begin(), windows, it);
+                return windows.front();
+            }
+        }
+        // A handle may have been opened before the volume was sealed.
+#if defined(__ANDROID__)
+        struct stat64 st{};
+        if (::fstat64(h->fd, &st) != 0) return {};
+#else
+        struct stat st{};
+        if (::fstat(h->fd, &st) != 0) return {};
+#endif
+        if (!S_ISREG(st.st_mode) || st.st_size <= 0) return {};
+        const uint64_t end = std::min<uint64_t>(st.st_size, h->base + h->length);
+        if (start >= end) return {};
+        if (windows.size() == capacity) {
+            auto it = windows.end();
+            do {
+                if (it == windows.begin()) return {};
+                --it;
+            } while (it->use_count() != 1);
+            windows.erase(it);
+        }
+        auto w = std::make_shared<Window>();
+        w->owner = h;
+        w->start = start;
+        w->length = static_cast<size_t>(std::min<uint64_t>(width, end - start));
+#if defined(__ANDROID__)
+        w->data = ::mmap64(nullptr, w->length, PROT_READ, MAP_PRIVATE, h->fd, start);
+#else
+        w->data = ::mmap(nullptr, w->length, PROT_READ, MAP_PRIVATE, h->fd, start);
+#endif
+        if (w->data == MAP_FAILED) return {};
+        windows.push_front(w);
+        return w;
+    }
+
+    bool copy(const std::shared_ptr<ReadHandle>& h, uint64_t pos, uint8_t* dst, size_t len) {
+        if (!capacity || h->fd < 0 || pos > h->length || len > h->length - pos) return false;
+        pos += h->base; // Align the absolute APK offset, not the asset-relative position.
+        while (len) {
+            const size_t skip = pos % width;
+            const auto w = acquire(h, pos - skip);
+            if (!w || skip >= w->length) return false;
+            const size_t n = std::min(len, w->length - skip);
+            std::memcpy(dst, static_cast<const uint8_t*>(w->data) + skip, n);
+            pos += n;
+            dst += n;
+            len -= n;
+        }
+        return true;
+    }
+
+    void invalidate() {
+        std::lock_guard<std::mutex> lock(mu);
+        // Writable readers have drained under mu_. Concurrent seed leases still
+        // count against the budget and remain valid across GC.
+        windows.remove_if([](const auto& w) { return w.use_count() == 1; });
+    }
+#endif
+};
+
 // Closes whatever the handle owns. Runs when the last reader lets go, which may be long after
 // the cache dropped it - see the comment on ReadHandle in the header.
 VolumeStore::ReadHandle::~ReadHandle() {
@@ -349,6 +441,9 @@ VolumeStore::ReadHandle::~ReadHandle() {
     if (handle != nullptr) CloseHandle(static_cast<HANDLE>(handle));
 #else
     if (fd >= 0) ::close(fd);
+#if defined(__ANDROID__)
+    if (compressed) AAsset_close(compressed);
+#endif
 #endif
 }
 
@@ -371,12 +466,37 @@ std::shared_ptr<VolumeStore::ReadHandle> VolumeStore::open_read_handle(const std
     return h;
 }
 
+std::shared_ptr<VolumeStore::ReadHandle> VolumeStore::open_seed_handle(const std::string& path) const {
+#if defined(__ANDROID__)
+    if (cfg_.reads.android_assets) {
+        AssetPtr asset(AAssetManager_open(cfg_.reads.android_assets.get(), path.c_str(),
+                                          AASSET_MODE_RANDOM), AAsset_close);
+        if (!asset) return nullptr;
+        const auto size = AAsset_getLength64(asset.get());
+        if (size <= 0) return nullptr;
+        auto h = std::make_shared<ReadHandle>();
+        h->length = size;
+        off64_t start = 0, length = 0;
+        h->fd = AAsset_openFileDescriptor64(asset.get(), &start, &length);
+        if (h->fd < 0) {
+            // Deflated APK entries have no directly addressable file range.
+            h->compressed = asset.release();
+        } else {
+            if (length != size || start < 0 || start > INT64_MAX - length) return nullptr;
+            h->base = start;
+        }
+        return h;
+    }
+#endif
+    return open_read_handle(path);
+}
+
 bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
-                               size_t len) const {
+                               size_t len, bool raw) const {
     if (len == 0) return true;
     const uint32_t generation = volume_generation_.load(std::memory_order_acquire);
 
-    // Lookup (and open, if needed) under the lock; everything after it is lock-free. The
+    // Release the handle lock before I/O or mapping-cache lookup. The
     // shared_ptr copy is what makes the release safe: invalidate_read_handles() may clear the
     // map the instant this block ends, but the descriptor stays open until `slot` goes away.
     std::shared_ptr<ReadHandle> slot;
@@ -400,10 +520,19 @@ bool VolumeStore::pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst,
         }
     }
 
+#if !defined(_WIN32)
+    // read_stored_range holds mu_ shared. The append target may still grow or roll back.
+    if (raw && mappings_ && vol_id < active_vol_id_ && mappings_->copy(slot, offset, dst, len)) return true;
+#else
+    (void)raw;
+#endif
     return pread_handle(*slot, offset, dst, len, vol_id);
 }
 
 void VolumeStore::invalidate_read_handles() const {
+#if !defined(_WIN32)
+    if (mappings_) mappings_->invalidate();
+#endif
     // Bumping the generation is what makes every cached handle stale; clearing the map drops the
     // cache's references. Neither closes a descriptor that a reader still holds: ReadHandle's
     // destructor does that when the last reference goes, which is the whole point of caching
@@ -431,6 +560,19 @@ VolumeStore::VolumeStore(const VolumeStoreConfig& cfg)
     : cfg_(cfg),
       seed_index_(std::make_unique<CompactSeedIndex>()),
       index_(std::make_unique<CompactChunkMap>()) {
+#if !defined(_WIN32)
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    const bool enable = cfg_.reads.backend != ReadBackend::Pread;
+#else
+    const bool enable = cfg_.reads.backend == ReadBackend::Mmap;
+#endif
+#if defined(__ANDROID__)
+    if (cfg_.reads.packaged_seed()) {
+        while (!cfg_.seed_dir.empty() && cfg_.seed_dir.back() == '/') cfg_.seed_dir.pop_back();
+    }
+#endif
+    if (enable) mappings_ = std::make_unique<MappingCache>(cfg_.reads);
+#endif
     if (cfg_.max_volume_size < 4096) {
         cfg_.max_volume_size = kDefaultMaxVolumeSize;
     }
@@ -558,6 +700,7 @@ bool VolumeStore::list_volume_ids_locked(std::vector<uint32_t>& ids) const {
 }
 
 bool VolumeStore::init() {
+    last_init_error_.clear();
     // The seed layer is loaded and validated before anything touches root_dir: a broken seed
     // means the install is not usable, and creating a writable store first would leave the
     // caller half-initialised with no clean way to say so.
@@ -599,7 +742,7 @@ bool VolumeStore::ensure_index_loaded_locked() const {
         }
     }
     if (seed_loaded_ && !seed_index_loaded_) {
-        if (parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
+        if (parse_index_into_seed(index_path_in(cfg_.seed_dir), cfg_.reads, *seed_index_)) {
             seed_index_loaded_ = true;
         } else {
             ok = false;
@@ -834,6 +977,15 @@ bool VolumeStore::pread_handle(const ReadHandle& handle, uint64_t offset, uint8_
     }
     return true;
 #else
+    if (offset > handle.length || len > handle.length - offset) return false;
+#if defined(__ANDROID__)
+    if (handle.compressed) {
+        std::lock_guard<std::mutex> guard(handle.asset_mu);
+        return AAsset_seek64(handle.compressed, offset, SEEK_SET) == static_cast<off64_t>(offset) &&
+               read_asset(handle.compressed, dst, len);
+    }
+#endif
+    offset += handle.base;
     const int fd = handle.fd;
     size_t done = 0;
     bool   failed = false;
@@ -872,6 +1024,12 @@ bool VolumeStore::pread_handle(const ReadHandle& handle, uint64_t offset, uint8_
 // Read-only seed layer
 
 bool VolumeStore::load_seed_layer(std::string& err) {
+    if (cfg_.reads.packaged_seed() && (cfg_.seed_dir.empty() || cfg_.seed_dir.front() == '/' ||
+        cfg_.seed_dir.find(':') != std::string::npos || cfg_.seed_dir.find('\\') != std::string::npos ||
+        ("/" + cfg_.seed_dir + "/").find("/../") != std::string::npos)) {
+        err = "Android seed_dir must be a relative assets directory";
+        return false;
+    }
     if (cfg_.seed_dir.empty()) return true;
 
     // Loaded at most once. The map is immutable afterwards, which is what lets the seven read
@@ -883,7 +1041,7 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     if (seed_loaded_) return true;
 
     std::error_code ec;
-    if (!fs::is_directory(fsutf8::path_from_utf8(cfg_.seed_dir), ec)) {
+    if (!cfg_.reads.packaged_seed() && !fs::is_directory(fsutf8::path_from_utf8(cfg_.seed_dir), ec)) {
         err = "seed_dir is not a directory: " + cfg_.seed_dir;
         return false;
     }
@@ -891,7 +1049,7 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     const std::string idx = index_path_in(cfg_.seed_dir);
     CompactSeedIndex parsed;
     Hash32 fp{};
-    if (!parse_index_into_seed(idx, parsed, &fp)) {
+    if (!parse_index_into_seed(idx, cfg_.reads, parsed, &fp)) {
         err = "seed_dir has no readable local_index.bin: " + idx;
         return false;
     }
@@ -915,7 +1073,18 @@ bool VolumeStore::load_seed_layer(std::string& err) {
     }
     for (const auto& kv : needs) {
         const std::string path = volume_path_in(cfg_.seed_dir, kv.first);
-        const uint64_t have = get_file_size_bytes(path);
+        uint64_t have = 0;
+#if defined(__ANDROID__)
+        if (cfg_.reads.android_assets) {
+            AssetPtr asset(AAssetManager_open(cfg_.reads.android_assets.get(), path.c_str(),
+                                              AASSET_MODE_RANDOM), AAsset_close);
+            const auto size = asset ? AAsset_getLength64(asset.get()) : 0;
+            if (size > 0) have = static_cast<uint64_t>(size);
+        } else
+#endif
+        {
+            have = get_file_size_bytes(path);
+        }
         if (have == 0) {
             err = "seed_dir is missing " + path;
             return false;
@@ -943,10 +1112,10 @@ bool VolumeStore::read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& 
 }
 
 bool VolumeStore::read_stored_range(bool seed, uint32_t vol_id, uint64_t offset,
-                                    uint8_t* dst, size_t len) const {
+                                    uint8_t* dst, size_t len, bool raw) const {
     if (seed) return pread_seed_volume(vol_id, offset, dst, len);
     std::shared_lock<std::shared_mutex> lock(mu_);
-    return pread_volume(vol_id, offset, dst, len);
+    return pread_volume(vol_id, offset, dst, len, raw);
 }
 
 bool VolumeStore::pread_seed_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const {
@@ -962,13 +1131,16 @@ bool VolumeStore::pread_seed_volume(uint32_t vol_id, uint64_t offset, uint8_t* d
             slot = it->second;
         } else {
             std::shared_ptr<ReadHandle> fresh =
-                open_read_handle(volume_path_in(cfg_.seed_dir, vol_id));
+                open_seed_handle(volume_path_in(cfg_.seed_dir, vol_id));
             if (!fresh) return false;
             seed_read_handles_[vol_id] = fresh;
             slot = std::move(fresh);
         }
     }
 
+#if !defined(_WIN32)
+    if (mappings_ && mappings_->copy(slot, offset, dst, len)) return true;
+#endif
     return pread_handle(*slot, offset, dst, len, std::numeric_limits<uint32_t>::max());
 }
 
@@ -1314,7 +1486,7 @@ bool VolumeStore::scan_volumes_locked(std::unique_lock<std::shared_mutex>& lock,
         } else if (clean) {
             index_loaded_ = true;
             if (seed_loaded_ && !seed_index_loaded_) {
-                if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) return false;
+                if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), cfg_.reads, *seed_index_)) return false;
                 seed_index_loaded_ = true;
             }
             update_cached_chunk_count_locked();
@@ -1579,7 +1751,7 @@ bool VolumeStore::scan_volumes_locked(std::unique_lock<std::shared_mutex>& lock,
 
     // Ensure seed index is loaded before mutating state so cached_chunk_count_ stays exact.
     if (seed_loaded_ && !seed_index_loaded_) {
-        if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), *seed_index_)) {
+        if (!parse_index_into_seed(index_path_in(cfg_.seed_dir), cfg_.reads, *seed_index_)) {
             return false;
         }
         seed_index_loaded_ = true;

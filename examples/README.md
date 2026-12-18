@@ -46,8 +46,25 @@ Drop both next to your scripts and put the native library under `Assets/Plugins/
 Apple platforms. iOS and consoles need the static library linked in directly; the `__Internal`
 branch in the declarations covers that.
 
-Not compiled here — no .NET SDK in this repository's toolchain — but every declaration is checked
-against `casvfs_c.h` for name and return type.
+For native consumers, `stream.Read(dst, count)` accepts a writable `IntPtr` and advances
+`Position` by the number of bytes returned. `stream.ReadAt(fileOffset, dst, count)` leaves
+`Position` unchanged. Both can return fewer bytes near EOF. Keep the destination valid for at
+least `count` bytes until the call returns. The stream cannot check a raw pointer's capacity.
+
+For `NativeArray<byte>`, also copy `CasVfsNativeArrayExtensions.cs` and enable **Allow unsafe code**
+in its assembly. Complete any jobs using the array before the read. With `using CasVfs;` and a
+`CasVfsStream` variable, the extension methods accept a destination offset and count in bytes.
+
+```csharp
+// buffer is an existing writable NativeArray<byte> of at least 4112 bytes.
+int n = stream.Read(buffer, 16, 4096);
+int headerBytes = stream.ReadAt(0, buffer, 0, 16);  // preserves Position
+```
+
+To check the bindings, run `make cs-check`. For runtime checks, include
+`tests/unity/StreamReadTests.cs` in the test assembly and call
+`CasVfs.Tests.StreamReadTests.Run(engine, path, expected)` with an open engine and the
+original bytes of a mounted file of at least 16 bytes. Unity checks include the optional extension.
 
 A minimal update loop looks like this (needs `using System.Net.Http;`,
 `using System.Net.Http.Headers;` and `using System.Runtime.InteropServices;`):

@@ -37,10 +37,42 @@ legacy 版每个 tag 引用都要分配一个字符串，因此它带一个 tag 
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
 | **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁或认证失败的整片保活（只限该片，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
 | **无密钥分片 Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4：覆盖全部 `key_id` 的统一分片差量补丁，**构建、Roll-up 与客户端合并落盘均完全无需任何密钥**、零解密、零重加密、零明文墓碑（删除仅体现为新分片不再包含该条目）。以 16 B 内容身份 `ShardKey16` 索引复用未改动分片，合并时强制校验 `BLAKE3 == target_manifest_blake3`，产出与服务端全量 `CMNF` fmt 13 **逐字节一致**的清单。读/合并在 `patch.cpp`，构建在 `patch_build.cpp` |
-| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 55 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist`、4 参无密钥 `casvfs_target_manifest` 及 5 个外部落盘入口）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
+| **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 58 个 `CASVFS_API` 入口（含 `casvfs_activate_target_persist`、4 参无密钥 `casvfs_target_manifest` 及 5 个外部落盘入口）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
 | **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
+
+## 移动端读取与 Android Seed
+
+`VfsConfig::reads` 和 C 接口 `casvfs_create_with_options` 可选 `Auto`、`Pread`、`Mmap`。
+`Auto` 在 Android 和 iOS 启用只读映射，Linux 可显式选择 `Mmap`，Windows 继续用 `ReadFile`。
+映射用于只读 Seed 卷和已封卷的明文 Raw 直读，活动卷仍按偏移读取。压缩、加密和严格校验流程保持原有语义。
+默认每个引擎使用 16 MiB 窗口，映射缓存上限 64 MiB，按系统页大小对齐。该上限指映射地址范围，实际驻留内存由访问模式和系统回收决定。
+映射失败或所有窗口都在使用时回退到按偏移读取。运行期间请保持 Seed 不变，避免外部截断映射中的卷。
+
+在 Unity 中把 `local_index.bin`、`vol_*.dat` 和可选的 `current_manifest.bin` 放在
+`Assets/StreamingAssets/seed/` 下。在 Unity 主线程调用下方示例，`keys` 为初始密钥数组，明文包可省略。
+传入相对目录 `seed`，不要传 `Application.streamingAssetsPath` 返回的 URL。
+
+```csharp
+#if UNITY_ANDROID && !UNITY_EDITOR
+var engine = Native.CreateWithAndroidSeed(
+    UnityEngine.Application.persistentDataPath + "/casvfs", "seed",
+    0, UIntPtr.Zero, new Native.ReadOptions(), keys);
+#endif
+```
+
+建议在 Android 构建中为 `dat` 配置 `noCompress`。未压缩的 APK 条目按文件描述符、起始偏移和长度读取，
+ZIP 压缩条目经 `AAsset_seek64` 和 `AAsset_read` 读取，随机访问可能需要重复解压。这个设置独立于块级 zstd。
+需要真实文件路径时调用 `ensure_external`，由引擎在可写目录生成文件。已解包的 Seed 仍使用普通目录接口。
+Unity 的 `CasVfsStream.Read(byte[], offset, count)` 仅在同步读取期间固定调用方数组。
+已有原生缓冲区可用 `Read(IntPtr dst, int count)`，调用方需确保从 `dst` 开始至少有 `count` 字节可写，
+并在同步调用结束前保持有效。`ReadAt(long position, IntPtr dst, int count)` 按文件绝对偏移读取，保持 `Position` 不变。
+两者均返回实际字节数，读到 EOF 时返回 0。
+
+如需直接写入 `NativeArray<byte>`，另引入 `CasVfsNativeArrayExtensions.cs`，仅扩展所在程序集需开启
+**Allow unsafe code**。先完成使用该数组的 Job，再通过 `CasVfsStream` 调用 `Read(buffer, offset, count)`
+或 `ReadAt(position, buffer, offset, count)`。`offset` 是目标数组内的字节偏移。[使用示例](../examples/README.md#unity_csharp--pinvoke-and-a-stream)
 
 ## 库的分层
 
@@ -49,4 +81,4 @@ legacy 版每个 tag 引用都要分配一个字符串，因此它带一个 tag 
 | `casvfs_shared` | 运行时：`crypto` `codec` `manifest` `patch`(读+应用) `volume_store` `external_store` `vfs` `casvfs_c` | 游戏客户端（Android `.so`、iOS、桌面 DLL） |
 | `casvfs_static` | 以上 + `fastcdc` `ingest` `patch_build` | CLI、测试、打包机 |
 
-客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 55 个入口，零个离线符号。
+客户端不打包，所以 chunker 和整条 ingest 管线不进 `.so`。构建产物验证过：运行时 `.so` 只导出 `CASVFS_API` 声明的那 58 个入口，零个离线符号。

@@ -98,28 +98,49 @@ namespace CasVfs
         {
             ThrowIfDisposed();
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
-            if (offset < 0 || count < 0 || offset + count > buffer.Length)
+            if (offset < 0 || count < 0 || offset > buffer.Length - count)
                 throw new ArgumentOutOfRangeException(nameof(count));
 
             if (count == 0 || _position >= _length) return 0;
 
-            // Reads past EOF are clamped rather than refused: a stream is allowed to return fewer
-            // bytes than asked for, and AssetBundle relies on that.
-            var want = (int)Math.Min(count, _length - _position);
+            var pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+            try
+            {
+                return Read(IntPtr.Add(pin.AddrOfPinnedObject(), offset), count);
+            }
+            finally
+            {
+                pin.Free();
+            }
+        }
 
-            // read_at takes the destination at offset 0 and needs a buffer of exactly `want`
-            // bytes; copy into the caller's slice afterwards.
-            var scratch = new byte[want];
-            var got = Native.casvfs_read_at(_engine, _file, (ulong)_position, scratch, (UIntPtr)(ulong)want);
+        /// <summary>Reads into caller-owned memory and advances Position by the bytes read.</summary>
+        /// <remarks>Keep dst writable for count bytes until this call returns.</remarks>
+        public int Read(IntPtr dst, int count)
+        {
+            var got = ReadAt(_position, dst, count);
+            _position += got;
+            return got;
+        }
+
+        /// <summary>Reads at an absolute file offset without changing Position. Returns zero at EOF.</summary>
+        /// <remarks>Keep dst writable for count bytes until this call returns. No pointer is retained.</remarks>
+        public int ReadAt(long position, IntPtr dst, int count)
+        {
+            ThrowIfDisposed();
+            if (position < 0) throw new ArgumentOutOfRangeException(nameof(position));
+            if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+            if (count == 0) return 0;
+            if (dst == IntPtr.Zero) throw new ArgumentNullException(nameof(dst));
+            if (position >= _length) return 0;
+
+            var want = Math.Min(count, _length - position);
+            var got = Native.casvfs_read_at(_engine, _file, (ulong)position, dst, (UIntPtr)(ulong)want);
             if (got < 0)
             {
                 throw new CasVfsException((int)got,
-                    "read '" + _path + "' at " + _position + ": " + Native.LastError());
+                    "read '" + _path + "' at " + position + ": " + Native.LastError());
             }
-            if (got == 0) return 0;
-
-            Buffer.BlockCopy(scratch, 0, buffer, offset, (int)got);
-            _position += got;
             return (int)got;
         }
 

@@ -4,6 +4,7 @@
 #include "external_store.hpp"
 #include "manifest_internal.hpp"
 #include "fs_utf8.hpp"
+#include "seed_io.hpp"
 #include "bin_io.hpp"
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
@@ -59,25 +60,17 @@ Hash32 base_image_digest(const ReleaseTarget& target) {
     return bytes.empty() ? Hash32{} : blake3_hash(bytes.data(), bytes.size());
 }
 
-enum class ManifestLoad { Missing, Loaded, Unreadable };
-
-ManifestLoad read_manifest_file_with_hash(const std::string& path, Manifest& out, Hash32& out_hash) {
-    std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        std::error_code ec;
-        if (!fs::exists(fsutf8::path_from_utf8(path), ec) && !ec) return ManifestLoad::Missing;
-        return ManifestLoad::Unreadable;
-    }
-    const std::streamoff sz = ifs.tellg();
-    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxManifestFileBytes) return ManifestLoad::Unreadable;
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) {
-        return ManifestLoad::Unreadable;
-    }
-    if (!deserialize_manifest(buf.data(), buf.size(), out)) return ManifestLoad::Unreadable;
+ImageLoad read_manifest_file_with_hash(const VfsConfig& cfg, const std::string& path,
+                                        Manifest& out, Hash32& out_hash) {
+    std::vector<uint8_t> buf;
+    // The source is saved for key changes and lazy reloads. Keep APK and disk names distinct.
+    const bool asset = cfg.reads.packaged_seed() && path.compare(0, 8, "asset://") == 0;
+    const auto result = asset ? read_image(path.substr(8), kMaxManifestFileBytes, buf, &cfg.reads)
+                              : read_image(path, kMaxManifestFileBytes, buf);
+    if (result != ImageLoad::Loaded) return result;
+    if (!deserialize_manifest(buf.data(), buf.size(), out)) return ImageLoad::Unreadable;
     out_hash = blake3_hash(buf.data(), buf.size());
-    return ManifestLoad::Loaded;
+    return ImageLoad::Loaded;
 }
 
 std::string seed_binding_path(const std::string& storage_dir) {
@@ -441,16 +434,19 @@ bool serialize_release_target_manifest(const ReleaseTarget& target,
 
 CasVfs::CasVfs(const VfsConfig& cfg)
     : cfg_(cfg),
-      store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size, cfg.seed_dir}),
+      store_(VolumeStoreConfig{cfg.storage_dir, cfg.max_volume_size, cfg.seed_dir, cfg.reads}),
       cache_(cfg.lru_cache_bytes),
-      table_(std::make_shared<FileTableSnapshot>()) {}
+      table_(std::make_shared<FileTableSnapshot>()) {
+    // ext/ lookups require real OS paths. Packaged chunks are materialized into storage_dir.
+    if (cfg_.reads.packaged_seed()) cfg_.seed_dir.clear();
+}
 
 CasVfs::~CasVfs() = default;
 
 bool CasVfs::load_current_manifest_locked(Manifest& out) const {
     if (!has_current_release_ || current_manifest_source_path_.empty()) return false;
     Hash32 hash{};
-    return read_manifest_file_with_hash(current_manifest_source_path_, out, hash) == ManifestLoad::Loaded &&
+    return read_manifest_file_with_hash(cfg_, current_manifest_source_path_, out, hash) == ImageLoad::Loaded &&
            hash == current_manifest_image_hash_;
 }
 
@@ -464,6 +460,7 @@ bool CasVfs::init(std::string* why) {
         return false;
     };
     if (!store_ok) {
+        if (!store_.last_init_error().empty()) return fail(store_.last_init_error());
         return fail("cannot open the storage directory '" + cfg_.storage_dir +
                     "' for writing; check that it exists and is writable");
     }
@@ -475,31 +472,32 @@ bool CasVfs::init(std::string* why) {
     bool persistence_uncertain = false;
     {
         const std::string p = current_manifest_path(cfg_.storage_dir);
-        const ManifestLoad st = read_manifest_file_with_hash(p, next_release, next_hash);
-        if (st == ManifestLoad::Unreadable) {
+        const ImageLoad st = read_manifest_file_with_hash(cfg_, p, next_release, next_hash);
+        if (st == ImageLoad::Unreadable) {
             return fail("'" + p +
                         "' is present but cannot be read as a manifest; it is damaged or was "
                         "written by an incompatible build");
         }
-        if (st == ManifestLoad::Loaded) {
+        if (st == ImageLoad::Loaded) {
             has_next_release = true;
             next_source_path = p;
         }
     }
 
-    if (!cfg_.seed_dir.empty()) {
+    if (!store_.seed_dir().empty()) {
         Manifest seed_release{};
         Hash32 seed_hash{};
-        const std::string seed_p = current_manifest_path(cfg_.seed_dir);
-        const ManifestLoad seed_st = read_manifest_file_with_hash(seed_p, seed_release, seed_hash);
-        if (seed_st == ManifestLoad::Unreadable) {
+        const std::string seed_p = (cfg_.reads.packaged_seed() ? "asset://" : "") +
+                                   current_manifest_path(store_.seed_dir());
+        const ImageLoad seed_st = read_manifest_file_with_hash(cfg_, seed_p, seed_release, seed_hash);
+        if (seed_st == ImageLoad::Unreadable) {
             return fail("'" + seed_p +
                         "' is present but cannot be read as a manifest; the seed directory is "
                         "damaged or was written by an incompatible build");
         }
 
         bool adopt_seed = false;
-        if (seed_st == ManifestLoad::Loaded) {
+        if (seed_st == ImageLoad::Loaded) {
             if (!has_next_release) {
                 adopt_seed = true;
             } else {
@@ -1009,7 +1007,7 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     if (snap_source.empty()) return false;
     Manifest base_manifest{};
     Hash32 disk_hash{};
-    if (read_manifest_file_with_hash(snap_source, base_manifest, disk_hash) != ManifestLoad::Loaded ||
+    if (read_manifest_file_with_hash(cfg_, snap_source, base_manifest, disk_hash) != ImageLoad::Loaded ||
         disk_hash != snap_hash) return false;
 
     Manifest active_storage{};
@@ -3328,7 +3326,7 @@ bool CasVfs::read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_
     if (file.unencrypted && !(flags & kChunkFlagCompressed) && !cfg_.verify_plaintext_reads) {
         // Raw frames are already in caller format. Don't allocate or populate the LRU.
         return raw_len == comp_len && store_.read_stored_range(
-            is_seed, vol_id, offset + kVolumeFrameHeaderSize + start, dst, len);
+            is_seed, vol_id, offset + kVolumeFrameHeaderSize + start, dst, len, true);
     }
 
     // The same stored bytes may have different decoding rules in different releases.
@@ -3669,7 +3667,7 @@ bool CasVfs::ensure_external(const std::string& virtual_path,
     }
     Manifest base_manifest{};
     Hash32 disk_hash{};
-    if (read_manifest_file_with_hash(manifest_source, base_manifest, disk_hash) != ManifestLoad::Loaded ||
+    if (read_manifest_file_with_hash(cfg_, manifest_source, base_manifest, disk_hash) != ImageLoad::Loaded ||
         disk_hash != expected_hash) {
         secure_zero(env_key.data(), env_key.size());
         return fail(VolumeStore::CommitFailure::ExternalWrite, EIO,

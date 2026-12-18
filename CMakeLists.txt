@@ -164,7 +164,7 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
         target_compile_options(casvfs_shared PRIVATE -Wall -Wextra)
     endif()
     if(ANDROID)
-        target_link_libraries(casvfs_shared PRIVATE log)
+        target_link_libraries(casvfs_shared PRIVATE log android)
         # Ensure 16KB page-size alignment for Android 15+ devices
         target_link_options(casvfs_shared PRIVATE -Wl,-z,max-page-size=16384)
     endif()
@@ -192,6 +192,9 @@ if(CASVFS_BUILD_STATIC)
     # CASVFS_EXTRA_DEFS is PUBLIC, not PRIVATE: a consumer that compiles a header without the
     # flags it was built with disagrees with the library it links.
     target_compile_definitions(casvfs_static PUBLIC CASVFS_STATIC ${CASVFS_EXTRA_DEFS})
+    if(ANDROID)
+        target_link_libraries(casvfs_static PUBLIC android)
+    endif()
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
     # PRIVATE: CMake folds an OBJECT library's objects into this archive, so a consumer of
     # libcasvfs.a already has zstd and cJSON inside it and needs nothing else. PUBLIC would put

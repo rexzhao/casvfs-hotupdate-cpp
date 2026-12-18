@@ -13,7 +13,31 @@
 #include <unordered_set>
 #include <vector>
 
+#if defined(__ANDROID__)
+struct AAssetManager;
+struct AAsset;
+#endif
+
 namespace casvfs {
+
+enum class ReadBackend { Auto, Pread, Mmap };
+
+struct ReadOptions {
+    ReadBackend backend = ReadBackend::Auto; // mmap on Android/iOS, positional reads elsewhere
+    size_t mmap_window_bytes = 16u << 20;
+    size_t mmap_cache_bytes = 64u << 20;
+#if defined(__ANDROID__)
+    // With a manager, seed_dir is an assets-relative prefix. Keep the Java owner alive.
+    std::shared_ptr<AAssetManager> android_assets;
+#endif
+    bool packaged_seed() const noexcept {
+#if defined(__ANDROID__)
+        return android_assets != nullptr;
+#else
+        return false;
+#endif
+    }
+};
 
 struct VolumeStoreConfig {
     std::string root_dir;
@@ -26,6 +50,7 @@ struct VolumeStoreConfig {
     // That is a hard requirement, not a convention: on a shipped build it may be a read-only
     // mount or a signed image.
     std::string seed_dir;
+    ReadOptions reads{};
 };
 
 class CompactChunkMap;
@@ -204,7 +229,8 @@ private:
     // keeps the descriptor alive even if invalidate_read_handles() drops the last reference to it
     // meanwhile. Without that, the fd number could be closed and reused by an unrelated open()
     // between the lookup and the pread.
-    bool pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const;
+    bool pread_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len,
+                      bool raw = false) const;
     void invalidate_read_handles() const;
     void close_read_handles();
     bool scan_volumes_locked(std::unique_lock<std::shared_mutex>& lock, ScrubStats& out_stats,
@@ -241,6 +267,12 @@ private:
         void* handle = nullptr; // HANDLE
 #else
         int fd = -1;
+        uint64_t base = 0;
+        uint64_t length = UINT64_MAX;
+#if defined(__ANDROID__)
+        AAsset* compressed = nullptr;
+        mutable std::mutex asset_mu;
+#endif
 #endif
         uint32_t generation = 0;
         ~ReadHandle();
@@ -248,6 +280,9 @@ private:
     // Opens a fresh handle, or returns nullptr. Static so the .cpp can build one without the
     // reader path having to know the platform detail.
     static std::shared_ptr<ReadHandle> open_read_handle(const std::string& path);
+    std::shared_ptr<ReadHandle> open_seed_handle(const std::string& path) const;
+    struct MappingCache;
+    std::unique_ptr<MappingCache> mappings_;
     // Leaf lock, and now held only for the lookup: nothing else is acquired while it is held,
     // and no I/O happens under it.
     mutable std::mutex read_handles_mu_;
@@ -286,7 +321,7 @@ public:
 private:
     // Called under the VFS binding lock, so GC cannot relocate the frame.
     bool read_stored_range(bool seed, uint32_t vol_id, uint64_t offset,
-                           uint8_t* dst, size_t len) const;
+                           uint8_t* dst, size_t len, bool raw = false) const;
     bool pread_seed_volume(uint32_t vol_id, uint64_t offset, uint8_t* dst, size_t len) const;
     bool read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const;
     mutable std::atomic<uint32_t> volume_generation_{0};
