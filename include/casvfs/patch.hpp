@@ -80,11 +80,6 @@ bool load_release_snapshot(const std::string& manifest_path,
                            const std::unordered_map<uint32_t, Key32>& keys,
                            ReleaseSnapshot& out,
                            std::string& err);
-bool load_release_snapshot(const std::string& manifest_path,
-                           const PathLayout& layout,
-                           const std::unordered_map<uint32_t, Key32>& keys,
-                           ReleaseSnapshot& out,
-                           std::string& err);
 
 // ---- Keyless offline patch building (src/patch_build.cpp) ----
 

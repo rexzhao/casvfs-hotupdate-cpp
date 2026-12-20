@@ -66,9 +66,7 @@ struct VfsConfig {
     //
     // Empty means "no seed", which is the behaviour every caller had before it existed.
     std::string seed_dir;
-    // Optional default external materialization rule used when callers pass an empty ExternalRule
-    // or use the legacy overloads. Kept at the end with default member initializer so existing
-    // brace-initialisation stays warning-free under -Wextra.
+    // Default materialization rule when the caller supplies none.
     ExternalRule default_external_rule{};
     // Check public chunks against their on-disk frame ID on cache misses. This
     // opts out of direct partial reads. Downloads and scrub always verify IDs.
@@ -312,7 +310,7 @@ public:
     // its files are absent here and are planned wholesale instead (see compute_missing_chunks).
     // Returns false when a chain is not contiguous or an envelope that had a key fails to
     // authenticate; `why` says which. Takes state_mu_ itself, so it is safe to call from any
-    // thread; internal callers that already hold the lock use merge_target_locked().
+    // thread.
     bool merge_target(const ReleaseTarget& target, std::vector<TargetEntry>& out,
                       std::string* why = nullptr) const;
 
@@ -592,7 +590,6 @@ private:
     bool refresh_after_repair_locked(ScrubStats* scrub);
     // Reads a persisted manifest back from current_manifest_source_path_.
     bool load_current_manifest_locked(Manifest& out) const;
-    bool save_release_file(const std::string& path, const Manifest& manifest);
     bool rebuild_file_table_locked(ScrubStats* scrub = nullptr) const;
     bool rebuild_file_table_from_manifest_locked(const Manifest& base_manifest,
                                                  ScrubStats* scrub = nullptr) const;
@@ -628,10 +625,6 @@ private:
                        std::map<uint32_t, Hash32>* hashes, std::string* why) const;
     // Clears transient plan-to-table rebind hints.
     void clear_rebind_hints() const;
-    // merge_target's body. Requires state_mu_: it reads keyring_, which add_key/remove_key mutate
-    // under the same lock.
-    bool merge_target_locked(const ReleaseTarget& target, std::vector<TargetEntry>& out,
-                             std::string* why) const;
     bool read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_id,
                           uint64_t offset, uint32_t comp_len, uint32_t raw_len, uint8_t flags,
                           size_t start, uint8_t* dst, size_t len) const;

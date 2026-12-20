@@ -74,9 +74,9 @@ Manifest (CMNF fmt 13) — CDN manifest/<32hex>.bin and <store>/current_manifest
     └── EnvelopeShard:                 ShardKey16 globally unique
         ├── key_id (4B) + shard_version (4B)
         ├── download_plan[]            { chunk_id(32B), LEB128(remote_pack_idx, remote_offset, comp_len) }
-        ├── plain_flags (1B) + plain_raw_len (4B)
+        ├── plain_flags (1B) + file_count (4B) + path_hash (32B) + plain_raw_len (4B)
         └── cipher_blob                12B nonce + AEAD(tag_table + FileEntry[]) + 16B tag
-                                       AAD = "shard:v<shard_version>:key<key_id>" + meta + plan_meta_hash
+                                       AAD = "shard:v<shard_version>:key<key_id>" + file_count + path_hash + meta + plan_meta_hash
 ```
 
 ### 1.3 Shard content identity: `ShardKey16`
@@ -86,7 +86,7 @@ by hashing, in order:
 
 - the domain-separation prefix `"casvfs:shard_key:v1"`
 - `key_id (LE32)`, `shard_version (LE32)`, `plain_flags (u8)`, `plain_raw_len (LE32)`
-- `cipher_blob.size() (LE32)` then `cipher_blob`
+- `cipher_blob.size() (LE32)`, `file_count (LE32)`, `path_hash (32B)`, then `cipher_blob`
 - `download_plan.size() (LE32)` then, for each `dp`: `dp.chunk_id(32B)` +
   `pack_table[dp.remote_pack_idx].pack_hash(16B)` + `dp.remote_offset(LE64)` + `dp.comp_len(LE32)`
 

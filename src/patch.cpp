@@ -18,9 +18,6 @@ namespace {
 using binio::BinReader;
 using binio::BinWriter;
 
-// Minimum serialized EnvelopeShard = key_id(4) + shard_version(4) + dp_count(4) + plain_flags(1) +
-// plain_raw_len(4) + blob_len(4) + nonce(12) + tag(16).
-constexpr size_t kMinEnvelopeShardBytes = 4 + 4 + 4 + 1 + 4 + 4 + 12 + 16;
 
 bool read_whole_patch_file(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream ifs(fsutf8::path_from_utf8(path), std::ios::binary | std::ios::ate);
@@ -152,7 +149,7 @@ bool deserialize_patch_manifest(const uint8_t* data, size_t len, PatchManifest& 
     uint32_t new_count = 0;
     if (!r.read_u32(new_count)) return false;
     if (new_count > key_count ||
-        static_cast<size_t>(new_count) > r.remaining() / kMinEnvelopeShardBytes) {
+        static_cast<size_t>(new_count) > r.remaining() / detail::kMinEnvelopeShardBytes) {
         return false;
     }
     p.new_shards.resize(new_count);
@@ -353,13 +350,12 @@ bool merge_patch(const Manifest& base,
 }
 
 bool load_release_snapshot(const std::string& manifest_path,
-                           const PathLayout& layout,
                            const std::unordered_map<uint32_t, Key32>& keys,
                            ReleaseSnapshot& out,
                            std::string& err) {
     out = ReleaseSnapshot{};
     Manifest m{};
-    if (!load_manifest_file(manifest_path, layout, m)) {
+    if (!load_manifest_file(manifest_path, m)) {
         err = "cannot load manifest: " + manifest_path;
         return false;
     }
@@ -397,14 +393,6 @@ bool load_release_snapshot(const std::string& manifest_path,
         }
     }
     return true;
-}
-
-bool load_release_snapshot(const std::string& manifest_path,
-                           const std::unordered_map<uint32_t, Key32>& keys,
-                           ReleaseSnapshot& out,
-                           std::string& err) {
-    static const PathLayout kDefaultLayout{};
-    return load_release_snapshot(manifest_path, kDefaultLayout, keys, out, err);
 }
 
 } // namespace casvfs

@@ -25,14 +25,6 @@ namespace detail {
 
 namespace fs = std::filesystem;
 
-// Effective ordered input directories: `input_dirs` takes precedence when non-empty; otherwise
-// falls back to single `input_dir` for backward compatibility.
-inline std::vector<std::string> effective_input_dirs(const IngestOptions& opts) {
-    if (!opts.input_dirs.empty()) return opts.input_dirs;
-    if (!opts.input_dir.empty()) return {opts.input_dir};
-    return {};
-}
-
 // UTF-8, '/'-separated, no leading separator - the only shape a virtual path takes.
 //
 // Not path::generic_string(): on Windows that returns the ANSI code page, so a file named with
@@ -76,7 +68,7 @@ struct InputSet {
 // and `opts.input_sizes` is carried along with its file through that sort.
 inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string& out_error) {
     out = InputSet{};
-    const std::vector<std::string> dirs = effective_input_dirs(opts);
+    const auto& dirs = opts.input_dirs;
     if (dirs.empty()) {
         out_error = "No input directory specified";
         return false;

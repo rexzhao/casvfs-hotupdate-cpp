@@ -11,18 +11,11 @@
 - **磁盘只有一个真值。** `current_manifest.bin`（`CMNF` fmt 13）是客户端唯一的版本持久化文件，与 CDN 发布的 `manifest/<32hex>.bin` 采用 **100% 相同的字节格式**。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 通过完全无密钥的分片合并把 `base + patches` 合成标准 `CMNF` fmt 13（强制校验 `BLAKE3 == target_manifest_blake3`，与服务端全量打包结果逐字节完全一致）并原子写回 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
 - **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
 
-### 两套解码器，以及它们分歧的地方
+### 统一分片解码
 
-一个 shard 的明文有两种解法。`deserialize_file_entries()` 产出 `FileEntry`，每个 tag 引用占一个
-`std::string`；`deserialize_file_entries_compact()` 把引用存成 shard 自身 tag 表里的 `uint16_t`
-下标。运行时——挂载、计划、读取——一律走 compact 版，这也是 25 万文件的版本能只占 15 MB 的原因。
-legacy 版服务于打包器、`open_shard()` / `load_release_snapshot()`，以及那些想直接拿到 `FileEntry`
-来断言的测试。
+打包器、运行时和检查接口共用一套紧凑解码器，统一校验路径、标签索引、块引用和长度。每条标签引用占 2 字节。打包器直接用已验证的明文判断分片能否复用，仅在需要继承旧文件时展开文件表。
 
-legacy 版每个 tag 引用都要分配一个字符串，因此它带一个 tag 内存预算（`4 × payload + 64 KiB`），
-而 compact 版不需要、也不施加这个预算。**打包器刻意不镜像这个预算**：一个带很多长且广泛共享 tag
-的版本可以超出它两个百分点，运行时照样读得好好的。镜像它就会拒绝客户端接受的 manifest。这个后果
-直说而不遮掩：那些公共入口会拒绝运行时可用的版本。它们是给工具和检查用的，不在服务路径上。
+返回独立 `FileEntry` 的接口会把标签索引展开为字符串。展开前先检查标签内存预算（`4 × 明文长度 + 64 KiB`）。大量重复长标签可能超过这一预算，运行时仍可用紧凑表示挂载。
 
 ## 模块
 
@@ -42,9 +35,15 @@ legacy 版每个 tag 引用都要分配一个字符串，因此它带一个 tag 
 | **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
 | **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
 
+### 开发版调用迁移
+
+- C++ 打包统一设置 `IngestOptions::input_dirs`，单目录用 `opts.input_dirs = {dir}`。CLI 的全量和增量打包均使用 `--out`。
+- 清单路径确定后，调用 `load_manifest_file(path, manifest)` 或 `load_release_snapshot(path, keys, snapshot, error)`。路径模板只参与文件定位，解析时不再传入。使用 `path_layout.hpp` 的 `*_rel_path` 和 `parse_*_rel_path` 生成、识别相对路径。
+- 增量缓存只读取 zstd 压缩的 MD5 文件。缺少可用缓存时，打包器会重新处理输入文件。
+
 ## 版本内 FileId
 
-FileId 是目标 Manifest 中从 0 开始的 uint32 序号，UINT32_MAX 表示无效。计算时将前面所有分片的文件数加上分片内序号，锁定分片也占位。Patch 合并后按目标顺序重新计算起始序号，所以复用的分片可以整体移动。旧版没有文件计数的 Manifest 只能按路径查询。
+FileId 是目标 Manifest 中从 0 开始的 uint32 序号，UINT32_MAX 表示无效。计算时将前面所有分片的文件数加上分片内序号，锁定分片也占位。Patch 合并后按目标顺序重新计算起始序号，所以复用的分片可以整体移动。每个分片都必须携带文件数和有序路径摘要。引入 FileId 前生成的开发版清单及其相关补丁需要重新打包。
 
 分片标志 0x40 表示携带文件数和有序路径摘要，0x20 表示省略路径。省略路径时保留外部落盘需要的安全扩展名。映射摘要覆盖版本号、各分片的密钥 ID、文件数及有序路径摘要。同版本只改文件内容时映射摘要可能不变，校验完整发布物仍使用 Manifest 哈希。缓存 ID 跨挂载使用时调用 `vfs.open(FileRef(id, &mapping))` 或 `casvfs_open_by_id_checked`。切换到不同映射会自动卸载外部路径索引。
 

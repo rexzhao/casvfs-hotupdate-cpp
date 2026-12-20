@@ -21,21 +21,15 @@ code, the code wins; the format details live in [casvfs_patch_design.md](casvfs_
 - **One filter condition, one implementation.** `CompiledFilter` answers plan, activate and gc
   alike; three copies of that logic means fixing one and leaving two wrong.
 
-### Two decoders, and where they disagree
+### One shard decoder
 
-A shard's payload can be decoded two ways. `deserialize_file_entries()` produces `FileEntry`
-objects with a `std::string` per tag reference; `deserialize_file_entries_compact()` keeps the
-references as `uint16_t` indices into the shard's own tag table. The runtime — mounting, planning,
-reading — always uses the compact one, which is why it can hold a 250k-file release in 15 MB. The
-legacy decoder exists for the packer, for `open_shard()` / `load_release_snapshot()`, and for tests
-that want `FileEntry`s to inspect.
+The packer, runtime and inspection APIs share one compact decoder. It validates paths, tag indices,
+chunk references and sizes. Tag references occupy two bytes each. The packer hashes the same
+verified plaintext for shard reuse and expands files only when carrying them forward.
 
-Because the legacy decoder allocates a string per tag reference, it enforces a tag-memory budget
-(`4 × payload + 64 KiB`) that the compact decoder does not need and does not apply. The packer
-deliberately does **not** mirror that budget: a release with many long, widely shared tags can sit a
-couple of percent over it and be perfectly readable at runtime. Mirroring it would reject manifests
-clients accept. The consequence is stated plainly rather than hidden: those public entry points can
-refuse a release the runtime serves. They are for tooling and inspection, not for the serve path.
+APIs that return owning `FileEntry` objects expand tag indices into strings. They enforce a
+`4 × payload + 64 KiB` tag allocation budget before expansion. A valid shard with many repeated
+long tags can exceed this budget and still mount through the compact runtime representation.
 
 ## Modules
 
@@ -55,13 +49,20 @@ refuse a release the runtime serves. They are for tooling and inspection, not fo
 | **Read-only seed layer** | `VolumeStore`'s `seed_dir`; `casvfs_create_with_seed` | A store shipped inside the game package mounts read-only underneath the writable one. Existing chunks are read in place, never copied; a newer seed takes over the mount, and `gc` reclaims hot-update residue it superseded |
 | **Content transform plugin** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | Before packing, source files go to a shared library loaded at run time (`casvfs_transform.dll` / `libcasvfs_transform.so` next to the CLI) that decides what bytes are stored. Without it, files are packed verbatim. What to transform is project-specific and does not live in this repository |
 
+### Migrating development builds
+
+- Set `IngestOptions::input_dirs` in C++, using `opts.input_dirs = {dir}` for one directory. Use `--out` for both full and incremental CLI builds.
+- After resolving a manifest path, call `load_manifest_file(path, manifest)` or `load_release_snapshot(path, keys, snapshot, error)`. Path templates only locate files. Use the `*_rel_path` and `parse_*_rel_path` helpers in `path_layout.hpp` to format and parse relative paths.
+- Incremental builds read only zstd-compressed MD5 sidecars. The packer reprocesses inputs if a cache is unavailable.
+
 ## Version-local FileIds
 
 A FileId is a zero-based uint32 offset in the final manifest. Each shard reserves its full file
 count, even when locked. The offset is derived from preceding counts plus the entry ordinal.
 Patch merge reconstructs the target order before assigning offsets. The ID never enters the
-shard identity, so a reused shard can move. UINT32_MAX indicates an invalid ID. Older manifests
-without counts support path lookup only.
+shard identity, so a reused shard can move. UINT32_MAX indicates an invalid ID. Every shard must
+include its file count and ordered path digest. Repack development manifests that predate FileIds
+and their dependent patches.
 
 The shard flags 0x40 and 0x20 indicate file counts with ordered path hashes and omitted paths,
 respectively. The latter retains safe extensions for external files. The mapping hash binds the

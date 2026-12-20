@@ -186,20 +186,19 @@ std::vector<PackVolumeEntry> all_pack_entries(const Manifest& m) {
 std::string cdn_pack_name(const PatchManifest& pm, const DownloadPlanEntry& dp) {
     check(dp.remote_pack_idx < pm.target_pack_table.size(),
           "patch remote_pack_idx out of target_pack_table range");
-    return casvfs::pack_name_for(pm.target_pack_table[dp.remote_pack_idx].pack_hash);
+    return casvfs::pack_rel_path(pm.target_pack_table[dp.remote_pack_idx].pack_hash);
 }
 
 std::string cdn_pack_name(const Manifest& m, const DownloadPlanEntry& dp) {
     check(dp.remote_pack_idx < m.pack_table.size(),
           "manifest remote_pack_idx out of pack_table range");
-    return casvfs::pack_name_for(m.pack_table[dp.remote_pack_idx].pack_hash);
+    return casvfs::pack_rel_path(m.pack_table[dp.remote_pack_idx].pack_hash);
 }
 
 // Loads a CMNF fmt 13 manifest file and returns its canonical serialized bytes.
-std::vector<uint8_t> test_bundle_bytes(const fs::path& manifest_path,
-                                       const PathLayout& layout = PathLayout{}) {
+std::vector<uint8_t> test_bundle_bytes(const fs::path& manifest_path) {
     Manifest m{};
-    check(load_manifest_file(casvfs::fsutf8::utf8_from_path(manifest_path), layout, m),
+    check(load_manifest_file(casvfs::fsutf8::utf8_from_path(manifest_path), m),
           ("test_bundle_bytes: cannot load " + manifest_path.string()).c_str());
     const std::vector<uint8_t> bytes = serialize_manifest(m);
     check(!bytes.empty(), "test_bundle_bytes: serialize_manifest failed");
@@ -207,8 +206,7 @@ std::vector<uint8_t> test_bundle_bytes(const fs::path& manifest_path,
 }
 
 // Creates a C ABI casvfs_target_t directly from a CMNF fmt 13 manifest file.
-casvfs_target_t* test_create_cdn_target(const fs::path& manifest_path,
-                                        const PathLayout& /*layout*/ = PathLayout{}) {
+casvfs_target_t* test_create_cdn_target(const fs::path& manifest_path) {
     const std::vector<uint8_t> bytes = read_file(manifest_path);
     casvfs_target_t* t = casvfs_target_create(bytes.data(), bytes.size());
     check(t != nullptr, ("test_create_cdn_target: casvfs_target_create failed for " +
@@ -372,7 +370,7 @@ void test_end_to_end_lifecycle() {
 
     // Ingest v1
     IngestOptions opt1{};
-    opt1.input_dir  = (tmp_root / "src_v1").string();
+    opt1.input_dirs  = {(tmp_root / "src_v1").string()};
     opt1.output_dir = (tmp_root / "cdn").string();
     opt1.version    = 100;
     opt1.salt_id    = 1;
@@ -459,7 +457,7 @@ void test_end_to_end_lifecycle() {
 
     // Now publish v2. From here on v1's tail volume is gone.
     IngestOptions opt2 = opt1;
-    opt2.input_dir = (tmp_root / "src_v2").string();
+    opt2.input_dirs = {(tmp_root / "src_v2").string()};
     opt2.version   = 201;
     opt2.envelope_keys[20101] = key_event;
     opt2.rules.push_back(EnvelopeRule{"event/", 20101, false, {}});
@@ -693,7 +691,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
 
     write_file(root / "v1/a.bin", shared);
     IngestOptions v1 = opts;
-    v1.input_dir = (root / "v1").string();
+    v1.input_dirs = {(root / "v1").string()};
     v1.version   = 10;
     IngestReport r1{};
     const bool ct_v1_ok = run_ingest(v1, r1, err);
@@ -701,7 +699,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
 
     write_file(root / "v2/a.bin", only_v2);
     IngestOptions v2 = v1;
-    v2.input_dir = (root / "v2").string();
+    v2.input_dirs = {(root / "v2").string()};
     v2.version   = 20;
     check(load_previous_manifest_chain(out, v2.previous_manifests, err),
           ("chain tip discovery failed: " + err).c_str());
@@ -711,7 +709,7 @@ void test_prev_chain_reuses_the_newest_manifest_in_a_directory() {
     check(r2.new_unique_chunks > 0, "v2 should publish its own new chunks");
 
     IngestOptions v3 = v1;
-    v3.input_dir = (root / "v2").string(); // identical content to v2
+    v3.input_dirs = {(root / "v2").string()}; // identical content to v2
     v3.version   = 30;
     check(load_previous_manifest_chain(out, v3.previous_manifests, err),
           ("chain tip discovery failed: " + err).c_str());
@@ -976,10 +974,9 @@ struct TestVersion {
     std::vector<uint8_t> plaintext;
 };
 
-// Builds a one-key_id SubManifest and appends it to `manifest`.
+// Seals one shard and appends it to the manifest.
 void append_sealed_file(Manifest& manifest,
                         uint32_t key_id,
-                        const std::string& /*unused_legacy_aad*/,
                         const Key32& key,
                         std::vector<FileEntry> entries) {
     if (manifest.salt_id == 0) manifest.salt_id = 1u;
@@ -1027,8 +1024,7 @@ TestVersion make_test_version(uint32_t version, uint8_t value) {
     ref.comp_len = static_cast<uint32_t>(encrypted.ciphertext.size());
     file.chunks.push_back(ref);
     result.manifest.version = version;
-    append_sealed_file(result.manifest, 0, "v" + std::to_string(version) + ":key0",
-                       Key32{}, {file});
+    append_sealed_file(result.manifest, 0, Key32{}, {file});
     return result;
 }
 
@@ -1443,7 +1439,7 @@ void test_review_regressions() {
         write_file(root / "in/a", big);
         write_file(root / "in/b", compressed.payload);
         IngestOptions opts{};
-        opts.input_dir   = (root / "in").string();
+        opts.input_dirs   = {(root / "in").string()};
         opts.output_dir  = (root / "cdn").string();
         opts.envelope_keys[0] = Key32{};
         IngestReport rep{};
@@ -1509,8 +1505,7 @@ void test_review_regressions() {
                 std::shared_ptr<std::vector<uint8_t>> plaintext;
             } out{};
             out.manifest.version = version;
-            append_sealed_file(out.manifest, 0, "v" + std::to_string(version) + ":key0",
-                               Key32{}, {fe});
+            append_sealed_file(out.manifest, 0, Key32{}, {fe});
             out.chunk = VolumeStore::PendingChunk{enc.chunk_id, enc.ciphertext};
             out.plaintext = raw;
             return out;
@@ -1586,7 +1581,7 @@ void test_review_regressions() {
             fe.chunks.push_back(ref);
             Manifest m{};
             m.version = version;
-            append_sealed_file(m, 0, "v" + std::to_string(version) + ":key0", Key32{}, {fe});
+            append_sealed_file(m, 0, Key32{}, {fe});
             return m;
         };
         const Manifest v1 = build(1, enc1, raw_v1->size());
@@ -1656,7 +1651,7 @@ void test_reinit_and_gc_do_not_deadlock() {
         ref.raw_len  = static_cast<uint32_t>(chunk.ciphertext.size());
         ref.comp_len = ref.raw_len;
         fe.chunks.push_back(ref);
-        append_sealed_file(m, 0, "v1:key0", Key32{}, {fe});
+        append_sealed_file(m, 0, Key32{}, {fe});
     }
     {
         CasVfs vfs({store, 0, 0, {}});
@@ -1779,7 +1774,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
 
     Manifest m{};
     m.version = 1;
-    append_sealed_file(m, 0, "v1:key0", key0, {fe});
+    append_sealed_file(m, 0, key0, {fe});
     check(m.total_plan_entries() == fe.chunks.size(), "plan must describe every chunk");
     const std::vector<DownloadPlanEntry>& m_plan = m.shards.at(0).download_plan;
 
@@ -1823,7 +1818,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     {
         Manifest again{};
         again.version = 1;
-        append_sealed_file(again, 0, "v1:key0", key0, {fe});
+        append_sealed_file(again, 0, key0, {fe});
         check(serialize_manifest(again) == serialize_manifest(m),
               "manifest serialization is not deterministic");
     }
@@ -1909,6 +1904,8 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
 
         ManifestEnvelope env{};
         env.aad = "v1:key0";
+        env.plain_flags = kFileOrdinals;
+        env.file_count = 1;
         env.key_id = 0;
         env.download_plan = m_plan;
         check(detail::seal_raw_envelope_payload(plain, key0, 3, env),
@@ -1950,7 +1947,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
     {
         Manifest empty{};
         empty.version = 1;
-        append_sealed_file(empty, 0, "v1:key0", key0, {});
+        append_sealed_file(empty, 0, key0, {});
         std::vector<FileEntry> got{fe};
         check(open_shard(empty.shards[0], key0, got),
               "empty envelope failed to open");
@@ -1967,7 +1964,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
         sh.key_id        = 0;
         sh.shard_version = 1;
         sh.aad           = shard_envelope_aad(1, 0);
-        sh.plain_flags   = 0;
+        sh.plain_flags   = kFileOrdinals;
         sh.plain_raw_len = kMinEnvelopePlainBytes;
         sh.cipher_blob.assign(kAeadNonceSize + kAeadTagSize - 1, 0xAB);
         truncated.shards.push_back(std::move(sh));
@@ -1995,7 +1992,7 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
         write_file(src / "cfg/main.json", std::vector<uint8_t>(4096, 0x41));
 
         IngestOptions opt{};
-        opt.input_dir  = src.string();
+        opt.input_dirs  = {src.string()};
         opt.output_dir = (root / "cdn").string();
         opt.version    = 7;
         opt.global_salt = blake3_hash(reinterpret_cast<const uint8_t*>("V3IngestSalt"), 12);
@@ -2046,7 +2043,7 @@ void test_tag_whitelist_packing() {
     write_file(src / "build_junk.o", std::vector<uint8_t>(4096, 0x44)); // never listed
 
     IngestOptions opt{};
-    opt.input_dir  = src.string();
+    opt.input_dirs  = {src.string()};
     opt.output_dir = (root / "cdn").string();
     opt.version    = 11;
     opt.global_salt = salt;
@@ -2109,7 +2106,7 @@ void test_tag_whitelist_packing() {
                        std::vector<uint8_t>(8 * 1024, static_cast<uint8_t>(0x60 + i)));
         }
         IngestOptions w{};
-        w.input_dir   = wide.string();
+        w.input_dirs   = {wide.string()};
         w.output_dir  = (root / "cdn_wide").string();
         w.version     = 14;
         w.global_salt = salt;
@@ -2170,7 +2167,7 @@ void test_tag_filtered_sync_and_readiness() {
     write_file(src / "audio/vo_jp.ab", voice_bytes);
 
     IngestOptions opt{};
-    opt.input_dir  = src.string();
+    opt.input_dirs  = {src.string()};
     opt.output_dir = (root / "cdn").string();
     opt.version    = 21;
     opt.global_salt = salt;
@@ -2304,7 +2301,7 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
     write_random_file(dir / "in" / "sealed.bin", 7000, 83);     // key 7, client has no key
 
     casvfs::IngestOptions o{};
-    o.input_dir    = (dir / "in").string();
+    o.input_dirs    = {(dir / "in").string()};
     o.output_dir   = (dir / "rel").string();
     o.version      = 100;
     o.global_salt  = salt;
@@ -2614,7 +2611,7 @@ void test_patch_with_a_damaged_envelope_keeps_the_readable_ones() {
 
     auto pack = [&](const fs::path& in, uint32_t version) {
         IngestOptions o{};
-        o.input_dir   = in.string();
+        o.input_dirs   = {in.string()};
         o.output_dir  = (dir / "cdn").string();
         o.version     = version;
         o.global_salt = Key32{};
@@ -2731,7 +2728,7 @@ void test_patch_review_regressions() {
     const fs::path base_in = dir / "base_in";
     write_file(base_in / "keep.txt", "release keep");
     IngestOptions base_opts{};
-    base_opts.input_dir        = base_in.string();
+    base_opts.input_dirs        = {base_in.string()};
     base_opts.output_dir       = (dir / "cdn").string();
     base_opts.version          = version;
     base_opts.global_salt      = Key32{};
@@ -2765,7 +2762,7 @@ void test_patch_review_regressions() {
             write_file(next_in / "keep.txt", ss.str());
         }
         IngestOptions next_opts = base_opts;
-        next_opts.input_dir  = next_in.string();
+        next_opts.input_dirs  = {next_in.string()};
         next_opts.output_dir = (dir / "cdn_next").string();
         next_opts.version    = version + 1;
         IngestReport next_rep{};
@@ -3136,7 +3133,7 @@ void test_activation_replaces_the_file_table() {
     write_file(in_a / "b.txt", "file b that v2 deletes");
 
     IngestOptions a{};
-    a.input_dir        = in_a.string();
+    a.input_dirs        = {in_a.string()};
     a.output_dir       = (dir / "cdn_a").string();
     a.version          = 400;
     a.global_salt      = Key32{};
@@ -3151,7 +3148,7 @@ void test_activation_replaces_the_file_table() {
     write_file(in_b / "c.txt", "file c that v2 adds");
 
     IngestOptions b{};
-    b.input_dir        = in_b.string();
+    b.input_dirs        = {in_b.string()};
     b.output_dir       = (dir / "cdn_b").string();
     b.version          = 401;
     b.global_salt      = Key32{};
@@ -3245,7 +3242,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     write_file(in_a / "keep.txt", std::vector<uint8_t>(4096, 0x11));
 
     IngestOptions a{};
-    a.input_dir    = in_a.string();
+    a.input_dirs    = {in_a.string()};
     a.output_dir   = (dir / "cdn_a").string();
     a.version      = 300;
     a.global_salt  = Key32{};
@@ -3264,7 +3261,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     write_file(in_b / "other.txt", other);
     write_file(in_b / "keep.txt", std::vector<uint8_t>(4096, 0x11));
     IngestOptions b{};
-    b.input_dir    = in_b.string();
+    b.input_dirs    = {in_b.string()};
     b.output_dir   = (dir / "cdn_b").string();
     b.version      = 301;
     b.global_salt  = Key32{};
@@ -3339,7 +3336,7 @@ void test_gc_keeps_the_base_release_across_an_applied_patch() {
     for (const auto& sh : patch.new_shards) {
         for (const auto& dp : sh.download_plan) {
             std::vector<uint8_t> bytes;
-            if (!read_pack_range(dir / "cdn_b" / pack_name_for(patch.target_pack_table[dp.remote_pack_idx].pack_hash),
+            if (!read_pack_range(dir / "cdn_b" / pack_rel_path(patch.target_pack_table[dp.remote_pack_idx].pack_hash),
                                  dp.remote_offset, dp.comp_len, bytes)) {
                 check(false, "cannot read a patch chunk");
             }
@@ -3445,7 +3442,7 @@ void test_patch_equals_release() {
 
     auto pack = [&](const fs::path& in, uint32_t version, const std::string& tag_list) {
         IngestOptions o{};
-        o.input_dir        = in.string();
+        o.input_dirs        = {in.string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
         o.global_salt      = Key32{};
@@ -3504,7 +3501,7 @@ void test_patch_equals_release() {
         for (const auto& sh : pm.new_shards) {
             for (const auto& dp : sh.download_plan) {
                 std::vector<uint8_t> bytes;
-                if (!read_pack_range(cdn + "/" + pack_name_for(pm.target_pack_table[dp.remote_pack_idx].pack_hash),
+                if (!read_pack_range(cdn + "/" + pack_rel_path(pm.target_pack_table[dp.remote_pack_idx].pack_hash),
                                      dp.remote_offset, dp.comp_len, bytes)) {
                     return false;
                 }
@@ -3628,7 +3625,7 @@ void test_patch_diff_edge_cases() {
 
         auto pack = [&](const fs::path& in, uint32_t version) {
             IngestOptions o{};
-            o.input_dir        = in.string();
+            o.input_dirs        = {in.string()};
             o.output_dir       = (dir / "same_cdn").string();
             o.version          = version;
             o.global_salt      = Key32{};
@@ -3668,7 +3665,7 @@ void test_patch_diff_edge_cases() {
 
         auto pack_with_rule = [&](uint32_t version, uint32_t secret_key) {
             IngestOptions o{};
-            o.input_dir        = in.string();
+            o.input_dirs        = {in.string()};
             o.output_dir       = (dir / "key_cdn").string();
             o.version          = version;
             o.global_salt      = Key32{};
@@ -3848,7 +3845,7 @@ void test_content_transform_applies_above_the_prefetch_cap() {
 
     auto options = [&]() {
         IngestOptions o{};
-        o.input_dir        = (dir / "in").string();
+        o.input_dirs        = {(dir / "in").string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = 1;
         o.global_salt      = Key32{};
@@ -4366,7 +4363,7 @@ void test_versioned_file_ids() {
         write_file(input / "z.bin", {4, 5});
         write_file(input / "event/a.bundle", payload);
         IngestOptions o{};
-        o.input_dir = input.string();
+        o.input_dirs = {input.string()};
         o.output_dir = cdn.string();
         o.global_salt = Key32{9};
         o.envelope_keys = {{0, base}, {7, event}};
@@ -4384,7 +4381,8 @@ void test_versioned_file_ids() {
         check(a.shards.size() == 2 && a.shards[1].first_file_id == 1, "ID layout A");
         std::vector<FileEntry> decoded;
         check(open_shard(a.shards[1], event, decoded) && decoded.size() == 1 &&
-              decoded[0].file_id == 1 && decoded[0].virtual_path.empty() != named, "ID wire mode");
+              decoded[0].file_id == 1 && decoded[0].virtual_path.empty() != named &&
+              decoded[0].external_suffix == (named ? "" : ".bundle"), "ID wire mode");
         VfsConfig cfg{(dir / "client").string(), 65536, 1024, {}};
         CasVfs v(cfg);
         v.add_key(7, event);
@@ -4554,7 +4552,7 @@ void test_chunk_storage_modes() {
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i / 101);
     write_file(src / "asset.bin", data);
     IngestOptions o{};
-    o.input_dir = src.string();
+    o.input_dirs = {src.string()};
     o.output_dir = cdn.string();
     const Key32 key{42};
     o.global_salt = Key32{73};
@@ -4722,7 +4720,7 @@ void test_chunk_storage_modes() {
         std::string log;
         const auto out = root / "public";
         const auto store = root / "client";
-        check(run_cli(exe, {"pack", "--in", src.string(), "--delta-out", out.string(),
+        check(run_cli(exe, {"pack", "--in", src.string(), "--out", out.string(),
                             "--version", "10", "--encryption", "none", "--compression", "none"},
                       &log, false) == 0, "Keyless CLI pack failed");
         check(run_cli(exe, {"sync", "--store", store.string(), "--cdn", out.string(),
@@ -4774,7 +4772,7 @@ void test_cli_filtered_sync_end_to_end() {
     const std::string store = (root / "store").string();
 
     std::string out;
-    check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "12",
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "12",
                         "--salt", salt_hex, "--key", "0:" + key_hex,
                         "--file-list", (root / "files.txt").string()}, &out, false) == 0,
           ("cli pack failed: " + out).c_str());
@@ -5298,7 +5296,7 @@ void test_cli_plan_follows_the_filter() {
     const std::string store = (root / "store").string();
 
     std::string out;
-    check(run_cli(exe, {"pack", "--in", src, "--delta-out", cdn, "--version", "30",
+    check(run_cli(exe, {"pack", "--in", src, "--out", cdn, "--version", "30",
                         "--salt", salt_hex, "--key", "0:" + key_hex,
                         "--file-list", (root / "files.txt").string()}, &out, false) == 0,
           ("cli pack failed: " + out).c_str());
@@ -5463,7 +5461,7 @@ void test_parallel_reads_do_not_change_output() {
     auto pack_with = [&](uint32_t readers, const fs::path& out) {
         casvfs::IngestOptions opts{};
         opts.read_threads = readers;
-        opts.input_dir   = src.string();
+        opts.input_dirs   = {src.string()};
         opts.output_dir  = out.string();
         opts.version     = 55;
         opts.global_salt = salt;
@@ -5503,7 +5501,7 @@ void test_ingest_progress_reporting() {
     write_file(src / "skip.ab", std::vector<uint8_t>(40 * 1024, 0x04));
 
     IngestOptions base{};
-    base.input_dir  = src.string();
+    base.input_dirs  = {src.string()};
     base.output_dir = (root / "cdn").string();
     base.version    = 21;
     base.global_salt = salt;
@@ -5609,7 +5607,7 @@ void test_input_scan_robustness() {
     {
         write_file(root / "src/a/b/deep.txt", {'h', 'i'});
         write_file(root / "src/top.txt", {'x'});
-        opts.input_dir = (root / "src").string() + "/";
+        opts.input_dirs = {(root / "src").string() + "/"};
 
         IngestReport rep{};
         std::string err;
@@ -5641,7 +5639,7 @@ void test_input_scan_robustness() {
     // Succeeding with "Files: 0" publishes an empty release, so this must fail instead.
     {
         fs::create_directories(root / "empty");
-        opts.input_dir = (root / "empty").string();
+        opts.input_dirs = {(root / "empty").string()};
         IngestReport rep{};
         std::string err;
         check(!run_ingest(opts, rep, err), "packing an empty input directory was accepted");
@@ -5654,7 +5652,7 @@ void test_input_scan_robustness() {
         fs::create_directories(root / "src2");
         write_file(root / "src2/present.txt", {'y'});
         IngestOptions filtered = opts;
-        filtered.input_dir = (root / "src2").string();
+        filtered.input_dirs = {(root / "src2").string()};
         filtered.include_files = {"absent.txt"};
         IngestReport rep{};
         std::string err;
@@ -5716,7 +5714,7 @@ void test_planning_a_damaged_envelope_fails_loudly() {
     write_file(dir / "src" / "ab/a.bin", std::vector<uint8_t>(32 * 1024, 0x91));
 
     IngestOptions o{};
-    o.input_dir        = (dir / "src").string();
+    o.input_dirs        = {(dir / "src").string()};
     o.output_dir       = (dir / "cdn").string();
     o.version          = 980;
     o.global_salt      = salt;
@@ -5811,7 +5809,7 @@ void test_reactivation_notices_a_repacked_same_version() {
                     const std::vector<uint8_t>& bytes) {
         write_file(dir / "src" / "ab/a.bin", bytes);
         IngestOptions o{};
-        o.input_dir        = (dir / "src").string();
+        o.input_dirs        = {(dir / "src").string()};
         o.output_dir       = out_dir.string();
         o.version          = version;
         o.global_salt      = salt;
@@ -5928,7 +5926,7 @@ void test_chain_plans_and_collects_with_locked_envelopes() {
         fs::remove_all(dir / "src", ec);
         for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
         IngestOptions o{};
-        o.input_dir   = (dir / "src").string();
+        o.input_dirs   = {(dir / "src").string()};
         o.output_dir  = (dir / "cdn").string();
         o.version     = version;
         o.global_salt = salt;
@@ -6145,7 +6143,7 @@ void test_plan_two_phase_state_machine() {
     write_file(dir / "src" / "ab/a.bin", std::vector<uint8_t>(40 * 1024, 0x71));
 
     IngestOptions o{};
-    o.input_dir        = (dir / "src").string();
+    o.input_dirs        = {(dir / "src").string()};
     o.output_dir       = (dir / "cdn").string();
     o.version          = 950;
     o.global_salt      = salt;
@@ -6270,7 +6268,7 @@ void test_activation_is_atomic_against_concurrent_key_changes() {
         ref.raw_len  = static_cast<uint32_t>(payload.size());
         ref.comp_len = static_cast<uint32_t>(enc.ciphertext.size());
         fe.chunks.push_back(ref);
-        append_sealed_file(m, key_id, "v900:key" + std::to_string(key_id), key, {fe});
+        append_sealed_file(m, key_id, key, {fe});
     };
     add(0, key0, "core/a.bin", 0x21);
     add(9, key9, "event/b.bin", 0x22);
@@ -6353,7 +6351,7 @@ void test_chain_gc_collects_intermediate_versions() {
         fs::remove_all(dir / "src", ec);
         for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
         IngestOptions o{};
-        o.input_dir        = (dir / "src").string();
+        o.input_dirs        = {(dir / "src").string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
         o.global_salt      = salt;
@@ -6517,7 +6515,7 @@ void test_c_abi_target_chain_end_to_end() {
         fs::remove_all(dir / "src", ec);
         for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
         IngestOptions o{};
-        o.input_dir        = (dir / "src").string();
+        o.input_dirs        = {(dir / "src").string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
         o.global_salt      = salt;
@@ -6748,7 +6746,7 @@ void test_target_chain_plans_only_the_tip() {
         fs::remove_all(dir / "src", ec);
         for (const auto& kv : files) write_file(dir / "src" / kv.first, kv.second);
         IngestOptions o{};
-        o.input_dir        = (dir / "src").string();
+        o.input_dirs        = {(dir / "src").string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
         o.global_salt      = salt;
@@ -7072,7 +7070,7 @@ void test_carry_over_refuses_cross_envelope_reuse() {
                     const std::vector<Manifest>& prev,
                     const std::unordered_map<std::string, std::string>& previous) {
         IngestOptions o{};
-        o.input_dir        = (dir / "in").string();
+        o.input_dirs        = {(dir / "in").string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = version;
         o.global_salt      = salt;
@@ -7146,7 +7144,7 @@ void test_plan_handle_rejects_bad_range_bytes() {
     write_file(dir / "in" / "ab/a.bin", std::vector<uint8_t>(40 * 1024, 0x31));
 
     IngestOptions o{};
-    o.input_dir        = (dir / "in").string();
+    o.input_dirs        = {(dir / "in").string()};
     o.output_dir       = (dir / "cdn").string();
     o.version          = 900;
     o.global_salt      = salt;
@@ -7290,7 +7288,7 @@ void test_unchanged_files_are_carried_over() {
                     const std::unordered_map<std::string, std::string>& expected,
                     const std::unordered_map<std::string, std::string>& previous) {
         IngestOptions o{};
-        o.input_dir          = in.string();
+        o.input_dirs          = {in.string()};
         o.output_dir         = (dir / "cdn").string();
         o.version            = version;
         o.global_salt        = salt;
@@ -7384,7 +7382,7 @@ void test_unchanged_files_are_carried_over() {
     // Without a transform-free path or without digests the run must still work, just slower.
     {
         IngestOptions o{};
-        o.input_dir        = in_v2.string();
+        o.input_dirs        = {in_v2.string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = 503;
         o.global_salt      = salt;
@@ -7433,7 +7431,7 @@ void test_repacking_the_same_version_acts_as_fresh() {
     write_file(src / "ab/b.bin", fill_bytes(40 * 1024, 2));
 
     IngestOptions base_opts{};
-    base_opts.input_dir        = src.string();
+    base_opts.input_dirs        = {src.string()};
     base_opts.output_dir       = cdn;
     base_opts.global_salt      = salt;
     base_opts.envelope_keys[0] = key0;
@@ -7575,7 +7573,7 @@ void test_failed_ingest_keeps_previous_artifacts() {
     const std::string out = (root / "cdn").string();
 
     IngestOptions opts{};
-    opts.input_dir = (root / "src").string();
+    opts.input_dirs = {(root / "src").string()};
     opts.output_dir = out;
     opts.version    = 71;
     opts.envelope_keys[0] = key0;
@@ -7625,7 +7623,7 @@ void test_whitelist_rejects_rooted_entries() {
     write_file(root / "src/a.bin", std::vector<uint8_t>(16, 0x33));
 
     IngestOptions opts{};
-    opts.input_dir = (root / "src").string();
+    opts.input_dirs = {(root / "src").string()};
     opts.output_dir = (root / "cdn").string();
     opts.version    = 72;
     opts.envelope_keys[0] = key0;
@@ -7710,7 +7708,7 @@ void test_cli_retain_and_verify() {
               "load retain fixture manifest failed");
         const auto pt = all_pack_entries(m);
         check(!pt.empty(), "retain fixture manifest has empty pack_table");
-        return pack_name_for(pt[0].pack_hash);
+        return pack_rel_path(pt[0].pack_hash);
     };
     const std::string p100 = first_pack_of(100);
     const std::string p101 = first_pack_of(101);
@@ -7843,7 +7841,7 @@ void test_cli_retain_and_verify() {
     std::cout << "[PASS] test_cli_retain_and_verify\n";
 }
 
-void test_fmt10_varint_roundtrip_and_malformed_rejection() {
+void test_manifest_varint_roundtrip_and_malformed_rejection() {
     const Key32 key0 = blake3_hash(reinterpret_cast<const uint8_t*>("Fmt11Key0"), 9);
 
     auto make_chunk_id = [](uint8_t tag) {
@@ -8004,6 +8002,20 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         return raw;
     };
 
+    // An old path-only shard has no ordinal fields. Refuse it even if its path table is intact.
+    {
+        auto old = build_raw_manifest(kPackFlagSealed, 32, {0x00, 0x00, 0x10});
+        constexpr size_t flags = 16 + 19 + 4 + 12 + 32 + 3;
+        check(old[flags] & kFileOrdinals, "bad ordinal fixture");
+        old[flags] &= ~kFileOrdinals;
+        old.erase(old.begin() + flags + 1, old.begin() + flags + 37);
+        Manifest out{};
+        check(!deserialize_manifest(old.data(), old.size(), out), "accepted a pre-FileId shard");
+        auto missing = m;
+        missing.shards.front().plain_flags &= ~kFileOrdinals;
+        check(!assign_file_ids(missing) && serialize_manifest(missing).empty(),
+              "published a manifest without file ordinals");
+    }
     // Sanity check: valid canonical tail parses cleanly.
     {
         // pack_idx=0, offset=0, comp_len=16 against pack byte_size=32
@@ -8060,11 +8072,11 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
 
     // 5. Range merging groups strictly by resolved pack_hash (remote_pack_idx -> pack_table).
     {
-        const fs::path dir = test_temp_root() / "casvfs_fmt11_merge";
+        const fs::path dir = test_temp_root() / "casvfs_varint_merge";
         std::error_code ec;
         fs::remove_all(dir, ec);
         CasVfs vfs(VfsConfig{(dir / "store").string(), 1u << 20, 0, {}});
-        check(vfs.init(), "fmt11 merge vfs init failed");
+        check(vfs.init(), "varint merge vfs init failed");
         vfs.add_key(0, key0);
 
         const PackHash16 hA = make_pack_hash(0x11);
@@ -8110,7 +8122,7 @@ void test_fmt10_varint_roundtrip_and_malformed_rejection() {
         fs::remove_all(dir, ec);
     }
 
-    std::cout << "[PASS] test_fmt11_varint_roundtrip_and_malformed_rejection\n";
+    std::cout << "[PASS] test_manifest_varint_roundtrip_and_malformed_rejection\n";
 }
 
 
@@ -8150,7 +8162,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
 
     // 1. Library-level test: --meta-dir isolates base.json / release_*.json / .md5.zst from cdn/.
     IngestOptions o200{};
-    o200.input_dir        = src_v1.string();
+    o200.input_dirs        = {src_v1.string()};
     o200.output_dir       = cdn.string();
     o200.meta_dir         = meta.string();
     o200.version          = 200;
@@ -8189,7 +8201,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
               zst_bytes[2] == 0x2F && zst_bytes[3] == 0xFD,
           "sidecar must be a valid zstd frame");
 
-    // Verify read_digest_sidecar handles both .md5.zst and legacy plaintext .md5.
+    // Only compressed digest sidecars are supported.
     std::unordered_map<std::string, std::string> loaded_zst;
     check(read_digest_sidecar(sidecar_zst.string(), loaded_zst) == 3,
           "read_digest_sidecar must load 3 entries from .md5.zst");
@@ -8202,13 +8214,12 @@ void test_meta_dir_and_compressed_md5_sidecar() {
         write_file(legacy_md5, std::vector<uint8_t>(txt.begin(), txt.end()));
     }
     std::unordered_map<std::string, std::string> loaded_plain;
-    check(read_digest_sidecar(legacy_md5.string(), loaded_plain) == 2,
-          "read_digest_sidecar must remain compatible with legacy plaintext .md5");
-    check(loaded_plain["ab/keep_a.bin"] == d_keep_a, "legacy sidecar digest mismatch");
+    check(read_digest_sidecar(legacy_md5.string(), loaded_plain) == -1 && loaded_plain.empty(),
+          "plaintext sidecar must not seed digest reuse");
 
     // 2. Delta v201 using loaded .md5.zst sidecar carries over the 2 unchanged files.
     IngestOptions o201 = o200;
-    o201.input_dir   = src_v2.string();
+    o201.input_dirs   = {src_v2.string()};
     o201.version     = 201;
     o201.expected_md5["ab/edit.bin"] = d_edit_2;
     o201.previous_md5 = loaded_zst;
@@ -8354,7 +8365,7 @@ void test_pack_auto_patch_and_client_release_index() {
     auto pack = [&](uint32_t version, bool with_history, bool auto_patch,
                     IngestReport& rep) {
         IngestOptions o{};
-        o.input_dir        = src;
+        o.input_dirs        = {src};
         o.output_dir       = cdn;
         o.version          = version;
         o.global_salt      = salt;
@@ -8669,7 +8680,7 @@ void test_retain_keeps_patches_that_lead_to_the_newest_manifest() {
               "load manifest failed");
         const auto pt = all_pack_entries(m);
         check(!pt.empty(), "manifest pack_table empty");
-        return pack_name_for(pt[0].pack_hash);
+        return pack_rel_path(pt[0].pack_hash);
     };
     const std::string p101 = first_pack_name(101);
 
@@ -8807,7 +8818,7 @@ void test_retain_stops_the_patch_chain_when_it_costs_more_than_the_manifest() {
               ("delta v" + std::to_string(v) + " failed: " + out).c_str());
     }
 
-    // Here the SubManifest is large and the patches are small, so every step fits the budget and
+    // Here the manifest is large and the patches are small, so every step fits the budget and
     // the whole chain survives.
     const auto idx103 = test_release_index_of(dir / "cdn", 103);
     const uint64_t manifest_bytes = idx103.manifest_bytes;
@@ -8874,7 +8885,7 @@ void test_patch_chain_prefers_nearest_predecessor_and_survives_a_bad_step() {
 
     auto pack = [&](uint32_t version, IngestReport& rep) {
         IngestOptions o{};
-        o.input_dir        = src;
+        o.input_dirs        = {src};
         o.output_dir       = cdn;
         o.version          = version;
         o.global_salt      = salt;
@@ -9004,7 +9015,7 @@ void test_base_release_still_patches_from_its_predecessor() {
 
     auto pack = [&](uint32_t version, IngestReport& rep) {
         IngestOptions o{};
-        o.input_dir        = src;
+        o.input_dirs        = {src};
         o.output_dir       = cdn;
         o.version          = version;
         o.global_salt      = salt;
@@ -9146,7 +9157,7 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
     for (const auto& kv : tags) write_file(dir / "src" / kv.first, blob(seed++));
 
     IngestOptions o{};
-    o.input_dir        = (dir / "src").string();
+    o.input_dirs        = {(dir / "src").string()};
     o.output_dir       = (dir / "cdn").string();
     o.version          = 500;
     o.global_salt      = salt;
@@ -9442,7 +9453,7 @@ void test_readonly_seed_overlay_lifecycle() {
         fs::remove_all(dir / "src", ec);
         for (const auto& kv : f.bytes) write_file(dir / "src" / kv.first, kv.second);
         IngestOptions o{};
-        o.input_dir        = src;
+        o.input_dirs        = {src};
         o.output_dir       = out;
         o.version          = version;
         o.global_salt      = salt;
@@ -9889,7 +9900,7 @@ void test_seed_rebinding_across_cover_installs() {
         const std::string cdn = (dir / ("cdn" + std::to_string(r.version) +
                                         (only_tags.empty() ? "" : "s"))).string();
         IngestOptions o{};
-        o.input_dir        = src;
+        o.input_dirs        = {src};
         o.output_dir       = cdn;
         o.version          = r.version;
         o.global_salt      = salt;
@@ -10410,7 +10421,7 @@ void test_canonical_content_hash_across_base_delta_and_patch_chain() {
         fs::remove_all(dir / "src", ec);
         for (const auto& kv : v.files) write_file(dir / "src" / kv.first, kv.second);
         IngestOptions o{};
-        o.input_dir        = (dir / "src").string();
+        o.input_dirs        = {(dir / "src").string()};
         o.output_dir       = (dir / "cdn").string();
         o.version          = v.version;
         o.global_salt      = salt;
@@ -10696,7 +10707,7 @@ void test_mode_a_runtime_download_and_gc() {
     write_file(root / "in/main/empty.bin", {});
 
     IngestOptions opts{};
-    opts.input_dir = (root / "in").string();
+    opts.input_dirs = {(root / "in").string()};
     opts.output_dir = (root / "cdn").string();
     opts.version = 100;
     opts.envelope_keys[0] = key0;
@@ -10877,7 +10888,7 @@ void test_multi_tag_interning_and_filtering() {
     };
 
     IngestOptions opts{};
-    opts.input_dir = (root / "in").string();
+    opts.input_dirs = {(root / "in").string()};
     opts.output_dir = (root / "cdn").string();
     opts.version = 200;
     opts.envelope_keys[0] = key0;
@@ -11088,7 +11099,7 @@ void test_incremental_rebind_and_offlock_fallback() {
         {"s/c.bin",  {"stream_c"}},
     };
     IngestOptions opts{};
-    opts.input_dir = (root / "in").string();
+    opts.input_dirs = {(root / "in").string()};
     opts.output_dir = (root / "cdn").string();
     opts.version = 500;
     opts.envelope_keys[0] = key0;
@@ -11583,7 +11594,7 @@ void test_blake3_abi_matches_the_published_digests() {
     write_file(root / "in/ab/beta.bin",  shaped_local(12, 24 * 1024));
 
     IngestOptions opts{};
-    opts.input_dir  = (root / "in").string();
+    opts.input_dirs  = {(root / "in").string()};
     opts.output_dir = (root / "cdn").string();
     opts.version    = 800;
     opts.salt_id    = 1;
@@ -11650,7 +11661,7 @@ void test_strict_update_session_and_target_cache() {
     write_file(root / "in/evt/boss.bin",  b_evt);
 
     IngestOptions opts{};
-    opts.input_dir = (root / "in").string();
+    opts.input_dirs = {(root / "in").string()};
     opts.output_dir = (root / "cdn").string();
     opts.version = 600;
     opts.envelope_keys[0] = key0;
@@ -11994,8 +12005,8 @@ void test_security_review_fixes() {
 
         Manifest m{};
         m.version = 10;
-        append_sealed_file(m, 0, "v10:key0", key0, {fe_pub});
-        append_sealed_file(m, 9, "v10:key9", key9, {fe_evt});
+        append_sealed_file(m, 0, key0, {fe_pub});
+        append_sealed_file(m, 9, key9, {fe_evt});
 
         {
             CasVfs::UpdateSessionGuard guard(vfs);
@@ -12654,7 +12665,7 @@ void test_repacking_an_older_version_is_rejected() {
 
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, std::string& err) {
         IngestOptions o{};
-        o.input_dir          = src.string();
+        o.input_dirs          = {src.string()};
         o.output_dir         = cdn.string();
         o.version            = ver;
         o.salt_id            = 1;
@@ -12737,7 +12748,7 @@ void test_reuse_same_version_repack_checkpoint() {
     auto pack = [&](uint32_t ver, bool reuse, const std::vector<Manifest>& prev,
                     IngestReport& rep) {
         IngestOptions o{};
-        o.input_dir            = src.string();
+        o.input_dirs            = {src.string()};
         o.output_dir           = cdn.string();
         o.version              = ver;
         o.salt_id              = 1;
@@ -12785,7 +12796,7 @@ void test_reuse_same_version_repack_checkpoint() {
     expected_md5["ab/a.bin"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     {
         IngestOptions o{};
-        o.input_dir            = src.string();
+        o.input_dirs            = {src.string()};
         o.output_dir           = cdn.string();
         o.version              = 100;
         o.salt_id              = 1;
@@ -12835,7 +12846,7 @@ void test_reuse_same_version_repack_checkpoint() {
     // A checkpoint re-pack with nothing changed writes no pack at all.
     {
         IngestOptions o{};
-        o.input_dir            = src.string();
+        o.input_dirs            = {src.string()};
         o.output_dir           = cdn.string();
         o.version              = 100;
         o.salt_id              = 1;
@@ -12911,7 +12922,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         write_file(src / "a/f1.bin", make_incompressible(24 * 1024, 51));
 
         IngestOptions o1{};
-        o1.input_dir        = src.string();
+        o1.input_dirs        = {src.string()};
         o1.output_dir       = cdn.string();
         o1.version          = 1;
         o1.salt_id          = 1;
@@ -12961,7 +12972,7 @@ void test_cdn_volume_lifecycle_and_compact() {
                             IngestReport& rep, double compact_ratio = 0.40,
                             uint32_t max_compact = 1, bool force_compact = false) {
             IngestOptions o{};
-            o.input_dir           = src.string();
+            o.input_dirs           = {src.string()};
             o.output_dir          = cdn.string();
             o.version             = ver;
             o.salt_id             = 1;
@@ -13169,7 +13180,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         write_file(src / "a/drop.bin", make_incompressible(24 * 1024, 11));
 
         IngestOptions o1{};
-        o1.input_dir        = src.string();
+        o1.input_dirs        = {src.string()};
         o1.output_dir       = cdn.string();
         o1.version          = 1;
         o1.salt_id          = 1;
@@ -13223,7 +13234,7 @@ void test_cdn_volume_lifecycle_and_compact() {
                            double dead_ratio, uint32_t max_compact, bool force_all,
                            IngestReport& rep) {
             IngestOptions o{};
-            o.input_dir           = src.string();
+            o.input_dirs           = {src.string()};
             o.output_dir          = cdn.string();
             o.version             = ver;
             o.salt_id             = 1;
@@ -13344,7 +13355,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         {
             write_file(src / "g5/more.bin", make_incompressible(4 * 1024, 42));
             IngestOptions o{};
-            o.input_dir           = src.string();
+            o.input_dirs           = {src.string()};
             o.output_dir          = cdn.string();
             o.version             = tail_m.version + 1;
             o.salt_id             = 1;
@@ -13367,7 +13378,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         fs::remove(tail_file, ec);
         {
             IngestOptions o{};
-            o.input_dir           = src.string();
+            o.input_dirs           = {src.string()};
             o.output_dir          = cdn.string();
             o.version             = tail_m.version + 2;
             o.salt_id             = 1;
@@ -13399,7 +13410,7 @@ void test_cdn_volume_lifecycle_and_compact() {
         };
         auto pack2 = [&](uint32_t ver, std::vector<Manifest> prev, IngestReport& rep) {
             IngestOptions o{};
-            o.input_dir          = src2.string();
+            o.input_dirs          = {src2.string()};
             o.output_dir         = cdn2.string();
             o.version            = ver;
             o.salt_id            = 1;
@@ -13510,7 +13521,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         auto pack_v = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
             IngestOptions o{};
-            o.input_dir               = src.string();
+            o.input_dirs               = {src.string()};
             o.output_dir              = cdn.string();
             o.version                 = ver;
             o.salt_id                 = 1;
@@ -13716,7 +13727,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         auto pack_r = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
             IngestOptions o{};
-            o.input_dir               = src.string();
+            o.input_dirs               = {src.string()};
             o.output_dir              = cdn.string();
             o.version                 = ver;
             o.salt_id                 = 1;
@@ -13782,7 +13793,7 @@ void test_patch_rollup_epochs_and_retain() {
 
         auto pack_h = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
             IngestOptions o{};
-            o.input_dir               = src.string();
+            o.input_dirs               = {src.string()};
             o.output_dir              = cdn.string();
             o.version                 = ver;
             o.salt_id                 = 1;
@@ -13875,7 +13886,7 @@ void test_repack_cleans_intermediate_artifacts_without_breaking_history() {
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, bool auto_patch,
                     bool reuse_same, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir              = src.string();
+        o.input_dirs              = {src.string()};
         o.output_dir             = cdn.string();
         o.version                = ver;
         o.salt_id                = 1;
@@ -14716,9 +14727,8 @@ void test_repack_sealed_volumes_and_retain_reachability() {
     auto snap3 = snapshot_cas_objects(cdn);
     assert_cas_pure_append(snap2, snap3, "v100 attempt 3");
 
-    // Verify all files in pack/, submanifest/, and manifest/ match <32hex>.bin.
+    // Verify all pack and manifest objects use <32hex>.bin.
     assert_all_cas_hex_files(cdn / "pack", "sealed repack pack");
-    assert_all_cas_hex_files(cdn / "submanifest", "sealed repack submanifest");
     assert_all_cas_hex_files(cdn / "manifest", "sealed repack manifest");
 
     Manifest m100c{};
@@ -14818,7 +14828,7 @@ static uint64_t file_identity_id(const fs::path& p) {
 #endif
 }
 
-// Plan II + Bug 1 test: casvfs_mounted_version() reports tip version after patch chain activation,
+// casvfs_mounted_version() reports tip version after patch chain activation,
 // revert_patch() restores base version, and same_base avoids rewriting current_manifest.bin
 // (verified via NTFS FileIndex / POSIX inode, zero mtime dependency).
 void test_mounted_version_after_patch_chain_and_same_base_no_rewrite() {
@@ -14844,7 +14854,7 @@ void test_mounted_version_after_patch_chain_and_same_base_no_rewrite() {
 
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir          = src.string();
+        o.input_dirs          = {src.string()};
         o.output_dir         = cdn.string();
         o.version            = ver;
         o.salt_id            = 1;
@@ -14899,7 +14909,7 @@ void test_mounted_version_after_patch_chain_and_same_base_no_rewrite() {
         check(casvfs_end_update_session(eng) == CASVFS_OK, "end session failed");
     };
 
-    // Mount v100 via CDN RootManifest + SubManifest.
+    // Mount v100 from the CDN manifest.
     {
         casvfs_target_t* t100 = test_create_cdn_target(r100.manifest_path);
         stage_target(t100);
@@ -14968,7 +14978,7 @@ void test_mounted_version_after_patch_chain_and_same_base_no_rewrite() {
     std::cout << "[PASS] test_mounted_version_after_patch_chain_and_same_base_no_rewrite\n";
 }
 
-// Plan II + Problem 2 test: casvfs_activate_target_persist merges patches into a single atomic
+// casvfs_activate_target_persist merges patches into a single atomic
 // CLOC LocalBundle so restarts keep tip version with 0 patches, GC preserves upgraded chunks and
 // reclaims old base chunks, content hashes match fresh install, and further patches chain cleanly.
 void test_activate_target_persist_restart_gc_and_chaining() {
@@ -15003,7 +15013,7 @@ void test_activate_target_persist_restart_gc_and_chaining() {
 
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir          = src.string();
+        o.input_dirs          = {src.string()};
         o.output_dir         = cdn.string();
         o.version            = ver;
         o.salt_id            = 1;
@@ -15161,7 +15171,7 @@ void test_activate_target_persist_restart_gc_and_chaining() {
     std::cout << "[PASS] test_activate_target_persist_restart_gc_and_chaining\n";
 }
 
-// Plan II + Problem 2 ABI contract test:
+// Persisted target ABI contract:
 //   - casvfs_target_manifest two-call sizing, short buffer -> INVALID_ARG with zero partial write,
 //     exact buffer round-trip, CRYPTO error only when a PATCHED key_id is locked, succeeds when
 //     an UNPATCHED key_id is locked.
@@ -15315,7 +15325,7 @@ void test_carried_chunk_hash_mismatch_is_refused() {
 
     auto cfg_for = [&](uint32_t version) {
         IngestOptions o{};
-        o.input_dir   = src.string();
+        o.input_dirs   = {src.string()};
         o.output_dir  = cdn.string();
         o.version     = version;
         o.salt_id     = 1;
@@ -15382,7 +15392,7 @@ void test_previous_manifest_hash_mismatch_is_refused() {
     write_file(src / "ab/a.bin", std::vector<uint8_t>(9000, 0x11));
 
     IngestOptions o{};
-    o.input_dir   = src.string();
+    o.input_dirs   = {src.string()};
     o.output_dir  = cdn.string();
     o.version     = 100;
     o.salt_id     = 1;
@@ -15437,7 +15447,7 @@ void test_carry_over_tags_are_normalized() {
 
     auto cfg_for = [&](uint32_t version) {
         IngestOptions o{};
-        o.input_dir   = src.string();
+        o.input_dirs   = {src.string()};
         o.output_dir  = cdn.string();
         o.version     = version;
         o.salt_id     = 1;
@@ -15475,10 +15485,7 @@ void test_carry_over_tags_are_normalized() {
     check(m101.shards.size() == 1, "carry-tag manifest should hold one shard");
     // Read back through the runtime decoder, which is what a client actually uses.
     CompactEnvelopeData opened{};
-    check(open_envelope_compact(m101.shards[0], key0,
-                                shard_envelope_aad(m101.shards[0].shard_version,
-                                                  m101.shards[0].key_id),
-                                opened),
+    check(open_shard_compact(m101.shards[0], m101.pack_table, key0, opened),
           "carry-tag shard unreadable");
     check(opened.files.size() == 1, "carry-tag shard should hold one file");
     const auto got_tags = [&] {
@@ -15564,7 +15571,7 @@ void test_plan_buffer_blocks_session_end_until_durable() {
     write_file(src / "ab/b.bin", std::vector<uint8_t>(9000, 0x32));
 
     IngestOptions o{};
-    o.input_dir    = src.string();
+    o.input_dirs    = {src.string()};
     o.output_dir   = cdn.string();
     o.version      = 100;
     o.salt_id      = 1;
@@ -15713,7 +15720,7 @@ void test_c_abi_activation_failures_explain_themselves() {
     write_file(src / "ab/b.bin", std::vector<uint8_t>(8000, 0x43));
 
     IngestOptions o{};
-    o.input_dir    = src.string();
+    o.input_dirs    = {src.string()};
     o.output_dir   = cdn.string();
     o.version      = 100;
     o.salt_id      = 1;
@@ -15800,7 +15807,7 @@ void test_last_error_reports_why_for_c_callers() {
     write_file(src / "ab/a.bin", std::vector<uint8_t>(8000, 0x41));
 
     IngestOptions o{};
-    o.input_dir    = src.string();
+    o.input_dirs    = {src.string()};
     o.output_dir   = cdn.string();
     o.version      = 100;
     o.salt_id      = 1;
@@ -15912,7 +15919,7 @@ void test_target_manifest_abi_contract_and_failure_preservation() {
 
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir          = src.string();
+        o.input_dirs          = {src.string()};
         o.output_dir         = cdn.string();
         o.version            = ver;
         o.salt_id            = 1;
@@ -16086,15 +16093,8 @@ void test_target_manifest_abi_contract_and_failure_preservation() {
     std::cout << "[PASS] test_target_manifest_abi_contract_and_failure_preservation\n";
 }
 
-// Plan II core showcase test:
-//   Part A: Untouched locked event SubManifest reuses verbatim CSUB hash across v100->v101->v102;
-//           client with ZERO event key upgrades v100->v102 via set_root + add_patch + persist ->
-//           restart -> GC -> unlock -> reads event bytes!
-//   Part B: Modified locked event SubManifest replaced via add_submanifest (ZERO event key, keeping
-//           locally merged key_id=0 without re-downloading sub(0)!) -> persist -> restart -> GC ->
-//           unlock -> reads v103 bytes! Then v104 retires key_id=20101 -> GC reclaims event chunks!
-//   Part C: File migration between envelopes (key_id=20101 -> key_id=0 AND key_id=0 -> key_id=20101),
-//           verifying per-key_id tombstone scoping, zero duplicates, exact content_hash parity, and GC!
+// Upgrade locked shards without the event key, then persist, restart, collect and unlock.
+// Exercise unchanged, replaced and retired shards plus file migration in both directions.
 void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
     const fs::path root = test_temp_root() / "casvfs_plan2_submanifest_e2e";
     std::error_code ec;
@@ -16123,7 +16123,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
                                const std::vector<EnvelopeRule>& rules,
                                IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir          = src.string();
+        o.input_dirs          = {src.string()};
         o.output_dir         = cdn.string();
         o.version            = ver;
         o.salt_id            = 1;
@@ -16348,7 +16348,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
     auto pack_mig = [&](uint32_t ver, const std::vector<Manifest>& prev,
                         const std::vector<EnvelopeRule>& rules, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir            = mig_src.string();
+        o.input_dirs            = {mig_src.string()};
         o.output_dir           = mig_cdn.string();
         o.version              = ver;
         o.salt_id              = 1;
@@ -16624,7 +16624,7 @@ void test_sorted_cdc_sharding_stability_and_locality() {
 
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir          = src.string();
+        o.input_dirs          = {src.string()};
         o.output_dir         = cdn.string();
         o.version            = ver;
         o.salt_id            = 1;
@@ -16824,7 +16824,7 @@ void test_keyless_hotupdate_byte_isomorphism_and_locked_gc() {
     EnvelopeRule ev_rule{"event/", 20101};
     auto pack = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) -> Manifest {
         IngestOptions o{};
-        o.input_dir            = src.string();
+        o.input_dirs            = {src.string()};
         o.output_dir           = cdn.string();
         o.version              = ver;
         o.salt_id              = 1;
@@ -17075,7 +17075,7 @@ void test_shard_anti_tamper_duplicate_path_and_compaction() {
         }
         auto pack_t = [&](uint32_t ver, const std::vector<Manifest>& prev, IngestReport& rep) {
             IngestOptions o{};
-            o.input_dir          = src.string();
+            o.input_dirs          = {src.string()};
             o.output_dir         = cdn.string();
             o.version            = ver;
             o.salt_id            = 1;
@@ -17207,7 +17207,7 @@ void test_shard_anti_tamper_duplicate_path_and_compaction() {
         auto pack_c = [&](uint32_t ver, const std::vector<Manifest>& prev, bool compact,
                           IngestReport& rep) -> Manifest {
             IngestOptions o{};
-            o.input_dir            = src.string();
+            o.input_dirs            = {src.string()};
             o.output_dir           = cdn.string();
             o.version              = ver;
             o.salt_id              = 1;
@@ -18090,7 +18090,7 @@ void test_pack_rejects_missing_or_zero_version() {
     // 1. Library API rejects version == 0.
     {
         IngestOptions opts{};
-        opts.input_dir = src.string();
+        opts.input_dirs = {src.string()};
         opts.output_dir = cdn.string();
         opts.version = 0;
         opts.global_salt = salt;
@@ -18227,7 +18227,7 @@ void test_external_direct_write_and_transparent_read() {
     write_file(root / "src/data/normal.bin", bin_data);
 
     IngestOptions opt{};
-    opt.input_dir        = (root / "src").string();
+    opt.input_dirs        = {(root / "src").string()};
     opt.output_dir       = (root / "cdn").string();
     opt.version          = 1;
     opt.global_salt      = salt;
@@ -18395,7 +18395,7 @@ void test_external_out_of_order_and_resume() {
     }
 
     IngestOptions opt{};
-    opt.input_dir        = (root / "src").string();
+    opt.input_dirs        = {(root / "src").string()};
     opt.output_dir       = (root / "cdn").string();
     opt.version          = 1;
     opt.global_salt      = salt;
@@ -18554,7 +18554,7 @@ void test_external_cross_version_chunk_reuse() {
     // Pack v1
     write_bin(root / "src1/movies/cutscene.mp4", v1_video);
     IngestOptions o1{};
-    o1.input_dir        = (root / "src1").string();
+    o1.input_dirs        = {(root / "src1").string()};
     o1.output_dir       = (root / "cdn").string();
     o1.version          = 1;
     o1.global_salt      = salt;
@@ -18577,7 +18577,7 @@ void test_external_cross_version_chunk_reuse() {
     check(load_manifest_file(r1.manifest_path, m1), "load m1");
 
     IngestOptions o2 = o1;
-    o2.input_dir          = (root / "src2").string();
+    o2.input_dirs          = {(root / "src2").string()};
     o2.version            = 2;
     o2.previous_manifests = {m1};
     IngestReport r2{};
@@ -18729,7 +18729,7 @@ void test_external_shared_chunk_and_prerelease_unlock() {
     write_bin(root / "src/event/boss.mp4", event_video);
 
     IngestOptions opt{};
-    opt.input_dir        = (root / "src").string();
+    opt.input_dirs        = {(root / "src").string()};
     opt.output_dir       = (root / "cdn").string();
     opt.version          = 1;
     opt.global_salt      = salt;
@@ -18875,7 +18875,7 @@ void test_external_seed_dir_and_c_api() {
     write_bin(root / "src/db/main.sqlite", normal_db);
 
     IngestOptions opt{};
-    opt.input_dir        = (root / "src").string();
+    opt.input_dirs        = {(root / "src").string()};
     opt.output_dir       = (root / "cdn").string();
     opt.version          = 1;
     opt.global_salt      = salt;
@@ -19077,7 +19077,7 @@ void test_external_review_regressions() {
     write_bin(root / "src/data/norm.bin", norm);
 
     IngestOptions opt{};
-    opt.input_dir           = (root / "src").string();
+    opt.input_dirs           = {(root / "src").string()};
     opt.output_dir          = (root / "cdn").string();
     opt.version             = 1;
     opt.global_salt         = salt;
@@ -19721,7 +19721,7 @@ void test_dag_prev_version_and_leaf_gate_boundaries() {
     {
         auto lib_pack = [&](uint32_t ver, const std::vector<Manifest>& prev, std::string& err) {
             IngestOptions o{};
-            o.input_dir          = src.string();
+            o.input_dirs          = {src.string()};
             o.output_dir         = cdn.string();
             o.meta_dir           = meta.string();
             o.version            = ver;
@@ -19968,7 +19968,7 @@ void test_cli_help_and_missing_args() {
     {
         std::string out;
         check(run_cli(exe, {"pack", "--help"}, &out, true) == 0, "pack --help failed");
-        for (const char* f : {"--in", "--out", "--delta-out", "--version", "--salt", "--key",
+        for (const char* f : {"--in", "--out", "--version", "--salt", "--key",
                               "--meta-dir", "--channel", "--prev-version", "--prev-pack-dir",
                               "--reuse-same-version", "--salt-id", "--allow-salt-change",
                               "--rule", "--domain-rule", "--max-pack-size",
@@ -20029,7 +20029,7 @@ void test_scrub_mid_volume_corruption_and_targeted_repair() {
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("scrub-salt"), 10);
 
     IngestOptions iopt{};
-    iopt.input_dir  = fsutf8::utf8_from_path(in_dir);
+    iopt.input_dirs  = {fsutf8::utf8_from_path(in_dir)};
     iopt.output_dir = fsutf8::utf8_from_path(cdn_dir);
     iopt.version    = 1;
     iopt.salt_id    = 1;
@@ -20351,7 +20351,7 @@ void test_scrub_tail_cancel_busy_seed_c_api_and_cli() {
     const Key32 salt = blake3_hash(reinterpret_cast<const uint8_t*>("scrub-edge-salt"), 15);
 
     IngestOptions iopt{};
-    iopt.input_dir  = fsutf8::utf8_from_path(in_dir);
+    iopt.input_dirs  = {fsutf8::utf8_from_path(in_dir)};
     iopt.output_dir = fsutf8::utf8_from_path(cdn_dir);
     iopt.version    = 1;
     iopt.salt_id    = 1;
@@ -20756,7 +20756,7 @@ void test_repair_and_release_regressions() {
 
     const auto cdn = root / "cdn";
     IngestOptions opts{};
-    opts.input_dir = (root / "input").string();
+    opts.input_dirs = {(root / "input").string()};
     opts.output_dir = cdn.string();
     opts.version = 1;
     opts.salt_id = 1;
@@ -20870,7 +20870,7 @@ int main() {
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
     test_cli_filtered_sync_end_to_end();
-    test_fmt10_varint_roundtrip_and_malformed_rejection();
+    test_manifest_varint_roundtrip_and_malformed_rejection();
     test_meta_dir_and_compressed_md5_sidecar();
     test_pack_name_roundtrips_past_the_padded_width();
     test_pack_auto_patch_and_client_release_index();

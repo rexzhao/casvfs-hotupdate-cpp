@@ -50,17 +50,23 @@ struct CompactEnvelopeData {
     const std::vector<DownloadPlanEntry>* download_plan = nullptr;
     const std::vector<PackVolumeEntry>*   pack_table    = nullptr;
 
+    std::vector<ChunkRef> file_chunks(const RawFile& f) const {
+        std::vector<ChunkRef> result;
+        result.reserve(f.chunk_count);
+        uint64_t offset = 0;
+        for (uint32_t i = 0; i < f.chunk_count; ++i) {
+            const auto& c = chunks[f.chunk_begin + i];
+            const auto& dp = (*download_plan)[c.plan_pos];
+            result.push_back({dp.chunk_id, offset, c.raw_len, dp.comp_len, c.flags});
+            offset += c.raw_len;
+        }
+        return result;
+    }
+
     std::string_view file_path(const RawFile& f) const noexcept {
         return std::string_view(path_arena.data() + f.path_off, f.path_len);
     }
 };
-
-// Opens an envelope directly into CompactEnvelopeData with identical authentication and validation
-// rules to open_envelope(). Implemented in src/manifest.cpp.
-bool open_envelope_compact(const ManifestEnvelope& env,
-                           const Key32& key,
-                           const std::string& expected_aad,
-                           CompactEnvelopeData& out);
 
 // Opens a CMNF fmt 13 EnvelopeShard directly into CompactEnvelopeData, setting download_plan and
 // pack_table pointers to point into `shard` / `pack_table`. Implemented in src/manifest.cpp.
@@ -204,27 +210,6 @@ public:
             if (cmp > 0) return kNotFound;
         }
         return kNotFound;
-    }
-
-    std::string get_path(uint32_t file_idx) const {
-        if (file_idx >= count_) return {};
-        const uint32_t block = file_idx / kBlockSize;
-        const uint32_t offset_in_block = file_idx % kBlockSize;
-        size_t pos = block_offsets_[block];
-
-        const uint32_t head_len = read_varint(pos);
-        std::string cur(reinterpret_cast<const char*>(data_.data() + pos), head_len);
-        pos += head_len;
-        for (uint32_t j = 1u; j <= offset_in_block; ++j) {
-            const uint32_t lcp = read_varint(pos);
-            const uint32_t suf = read_varint(pos);
-            cur.resize(lcp);
-            if (suf > 0) {
-                cur.append(reinterpret_cast<const char*>(data_.data() + pos), suf);
-                pos += suf;
-            }
-        }
-        return cur;
     }
 
     // Invokes fn(uint32_t file_idx, std::string_view path) in strictly ascending path order.
@@ -528,8 +513,6 @@ struct CompactChunkRef {
     uint32_t loc_or_missing    = 0;
     uint32_t raw_len_and_flags = 0;
 
-    bool is_missing_ref() const noexcept { return (loc_or_missing & kMissingBit) != 0; }
-    uint32_t index() const noexcept { return loc_or_missing & ~kMissingBit; }
     uint32_t raw_len() const noexcept { return raw_len_and_flags & kRawLenMask; }
     uint8_t flags() const noexcept { return static_cast<uint8_t>(raw_len_and_flags >> kFlagsShift); }
 
@@ -574,17 +557,15 @@ static_assert(sizeof(CompactFileRecord) == 12, "CompactFileRecord must be 12 byt
 struct FileTableSnapshot {
     Hash32 mapping_hash{};
     // The common all-unlocked, ordinal-ordered layout needs neither indirection.
-    bool has_ids = false;
     std::vector<FileId> index_to_id;
     std::vector<uint32_t> id_to_index;
 
     uint32_t index_of(FileId id) const noexcept {
-        if (!has_ids) return kInvalidFileId;
         if (!id_to_index.empty()) return id < id_to_index.size() ? id_to_index[id] : kInvalidFileId;
         return id < files.size() ? id : kInvalidFileId;
     }
     FileId file_id(uint32_t index) const noexcept {
-        if (!has_ids || index >= files.size()) return kInvalidFileId;
+        if (index >= files.size()) return kInvalidFileId;
         return index_to_id.empty() ? index : index_to_id[index];
     }
     FrontCodedPaths                    paths;

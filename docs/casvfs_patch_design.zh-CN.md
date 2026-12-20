@@ -53,9 +53,9 @@ Manifest (CMNF fmt 13)  —— CDN manifest/<32hex>.bin 与客户端 <store>/cur
     └── EnvelopeShard:
         ├── key_id (4B) + shard_version (4B)
         ├── download_plan[]            { chunk_id(32B), LEB128(remote_pack_idx, remote_offset, comp_len) }
-        ├── plain_flags (1B) + plain_raw_len (4B)
+        ├── plain_flags (1B) + file_count (4B) + path_hash (32B) + plain_raw_len (4B)
         └── cipher_blob                12B nonce + AEAD(tag_table + FileEntry[]) + 16B tag
-                                       AAD = "shard:v<shard_version>:key<key_id>" + meta + plan_meta_hash
+                                       AAD = "shard:v<shard_version>:key<key_id>" + file_count + path_hash + meta + plan_meta_hash
 ```
 
 ### 1.3 分片内容身份 `ShardKey16`
@@ -63,7 +63,7 @@ Manifest (CMNF fmt 13)  —— CDN manifest/<32hex>.bin 与客户端 <store>/cur
 `compute_shard_key(shard, pack_table)` 计算 16 字节内容身份（取 BLAKE3 前 16 字节），依次哈希：
 - 域分离前缀 `"casvfs:shard_key:v1"`
 - `key_id (LE32)`、`shard_version (LE32)`、`plain_flags (u8)`、`plain_raw_len (LE32)`
-- `cipher_blob.size() (LE32)` + `cipher_blob`
+- `cipher_blob.size() (LE32)` + `file_count (LE32)` + `path_hash (32B)` + `cipher_blob`
 - `download_plan.size() (LE32)`，以及每条 `dp` 的：`dp.chunk_id(32B)` + `pack_table[dp.remote_pack_idx].pack_hash(16B)` + `dp.remote_offset(LE64)` + `dp.comp_len(LE32)`
 
 关键性质：

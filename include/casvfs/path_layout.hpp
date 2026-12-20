@@ -535,10 +535,6 @@ inline bool validate_hash_path_template(const std::string& tmpl, const char* opt
     return true;
 }
 
-inline bool validate_pack_path_template(const std::string& tmpl, std::string& err) {
-    return validate_hash_path_template(tmpl, "pack-path", err);
-}
-
 inline bool validate_version_path_template(const std::string& tmpl, const char* option_name,
                                            std::string& err) {
     if (!validate_path_template(tmpl, {"version"}, {"channel"}, err)) {
@@ -806,26 +802,6 @@ inline bool parse_md5_sidecar_rel_path(const PathLayout& layout, const std::stri
 inline bool parse_md5_sidecar_rel_path(const std::string& path, uint32_t& out_version) {
     static const PathLayout layout{};
     return parse_md5_sidecar_rel_path(layout, path, out_version);
-}
-
-// Compatibility aliases for default-layout callers and tests (single source of truth via PathLayout).
-inline std::string pack_name_for(const PackHash16& hash) {
-    return pack_rel_path(hash);
-}
-inline bool parse_pack_name(const std::string& name, PackHash16& out_hash) {
-    return parse_pack_rel_path(name, out_hash);
-}
-inline std::string manifest_name_for(const PackHash16& hash) {
-    return manifest_rel_path(hash);
-}
-inline bool parse_manifest_name(const std::string& name, PackHash16& out_hash) {
-    return parse_manifest_rel_path(name, out_hash);
-}
-inline std::string patch_name_for(const PackHash16& hash) {
-    return patch_rel_path(hash);
-}
-inline bool parse_patch_name(const std::string& name, PackHash16& out_hash) {
-    return parse_patch_rel_path(name, out_hash);
 }
 
 } // namespace casvfs

@@ -50,10 +50,7 @@ struct IngestProgress {
 };
 
 struct IngestOptions {
-    std::string input_dir;
-    // Optional ordered list of input directories to overlay into a single virtual tree.
-    // When non-empty, `input_dirs` takes precedence over `input_dir`; if the same virtual path
-    // exists in multiple directories, later directories override earlier ones.
+    // Ordered input directories. Later directories override earlier ones at the same virtual path.
     std::vector<std::string> input_dirs;
     std::string output_dir;
     // Directory for CI-side metadata (release_vNNNN.json, md5/manifest_vNNNN.md5.zst).
@@ -141,7 +138,7 @@ struct IngestOptions {
     // takes the full path. That is deliberate: their content is exactly what changes without
     // the packagelist saying so.
     std::unordered_map<std::string, std::string> expected_md5;
-    // The digest each path had in the previous release, read from its "<manifest>.md5" sidecar.
+    // The digest each path had in the previous release, read from its compressed MD5 sidecar.
     // A path present in both maps with the same digest is the trigger for the carry-over path;
     // everything else is packed normally. Filled by the caller (the CLI reads the sidecar next
     // to the newest --prev-manifest) because the library does not guess at file locations.
@@ -289,14 +286,14 @@ struct IngestReport {
     bool     has_unsealed_tail   = false;
 };
 
-// Reads a digest sidecar ("<manifest>.md5.zst" zstd-compressed, or legacy plain "<manifest>.md5")
+// Reads a zstd-compressed digest sidecar
 // into path -> lowercase hex md5. Returns the number of valid entries loaded, or -1 if the file
 // cannot be opened or decompressed.
 long read_digest_sidecar(const std::string& path,
                          std::unordered_map<std::string, std::string>& out);
 
 // Offline Ingest Pipeline:
-// Scans input_dir (sorted deterministically with ordinal order), applies FastCDC + smart compression
+// Scans input_dirs (sorted deterministically with ordinal order), applies FastCDC + smart compression
 // + Salted MLE (or optional DomainSalt), deduplicates against previous_manifests, carries over any
 // unsealed tail volume and compacts dead sealed volumes above compact_dead_ratio, and writes one
 // manifest and content-addressed pack/<32-hex>.bin volumes into opts.output_dir plus release

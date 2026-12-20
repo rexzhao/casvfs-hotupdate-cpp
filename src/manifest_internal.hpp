@@ -16,6 +16,9 @@ struct PatchManifest;
 
 namespace detail {
 
+// Header, file count and path hash, raw length, blob length, nonce and tag.
+constexpr size_t kMinEnvelopeShardBytes = 4 + 4 + 4 + 1 + 4 + 32 + 4 + 4 + 12 + 16;
+
 // Authenticates the envelope header fields and its download_plan alongside the AEAD payload.
 std::string indexed_aad(const ManifestEnvelope& env);
 std::string envelope_aad_with_meta(const std::string& aad, uint8_t plain_flags,
@@ -83,17 +86,10 @@ bool seal_raw_envelope_payload(const std::vector<uint8_t>& plain,
                                int compression_level,
                                ManifestEnvelope& env);
 
-// Verifies header bounds, decrypts and decompresses `env.cipher_blob` into `out_plain`.
-bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
-                                  const Key32& key,
-                                  const std::string& expected_aad,
-                                  uint32_t min_plain_bytes,
-                                  std::vector<uint8_t>& out_plain);
-
-// Compact file-entry decoder used by open_shard_compact.
-bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
-                                      const std::vector<DownloadPlanEntry>& download_plan,
-                                      CompactEnvelopeData& out, bool store_paths = true);
+// The packer hashes the same verified plaintext when matching reusable shards.
+bool decode_envelope(const ManifestEnvelope& env, const Key32& key, const std::string& expected_aad,
+                     CompactEnvelopeData& out, std::vector<uint8_t>& plain);
+bool expand_file_entries(const CompactEnvelopeData& env, size_t len, std::vector<FileEntry>& out);
 
 } // namespace detail
 } // namespace casvfs

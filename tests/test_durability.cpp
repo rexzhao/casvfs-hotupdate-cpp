@@ -375,7 +375,7 @@ int main() {
             ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
         }
         IngestOptions io{};
-        io.input_dir        = (ext_root / "src").string();
+        io.input_dirs        = {(ext_root / "src").string()};
         io.output_dir       = (ext_root / "cdn").string();
         io.version          = 1;
         io.global_salt      = salt;

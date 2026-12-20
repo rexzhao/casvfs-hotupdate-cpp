@@ -149,20 +149,6 @@ void note_failure(std::string why) { tl_last_error = std::move(why); }
         return fail(CASVFS_ERR_INTERNAL, "unexpected exception");                             \
     }
 
-template <typename Fn>
-auto c_api_ptr_guard(Fn&& fn) -> decltype(fn()) {
-    try {
-        return fn();
-    } catch (const std::bad_alloc&) {
-        note_failure("out of memory");
-    } catch (const std::exception& ex) {
-        note_failure(std::string("unexpected exception: ") + ex.what());
-    } catch (...) {
-        note_failure("unexpected exception");
-    }
-    return nullptr;
-}
-
 } // namespace
 
 CASVFS_API const char* CASVFS_CALL casvfs_last_error(void) {

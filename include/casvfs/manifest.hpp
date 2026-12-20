@@ -1,6 +1,5 @@
 #pragma once
 
-#include "casvfs/path_layout.hpp"
 #include "casvfs/types.hpp"
 #include <map>
 #include <string>
@@ -68,12 +67,6 @@ constexpr uint32_t kShardMinFiles = 128u;
 constexpr uint8_t  kShardAvgMask  = 0x7Fu;
 constexpr uint32_t kShardMaxFiles = 512u;
 
-// Serialize FileEntries against the manifest's download_plan. Only references whose
-// chunk_id appears in `download_plan` can be serialized; the plan index replaces the
-// 32-byte chunk_id, and raw_offset/comp_len are dropped (both are recoverable).
-// The per-file tags are written as one shared, sorted tag table at the head of the
-// payload and referenced by index, so a repeated tag costs 2 bytes, not its length.
-// Returns false when a chunk_id is missing from the plan.
 // Derive dense ordinals from the final shard order, before filtering by key or tag.
 bool assign_file_ids(Manifest& manifest);
 Hash32 file_mapping_hash(const Manifest& manifest);
@@ -82,6 +75,12 @@ bool decode_file_index(const uint8_t* data, size_t len, Hash32& digest,
                        std::vector<std::string>& paths);
 Hash32 shard_path_hash(const std::vector<FileEntry>& entries);
 
+// Serialize FileEntries against the manifest's download_plan. Only references whose
+// chunk_id appears in `download_plan` can be serialized; the plan index replaces the
+// 32-byte chunk_id, and raw_offset/comp_len are dropped (both are recoverable).
+// The per-file tags are written as one shared, sorted tag table at the head of the
+// payload and referenced by index, so a repeated tag costs 2 bytes, not its length.
+// Returns false when a chunk_id is missing from the plan.
 bool serialize_file_entries(const std::vector<FileEntry>& entries,
                             const std::vector<DownloadPlanEntry>& download_plan,
                             std::vector<uint8_t>& out, bool store_paths = true);
@@ -166,8 +165,6 @@ bool peek_manifest_fmt_ver(const uint8_t* data, size_t len, uint32_t& out_fmt_ve
 
 bool save_manifest_file(const std::string& path, const Manifest& manifest);
 bool load_manifest_file(const std::string& path, Manifest& out);
-bool load_manifest_file(const std::string& path, const PathLayout& layout, Manifest& out,
-                        const std::string& cdn_dir = {});
 
 // ---------------------------------------------------------------------------------------------
 // Canonical content hash

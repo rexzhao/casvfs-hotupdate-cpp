@@ -104,7 +104,7 @@ int main() {
         check(find_token_value(out, "--salt-id") == "2",
               "nested @common.conf [pack] --salt-id flag was lost");
         check(find_token_value(out, "--version") == "201", "--version was lost");
-        check(find_token_value(out, "--delta-out") == "../../cdn",
+        check(find_token_value(out, "--out") == "../../cdn",
               "values in @file stay verbatim (no path rebasing)");
         check(find_token_value(out, "--rule") == "event/:20101", "--rule was lost");
         check(count_token(out, "--key") == 2, "both --key flags should be present for pack");

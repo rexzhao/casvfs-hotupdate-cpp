@@ -174,11 +174,11 @@ bool build_patch_between(const PatchBuildOptions& opts,
 
     Manifest from_m{};
     Manifest to_m{};
-    if (!load_manifest_file(opts.from_manifest, opts.path_layout, from_m)) {
+    if (!load_manifest_file(opts.from_manifest, from_m)) {
         err = "from release: cannot read manifest " + opts.from_manifest;
         return false;
     }
-    if (!load_manifest_file(opts.to_manifest, opts.path_layout, to_m)) {
+    if (!load_manifest_file(opts.to_manifest, to_m)) {
         err = "to release: cannot read manifest " + opts.to_manifest;
         return false;
     }

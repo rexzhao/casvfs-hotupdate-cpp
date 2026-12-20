@@ -669,7 +669,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         out_error = "IngestOptions::default_tag must not be empty";
         return false;
     }
-    const std::vector<std::string> input_dirs = detail::effective_input_dirs(opts);
+    const auto& input_dirs = opts.input_dirs;
     if (input_dirs.empty()) {
         out_error = "Input directory does not exist: (empty)";
         return false;
@@ -709,11 +709,11 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     //
     // Requires two things the caller has to supply, and when either is missing the shortcut is
     // simply inactive rather than wrong:
-    //   * the previous release's digests (its ".md5" sidecar), because the manifest deliberately
+    //   * the previous release's digests (its compressed MD5 sidecar), because the manifest deliberately
     //     stores no whole-file hash - fmt 5 dropped it since chunks are authenticated individually;
     //   * a key for every envelope, so the entries can actually be read.
     std::unordered_map<std::string, PrevFile> prev_files;
-    // path -> digest for the manifest this run publishes, written next to it as "<manifest>.md5".
+    // path -> digest for the manifest this run publishes, stored in the compressed MD5 sidecar.
     // The manifest itself deliberately stores no whole-file hash (fmt 5 dropped it: chunks are
     // authenticated individually), so this sidecar is where the next run finds the digests it
     // needs to skip unchanged files. It is an accelerator: deleting it costs a full re-pack and
@@ -913,23 +913,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (encrypted != opts.enable_encryption || compress_chunks != opts.enable_compression) continue;
             const auto kit = opts.envelope_keys.find(sh.key_id);
             if (encrypted && kit == opts.envelope_keys.end()) continue;
-            std::vector<FileEntry> entries;
-            if (!open_shard(sh, encrypted ? kit->second : no_key, entries)) {
-                continue;
+            const bool reuse = can_reuse_shards && sh.stores_paths() == opts.store_paths;
+            const bool carry = can_carry_files && (sh.stores_paths() || !previous_names.empty());
+            if (!reuse && !carry) continue;
+            CompactEnvelopeData decoded;
+            std::vector<uint8_t> plain;
+            if (!detail::decode_envelope(sh, encrypted ? kit->second : no_key,
+                                         shard_envelope_aad(sh.shard_version, sh.key_id),
+                                         decoded, plain)) continue;
+            if (reuse) {
+                PrevShardReuseKey rkey{};
+                rkey.path_hash      = sh.path_hash;
+                rkey.plain_hash     = blake3_hash(plain.data(), plain.size());
+                rkey.plain_size     = plain.size();
+                rkey.plan_meta_hash = compute_plan_meta_hash(sh.download_plan);
+                prev_shard_cache[sh.key_id].emplace(rkey, &sh);
             }
-            if (can_reuse_shards && sh.stores_paths() == opts.store_paths && (sh.plain_flags & kFileOrdinals)) {
-                std::vector<uint8_t> plain_bytes;
-                if (detail::decrypt_raw_envelope_payload(sh, encrypted ? kit->second : no_key,
-                                                         sh.aad, 6, plain_bytes)) {
-                    PrevShardReuseKey rkey{};
-                    rkey.path_hash = sh.path_hash;
-                    rkey.plain_hash     = blake3_hash(plain_bytes.data(), plain_bytes.size());
-                    rkey.plain_size     = plain_bytes.size();
-                    rkey.plan_meta_hash = compute_plan_meta_hash(sh.download_plan);
-                    prev_shard_cache[sh.key_id].emplace(rkey, &sh);
-                }
-            }
-            if (can_carry_files && (sh.stores_paths() || !previous_names.empty())) {
+            if (carry) {
+                std::vector<FileEntry> entries;
+                if (!detail::expand_file_entries(decoded, plain.size(), entries)) continue;
                 for (auto& fe : entries) {
                     if (!sh.stores_paths()) fe.virtual_path = previous_names.at(fe.file_id);
                     const std::string path = fe.virtual_path;
@@ -1011,7 +1013,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
         read_tags.push_back(std::move(tags));
     }
 
-    // Pack non-zero key_id files (e.g. locked event SubManifests) BEFORE key_id=0 so they seal
+    // Pack non-zero key_id files (e.g. locked event shards) BEFORE key_id=0 so they seal
     // into frozen volumes first rather than sharing the mutable unsealed tail with frequent
     // key_id=0 hotfixes. Within each key_id, virtual_path order stays strictly ascending.
     if (!opts.rules.empty() && reads.size() > 1) {
@@ -1267,7 +1269,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             if (!opts.enable_encryption || sh.key_id == kPlainKeyId) continue;
             if (opts.envelope_keys.find(sh.key_id) != opts.envelope_keys.end()) continue;
             if (env_groups.find(sh.key_id) != env_groups.end()) continue;
-            if (sh.stores_paths() != opts.store_paths || !(sh.plain_flags & kFileOrdinals)) {
+            if (sh.stores_paths() != opts.store_paths) {
                 out_error = "Changing path storage requires the keys of all carried shards";
                 return false;
             }
@@ -1803,7 +1805,7 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
     if (!pack_writer.commit_all(out_error)) return false;
     if (!commit_artifact(entry_artifact, out_error)) return false;
 
-    // Read-back verification of the RootManifest just published.
+    // Read-back verification of the manifest just published.
     {
         const std::vector<uint8_t> published = slurp(out_report.manifest_path);
         if (published.empty()) {
@@ -2247,17 +2249,8 @@ long read_digest_sidecar(const std::string& path,
         if (ifs.gcount() != static_cast<std::streamsize>(sz)) return -1;
     }
 
-    const bool has_zst_ext =
-        path.size() >= 4 && path.compare(path.size() - 4, 4, ".zst") == 0;
-    const bool has_zstd_magic =
-        raw.size() >= 4 && raw[0] == 0x28u && raw[1] == 0xB5u && raw[2] == 0x2Fu && raw[3] == 0xFDu;
-
     std::string text;
-    if (has_zst_ext || has_zstd_magic) {
-        if (raw.empty() || !decompress_zstd_sidecar(raw, text)) return -1;
-    } else {
-        text.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
-    }
+    if (raw.empty() || !decompress_zstd_sidecar(raw, text)) return -1;
 
     std::istringstream iss(text);
     std::string line;
@@ -2319,7 +2312,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
     if (!fs::is_directory(fsutf8::path_from_utf8(path_or_dir), ec)) {
         if (already_loaded(path_or_dir)) return true;
         Manifest self{};
-        if (!load_manifest_file(path_or_dir, layout, self)) {
+        if (!load_manifest_file(path_or_dir, self)) {
             out_error = "Cannot read manifest " + path_or_dir;
             return false;
         }
@@ -2371,7 +2364,7 @@ bool load_previous_manifest_chain(const std::string& path_or_dir,
                 continue;
             }
             Manifest ancestor{};
-            if (!load_manifest_file(ancestor_path, layout, ancestor, dir)) continue;
+            if (!load_manifest_file(ancestor_path, ancestor)) continue;
             for (uint32_t v : anc_idx.retained_versions) pending.push_back(v);
             if (seen_paths != nullptr && !seen_paths->insert(ancestor_path).second) continue;
             out_chain.push_back(std::move(ancestor));

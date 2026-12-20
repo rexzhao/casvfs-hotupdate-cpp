@@ -1,7 +1,6 @@
 #include "casvfs/manifest.hpp"
 #include "compact_file_table.hpp"
 #include "manifest_internal.hpp"
-#include "pack_name.hpp"
 #include "fs_utf8.hpp"
 #include "bin_io.hpp"
 #include "virtual_path.hpp"
@@ -30,9 +29,6 @@ using binio::BinWriter;
 constexpr size_t kMinPackVolumeEntryBytes   = 16 + 1 + 1;
 // download_plan entry = chunk_id(32) + 3 LEB128 varints (remote_pack_idx, remote_offset, comp_len; >=1B each).
 constexpr size_t kMinDownloadPlanEntryBytes = 32 + 3;
-// Minimum serialized EnvelopeShard = key_id(4) + shard_version(4) + dp_count(4) + plain_flags(1) +
-// plain_raw_len(4) + blob_len(4) + nonce(12) + tag(16).
-constexpr size_t kMinEnvelopeShardBytes     = 4 + 4 + 4 + 1 + 4 + 4 + 12 + 16;
 // Serialized FileEntry size with zero tags and zero chunks: path length(4) + raw_size(8)
 // + file_tag_count(2) + chunk_count(4).
 constexpr size_t kEmptyFileEntryBytes       = 4 + 8 + 2 + 4;
@@ -55,7 +51,6 @@ bool read_whole_manifest_file(const std::string& path, std::vector<uint8_t>& out
 namespace detail {
 
 std::string indexed_aad(const ManifestEnvelope& env) {
-    if (!(env.plain_flags & kFileOrdinals)) return env.aad;
     return env.aad + ":files:" + std::to_string(env.file_count) + ":" + to_hex(env.path_hash);
 }
 
@@ -116,8 +111,8 @@ size_t estimate_pack_table_bytes(const std::vector<PackVolumeEntry>& pack_table)
 }
 
 size_t estimate_envelope_shard_bytes(const EnvelopeShard& shard) noexcept {
-    // key_id(4) + shard_version(4) + dp_count(4) + plain_flags(1) + plain_raw_len(4) + blob_len(4)
-    size_t total = 21u + shard.cipher_blob.size() + ((shard.plain_flags & kFileOrdinals) ? 36u : 0u);
+    // Fixed header, count and path hash, raw length and blob length.
+    size_t total = 21u + 36u + shard.cipher_blob.size();
     for (const auto& dp : shard.download_plan) {
         total += 32u + varint_size_u64(dp.remote_pack_idx) +
                  varint_size_u64(dp.remote_offset) + varint_size_u64(dp.comp_len);
@@ -227,11 +222,10 @@ bool write_envelope_shard(BinWriter& w,
         write_varint_u64(w, dp.comp_len);
     }
     w.write_u8(shard.plain_flags);
-    if (shard.plain_flags & kFileOrdinals) {
-        if (shard.file_count > shard.plain_raw_len / kEmptyFileEntryBytes) return false;
-        w.write_u32(shard.file_count);
-        w.write_bytes(shard.path_hash.data(), shard.path_hash.size());
-    } else if (!shard.stores_paths()) return false;
+    if (!(shard.plain_flags & kFileOrdinals) ||
+        shard.file_count > shard.plain_raw_len / kEmptyFileEntryBytes) return false;
+    w.write_u32(shard.file_count);
+    w.write_bytes(shard.path_hash.data(), shard.path_hash.size());
     w.write_u32(shard.plain_raw_len);
     w.write_u32(static_cast<uint32_t>(shard.cipher_blob.size()));
     w.write_bytes(shard.cipher_blob.data(), shard.cipher_blob.size());
@@ -265,11 +259,9 @@ bool read_envelope_shard(BinReader& r,
     }
 
     uint32_t blob_len = 0;
-    if (!r.read_u8(sh.plain_flags)) return false;
-    if (sh.plain_flags & kFileOrdinals) {
-        if (!r.read_u32(sh.file_count) || !r.read_bytes(sh.path_hash.data(), sh.path_hash.size())) return false;
-    } else if (!sh.stores_paths()) return false;
-    if (!r.read_u32(sh.plain_raw_len) ||
+    if (!r.read_u8(sh.plain_flags) || !(sh.plain_flags & kFileOrdinals) ||
+        !r.read_u32(sh.file_count) || !r.read_bytes(sh.path_hash.data(), sh.path_hash.size()) ||
+        !r.read_u32(sh.plain_raw_len) ||
         sh.file_count > sh.plain_raw_len / kEmptyFileEntryBytes ||
         !r.read_u32(blob_len)) {
         return false;
@@ -288,14 +280,13 @@ bool read_envelope_shard(BinReader& r,
 }
 
 
-bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
-                                  const Key32& key,
-                                  const std::string& expected_aad,
-                                  uint32_t min_plain_bytes,
-                                  std::vector<uint8_t>& out_plain) {
-    if (env.aad != expected_aad) return false;
+static bool decrypt_raw_envelope_payload(const ManifestEnvelope& env,
+                                         const Key32& key,
+                                         const std::string& expected_aad,
+                                         std::vector<uint8_t>& out_plain) {
+    if (!(env.plain_flags & kFileOrdinals) || env.aad != expected_aad) return false;
     if (env.cipher_blob.size() < kAeadNonceSize + kAeadTagSize) return false;
-    if (env.plain_raw_len < min_plain_bytes || env.plain_raw_len > kMaxEnvelopePlainBytes) {
+    if (env.plain_raw_len < kMinEnvelopePlainBytes || env.plain_raw_len > kMaxEnvelopePlainBytes) {
         return false;
     }
 
@@ -445,14 +436,8 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     // worse than a pack that fails while the release script can still name the file.
     std::unordered_set<std::string> paths;
     paths.reserve(entries.size());
-    // No tag-memory budget here on purpose.
-    //
-    // deserialize_file_entries() charges sizeof(std::string) per tag reference, but that is the
-    // legacy decoder: a shard published by seal_shard() is read at runtime by
-    // deserialize_file_entries_compact(), which keeps references as uint16_t indices (2 bytes,
-    // the wire size) and therefore cannot amplify memory at all. Mirroring the legacy budget here
-    // would reject manifests the runtime accepts perfectly well - a 400-file release with ten
-    // long shared tags is about 2% over it, and packs successfully today.
+    // The runtime keeps tag indices compact. Charge the expansion budget only
+    // when a caller actually requests FileEntry strings.
     for (const auto& fe : entries) {
         if (fe.tags.size() > 0xFFFFu) return false;
         // The reader rejects a path that is not a normalized relative name, so writing one would
@@ -526,186 +511,11 @@ bool serialize_file_entries(const std::vector<FileEntry>& entries,
     return true;
 }
 
-bool deserialize_file_entries(const uint8_t* data, size_t len,
-                              const std::vector<DownloadPlanEntry>& download_plan,
-                              std::vector<FileEntry>& out, bool store_paths) {
-    if (!data && len > 0) return false;
-    BinReader r(data, len);
-
-    uint16_t tag_count = 0;
-    if (!r.read_u16(tag_count)) return false;
-    // Each tag costs at least its 4-byte length prefix, which bounds a forged count
-    // before any allocation happens.
-    if (static_cast<size_t>(tag_count) > r.remaining() / 4) return false;
-    std::vector<std::string> tags(tag_count);
-    for (auto& tag : tags) {
-        if (!r.read_string(tag)) return false;
-        // An empty tag costs nothing in the budget below, so accepting one would let a tiny
-        // ciphertext declare millions of tag references. A tag is a name the packer chose; an
-        // empty one is never data.
-        if (tag.empty()) return false;
-        // A tag with a newline would split any list the host exchanges (tags_nl in the C ABI
-        // is newline-separated), and a NUL would truncate at the same boundary as a path.
-        if (tag.find('\n') != std::string::npos || tag.find('\0') != std::string::npos ||
-            tag.find('\r') != std::string::npos) {
-            return false;
-        }
-    }
-    // A duplicate in the table is not fatal (nothing references it twice), but it makes two
-    // images describe the same entries differently, so the writer never emits one.
-    {
-        std::vector<std::string_view> sorted_tags;
-        sorted_tags.reserve(tags.size());
-        for (const auto& t : tags) sorted_tags.emplace_back(t);
-        std::sort(sorted_tags.begin(), sorted_tags.end());
-        if (std::adjacent_find(sorted_tags.begin(), sorted_tags.end()) != sorted_tags.end()) {
-            return false;
-        }
-    }
-
-    uint32_t fcount = 0;
-    if (!r.read_u32(fcount)) return false;
-    if (static_cast<size_t>(fcount) > r.remaining() / kEmptyFileEntryBytes) return false;
-
-    // Tag references are 2-byte indices into the table above, so their memory cost is not
-    // bounded by their wire cost: one 10 MB tag referenced 65535 times per file, for 65535
-    // files, expands a tiny input into terabytes of heap. Real entries carry a handful of
-    // short tags, so a budget proportional to the payload keeps legitimate manifests while
-    // making the amplification impossible. The AEAD on the wire already prevents an external
-    // attacker, but this function is public API and also decodes key_id=0 envelopes.
-    //
-    // Charged as sizeof(std::string) + characters, not characters alone: an empty tag has no
-    // characters but still costs a vector slot, and a budget that counted nothing for it let the
-    // amplification through even with empty tags rejected above (a table of one-character tags
-    // has the same shape).
-    const uint64_t kPerTagOverhead = sizeof(std::string);
-    const uint64_t tag_bytes_budget = static_cast<uint64_t>(len) * 4 + 65536;
-    uint64_t tag_bytes_used = 0;
-    for (const auto& tag : tags) tag_bytes_used += kPerTagOverhead + tag.size();
-
-    std::vector<FileEntry> tmp;
-    tmp.reserve(fcount);
-    // Path uniqueness is checked with a set, not by scanning `tmp`: a linear scan is O(F^2) and
-    // a real release has ~200k files, i.e. tens of billions of string comparisons per parse.
-    std::unordered_set<std::string> seen_paths;
-    seen_paths.reserve(fcount);
-    // Marks which tag indices the entry currently being read has already used. Stamped with the
-    // entry number + 1 so it never needs clearing (0 means "not used by this entry").
-    std::vector<uint32_t> tag_epoch(tags.size(), 0);
-    for (uint32_t i = 0; i < fcount; ++i) {
-        FileEntry fe{};
-        uint16_t tcount = 0;
-        uint32_t ccount = 0;
-        if (!r.read_string(fe.virtual_path) ||
-            !r.read_u64(fe.raw_size) ||
-            !r.read_u16(tcount)) {
-            return false;
-        }
-        // A host may join this onto its own directory to export files, so the wire is not allowed
-        // to name anything outside it - and an embedded NUL would truncate at the C ABI boundary,
-        // leaving the lookup and the listing disagreeing about the same file.
-        if (!store_paths) {
-            if (fe.virtual_path != extstore::extract_safe_ext("_" + fe.virtual_path)) return false;
-            fe.external_suffix.swap(fe.virtual_path);
-        } else if (!is_valid_virtual_path(fe.virtual_path)) return false;
-        if (static_cast<size_t>(tcount) > r.remaining() / 2) return false;
-        fe.tags.reserve(tcount);
-        for (uint16_t j = 0; j < tcount; ++j) {
-            uint16_t idx = 0;
-            if (!r.read_u16(idx)) return false;
-            // An index outside the envelope's own table would otherwise read past the
-            // vector, and a wrong table (spliced envelope) must not yield plausible tags.
-            if (idx >= tags.size()) return false;
-            // The same index twice in one entry would make tags() report a file twice for one
-            // tag; the packer never emits it, and two equivalent entries must compare equal.
-            // A per-entry epoch array keeps this O(1): a linear scan here is O(T^2) and a hostile
-            // envelope can declare 65535 tag references per file.
-            if (tag_epoch[idx] == static_cast<uint32_t>(i) + 1) return false;
-            tag_epoch[idx] = static_cast<uint32_t>(i) + 1;
-            tag_bytes_used += kPerTagOverhead + tags[idx].size();
-            if (tag_bytes_used > tag_bytes_budget) return false;
-            fe.tags.push_back(tags[idx]);
-        }
-        if (!r.read_u32(ccount)) return false;
-        if (static_cast<size_t>(ccount) > r.remaining() / kChunkRefWireBytes) return false;
-
-        uint64_t raw_offset = 0;
-        fe.chunks.resize(ccount);
-        for (uint32_t j = 0; j < ccount; ++j) {
-            auto& c = fe.chunks[j];
-            uint32_t plan_pos = 0;
-            if (!r.read_u32(plan_pos) ||
-                !r.read_u32(c.raw_len) ||
-                !r.read_u8(c.flags)) {
-                return false;
-            }
-            // The wire format is self-describing only through the plan, so an index
-            // past the end (or one paired with the wrong manifest) is a hard error.
-            if (static_cast<size_t>(plan_pos) >= download_plan.size()) return false;
-            // A zero-length chunk would leave read_at() with nothing to serve while the file
-            // still claims to cover that range - the read succeeds and returns -1 for the
-            // whole file. No encoder emits one, so it can only be corruption.
-            //
-            // The upper bound is the decompression bomb: raw_len drives the decompressor's output
-            // buffer size directly, and this envelope may be the public key_id 0 one, so an
-            // absurd value here is a 4 GiB allocation for a 16-byte chunk.
-            if (c.raw_len == 0 || c.raw_len > kMaxChunkRawBytes) return false;
-            // Only the compressed bit and the codec field are defined. A set bit in the reserved
-            // range means the byte came from a different encoder or was tampered with; accepting
-            // it would let a reader and a writer disagree about what the byte means.
-            if ((c.flags & static_cast<uint8_t>(~static_cast<uint8_t>(kChunkFlagCompressed |
-                                                                     kChunkFlagCodecMask))) !=
-                0) {
-                return false;
-            }
-            const DownloadPlanEntry& dp = download_plan[plan_pos];
-            c.chunk_id   = dp.chunk_id;
-            c.comp_len   = dp.comp_len;
-            c.raw_offset = raw_offset;
-            raw_offset += c.raw_len;
-        }
-        // FileEntry::raw_offset is re-derived, so a tampered plan_index chain that
-        // no longer lines up with raw_size must not produce a readable file.
-        if (raw_offset != fe.raw_size) return false;
-        // Two entries for one path inside the same envelope would make the last one silently win
-        // when the table is built, so which copy a client sees would depend on envelope order.
-        if (store_paths && !seen_paths.insert(fe.virtual_path).second) return false;
-        tmp.push_back(std::move(fe));
-    }
-    if (!r.at_end()) return false;
-    out = std::move(tmp);
-    return true;
-}
-
-
-bool open_envelope(const ManifestEnvelope& env,
-                   const Key32& key,
-                   const std::string& expected_aad,
-                   std::vector<FileEntry>& out_entries) {
-    std::vector<uint8_t> plain;
-    if (!detail::decrypt_raw_envelope_payload(env, key, expected_aad,
-                                              kMinEnvelopePlainBytes, plain)) {
-        return false;
-    }
-    if (!deserialize_file_entries(plain.data(), plain.size(), env.download_plan, out_entries, env.stores_paths())) {
-        return false;
-    }
-    const Key32 content_key = env.key_id == kPlainKeyId ? Key32{} : derive_content_key(key);
-    if ((env.plain_flags & kFileOrdinals) && env.file_count != out_entries.size()) return false;
-    FileId next = env.first_file_id;
-    for (auto& fe : out_entries) {
-        if (next != kInvalidFileId) fe.file_id = next++;
-        fe.content_key = content_key;
-        fe.unencrypted = env.key_id == kPlainKeyId;
-    }
-    return true;
-}
-
 namespace detail {
 
-bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
-                                      const std::vector<DownloadPlanEntry>& download_plan,
-                                      CompactEnvelopeData& out, bool store_paths) {
+static bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
+                                             const std::vector<DownloadPlanEntry>& download_plan,
+                                             CompactEnvelopeData& out, bool store_paths) {
     if (!data && len > 0) return false;
     BinReader r(data, len);
 
@@ -736,6 +546,8 @@ bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
     if (static_cast<size_t>(fcount) > r.remaining() / kEmptyFileEntryBytes) return false;
 
     CompactEnvelopeData tmp{};
+    tmp.stores_paths = store_paths;
+    tmp.download_plan = &download_plan;
     tmp.tag_names = std::move(tags);
     tmp.files.reserve(fcount);
     tmp.path_arena.reserve(std::min<size_t>(len, static_cast<size_t>(fcount) * (store_paths ? 48u : 8u)));
@@ -838,29 +650,68 @@ bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
     return true;
 }
 
-} // namespace detail
-
-bool open_envelope_compact(const ManifestEnvelope& env,
-                           const Key32& key,
-                           const std::string& expected_aad,
-                           CompactEnvelopeData& out) {
-    std::vector<uint8_t> plain;
-    if (!detail::decrypt_raw_envelope_payload(env, key, expected_aad,
-                                              kMinEnvelopePlainBytes, plain)) {
-        return false;
-    }
-    if (!detail::deserialize_file_entries_compact(plain.data(), plain.size(),
-                                                  env.download_plan, out, env.stores_paths())) {
-        return false;
-    }
-    if ((env.plain_flags & kFileOrdinals) && env.file_count != out.files.size()) return false;
+bool decode_envelope(const ManifestEnvelope& env, const Key32& key, const std::string& expected_aad,
+                     CompactEnvelopeData& out, std::vector<uint8_t>& plain) {
+    if (!decrypt_raw_envelope_payload(env, key, expected_aad, plain) ||
+        !deserialize_file_entries_compact(plain.data(), plain.size(), env.download_plan,
+                                          out, env.stores_paths())) return false;
+    if (env.file_count != out.files.size()) return false;
     out.first_file_id = env.first_file_id;
-    out.stores_paths = env.stores_paths();
     out.path_hash = env.path_hash;
     out.key_id        = env.key_id;
     out.content_key   = env.key_id == kPlainKeyId ? Key32{} : derive_content_key(key);
-    out.download_plan = &env.download_plan;
     return true;
+}
+
+// Only the owning FileEntry API expands tag references into strings. Bound
+// that amplification before allocating any per-file strings.
+bool expand_file_entries(const CompactEnvelopeData& env, size_t len,
+                         std::vector<FileEntry>& out) {
+    const uint64_t budget = static_cast<uint64_t>(len) * 4 + 65536;
+    uint64_t used = 0;
+    for (const auto& tag : env.tag_names) used += sizeof(std::string) + tag.size();
+    for (const auto idx : env.tag_indices) {
+        used += sizeof(std::string) + env.tag_names[idx].size();
+        if (used > budget) return false;
+    }
+
+    std::vector<FileEntry> entries(env.files.size());
+    for (uint32_t i = 0; i < env.files.size(); ++i) {
+        const auto& file = env.files[i];
+        auto& entry = entries[i];
+        if (env.stores_paths) entry.virtual_path = env.file_path(file);
+        else entry.external_suffix = env.file_path(file).substr(1); // strip the synthetic '_'
+        entry.file_id = env.id(i);
+        entry.raw_size = file.raw_size;
+        entry.content_key = env.content_key;
+        entry.unencrypted = env.key_id == kPlainKeyId;
+        entry.tags.reserve(file.tag_count);
+        for (uint32_t j = 0; j < file.tag_count; ++j)
+            entry.tags.push_back(env.tag_names[env.tag_indices[file.tag_begin + j]]);
+        entry.chunks = env.file_chunks(file);
+    }
+    out = std::move(entries);
+    return true;
+}
+
+} // namespace detail
+
+bool deserialize_file_entries(const uint8_t* data, size_t len,
+                              const std::vector<DownloadPlanEntry>& download_plan,
+                              std::vector<FileEntry>& out, bool store_paths) {
+    CompactEnvelopeData env;
+    return detail::deserialize_file_entries_compact(data, len, download_plan, env, store_paths) &&
+           detail::expand_file_entries(env, len, out);
+}
+
+bool open_envelope(const ManifestEnvelope& env,
+                   const Key32& key,
+                   const std::string& expected_aad,
+                   std::vector<FileEntry>& out_entries) {
+    CompactEnvelopeData decoded;
+    std::vector<uint8_t> plain;
+    return detail::decode_envelope(env, key, expected_aad, decoded, plain) &&
+           detail::expand_file_entries(decoded, env.plain_raw_len, out_entries);
 }
 
 // ============================================================================
@@ -948,12 +799,10 @@ ShardKey16 compute_shard_key(const EnvelopeShard& shard,
     put_le32(hdr + kDomainLen + 9u, shard.plain_raw_len);
     put_le32(hdr + kDomainLen + 13u, static_cast<uint32_t>(shard.cipher_blob.size()));
     h.update(hdr, sizeof(hdr));
-    if (shard.plain_flags & kFileOrdinals) {
-        uint8_t count[4];
-        put_le32(count, shard.file_count);
-        h.update(count, sizeof(count));
-        h.update(shard.path_hash.data(), shard.path_hash.size());
-    }
+    uint8_t count[4];
+    put_le32(count, shard.file_count);
+    h.update(count, sizeof(count));
+    h.update(shard.path_hash.data(), shard.path_hash.size());
 
     if (!shard.cipher_blob.empty()) {
         h.update(shard.cipher_blob.data(), shard.cipher_blob.size());
@@ -1000,10 +849,9 @@ bool open_shard_compact(const EnvelopeShard& shard,
                         const std::vector<PackVolumeEntry>& pack_table,
                         const Key32& key,
                         CompactEnvelopeData& out) {
-    if (!open_envelope_compact(shard, key, shard_envelope_aad(shard.shard_version, shard.key_id),
-                               out)) {
-        return false;
-    }
+    std::vector<uint8_t> plain;
+    if (!detail::decode_envelope(shard, key, shard_envelope_aad(shard.shard_version, shard.key_id),
+                                 out, plain)) return false;
     out.pack_table = &pack_table;
     return true;
 }
@@ -1118,7 +966,7 @@ bool deserialize_manifest(const uint8_t* data, size_t len, Manifest& out) {
     uint32_t shard_count = 0;
     if (!r.read_u32(shard_count)) return false;
     if (shard_count > kMaxManifestShards ||
-        static_cast<size_t>(shard_count) > r.remaining() / kMinEnvelopeShardBytes) {
+        static_cast<size_t>(shard_count) > r.remaining() / detail::kMinEnvelopeShardBytes) {
         return false;
     }
 
@@ -1155,13 +1003,6 @@ bool save_manifest_file(const std::string& path, const Manifest& manifest) {
     const auto bytes = serialize_manifest(manifest);
     if (bytes.empty()) return false;
     return VolumeStore::atomic_write_file(path, bytes.data(), bytes.size());
-}
-
-bool load_manifest_file(const std::string& path, const PathLayout&, Manifest& out,
-                        const std::string&) {
-    std::vector<uint8_t> buf;
-    if (!read_whole_manifest_file(path, buf)) return false;
-    return deserialize_manifest(buf.data(), buf.size(), out);
 }
 
 bool load_manifest_file(const std::string& path, Manifest& out) {
@@ -1225,14 +1066,7 @@ bool assign_file_ids(Manifest& m) {
     uint64_t next = 0;
     for (auto& sh : m.shards) {
         if (sh.stores_paths() != m.shards.front().stores_paths()) return false;
-        if (!(sh.plain_flags & kFileOrdinals)) {
-            // Legacy images lack counts for locked shards. Do not expose partial IDs.
-            for (auto& s : m.shards) {
-                if (!s.stores_paths()) return false;
-                s.first_file_id = kInvalidFileId;
-            }
-            return true;
-        }
+        if (!(sh.plain_flags & kFileOrdinals)) return false;
         sh.first_file_id = static_cast<FileId>(next);
         next += sh.file_count;
         if (next > kInvalidFileId) return false;

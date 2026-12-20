@@ -40,10 +40,6 @@ namespace detail {
 
 namespace fs = std::filesystem;
 
-inline std::string file_name_of(const std::string& path) {
-    return fsutf8::utf8_from_path(fsutf8::path_from_utf8(path).filename());
-}
-
 inline std::string json_escape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 8);
@@ -437,9 +433,6 @@ inline bool read_release_index(const std::string& index_path, ReleaseIndexData& 
                 }
                 data.retained_versions.push_back(v);
             }
-        } else if (key == "upload_files") {
-            // Tolerated but unused: an index written before this field was removed still parses.
-            // The client contract does not carry it, and nothing reads it back.
         }
         // Unknown keys are ignored: a release index written by a newer packer must still be
         // readable by an older tool, and every field above has a defined absence.

@@ -45,10 +45,8 @@ namespace {
 // plain bool from load_manifest_file() cannot tell those apart, and reporting
 // "failed to load" for an old manifest sends an operator looking at the disk instead of
 // at the format.
-bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out,
-                              const casvfs::PathLayout& layout = casvfs::PathLayout{},
-                              const std::string& cdn_dir = {}) {
-    if (casvfs::load_manifest_file(path, layout, out, cdn_dir)) return true;
+bool load_manifest_or_explain(const std::string& path, casvfs::Manifest& out) {
+    if (casvfs::load_manifest_file(path, out)) return true;
 
     std::ifstream ifs(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
@@ -218,7 +216,7 @@ bool load_manifest_arg(const std::string& arg, const std::string& cdn_dir,
                        const std::string& meta_dir, const casvfs::PathLayout& layout,
                        casvfs::Manifest& out) {
     uint32_t version = 0;
-    if (!parse_u32(arg, version)) return load_manifest_or_explain(arg, out, layout, cdn_dir);
+    if (!parse_u32(arg, version)) return load_manifest_or_explain(arg, out);
 
     casvfs::detail::ReleaseIndexData idx{};
     std::string path, err;
@@ -301,7 +299,7 @@ void print_pack_help(std::ostream& os, const char* prog) {
        << "Package input directories into content-addressed CDN packs, manifest, patch, and release index.\n\n"
        << "Options:\n";
     print_opt(os, "--in <dir>", "Input asset directory; later dirs overlay earlier ones [required, repeatable]");
-    print_opt(os, "--out, --delta-out <dir>", "Output CDN directory for packs, manifests, and patches [required]");
+    print_opt(os, "--out <dir>", "Output CDN directory for packs, manifests, and patches [required]");
     print_opt(os, "--version <N>", "Release version integer (>= 1) [required]");
     print_opt(os, "--salt <secret>", "Global 32-byte salt (64hex | env:NAME | file:PATH) [required for encryption]");
     print_opt(os, "--key <id>:<secret>", "Envelope key (id:64hex | id:env:NAME | id:file:PATH) [required for encryption, repeatable]");
@@ -736,9 +734,7 @@ int cmd_pack(int argc, char** argv) {
         if (a == "--in") {
             const char* v = need_val(); if (!v) return 1;
             opts.input_dirs.emplace_back(v);
-        } else if (a == "--out" || a == "--delta-out") {
-            // --out is the single output directory for base and delta builds. --delta-out is
-            // the older spelling and still names the same directory.
+        } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             opts.output_dir = v;
         } else if (a == "--meta-dir") {
@@ -1184,7 +1180,7 @@ int cmd_pack(int argc, char** argv) {
                 return;
             }
             casvfs::Manifest sm{};
-            if (!casvfs::load_manifest_file(man_full, man_layout, sm, opts.output_dir)) {
+            if (!casvfs::load_manifest_file(man_full, sm)) {
                 std::cerr << "warning: cannot deserialize " << kind_label
                           << " manifest, skipping for shared pool: " << man_full << "\n";
                 return;
@@ -1397,7 +1393,7 @@ int cmd_pack(int argc, char** argv) {
     if (!refs_source.empty()) {
         ReleaseRefs refs{};
         casvfs::Manifest published{};
-        if (load_manifest_or_explain(refs_source, published, opts.path_layout, opts.output_dir)) {
+        if (load_manifest_or_explain(refs_source, published)) {
             collect_release_refs(published, refs);
             std::vector<casvfs::PackHash16> packs;
             for (const auto& kv : refs.packs) packs.push_back(kv.first);
@@ -2656,7 +2652,7 @@ int cmd_gc(int argc, char** argv) {
     extra.reserve(keep_manifest_paths.size());
     for (const auto& path : keep_manifest_paths) {
         casvfs::Manifest m{};
-        if (!casvfs::load_manifest_file(path, layout, m)) {
+        if (!casvfs::load_manifest_file(path, m)) {
             std::cerr << "Cannot read protected manifest " << path << "\n";
             return 1;
         }
@@ -2893,7 +2889,7 @@ int cmd_inspect(int argc, char** argv) {
         }
     }
     casvfs::Manifest m{};
-    if (!load_manifest_or_explain(mpath, m, layout)) {
+    if (!load_manifest_or_explain(mpath, m)) {
         return 1;
     }
     std::cout << "Manifest v" << m.version << " (salt_id=" << m.salt_id
