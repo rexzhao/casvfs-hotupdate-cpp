@@ -98,6 +98,10 @@ var engine = Native.CreateWithAndroidSeed(
 #endif
 ```
 
+Unity 2019.4 至 2022.1 调用 `CreateWithAndroidSeed` 时，需将 [CasVfsBridge.java](../examples/unity_csharp/Plugins/Android/CasVfsBridge.java)
+放入 `Assets/Plugins/Android/`，并使用配套的 `libcasvfs.so`。开启混淆时需保留 `-keep class com.casvfs.unity.CasVfsBridge { *; }`。
+Unity 2022.2 及以上可直接获取 Java VM。两种方式都通过 `AssetManager` 直接读取 APK，无需解包。
+
 建议在 Android 构建中为 `dat` 配置 `noCompress`。未压缩的 APK 条目按文件描述符、起始偏移和长度读取，
 ZIP 压缩条目经 `AAsset_seek64` 和 `AAsset_read` 读取，随机访问可能需要重复解压。这个设置独立于块级 zstd。
 需要真实文件路径时调用 `ensure_external`，由引擎在可写目录生成文件。已解包的 Seed 仍使用普通目录接口。

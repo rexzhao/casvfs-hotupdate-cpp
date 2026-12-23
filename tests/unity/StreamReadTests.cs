@@ -21,6 +21,18 @@ namespace CasVfs.Tests
             throw new Exception("Expected " + typeof(T).Name);
         }
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+        // A plaintext, named file in StreamingAssets/seed with an empty writable store.
+        public static void RunAndroidSeed(string storageDir, string path, byte[] expected)
+        {
+            var engine = Native.CreateWithAndroidSeed(storageDir, "seed", 0, UIntPtr.Zero,
+                new Native.ReadOptions());
+            if (engine == IntPtr.Zero) throw new Exception(Native.LastError());
+            try { RunById(engine, path, expected); }
+            finally { Native.casvfs_destroy(engine); }
+        }
+#endif
+
         public static void RunById(IntPtr engine, string path, byte[] expected)
         {
             var hash = CasVfsStream.CurrentFileMappingHash(engine);

@@ -156,7 +156,12 @@ namespace CasVfs
             using (var activity = player.GetStatic<UnityEngine.AndroidJavaObject>("currentActivity"))
             using (var assets = activity.Call<UnityEngine.AndroidJavaObject>("getAssets"))
             {
+#if UNITY_2022_2_OR_NEWER
                 options.AndroidJavaVm = UnityEngine.AndroidJNI.GetJavaVM();
+#else
+                using (var bridge = new UnityEngine.AndroidJavaClass("com.casvfs.unity.CasVfsBridge"))
+                    options.AndroidJavaVm = new IntPtr(bridge.CallStatic<long>("getJavaVM"));
+#endif
                 options.AndroidAssetManager = assets.GetRawObject();
                 return casvfs_create_with_options(Utf8(storageDir), Utf8(seedDir), maxVolumeBytes,
                     cacheBytes, options, keys);

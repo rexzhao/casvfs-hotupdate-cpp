@@ -46,6 +46,18 @@ Drop both next to your scripts and put the native library under `Assets/Plugins/
 Apple platforms. iOS and consoles need the static library linked in directly; the `__Internal`
 branch in the declarations covers that.
 
+For `Native.CreateWithAndroidSeed` on Unity 2019.4 through 2022.1, also copy
+[`CasVfsBridge.java`](unity_csharp/Plugins/Android/CasVfsBridge.java) to `Assets/Plugins/Android/`
+as an Android-only plugin. Ship the matching `libcasvfs.so` for each ABI. If minification is enabled,
+add `-keep class com.casvfs.unity.CasVfsBridge { *; }` to the project's ProGuard rules.
+Unity 2022.2 and newer use `AndroidJNI.GetJavaVM()` directly. Both branches read
+`Assets/StreamingAssets/seed` from the APK through the same asset manager.
+
+On Windows with Unity 2019.4, Android Build Support and the bundled OpenJDK installed, run
+`UNITY_2019_DATA='F:/unity/Unity2019/Data' sh scripts/cs_check.sh` from the repository root
+using your editor's Data path. This compiles against the Editor, Android Mono and IL2CPP
+assemblies and builds the Java plugin. Without this variable the Unity-specific checks are skipped.
+
 For native consumers, `stream.Read(dst, count)` accepts a writable `IntPtr` and advances
 `Position` by the number of bytes returned. `stream.ReadAt(fileOffset, dst, count)` leaves
 `Position` unchanged. Both can return fewer bytes near EOF. Keep the destination valid for at

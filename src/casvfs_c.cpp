@@ -249,6 +249,13 @@ casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
 } // namespace
 
 #if defined(__ANDROID__)
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_casvfs_unity_CasVfsBridge_getJavaVM(JNIEnv* env, jclass) {
+    JavaVM* vm = nullptr;
+    if (env->GetJavaVM(&vm) != JNI_OK) return 0;
+    return static_cast<jlong>(reinterpret_cast<intptr_t>(vm));
+}
+
 static std::shared_ptr<AAssetManager> retain_android_assets(const casvfs_read_options_t& opts) {
     auto* vm = static_cast<JavaVM*>(opts.android_java_vm);
     JNIEnv* env = nullptr;

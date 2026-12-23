@@ -141,6 +141,10 @@ var engine = Native.CreateWithAndroidSeed(
 #endif
 ```
 
+Unity 2019.4 through 2022.1 needs the [Android Java plugin](../examples/README.md#unity_csharp--pinvoke-and-a-stream)
+for `CreateWithAndroidSeed`. Unity 2022.2 and newer get the Java VM directly. Both use the
+same APK asset manager and require no extraction.
+
 Configure Android `noCompress` for `dat` to make volumes directly addressable by descriptor, offset
 and length. ZIP-compressed entries use `AAsset_seek64` and `AAsset_read`, which may repeatedly
 inflate data on random access. Chunk-level zstd is independent. Use `ensure_external` for files

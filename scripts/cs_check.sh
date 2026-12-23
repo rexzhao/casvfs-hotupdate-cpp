@@ -6,13 +6,11 @@
 # (EntryPointNotFoundException at first call), or a wrapper bound to the wrong library so the iOS
 # __Internal branch never applies. Three such bugs shipped together once, which is why this exists.
 #
-# Two passes, because they fail differently:
+# Checks:
 #   1. A static check that always runs and always has to pass. It covers exactly the three mistakes
 #      above by reading the sources and the C header, so it needs no SDK.
-#   2. A real compile against .NET Standard 2.0 when the SDK is present. It catches everything the
-#      static pass cannot (typos, overload resolution, C# language version), but its failure is a
-#      warning rather than an error: this script also runs where an SDK is not installed or cannot
-#      start.
+#   2. Unity Editor and Android Player compilation when UNITY_2019_DATA is configured.
+#   3. A real compile against .NET Standard 2.0 when the SDK is present.
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -93,6 +91,12 @@ if failures:
 PY
 
 echo "cs-check: static pass OK"
+
+if [ -n "${UNITY_2019_DATA:-}" ]; then
+    "$PY" "$ROOT/scripts/check_unity2019.py" "$UNITY_2019_DATA"
+else
+    echo "cs-check: skipping Unity 2019.4 (set UNITY_2019_DATA to the Editor Data directory)"
+fi
 
 # The compile pass: the stronger check, and it fails the script when it fails.
 #
