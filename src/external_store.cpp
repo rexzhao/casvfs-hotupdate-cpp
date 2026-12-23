@@ -825,7 +825,7 @@ bool pread_ext_handle(const ExtReadHandle& rh, uint64_t offset, uint8_t* dst, si
     while (done < len) {
         const uint64_t pos = offset + done;
 #if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
-        ssize_t n = ::pread64(rh.fd, dst + done, len - done, static_cast<off64_t>(pos));
+        ssize_t n = ::pread64(rh.fd, dst + done, std::min<size_t>(len - done, 1u << 30), static_cast<off64_t>(pos));
 #else
         ssize_t n = ::pread(rh.fd, dst + done, std::min<size_t>(len - done, 1u << 30), static_cast<off_t>(pos));
 #endif

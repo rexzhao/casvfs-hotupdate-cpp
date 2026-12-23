@@ -1018,7 +1018,7 @@ bool VolumeStore::pread_handle(const ReadHandle& handle, uint64_t offset, uint8_
     while (done < len) {
         const uint64_t position = offset + done;
 #if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
-        ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
+        ssize_t n = ::pread64(fd, dst + done, std::min<size_t>(len - done, 1u << 30), static_cast<off64_t>(position));
 #else
         ssize_t n = ::pread(fd, dst + done, std::min<size_t>(len - done, 1u << 30), static_cast<off_t>(position));
 #endif

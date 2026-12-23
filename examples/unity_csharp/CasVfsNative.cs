@@ -111,8 +111,18 @@ namespace CasVfs
             public UIntPtr MmapCacheBytes;
             internal IntPtr AndroidJavaVm;
             internal IntPtr AndroidAssetManager;
-            // Passed separately to preserve the native read-options ABI.
             public MountMode Mount;
+        }
+
+        // Exact casvfs_read_options_t layout. Mount is a separate native argument.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeReadOptions
+        {
+            public ReadBackend Backend;
+            public UIntPtr MmapWindowBytes;
+            public UIntPtr MmapCacheBytes;
+            public IntPtr AndroidJavaVm;
+            public IntPtr AndroidAssetManager;
         }
 
         public static IntPtr casvfs_create_with_options(byte[] storageDir, byte[] seedDir,
@@ -120,14 +130,22 @@ namespace CasVfs
         {
             if (keys == null) throw new ArgumentNullException(nameof(keys));
             foreach (var key in keys) RequireBytes(key.Key32, 32, nameof(keys));
+            var native = new NativeReadOptions
+            {
+                Backend = options.Backend,
+                MmapWindowBytes = options.MmapWindowBytes,
+                MmapCacheBytes = options.MmapCacheBytes,
+                AndroidJavaVm = options.AndroidJavaVm,
+                AndroidAssetManager = options.AndroidAssetManager
+            };
             return casvfs_create_with_options_native(storageDir, seedDir, maxVolumeBytes,
-                cacheBytes, keys, (UIntPtr)keys.Length, ref options, options.Mount);
+                cacheBytes, keys, (UIntPtr)keys.Length, ref native, options.Mount);
         }
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl, EntryPoint = "casvfs_create_with_mount_mode")]
         private static extern IntPtr casvfs_create_with_options_native(byte[] storageDir, byte[] seedDir,
             ulong maxVolumeBytes, UIntPtr cacheBytes, [In] InitialKey[] keys, UIntPtr keyCount,
-            ref ReadOptions options, MountMode mountMode);
+            ref NativeReadOptions options, MountMode mountMode);
 
 #if UNITY_ANDROID && !UNITY_EDITOR
         // For Assets/StreamingAssets/seed pass "seed", without the jar URL or assets/ prefix.

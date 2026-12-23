@@ -70,6 +70,8 @@ release version and ordered (key ID, count, path digest) tuples. A content-only 
 same version and mapping may retain that hash. Use the manifest hash for byte identity.
 For cached IDs use `vfs.open(FileRef(id, &mapping))` or `casvfs_open_by_id_checked`.
 A successful mount with a different mapping detaches the optional path index.
+When a shard contains paths, decoding recomputes their ordered digest and rejects a mismatch.
+For pathless shards the runtime checks names when loading the separate CFI1 index.
 
 ### Mounting and rebinding
 
@@ -123,6 +125,9 @@ For Unity, put `local_index.bin`, `vol_*.dat` and optionally `current_manifest.b
 `seed`. The StreamingAssets URL is unsuitable here. Omit the initial key array for a plaintext seed.
 
 Use `sync --prepare-seed` to build the sorted directory. Select a mount mode with C++ `VfsConfig::mount_mode`, C `casvfs_create_with_mount_mode` or Unity `ReadOptions.Mount`. All modes return synchronously. Supply known keys together at creation.
+
+The C layout of `casvfs_read_options_t` is fixed. Unity marshals exactly those fields and passes
+the mount mode separately. Future extensions need a versioned entry point to keep older callers compatible.
 
 - `Balanced` (default) binds pathless files in order while one worker decrypts later shards and computes per-key digests. The queue holds up to eight shards within a 2 MiB plaintext budget, plus in-flight shards and decoding overhead. A single unlocked shard or an unlocked shard larger than the budget triggers serial binding.
 - `Parallel` also overlaps index and manifest loading at a higher memory peak.

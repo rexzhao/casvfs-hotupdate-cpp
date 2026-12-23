@@ -300,6 +300,9 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
         if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
             set_target_properties(casvfs_transform PROPERTIES
                 LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+        elseif(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+            set_target_properties(casvfs_transform PROPERTIES
+                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         endif()
         add_dependencies(casvfs_cli casvfs_transform)
     endif()

@@ -1560,10 +1560,10 @@ static int32_t ensure_external_impl(casvfs_engine_t* engine, casvfs::FileRef fil
                     rc = CASVFS_ERR_NOT_FOUND;
                     break;
             }
-            return fail(rc, why.empty()
-                                ? ("'" + std::string(file.path) +
-                                   "' could not be materialized as an external file")
-                                : why);
+            if (!why.empty()) return fail(rc, std::move(why));
+            const auto name = file.id == casvfs::kInvalidFileId ? "'" + std::string(file.path) + "'"
+                                                                : "FileId " + std::to_string(file.id);
+            return fail(rc, name + " could not be materialized as an external file");
         }
         return write_string(os_path, buf, cap, out_len);
     CASVFS_GUARD_END

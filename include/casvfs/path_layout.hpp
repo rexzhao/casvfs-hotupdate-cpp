@@ -547,7 +547,8 @@ inline bool validate_version_path_template(const std::string& tmpl, const char* 
             err = std::string("invalid ") + option_name + " (with empty channel): " + err;
             return false;
         }
-        const std::string ch_resolved = detail::resolve_channel_in_template(tmpl, "ch");
+        // A one-letter channel also exposes drive prefixes such as <channel>:/...
+        const std::string ch_resolved = detail::resolve_channel_in_template(tmpl, "c");
         if (!validate_path_template(ch_resolved, {"version"}, {}, err)) {
             err = std::string("invalid ") + option_name + " (with channel): " + err;
             return false;

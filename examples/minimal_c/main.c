@@ -12,7 +12,7 @@
  * Build (from the repository root, after `make all`):
  *
  *   cc -std=c11 -DCASVFS_STATIC -Iinclude examples/minimal_c/main.c \
- *      build/make/libcasvfs.a -lzstd -lstdc++ -lm -o /tmp/minimal
+ *      build/make/libcasvfs.a -pthread -lstdc++ -lm -o /tmp/minimal
  *
  * `-DCASVFS_STATIC` is required when linking the static library on Windows: without it the header
  * declares the entry points __declspec(dllimport) and the linker looks for an import library that

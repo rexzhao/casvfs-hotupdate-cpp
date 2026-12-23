@@ -1219,6 +1219,13 @@ void CasVfs::publish_compact_manifest_locked(CompactOpenedManifest opened,
     }
 }
 
+// Requires state_mu_ and a mounted table. A failed scan can recover without a commit.
+bool CasVfs::binding_stale_locked() const {
+    return table_->ext_scan_failed ||
+           (table_->has_missing_chunks && store_.commit_epoch() != table_->bound_commit_epoch) ||
+           ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch;
+}
+
 bool CasVfs::ensure_fresh_binding_for_missing() const {
     // Only one reader rebuilds a stale table. Waiters recheck it before doing any I/O.
     // Reads of already bound chunks never take this lock.
@@ -1233,9 +1240,7 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         if (!has_current_release_ || !table_) return false;
-        if (!table_->ext_scan_failed &&
-            (!table_->has_missing_chunks || store_.commit_epoch() == table_->bound_commit_epoch) &&
-            ext_commit_epoch_.load(std::memory_order_acquire) == table_->bound_ext_epoch) {
+        if (!binding_stale_locked()) {
             return true; // Another thread refreshed the binding. Retry the lookup.
         }
         expected_gen      = table_->table_generation;
@@ -3393,10 +3398,8 @@ std::shared_ptr<VirtualFileHandle> CasVfs::open(FileRef file) const {
             const auto ext_it = table_->external_files.find(fi);
             const bool is_ext = (ext_it != table_->external_files.end());
 
-            // Check if any chunk of this file is marked missing while newer commits landed.
-            if (!is_ext && attempt == 0 && table_->has_missing_chunks &&
-                (store_.commit_epoch() != table_->bound_commit_epoch ||
-                 ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
+            // Retry only when this file actually needs a missing binding.
+            if (!is_ext && attempt == 0 && table_->has_missing_chunks && binding_stale_locked()) {
                 for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
                     uint32_t loc_idx = 0, miss_clen = 0;
                     if (!table_->resolve_chunk_slot(loc_or_miss, loc_idx, miss_clen) ||
@@ -3532,9 +3535,7 @@ bool CasVfs::is_file_ready(FileRef file) const {
                 }
             });
             if (ready) return true;
-            if (attempt == 0 && table_->has_missing_chunks &&
-                (store_.commit_epoch() != table_->bound_commit_epoch ||
-                 ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
+            if (attempt == 0 && table_->has_missing_chunks && binding_stale_locked()) {
                 need_rebind = true;
             }
         }
@@ -3598,9 +3599,7 @@ uint64_t CasVfs::file_missing_bytes(FileRef file) const {
                 missing += clen;
             });
             if (missing == 0) return 0;
-            if (attempt == 0 && table_->has_missing_chunks &&
-                (store_.commit_epoch() != table_->bound_commit_epoch ||
-                 ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
+            if (attempt == 0 && table_->has_missing_chunks && binding_stale_locked()) {
                 need_rebind = true;
             }
         }
@@ -4119,10 +4118,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         // If chunks or external files were committed since the table was last bound, rebind first
         // so live_locs / live_ext_names see every kept file in the mounted table. Abort GC if the
         // on-disk manifest cannot be read rather than sweeping with an incomplete live set.
-        if (has_current_release_ && table_ &&
-            (table_->ext_scan_failed ||
-             (table_->has_missing_chunks && store_.commit_epoch() != table_->bound_commit_epoch) ||
-             ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
+        if (has_current_release_ && table_ && binding_stale_locked()) {
             if (!rebuild_file_table_locked()) return {};
         }
 

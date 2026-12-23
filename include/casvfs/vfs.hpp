@@ -597,6 +597,7 @@ private:
                                                  ScrubStats* scrub = nullptr) const;
     extstore::ExtDirSnapshot scan_external_files(bool collect_auth = false) const;
     void scrub_external_locked(const std::vector<CompactEnvelopeData>& shards, ScrubStats& stats) const;
+    bool binding_stale_locked() const;
     bool ensure_fresh_binding_for_missing() const;
     // Already-decrypted shards of a single unified CMNF fmt 13 Manifest.
     struct CompactOpenedManifest {

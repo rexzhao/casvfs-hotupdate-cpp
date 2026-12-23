@@ -25,6 +25,8 @@ namespace {
 using binio::BinReader;
 using binio::BinWriter;
 
+void HashString(Blake3Hasher& h, std::string_view s);
+
 // pack_table entry = pack_hash(16) + LEB128 byte_size(>=1) + flags(1).
 constexpr size_t kMinPackVolumeEntryBytes   = 16 + 1 + 1;
 // download_plan entry = chunk_id(32) + 3 LEB128 varints (remote_pack_idx, remote_offset, comp_len; >=1B each).
@@ -656,6 +658,12 @@ bool decode_envelope(const ManifestEnvelope& env, const Key32& key, const std::s
         !deserialize_file_entries_compact(plain.data(), plain.size(), env.download_plan,
                                           out, env.stores_paths())) return false;
     if (env.file_count != out.files.size()) return false;
+    // Pathless payloads contain suffixes only. Their names are checked when attaching CFI1.
+    if (env.stores_paths()) {
+        Blake3Hasher paths;
+        for (const auto& file : out.files) HashString(paths, out.file_path(file));
+        if (paths.finalize() != env.path_hash) return false;
+    }
     out.first_file_id = env.first_file_id;
     out.path_hash = env.path_hash;
     out.key_id        = env.key_id;

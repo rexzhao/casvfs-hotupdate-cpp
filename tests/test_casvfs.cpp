@@ -4511,6 +4511,35 @@ void test_external_binding_recovery() {
         check(v.scrub_store(stats) && stats.volumes_scanned == 2 && v.is_file_ready("a.bin") &&
               !v.is_file_ready("b.bin"), "scrub lost an unrelated volume");
     }
+    // A non-directory at ext/ makes the first scan fail even with elevated permissions.
+    // Restore the directory without committing anything. Each API must recover on its own.
+    for (const std::string query : {"open", "ready", "missing"}) {
+        const auto dir = root / query;
+        const VfsConfig cfg{dir.string(), 65536, 1024, {}};
+        {
+            CasVfs writer(cfg);
+            check(writer.init() && writer.activate_manifest(m) && writer.begin_update_session() &&
+                  writer.commit_downloaded_chunks_for_target(target, {chunks[0]}, ExternalRule{{"a.bin"}, {}}, true) &&
+                  writer.end_update_session() && !writer.indexed_chunk_count(), "external-only setup");
+        }
+        fs::rename(dir / "ext", dir / "saved");
+        write_file(dir / "ext", {0});
+        CasVfs reader(cfg);
+        check(reader.init(), "mount with unavailable external directory");
+        fs::remove(dir / "ext");
+        fs::rename(dir / "saved", dir / "ext");
+        if (query == "open") {
+            auto handle = reader.open("a.bin");
+            std::vector<uint8_t> data(64);
+            check(handle && reader.read_at(*handle, 0, data.data(), data.size()) == 64 &&
+                  data == chunks[0].ciphertext, "open did not retry failed external scan");
+        } else if (query == "ready") {
+            check(reader.is_file_ready(0u), "readiness did not retry failed external scan");
+        } else {
+            check(reader.file_missing_bytes("a.bin") == 0, "missing bytes ignored restored external file");
+        }
+        check(reader.file_missing_bytes("b.bin") == 64, "rescan hid an actual missing file");
+    }
     for (bool bind_second : {false, true}) {
         const auto dir = (root / (bind_second ? "both" : "first")).string();
         CasVfs v({dir, 65536, 1024, {}});
@@ -4593,6 +4622,17 @@ void test_versioned_file_ids() {
         auto mixed = a;
         mixed.shards[1].plain_flags ^= kOmitPaths;
         check(serialize_manifest(mixed).empty(), "mixed path modes serialized");
+        if (named) {
+            // Seal a valid payload with a stale digest so authentication alone succeeds.
+            auto stale = a.shards[1];
+            std::vector<FileEntry> entries;
+            std::vector<uint8_t> plain;
+            check(open_shard(stale, event, entries) &&
+                  serialize_file_entries(entries, stale.download_plan, plain), "path digest fixture");
+            stale.path_hash[0] ^= 1;
+            check(detail::seal_raw_envelope_payload(plain, event, 3, stale) &&
+                  !open_shard(stale, event, entries), "stale path hash accepted");
+        }
         std::vector<FileEntry> decoded;
         check(open_shard(a.shards[1], event, decoded) && decoded.size() == 1 &&
               decoded[0].file_id == 1 && decoded[0].virtual_path.empty() != named &&
@@ -12564,6 +12604,8 @@ void test_path_layout_templates_and_validation() {
         PathLayout def{};
         std::string err;
         check(validate_layout(def, err), ("default layout must be valid: " + err).c_str());
+        check(!validate_version_path_template("<channel>:/v<version>.json", "release-path", err),
+              "single-letter channel produced a drive prefix");
         check(pack_rel_path(def, sample_hash) == "pack/" + sample_hex + ".bin",
               "default pack path mismatch");
         check(manifest_rel_path(def, sample_hash) == "manifest/" + sample_hex + ".bin",
