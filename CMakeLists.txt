@@ -108,7 +108,7 @@ set_source_files_properties(${CASVFS_ZSTD_DEC_SRC} ${CASVFS_ZSTD_FULL_SRC} PROPE
     # -fvisibility=hidden is load-bearing: ELF exports every symbol by default and ZSTDLIB_VISIBILITY=
     # stops zstd declaring its own, so without it the .so leaks the whole ZSTD_* API. Windows needs
     # nothing here (a PE DLL exports only what it is asked to).
-    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>")
+    COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>")
 
 # cJSON reads release indexes, which only the offline half does. A game client parses them with
 # whatever its platform already ships, so this never reaches casvfs_shared.
@@ -116,7 +116,7 @@ set(CASVFS_CJSON_SRC third_party/cjson/cJSON.c)
 set(CASVFS_JSON_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson")
 set_source_files_properties(${CASVFS_CJSON_SRC} PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson"
-    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>")
+    COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
 
 # Every target that compiles this project's sources reaches into third_party/: codec*.cpp include
 # <zstd.h>, and tools/casvfs_cli.cpp includes ../src/ingest_json.hpp which includes <cJSON.h>.
@@ -296,10 +296,12 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
                 CXX_VISIBILITY_PRESET hidden
                 VISIBILITY_INLINES_HIDDEN ON)
         endif()
-        # Drop it beside the CLI so a build tree works without any copying.
-        add_custom_command(TARGET casvfs_transform POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    $<TARGET_FILE:casvfs_transform> $<TARGET_FILE_DIR:casvfs_cli>)
+        # MODULE uses LIBRARY_OUTPUT_DIRECTORY on Unix, the CLI uses RUNTIME.
+        if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+            set_target_properties(casvfs_transform PROPERTIES
+                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+        endif()
+        add_dependencies(casvfs_cli casvfs_transform)
     endif()
 endif()
 
@@ -429,6 +431,10 @@ if(TARGET casvfs_static)
 endif()
 if(TARGET casvfs_cli)
     install(TARGETS casvfs_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(TARGET casvfs_transform)
+        install(TARGETS casvfs_transform LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
+                                         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
 endif()
 
 # find_package(casvfs) support: export the targets and generate a config file that re-creates the

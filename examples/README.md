@@ -11,7 +11,7 @@ local pack file (standing in for your HTTP layer), merges and persists, then rea
 ```bash
 make all
 cc -std=c11 -DCASVFS_STATIC -Iinclude examples/minimal_c/main.c \
-   build/make/libcasvfs.a -lzstd -lstdc++ -lm -o /tmp/minimal
+   build/make/libcasvfs.a -pthread -lstdc++ -lm -o /tmp/minimal
 
 CLI=./build/make/casvfs_cli
 SALT=$($CLI genkey Demo)

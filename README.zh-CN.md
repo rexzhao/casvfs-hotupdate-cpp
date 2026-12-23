@@ -274,8 +274,8 @@ casvfs_target_destroy(t);                                                /* 销�
 | 文档 | 内容 |
 | :--- | :--- |
 | [`docs/architecture.zh-CN.md`](docs/architecture.zh-CN.md) | 模块构成、哪些进客户端运行时、两个库的区别 |
-| [`docs/casvfs_cli.md`](docs/casvfs_cli.md) | 命令参考：每个选项、配置文件的写法、典型流程、发布运维 |
-| [`docs/casvfs_patch_design.md`](docs/casvfs_patch_design.md) | Patch 与 Manifest 的线格式、AAD 绑定了什么以及为什么、库/宿主职责划分、GC 规则 |
+| [`docs/casvfs_cli.zh-CN.md`](docs/casvfs_cli.zh-CN.md) | 命令参考：每个选项、配置文件的写法、典型流程、发布运维 |
+| [`docs/casvfs_patch_design.zh-CN.md`](docs/casvfs_patch_design.zh-CN.md) | Patch 与 Manifest 的线格式、AAD 绑定了什么以及为什么、库/宿主职责划分、GC 规则 |
 
 ## 测试
 

@@ -253,6 +253,7 @@ struct ScrubStats {
     uint64_t bytes_scanned     = 0;
     uint64_t bytes_corrupt     = 0; // Total bytes in corrupt frames/regions
     uint32_t ext_files_removed = 0; // Corrupt or unverifiable files removed under <storage_dir>/ext/
+    bool ext_incomplete = false; // External I/O failed. Retry scrub when the files are accessible.
 };
 
 // Periodic progress snapshot reported during VolumeStore::scrub_volumes() / CasVfs::scrub_store()

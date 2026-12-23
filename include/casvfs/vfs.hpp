@@ -20,6 +20,8 @@
 
 namespace casvfs {
 
+namespace extstore { struct ExtDirSnapshot; }
+
 // Rule deciding which unlocked virtual files are materialized as plaintext physical files under
 // <storage_dir>/ext/ (bypassing local vol_XXXX.dat for their exclusive chunks).
 //
@@ -593,7 +595,8 @@ private:
     bool rebuild_file_table_locked(ScrubStats* scrub = nullptr) const;
     bool rebuild_file_table_from_manifest_locked(const Manifest& base_manifest,
                                                  ScrubStats* scrub = nullptr) const;
-    bool scrub_external_locked(const std::vector<CompactEnvelopeData>& shards, ScrubStats& stats) const;
+    extstore::ExtDirSnapshot scan_external_files(bool collect_auth = false) const;
+    void scrub_external_locked(const std::vector<CompactEnvelopeData>& shards, ScrubStats& stats) const;
     bool ensure_fresh_binding_for_missing() const;
     // Already-decrypted shards of a single unified CMNF fmt 13 Manifest.
     struct CompactOpenedManifest {
@@ -625,7 +628,7 @@ private:
                        std::map<uint32_t, Hash32>* hashes, std::string* why) const;
     // Clears transient plan-to-table rebind hints.
     void clear_rebind_hints() const;
-    bool read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_id,
+    bool read_chunk_slice(const FileEntry& file, const uint32_t* key_id, bool is_seed, uint32_t vol_id,
                           uint64_t offset, uint32_t comp_len, uint32_t raw_len, uint8_t flags,
                           size_t start, uint8_t* dst, size_t len) const;
 
@@ -778,6 +781,10 @@ private:
     mutable std::mutex session_mu_;
     mutable std::atomic<uint32_t> active_update_sessions_{0};
     mutable std::atomic<uint64_t> table_generation_{0};
+    // Scrub writes under update_mu_ and quarantine_mu_. Off-lock snapshot builds
+    // consult the same exclusions so a key change cannot rebind a known bad file.
+    mutable std::mutex quarantine_mu_;
+    mutable std::unordered_set<std::string> quarantined_ext_;
     // Monotonic counter bumped whenever an external file is promoted/materialized under ext/.
     mutable std::atomic<uint64_t> ext_commit_epoch_{0};
     // Monotonic counter bumped only when the logical mounted view changes (init, activate_target,

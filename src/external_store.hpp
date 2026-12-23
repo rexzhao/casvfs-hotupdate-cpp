@@ -79,8 +79,9 @@ struct PartMeta {
 
 Hash32 plaintext_tag(const Key32& key, const ChunkRef& chunk, const std::vector<uint8_t>& plain);
 bool verify_external_chunks(const std::string& path, const Key32& key,
-                            const std::vector<ChunkRef>& chunks, const PartMeta& meta);
-bool load_part_meta(const std::string& meta_path, PartMeta& out);
+                            const std::vector<ChunkRef>& chunks, const PartMeta& meta,
+                            bool* io_error = nullptr);
+bool load_part_meta(const std::string& meta_path, PartMeta& out, bool* io_error = nullptr);
 bool load_validated_part_meta(const std::string& storage_dir,
                               const std::string& ext_name,
                               uint32_t expected_key_id,
@@ -113,6 +114,8 @@ struct ExtDirSnapshot {
     std::unordered_set<std::string> part_meta_names;
     // Any other unrecognized entries in storage_dir/ext (e.g. stale .tmp.* files).
     std::vector<std::string> stale_tmp_names;
+    std::vector<std::string> auth_names;
+    bool scan_failed = false;
 
     bool has_any_ready() const noexcept { return !writable_ready.empty() || !seed_ready.empty(); }
     bool has_any_parts() const noexcept { return !part_meta_names.empty() || !part_names.empty(); }
@@ -123,7 +126,8 @@ struct ExtDirSnapshot {
     const Entry* find_ready(const std::string& ext_name, uint64_t expected_size) const noexcept;
 };
 
-ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::string& seed_dir);
+ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::string& seed_dir,
+                                  bool collect_auth = false);
 
 // Cross-platform read-only file handle for stateless positioned reads (pread / ReadFile+OVERLAPPED).
 struct ExtReadHandle {

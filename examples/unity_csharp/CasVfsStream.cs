@@ -4,8 +4,8 @@
 // The whole point is that the file never has to exist on disk: reads go through the engine, which
 // pulls the bytes out of content-addressed chunks in the local store.
 //
-// Ownership: this Stream owns neither the engine nor the file handle's lifetime beyond its own
-// Dispose - dispose the Stream before destroying the engine.
+// The stream owns the file handle. Finish outstanding reads and dispose the stream
+// before destroying the caller-owned engine.
 
 using System;
 using System.IO;
@@ -16,11 +16,23 @@ namespace CasVfs
     public sealed class CasVfsStream : Stream
     {
         private readonly IntPtr _engine;
-        private readonly IntPtr _file;
+        private sealed class FileHandle : SafeHandle
+        {
+            public FileHandle() : base(IntPtr.Zero, true) { }
+            public override bool IsInvalid => handle == IntPtr.Zero;
+            public void Initialize(IntPtr file) => SetHandle(file);
+            protected override bool ReleaseHandle()
+            {
+                Native.casvfs_close(handle);
+                return true;
+            }
+        }
+
+        private readonly FileHandle _file = new FileHandle();
         private readonly long _length;
         private readonly string _path;
         private long _position;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         /// <summary>
         /// Opens <paramref name="virtualPath"/> and wraps it. Throws CasVfsException when the path
@@ -40,15 +52,16 @@ namespace CasVfs
             _engine = engine;
             _path = path;
             _fileId = id;
-            _file = path != null ? Native.casvfs_open(engine, Native.Utf8(path))
+            var file = path != null ? Native.casvfs_open(engine, Native.Utf8(path))
                 : mapping == null ? Native.casvfs_open_by_id(engine, id)
                 : Native.casvfs_open_by_id_checked(engine, id, mapping);
-            if (_file == IntPtr.Zero)
+            _file.Initialize(file);
+            if (_file.IsInvalid)
                 throw new CasVfsException(Native.ERR_NOT_FOUND, "cannot open '" + Name + "': " + Native.LastError());
-            var size = Native.casvfs_file_size(_file);
+            var size = Native.casvfs_file_size(file);
             if (size > long.MaxValue)
             {
-                Native.casvfs_close(_file);
+                _file.Dispose();
                 throw new CasVfsException(Native.ERR_CORRUPT, "file '" + Name + "' exceeds Stream size");
             }
             _length = (long)size;
@@ -248,7 +261,19 @@ namespace CasVfs
             if (position >= _length) return 0;
 
             var want = Math.Min(count, _length - position);
-            var got = Native.casvfs_read_at(_engine, _file, (ulong)position, dst, (UIntPtr)(ulong)want);
+            long got;
+            bool acquired = false;
+            try
+            {
+                // Hold a reference across P/Invoke even if another thread disposes the stream.
+                _file.DangerousAddRef(ref acquired);
+                got = Native.casvfs_read_at(_engine, _file.DangerousGetHandle(), (ulong)position,
+                                            dst, (UIntPtr)(ulong)want);
+            }
+            finally
+            {
+                if (acquired) _file.DangerousRelease();
+            }
             if (got < 0)
             {
                 throw new CasVfsException((int)got,
@@ -283,11 +308,8 @@ namespace CasVfs
 
         protected override void Dispose(bool disposing)
         {
-            if (!_disposed)
-            {
-                Native.casvfs_close(_file);
-                _disposed = true;
-            }
+            _disposed = true;
+            _file.Dispose();
             base.Dispose(disposing);
         }
 

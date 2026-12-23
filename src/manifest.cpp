@@ -556,7 +556,7 @@ static bool deserialize_file_entries_compact(const uint8_t* data, size_t len,
 
     // Open-addressing set of file indices for O(1) duplicate-path rejection with zero string copies.
     const size_t seen_cap = std::max<size_t>(16u, (static_cast<size_t>(fcount) * 10u + 6u) / 7u);
-    std::vector<uint32_t> seen_slots(seen_cap, 0xFFFFFFFFu);
+    std::vector<uint32_t> seen_slots(store_paths ? seen_cap : 0, 0xFFFFFFFFu);
     auto hash_sv = [](std::string_view sv) noexcept -> uint64_t {
         uint64_t h = 14695981039346656037ULL;
         for (unsigned char c : sv) {
@@ -926,7 +926,8 @@ std::vector<uint8_t> serialize_manifest_internal(const Manifest& m,
     }
     w.write_u32(static_cast<uint32_t>(m.shards.size()));
     for (const auto& sh : m.shards) {
-        if (!write_envelope_shard(w, sh, m.pack_table)) {
+        if (sh.stores_paths() != m.shards.front().stores_paths() ||
+            !write_envelope_shard(w, sh, m.pack_table)) {
             if (out_shard_keys) out_shard_keys->clear();
             if (scratch_buf) *scratch_buf = w.take();
             return {};

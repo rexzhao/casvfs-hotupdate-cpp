@@ -4,6 +4,7 @@
 #include "test_temp_dir.hpp"
 #include "../tools/file_list.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -83,7 +84,7 @@ void write_file(const fs::path& p, const std::string& text) {
 
 int main() {
     const fs::path root = test_temp_root() /
-        ("casvfs_cli_config_" + std::to_string(std::rand()));
+        ("casvfs_cli_config_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code rm_ec;
     fs::remove_all(root, rm_ec);
     fs::create_directories(root);
@@ -244,6 +245,11 @@ int main() {
               "cyclic @file must fail");
         check(err.find("cyclic") != std::string::npos,
               ("unexpected cycle error: " + err).c_str());
+        for (int i = 0; i <= cli_cfg::detail::kMaxIncludeDepth; ++i) {
+            write_file(root / (std::to_string(i) + ".args"), "@" + std::to_string(i + 1) + ".args");
+        }
+        check(!expand_args({"casvfs_cli", "pack", "@" + (root / "0.args").string()}, out, err) &&
+              err.find("depth") != std::string::npos, "excessive @file nesting accepted");
     }
 
     // 6. Secret indirection helper (env: / file: / plain).
@@ -255,7 +261,7 @@ int main() {
               "unset env: must fail");
 
         const fs::path sf = root / "secret.key";
-        write_file(sf, "  " + hex64('e') + " \r\n");
+        write_file(sf, "\xEF\xBB\xBF  " + hex64('e') + " \r\n");
         check(cli_cfg::resolve_secret("file:" + casvfs::fsutf8::utf8_from_path(sf), val, err) &&
                   val == hex64('e'),
               ("file: secret resolution failed: " + err).c_str());

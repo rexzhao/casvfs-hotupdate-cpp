@@ -28,11 +28,13 @@ public:
         uint32_t raw_len = 0;
         uint8_t  is_seed = 0;
         uint8_t  flags   = 0;
+        uint32_t comp_len = 0;
+        uint32_t key_id   = 0;
 
         bool operator==(const Key& other) const noexcept {
             return offset == other.offset && vol_id == other.vol_id &&
                    raw_len == other.raw_len && is_seed == other.is_seed &&
-                   flags == other.flags;
+                   flags == other.flags && comp_len == other.comp_len && key_id == other.key_id;
         }
     };
 
@@ -43,6 +45,8 @@ public:
             h ^= static_cast<size_t>(k.raw_len) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             h ^= static_cast<size_t>((static_cast<uint32_t>(k.is_seed) << 8) | k.flags) +
                  0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.comp_len) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.key_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             return h;
         }
     };

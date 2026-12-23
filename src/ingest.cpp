@@ -899,6 +899,18 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             out_error = "Previous file index does not match the previous manifest";
             return false;
         }
+        size_t next = 0;
+        for (const auto& sh : newest_prev->shards) {
+            if (sh.first_file_id != next || sh.file_count > previous_names.size() - next) {
+                out_error = "Invalid FileId range in previous manifest";
+                return false;
+            }
+            next += sh.file_count;
+        }
+        if (next != previous_names.size()) {
+            out_error = "Previous file index has incorrect file count";
+            return false;
+        }
     }
     if (newest_prev != nullptr) {
         const bool can_reuse_shards = (newest_prev->salt_id == opts.salt_id);
@@ -933,7 +945,13 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
                 std::vector<FileEntry> entries;
                 if (!detail::expand_file_entries(decoded, plain.size(), entries)) continue;
                 for (auto& fe : entries) {
-                    if (!sh.stores_paths()) fe.virtual_path = previous_names.at(fe.file_id);
+                    if (!sh.stores_paths()) {
+                        if (fe.file_id < sh.first_file_id || fe.file_id - sh.first_file_id >= sh.file_count) {
+                            out_error = "Invalid FileId in previous shard";
+                            return false;
+                        }
+                        fe.virtual_path = previous_names[fe.file_id];
+                    }
                     const std::string path = fe.virtual_path;
                     prev_files.emplace(path, PrevFile{sh.key_id, std::move(fe)});
                 }
@@ -1280,6 +1298,25 @@ bool run_ingest(const IngestOptions& opts, IngestReport& out_report, std::string
             carried_locked_shards[sh.key_id].push_back(&sh);
             for (const auto& dp : sh.download_plan) {
                 live_chunks.insert(dp.chunk_id);
+            }
+        }
+    }
+
+    // The mapping digest covers each shard separately. A rerouted input can still
+    // duplicate a path in an opaque shard, making the exported index unusable.
+    if (!previous_names.empty() && !carried_locked_shards.empty()) {
+        std::unordered_set<std::string_view> names;
+        for (const auto& group : env_groups)
+            for (const auto& entry : group.second) names.insert(entry.virtual_path);
+        for (const auto& group : carried_locked_shards) {
+            for (const auto* sh : group.second) {
+                for (uint32_t i = 0; i < sh->file_count; ++i) {
+                    const auto& path = previous_names[sh->first_file_id + i];
+                    if (!names.insert(path).second) {
+                        out_error = "Duplicate path in carried key " + std::to_string(group.first) + ": " + path;
+                        return false;
+                    }
+                }
             }
         }
     }

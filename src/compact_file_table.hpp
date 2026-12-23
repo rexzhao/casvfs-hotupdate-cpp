@@ -606,6 +606,7 @@ struct FileTableSnapshot {
     uint64_t bound_commit_epoch = 0;
     uint64_t bound_ext_epoch    = 0;
     bool     has_missing_chunks = false;
+    bool     ext_scan_failed = false;
 
     // A missing slot starts as a byte length. On delivery the high bit marks a
     // location index, shared by all references and stable across GC and redownload.
@@ -711,11 +712,12 @@ struct FileTableSnapshot {
     void bind_download(uint32_t slot, bool seed, const IndexRecord& rec) {
         uint32_t loc = 0, len = 0;
         if (!resolve_chunk_slot(slot, loc, len)) {
+            if (len != rec.comp_len) return;
             loc = static_cast<uint32_t>(chunk_locs.size());
             chunk_locs.emplace_back();
             set_loc(loc, true, seed, rec.vol_id, rec.offset, rec.comp_len);
             missing_slots[slot & ~CompactChunkRef::kMissingBit] = loc | CompactChunkRef::kMissingBit;
-        } else if (loc < chunk_locs.size()) {
+        } else if (loc < chunk_locs.size() && stored_length(loc) == rec.comp_len) {
             set_loc(loc, true, seed, rec.vol_id, rec.offset, rec.comp_len);
         }
     }

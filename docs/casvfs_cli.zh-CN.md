@@ -97,6 +97,8 @@ casvfs_cli pack @deploy/casvfs/v0201.args --version 261205   # 临时覆盖一�
 ### FileId 与可选路径表
 
 `pack` 默认保留路径。添加 `--store-paths false --export-file-index private/v42.cfi` 可去掉路径并单独导出索引。两种模式均可省略导出。索引包含明文路径，如需隐藏名称，请勿上传到公开 CDN。下次打包传入 `--prev-file-index private/v42.cfi`，可按路径复用 MD5 缓存，或在沿用锁定分片时重新导出其路径。切换路径模式需要提供所有沿用分片的密钥。
+导出锁定分片的文件索引时必须提供匹配的上一版索引。若新输入与沿用的锁定分片重名，打包会在重写卷之前失败。
+请补齐密钥并明确文件归属，或从新输入中移除重名文件。Patch 后请加载目标版本的索引，锁定分片也占用 FileId 范围。
 
 CFI1 依次存储四字节 ASCII 标识、版本号、分片数、每个分片的密钥 ID 和文件数及逐条带长度的 UTF-8 路径，末尾是 32 字节映射摘要。整数和长度均为小端 uint32。按记录顺序从 0 编号即为 FileId。plan、sync、activate、gc、dump 可传 `--file-id 0`。无路径模式下 ls 显示 `#0` 等编号，下载筛选用 ID 或标签，自动外部落盘用标签规则。
 
@@ -108,7 +110,7 @@ CFI1 依次存储四字节 ASCII 标识、版本号、分片数、每个分片�
 casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N [--salt <64hex>] [--key 0:<64hex>] \
                 [--encryption chacha20-poly1305|none] [--compression zstd|none] \
                 [--channel <name>] [--meta-dir <dir>] [--prev-pack-dir <dir>] \
-                [--max-pack-size <bytes>] [--reuse-same-version] \
+                [--max-pack-size <bytes>] [--prev-version <P>] [--reuse-same-version] \
                 [--compact-dead-ratio R] [--max-compact-volumes N] [--force-compact-all] \
                 [--no-patch] [--no-patch-rollup] \
                 [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R] \
@@ -142,7 +144,7 @@ casvfs_cli pack --in ./assets --out ./cdn --version 1 --encryption none --compre
 
 **自定义输出路径布局（`@layout.args`）**
 
-以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可以把以下 6 个模板 flag 放进公共参数文件 `@layout.args` 供各命令复用（或直接传 CLI 参数 `--pack-path` / `--manifest-path` 等）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` / `gc` / `inspect` 均接受同名 flag：
+以上是未配置时的默认布局。若项目希望自定义目录结构或文件名，可以把以下 5 个模板 flag 放进公共参数文件 `@layout.args` 供各命令复用（或直接传 CLI 参数 `--pack-path` / `--manifest-path` 等）；`pack` / `make-patch` / `retain` / `verify` / `sync` / `plan` / `activate` / `gc` / `inspect` 均接受同名 flag：
 
 ```
 # layout.args（纯 CLI flag，模板相对于 --out / --meta-dir / --cdn）
@@ -160,7 +162,7 @@ casvfs_cli pack --in ./assets --out ./cdn --version 1 --encryption none --compre
   - `<version>`：默认最小 4 位补零（如 `0100`，宽于 4 位如 `261029` 原样输出），`release-path`、`md5-path` 必填。
   - `<channel>`：可选通道名占位符（允许 `[A-Za-z0-9._-]` 且非 `.`/`..`），可用于 `release-path`、`md5-path`。未传 `--channel` 时，独立目录段 `<channel>` 自动折叠（如 `release/<channel>/release_v<version>.json` -> `release/release_v<version>.json`）；若模板本身未写 `<channel>`，则永远不会强制插入通道目录。
 - **自定义补零宽度**：支持 `<version:N>`（`N` 为 `0..16`），如 `<version:0>` 表示不补零。
-- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），六个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
+- **约束**：必须为安全相对路径（禁止绝对路径、`.`/`..`、空段），五个模板之间不可互撞，同一占位符可重复出现（解析时要求值一致且严格往返匹配）。
 
 `--max-pack-size <bytes>` 控制单卷冻结阈值，默认 `CASVFS_CDN_SEAL_VOLUME_BYTES`（`256 MiB`），设为 `0` 关闭分卷（全部写入单个未封卷，每次发版重写该唯一尾卷）。单个大于阈值的块允许独占一冻结卷。
 
@@ -237,17 +239,14 @@ casvfs_cli pack ... --patch-id 7
 
 内容完全没有变化时（新旧清单逐字节相同）不会生成 patch——一个零变更的补丁只会让客户端白下一次。`pack` 构建 `patches[]` 链时只从上一版 `release_v<prev>.json` 读取，绝不扫描 `patch/` 目录；目录中未被引用的旧补丁交由 `retain --apply` 确定性清理。
 
-**自动发现本通道历史、版本号单调门禁与 `--reuse-same-version`**
+**选择父版本与重打叶节点**
 
-`pack` 每次运行都会自动扫描本通道在 `--meta-dir`（优先）和 `--out` 下已存在的所有 `release_v*.json`，并沿 `retained_versions` 递归加载完整历史链——无需也不能再手传 `--prev-manifest`。设本通道当前最大版本号为 `max_ver`：
+`pack` 扫描本通道的发布索引。默认沿用最高版本及其保留链，拒绝低于最高版本的版本号。
+使用 `--prev-version P` 可从本通道已有的父版本创建分支或热修复，要求 `0 < P < --version`。
+例如已有 v100 和 v110 时，可用 `--version 105 --prev-version 100` 创建并行分支。
 
-| 条件 | 行为 |
-|---|---|
-| 尚无任何 release | 首次基线打包 |
-| `--version > max_ver` | 增量打包：自动加载 `max_ver` 及其前驱链，以及对应 `md5/manifest_v<max_ver>.md5.zst` |
-| `--version == max_ver`（默认） | **直接拒绝**：需要传 `--reuse-same-version` 走开发期 Checkpoint 重打，或递增 `--version` |
-| `--version == max_ver` 且带 `--reuse-same-version` | 开发期 Checkpoint 重打：未变文件走 `.md5.zst` carry-over，已冻结满卷直接复用，未满尾卷照常滚存；零改动重打产出 0 字节 |
-| `--version < max_ver` | **直接拒绝**（即便带 `--reuse-same-version`）：禁止回退或插队，避免破坏下游补丁与保留链 |
+覆盖已有版本必须显式传入 `--reuse-same-version`，且该版本必须是叶节点。若其他版本仍依赖它，
+或本通道有损坏的发布索引，打包会失败。指定父版本也不能跳过这些检查。
 
 因为 `pack/`、`manifest/`、`patch/` 全部采用内容寻址 `<32hex>.bin`，带 `--reuse-same-version` 重打最新版本**永远不会覆盖或删除**上一次构建的 CDN 对象——只有 `release_vNNNN.json`（及 `md5/manifest_vNNNN.md5.zst`）原子更新为指向最新一次构建。`auto_patch`、`base_version` 与 `retained_versions` 始终**排除当前版本号自身**，不会产生自引用。
 
@@ -260,7 +259,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 
 **可重复的 `--in <dir>` 目录叠加**
 
-`pack` 支持重复传入多个 `--in <dir>`（或在 `.conf` 中写多行 `in = ...`），按传入顺序合并为同一棵确定性虚拟文件树：同一虚拟路径出现在多个 `--in` 目录时，**后者覆盖前者**（方便平台特化文件覆写通用默认文件），并在摘要中打印 `Overridden Files` 数量。
+`pack` 支持重复传入多个 `--in <dir>`（或在参数文件中重复写 `--in <dir>`），按传入顺序合并为同一棵确定性虚拟文件树：同一虚拟路径出现在多个 `--in` 目录时，**后者覆盖前者**（方便平台特化文件覆写通用默认文件），并在摘要中打印 `Overridden Files` 数量。
 
 **多通道共享 CAS 池（`--channel <name>`）**
 
@@ -430,10 +429,10 @@ casvfs_cli make-patch --from <manifestA.bin> --to <manifestB.bin> \
 ### 3.6 `dump` — 导出明文
 
 ```bash
-casvfs_cli dump --store <dir> --file <virtual path> [--out <path>]
+casvfs_cli dump --store <dir> (--file <virtual path> | --file-id <id>) --out <path|->
 ```
 
-不给 `--out` 就写到 stdout（Windows 上会自动切二进制模式）。完整性在每次 AEAD 开块时逐块验证，所以这里只核对读到的字节数是否等于 `raw_size`。
+必须指定 `--out`。使用 `--out -` 将原始字节写入标准输出。无路径清单可用 `--file-id` 指定目标版本内的文件。
 
 ### 3.7 `ls` — 列出已解锁文件
 
@@ -463,6 +462,16 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 
 `--threshold` 是卷的死块比例，超过就整理；`--max-volumes` 限制单次整理的卷数。
 
+#### `scrub`
+
+```bash
+casvfs_cli scrub --store <dir> [--seed-dir <dir>] [--key id:secret] [--json]
+```
+
+扫描可写卷，保留健康块并从索引剔除坏块，仅截断无法恢复的尾部。Seed 保持只读。
+传入相应密钥可校验当前已解锁文件的外部副本。损坏或缺少校验信息的副本可能被删除。
+文件被占用时请释放句柄后重试，随后用 `plan` 和 `sync` 补齐缺失数据。执行前结束更新会话。
+
 ### 3.9 `retain` — 确定性 CDN 对象垃圾回收（Mark → Verify → Sweep）
 
 ```bash
@@ -478,7 +487,7 @@ casvfs_cli retain --cdn <dir> [--meta-dir <dir>] [--apply] [--verify-hash] [--js
    - 保活该版本声明的全部 `patches[]` 与 `rollup_patches[]` 对应的 `patch/<hash>.bin`（`CPAT` fmt 4）；
    - 反序列化上述 `Manifest` 与 `PatchManifest`，保活 `m.pack_table` 与 `pm.target_pack_table` 引用的全部 `pack/<hash>.bin`。
 2. **Verify（验活）**：对全部保活对象校验磁盘文件存在且大小完全匹配（`pack` 匹配 `byte_size`、`manifest`/`patch` 匹配对应声明字节数）；传入 `--verify-hash` 时额外流式复算所有保活 `manifest`、`patch`、`pack` 的 BLAKE3（前两种校验完整 32 字节，`pack` 校验前 16 字节与文件名一致）。**只要任一在役版本或任一被引用对象缺失、截断或哈希不符，立即返回非零并中止，绝不删除任何文件。**
-3. **Sweep（清除）**：仅扫描 `pack/`、`manifest/`、`patch/`、`build/[<ch>/]`、`md5/[<ch>/]` 中符合对应路径模板的未被标活文件（绝不触碰 `release/` 或非模板文件）。只要仍有任意通道在引用某共享 `pack`，该 `pack` 绝对保留。默认 dry-run 只报告待删清单与字节数；传入 `--apply` 后才真正执行删除。
+3. **Sweep（清除）**：仅扫描 `pack/`、`manifest/`、`patch/`、`md5/[<ch>/]` 中符合对应路径模板的未被标活文件（绝不触碰 `release/` 或非模板文件）。只要仍有任意通道在引用某共享 `pack`，该 `pack` 绝对保留。默认 dry-run 只报告待删清单与字节数；传入 `--apply` 后才真正执行删除。
 
 **下线历史版本的运维流程**：
 
@@ -499,7 +508,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 | `scope` | 位置 | 能否直接删对象存储 |
 |---|---|---|
 | `cdn` | `--cdn` 下的 `pack/`、`manifest/`、`patch/` | 可以 |
-| `meta` | `--meta-dir` 下的 `build/`、`md5/` | 通常不能，这些是构建机本地元数据 |
+| `meta` | `--meta-dir` 下的 `md5/` | 通常不能，这些是构建机本地元数据 |
 
 `--meta-dir` 和 `--cdn` 分开放时（元数据留本地、只有 `--cdn` 同步到 OSS/S3），CI 脚本要按 `scope == "cdn"` 过滤，否则会把 `md5/manifest_vNNNN.md5.zst` 这类路径也发给对象存储。
 
@@ -713,7 +722,7 @@ casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn
 - **上传顺序是有意的**：清单只列出本次写入的不可变对象（`pack/`、`manifest/`、`patch/`），**不含** `release_vNNNN.json` 自己。先按清单上传全部对象，最后才上传 `release_vNNNN.json`——反过来会让客户端在对象就位之前就发现新版本入口，读到悬空引用。
 - 不会覆盖任何旧对象，不存在新旧版本并发读冲突。
 - 客户端总是从 `release_v<latest>.json` 读取 `manifest.blake3` / `patches[].blake3` / `rollup_patches[].blake3` 并用 `casvfs_blake3()` 校验。
-- 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`manifest/`、`patch/`、`build/`、`md5/`。
+- 下线旧版本只需删除对应的 `release_vNNNN.json`，再运行 `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` 即可确定性收回不再被引用的 `pack/`、`manifest/`、`patch/`、`md5/`。
 
 **`verify` 把「pack 缺失」提前到发版时。** `verify --manifest <version|path> --cdn <dir> [--meta-dir <dir>]` 逐分卷检查存在性与字节区间覆盖，返回非零就是客户端会遇到的 404。
 

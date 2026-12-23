@@ -99,6 +99,19 @@ namespace CasVfs.Tests
                 finally { buffer.Dispose(); }
 #endif
             }
+            var shared = new CasVfsStream(engine, path);
+            var ptr = Marshal.AllocHGlobal(1);
+            try
+            {
+                System.Threading.Tasks.Parallel.Invoke(
+                    () => {
+                        try { Check(shared.ReadAt(0, ptr, 1) == 1 && Marshal.ReadByte(ptr) == expected[0]); }
+                        catch (ObjectDisposedException) { }
+                    },
+                    shared.Dispose, shared.Dispose);
+                Check(!shared.CanRead);
+            }
+            finally { Marshal.FreeHGlobal(ptr); }
             Throws<ObjectDisposedException>(() => stream.Read(IntPtr.Zero, 0));
             Throws<ObjectDisposedException>(() => stream.ReadAt(0, IntPtr.Zero, 0));
         }

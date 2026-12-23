@@ -196,6 +196,22 @@ int main() {
     const auto index_rename = event_index("rename", store.index_path(), volume_entry_sync + 1);
     event_index("dir-sync", store_dir, index_rename + 1);
 
+    // Failed relocation before index publication must leave the writer on its original volume.
+    {
+        VolumeStore x({(root / "gc_rollback").string(), 4096, {}});
+        check(x.init() && x.append_and_commit_chunks({alive, dead}), "GC rollback setup");
+        next_file_error = EIO;
+        check(!x.run_gc({alive.chunk_id}, 0.35, 1).volumes_compacted && !next_file_error &&
+              !fs::exists(x.volume_path(2)), "GC rollback left a partial volume");
+        const auto extra = chunk(128, 3);
+        IndexRecord rec{};
+        bool seed = false;
+        check(x.append_and_commit_chunks({extra}) && x.lookup_any(extra.chunk_id, seed, rec) &&
+              rec.vol_id == 1, "GC rollback lost original writer offset");
+        ScrubStats stats{};
+        check(x.scrub_volumes(stats) && stats.chunks_valid == 3, "GC rollback damaged frames");
+    }
+
     // A successful rename followed by failed directory fsync is NOT a committed
     // index: GC must keep the old volume and roll back its in-memory relocation.
     fail_after_rename = store.index_path();
@@ -469,6 +485,7 @@ int main() {
             CasVfs vfs_fd({fail_dir_store.string(), 1u << 20, 0, "", rule});
             check(vfs_fd.init(), "External durability fail_dir init failed");
             vfs_fd.add_key(0, key0);
+            check(vfs_fd.activate_target(target), "Mount before external sync failure");
             CasVfs::UpdateSessionGuard guard(vfs_fd);
             events.clear();
             fail_after_rename =
@@ -479,6 +496,24 @@ int main() {
             fail_after_rename.clear();
             check(cerr.reason == VolumeStore::CommitFailure::ExternalWrite,
                   "Directory sync failure must report ExternalWrite");
+            std::string visible;
+            check(vfs_fd.get_external_path("movies/clip.mp4", visible) && fs::exists(visible),
+                  "rename lost on directory sync failure");
+        }
+        {
+            const auto dir = ext_root / "gc_barrier";
+            CasVfs v({dir.string(), 1u << 20, 0, {}});
+            v.add_key(0, key0);
+            check(v.init() && v.activate_target(target) && v.begin_update_session() &&
+                  v.commit_downloaded_chunks(batch) && v.end_update_session(), "GC barrier setup");
+            std::string path;
+            check(v.ensure_external("movies/clip.mp4", path), "GC barrier external setup");
+            next_directory_error = EIO;
+            v.run_gc();
+            check(!next_directory_error && v.indexed_chunk_count() && fs::exists(path),
+                  "GC released last volume before durable external rename");
+            v.run_gc();
+            check(!v.indexed_chunk_count() && fs::exists(path), "GC retry failed");
         }
     }
 

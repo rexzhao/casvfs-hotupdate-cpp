@@ -202,10 +202,10 @@ library has no `add-key` command: without persistence the command would be meani
 ### Ship core assets, stream the rest
 
 ```bash
-$CLI sync     --store ./store --cdn ./cdn --manifest 100 --tag core --key "0:$PUB"
-$CLI activate --store ./store --manifest 100 --tag core --key "0:$PUB"
+$CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --tag core --key "0:$PUB"
+$CLI activate --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --tag core --key "0:$PUB"
 # Later, on demand:
-$CLI sync     --store ./store --cdn ./cdn --manifest 100 --tag chapter_2 --key "0:$PUB"
+$CLI sync     --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --tag chapter_2 --key "0:$PUB"
 ```
 
 A file with missing chunks does not disappear: it opens by name, `read_at` returns an error rather
@@ -215,8 +215,8 @@ than zeros, and `is_file_ready` / `file_missing_bytes` drive the top-up download
 
 ```bash
 # No event key needed — the chunks are ciphertext either way
-$CLI plan --store ./store --manifest 100 --locked-key-id 20101
-$CLI sync --store ./store --cdn ./cdn --manifest 100 --locked-key-id 20101 --key "0:$PUB"
+$CLI plan --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --locked-key-id 20101
+$CLI sync --store ./store --cdn ./cdn --meta-dir ./meta --manifest 100 --locked-key-id 20101 --key "0:$PUB"
 
 # When the event opens, hand over the 32 B key: the files are readable immediately, zero download
 ```

@@ -96,7 +96,7 @@ bool fsync_directory_path(const fs::path& path) {
     return true;
 #else
     const fs::path dir = path.empty() ? fs::path(".") : path;
-    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
     int rc;
     do { rc = ::fsync(fd); } while (rc < 0 && errno == EINTR);
@@ -260,18 +260,25 @@ AtomicReplaceStatus atomic_replace_file_status(const std::string& staging_path,
 
 // Use the same handle for writes and sync. A nonzero append_at requires an existing
 // file ending exactly at the last validated boundary. Never create a delta-only file.
-bool write_and_sync(const std::string& path, const uint8_t* data, size_t len, size_t append_at) {
+bool write_and_sync(const std::string& path, const uint8_t* data, size_t len, size_t append_at,
+                    bool* opened = nullptr) {
     constexpr size_t kWriteChunkBytes = 16u * 1024u * 1024u;
 #if defined(_WIN32)
     const std::wstring wide_path = fsutf8::wide_from_utf8(path);
     if (wide_path.empty()) {
         return false;
     }
-    HANDLE h = CreateFileW(wide_path.c_str(), GENERIC_WRITE, 0, nullptr, append_at ? OPEN_EXISTING : CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
+    HANDLE h;
+    for (unsigned attempt = 0; ; ++attempt) {
+        h = CreateFileW(wide_path.c_str(), GENERIC_WRITE, append_at ? FILE_SHARE_READ : 0,
+                        nullptr, append_at ? OPEN_EXISTING : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (!append_at || attempt >= 5 || (err != ERROR_SHARING_VIOLATION &&
+            err != ERROR_LOCK_VIOLATION && err != ERROR_ACCESS_DENIED)) return false;
+        Sleep(10);
     }
+    if (opened) *opened = true;
     LARGE_INTEGER end{};
     bool write_ok = !append_at || (SetFilePointerEx(h, {}, &end, FILE_END) &&
                                    end.QuadPart == static_cast<LONGLONG>(append_at));
@@ -296,6 +303,7 @@ bool write_and_sync(const std::string& path, const uint8_t* data, size_t len, si
     if (fd < 0) {
         return false;
     }
+    if (opened) *opened = true;
     bool write_ok = !append_at || ::lseek(fd, 0, SEEK_END) == static_cast<off_t>(append_at);
     size_t offset = 0;
     while (write_ok && offset < len) {
@@ -460,7 +468,7 @@ std::shared_ptr<VolumeStore::ReadHandle> VolumeStore::open_read_handle(const std
     if (file == INVALID_HANDLE_VALUE) return nullptr;
     h->handle = file;
 #else
-    h->fd = ::open(path.c_str(), O_RDONLY);
+    h->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (h->fd < 0) return nullptr;
 #endif
     return h;
@@ -841,7 +849,9 @@ VolumeStore::PersistResult VolumeStore::save_index_file_detailed_locked(size_t a
     const uint32_t c = crc32(buf.data(), total - 4);
     put_le32(buf.data() + total - 4, c);
     if (delta) {
-        if (!write_and_sync(index_path(), buf.data(), total, index_bytes_)) {
+        bool opened = false;
+        if (!write_and_sync(index_path(), buf.data(), total, index_bytes_, &opened)) {
+            if (!opened) return PersistResult::FailedBeforeRename;
             // A failed sync may still leave a readable (even complete) delta. Keep
             // all referenced volumes and forbid further mutations until repair.
             repair_pending_ = true;
@@ -1010,7 +1020,7 @@ bool VolumeStore::pread_handle(const ReadHandle& handle, uint64_t offset, uint8_
 #if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
         ssize_t n = ::pread64(fd, dst + done, len - done, static_cast<off64_t>(position));
 #else
-        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(position));
+        ssize_t n = ::pread(fd, dst + done, std::min<size_t>(len - done, 1u << 30), static_cast<off_t>(position));
 #endif
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -1121,7 +1131,8 @@ bool VolumeStore::load_seed_layer(std::string& err) {
 }
 
 bool VolumeStore::read_seed_chunk(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
-    if (rec.comp_len > kMaxChunkCipherBytes) return false;
+    if (rec.comp_len > kMaxChunkCipherBytes || rec.offset > UINT64_MAX - kVolumeFrameHeaderSize - rec.comp_len)
+        return false;
     out_cipher.resize(rec.comp_len);
     return pread_seed_volume(rec.vol_id, rec.offset + kVolumeFrameHeaderSize,
                              out_cipher.data(), rec.comp_len);
@@ -1161,7 +1172,8 @@ bool VolumeStore::pread_seed_volume(uint32_t vol_id, uint64_t offset, uint8_t* d
 }
 
 bool VolumeStore::read_chunk_by_record_locked(const IndexRecord& rec, std::vector<uint8_t>& out_cipher) const {
-    if (rec.comp_len > kMaxChunkCipherBytes) return false;
+    if (rec.comp_len > kMaxChunkCipherBytes || rec.offset > UINT64_MAX - kVolumeFrameHeaderSize - rec.comp_len)
+        return false;
     out_cipher.resize(rec.comp_len);
     const uint64_t payload_offset = rec.offset + kVolumeFrameHeaderSize;
     return pread_volume(rec.vol_id, payload_offset, out_cipher.data(), rec.comp_len);
@@ -1274,7 +1286,8 @@ bool VolumeStore::append_frame_locked(const Hash32& chunk_id, const uint8_t* cip
             // resize a file that still has an open handle.
             close_write_stream_locked();
             std::error_code ec;
-            fs::resize_file(fsutf8::path_from_utf8(vpath), offset, ec);
+            if (!offset) fs::remove(fsutf8::path_from_utf8(vpath), ec);
+            else fs::resize_file(fsutf8::path_from_utf8(vpath), offset, ec);
             if (ec) repair_pending_ = true;
             return false;
         }
@@ -1987,6 +2000,8 @@ GcStats VolumeStore::run_gc_with_locs(
                   return a.dead_ratio > b.dead_ratio;
               });
 
+    const auto before_gc_id = active_vol_id_;
+    const auto before_gc_size = active_vol_size_;
     // Never relocate into a volume in the snapshot being swept. In particular,
     // the active volume can itself be a later candidate whose snapshot does not
     // contain chunks moved into it earlier in this pass.
@@ -2013,6 +2028,8 @@ GcStats VolumeStore::run_gc_with_locs(
         // that wastes the very space GC is trying to reclaim, and that the next start would either
         // silently drop or rescan. Rolled back below instead of left behind.
         std::map<uint32_t, uint64_t> volume_start_size;
+        const auto start_id = active_vol_id_;
+        const auto start_size = active_vol_size_;
         uint64_t cand_relocated_bytes = 0;
         bool ok = true;
 
@@ -2028,8 +2045,9 @@ GcStats VolumeStore::run_gc_with_locs(
                     fs::resize_file(fsutf8::path_from_utf8(volume_path(kv.first)), kv.second, ec);
                 }
                 if (ec) repair_pending_ = true;
-                if (kv.first == active_vol_id_) active_vol_size_ = kv.second;
             }
+            active_vol_id_ = start_id;
+            active_vol_size_ = start_size;
         };
 
         for (const auto& e : entries) {
@@ -2072,8 +2090,6 @@ GcStats VolumeStore::run_gc_with_locs(
             }
         }
         if (!fsync_ok) {
-            std::map<uint32_t, uint64_t> restore = volume_start_size;
-            volume_start_size = std::move(restore);
             roll_back_appends();
             continue;
         }
@@ -2143,6 +2159,10 @@ GcStats VolumeStore::run_gc_with_locs(
 
     index_->shrink_to_fit();
     update_cached_chunk_count_locked();
+    if (!compacted && !repair_pending_) {
+        active_vol_id_ = before_gc_id;
+        active_vol_size_ = before_gc_size;
+    }
     return stats;
 }
 

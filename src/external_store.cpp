@@ -512,25 +512,39 @@ Hash32 plaintext_tag(const Key32& key, const ChunkRef& chunk, const std::vector<
 }
 
 bool verify_external_chunks(const std::string& path, const Key32& key,
-                            const std::vector<ChunkRef>& chunks, const PartMeta& meta) {
+                            const std::vector<ChunkRef>& chunks, const PartMeta& meta,
+                            bool* io_error) {
+    if (io_error) *io_error = false;
     if (meta.tags.size() != chunks.size() || !meta.all_complete()) return false;
     auto file = open_ext_read_handle(path);
-    if (!file) return false;
+    if (!file) {
+        if (io_error) *io_error = true;
+        return false;
+    }
     std::vector<uint8_t> plain;
     for (size_t j = 0; j < chunks.size(); ++j) {
         const auto& c = chunks[j];
         plain.resize(c.raw_len);
-        if (!pread_ext_handle(*file, c.raw_offset, plain.data(), plain.size()) ||
-            plaintext_tag(key, c, plain) != meta.tags[j]) return false;
+        if (!pread_ext_handle(*file, c.raw_offset, plain.data(), plain.size())) {
+            if (io_error) *io_error = true;
+            return false;
+        }
+        if (plaintext_tag(key, c, plain) != meta.tags[j]) return false;
     }
     return true;
 }
 
-bool load_part_meta(const std::string& meta_path, PartMeta& out) {
+bool load_part_meta(const std::string& meta_path, PartMeta& out, bool* io_error) {
+    if (io_error) *io_error = false;
     out = PartMeta{};
     std::ifstream ifs(fsutf8::path_from_utf8(meta_path), std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
+    if (!ifs) {
+        std::error_code ec;
+        if (io_error) *io_error = fs::exists(fsutf8::path_from_utf8(meta_path), ec) || ec;
+        return false;
+    }
     const std::streamoff sz = ifs.tellg();
+    if (io_error && sz < 0) *io_error = true;
     if (sz < static_cast<std::streamoff>(kPartMetaHeader + 4) ||
         static_cast<uint64_t>(sz) > kMaxIndexFileBytes) {
         return false;
@@ -538,6 +552,7 @@ bool load_part_meta(const std::string& meta_path, PartMeta& out) {
     ifs.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz))) {
+        if (io_error) *io_error = true;
         return false;
     }
     const uint32_t magic   = get_le32(buf.data() + 0);
@@ -685,7 +700,8 @@ const ExtDirSnapshot::Entry* ExtDirSnapshot::find_ready(
     return nullptr;
 }
 
-ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::string& seed_dir) {
+ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::string& seed_dir,
+                                  bool collect_auth) {
     ExtDirSnapshot snap{};
 
     auto scan_one = [&](const std::string& base_dir, bool is_seed) {
@@ -693,12 +709,20 @@ ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::str
         const std::string dir_str = ext_dir_path(base_dir);
         const fs::path dir_p = fsutf8::path_from_utf8(dir_str);
         std::error_code ec;
-        if (!fs::is_directory(dir_p, ec) || ec) return;
+        const auto status = fs::status(dir_p, ec);
+        if (status.type() == fs::file_type::not_found) return;
+        if (ec || !fs::is_directory(status)) {
+            snap.scan_failed = true;
+            return;
+        }
 
-        for (const auto& entry : fs::directory_iterator(dir_p, ec)) {
-            if (ec) break;
+        for (fs::directory_iterator it(dir_p, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& entry = *it;
             std::error_code st_ec;
-            if (!entry.is_regular_file(st_ec) || st_ec) continue;
+            if (!entry.is_regular_file(st_ec)) {
+                if (st_ec) snap.scan_failed = true;
+                continue;
+            }
             const std::string fname = fsutf8::utf8_from_path(entry.path().filename());
             if (fname.empty()) continue;
 
@@ -706,7 +730,10 @@ ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::str
                 if (!is_seed) snap.stale_tmp_names.push_back(fname);
                 continue;
             }
-            if (ends_with(fname, ".auth.bin")) continue;
+            if (ends_with(fname, ".auth.bin")) {
+                if (!is_seed && collect_auth) snap.auth_names.push_back(fname.substr(0, fname.size() - 9));
+                continue;
+            }
             if (ends_with(fname, ".part.meta")) {
                 if (!is_seed) {
                     snap.part_meta_names.insert(fname.substr(0, fname.size() - 10));
@@ -721,7 +748,7 @@ ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::str
             }
 
             const uint64_t fsize = entry.file_size(st_ec);
-            if (st_ec) continue;
+            if (st_ec) { snap.scan_failed = true; continue; }
             const std::string full_path = dir_str + "/" + fname;
 
             if (is_seed) {
@@ -730,6 +757,7 @@ ExtDirSnapshot scan_external_dirs(const std::string& storage_dir, const std::str
                 snap.writable_ready.emplace(fname, ExtDirSnapshot::Entry{full_path, fsize, false});
             }
         }
+        if (ec) snap.scan_failed = true;
     };
 
     scan_one(storage_dir, false);
@@ -799,7 +827,7 @@ bool pread_ext_handle(const ExtReadHandle& rh, uint64_t offset, uint8_t* dst, si
 #if defined(__ANDROID__) || (defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64)
         ssize_t n = ::pread64(rh.fd, dst + done, len - done, static_cast<off64_t>(pos));
 #else
-        ssize_t n = ::pread(rh.fd, dst + done, len - done, static_cast<off_t>(pos));
+        ssize_t n = ::pread(rh.fd, dst + done, std::min<size_t>(len - done, 1u << 30), static_cast<off_t>(pos));
 #endif
         if (n < 0) {
             if (errno == EINTR) continue;

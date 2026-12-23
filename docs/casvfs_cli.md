@@ -112,7 +112,10 @@ That is all of it. No subscription file, no pending list, no rollback copy.
 to omit them and export a separate index. The export is optional in both modes. Keep this
 plaintext file private if names should be hidden. Pass `--prev-file-index private/v42.cfi`
 on the next pack for path-based MD5 reuse or to re-export names for locked carried shards.
-Switching path mode requires the keys for all carried shards.
+Switching path mode requires the keys for all carried shards. Exporting a locked shard requires
+a matching previous index. If a new input duplicates a path in a carried locked shard, packing
+stops before rewriting packs. Supply the missing keys to resolve ownership or remove the duplicate
+input. Locked shards reserve their ID ranges. Load the target index after applying a patch.
 
 CFI1 contains the four ASCII magic bytes, version and shard count, followed by each shard's
 key ID, file count and length-prefixed UTF-8 paths, then the 32-byte mapping hash. Integers
@@ -128,7 +131,7 @@ tags in plans and tag globs for automatic external files. The ls command shows I
 casvfs_cli pack --in <dir> [--in <dir>...] --out <dir> --version N [--salt <64hex>] [--key 0:<64hex>] \
                 [--encryption chacha20-poly1305|none] [--compression zstd|none] \
                 [--channel <name>] [--meta-dir <dir>] [--prev-pack-dir <dir>] \
-                [--max-pack-size <bytes>] [--reuse-same-version] \
+                [--max-pack-size <bytes>] [--prev-version <P>] [--reuse-same-version] \
                 [--compact-dead-ratio R] [--max-compact-volumes N] [--force-compact-all] \
                 [--no-patch] [--no-patch-rollup] \
                 [--patch-rollup-max-steps N] [--patch-rollup-size-ratio R] \
@@ -183,9 +186,9 @@ the only GC root:
   - digest sidecar: `md5/manifest_v0100.md5.zst` — named by version rather than by content, so
     `retain` can reclaim it alongside the release it belongs to.
 
-**Custom path layout (`common.conf`)**
+**Custom path layout (`@layout.args`)**
 
-The defaults above are what you get with no configuration. A project can put the six relative path
+The defaults above are what you get with no configuration. A project can put the five relative path
 template flags into a shared `@layout.args` file, or pass them directly on the command line
 (`--pack-path`, `--manifest-path`, …). `pack`, `make-patch`, `retain`, `verify`, `sync`, `plan`,
 `activate`, `gc` and `inspect` all accept the same flags:
@@ -212,7 +215,7 @@ template flags into a shared `@layout.args` file, or pass them directly on the c
     inserted.
 - **Custom padding**: `<version:N>` with `N` in `0..16`; `<version:0>` means no padding.
 - **Constraints**: every template must be a safe relative path (no absolute paths, no `.` / `..`,
-  no empty segments), the six must not collide, and a repeated placeholder must resolve to the same
+  no empty segments), the five must not collide, and a repeated placeholder must resolve to the same
   value and round-trip exactly.
 
 `--max-pack-size <bytes>` sets the sealing threshold, defaulting to `CASVFS_CDN_SEAL_VOLUME_BYTES`
@@ -308,20 +311,16 @@ zero-change patch would only make clients download bytes for nothing. `pack` bui
 chain from the previous `release_v<prev>.json` alone and never scans `patch/`; unreferenced patches
 in that directory are left to `retain --apply`.
 
-**Automatic history discovery, monotonic version gate, and `--reuse-same-version`**
+**Selecting a parent and rebuilding a leaf**
 
-`pack` automatically scans this channel's existing `release_v*.json` files (`--meta-dir` first,
-then `--out`) and loads the latest version plus its full transitive `retained_versions` ancestor
-chain — there is no `--prev-manifest` flag. Let `max_ver` be the highest version already present
-for this channel:
+By default, `pack` follows the channel's highest version and its retained ancestors and rejects
+lower versions. For a branch or hotfix, pass `--prev-version P` with an existing parent in this
+channel and `0 < P < --version`. For example, with v100 and v110 published, use
+`--version 105 --prev-version 100` to branch from v100.
 
-| Condition | Behaviour |
-|---|---|
-| no prior release | first baseline build for this channel |
-| `--version > max_ver` | incremental build: auto-loads `max_ver` (and its ancestor chain) and `md5/manifest_v<max_ver>.md5.zst` |
-| `--version == max_ver` (default) | **rejected**: pass `--reuse-same-version` to repack as a development checkpoint, or bump `--version` |
-| `--version == max_ver` with `--reuse-same-version` | development checkpoint repack: unchanged files carry over via `.md5.zst`, sealed volumes are reused as-is, and the unsealed tail rolls forward; a zero-change repack emits zero pack bytes |
-| `--version < max_ver` | **rejected** outright (even with `--reuse-same-version`): rolling back or inserting an older version would invalidate downstream patches and retention chains |
+Replacing any existing version requires `--reuse-same-version` and a leaf in the release graph.
+A dependent release or a corrupt release index in this channel blocks the build even with an
+explicit parent.
 
 Because `pack/`, `manifest/` and `patch/` are all content-addressed `<32hex>.bin`, re-packing the
 newest version with `--reuse-same-version` **never overwrites or deletes** the previous build's CDN
@@ -339,7 +338,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 
 **Repeatable `--in <dir>` directory overlay**
 
-Pass `--in <dir>` multiple times (or repeat `in = ...` in a `.conf` file) to merge several trees
+Pass `--in <dir>` multiple times (or repeat the flag in an @args file) to merge several trees
 into one deterministic virtual filesystem. Directories are scanned in order; when the same virtual
 path appears in multiple `--in` directories, **later directories override earlier ones** (and the
 summary prints `Overridden Files` when non-zero).
@@ -560,11 +559,11 @@ algorithms are described in `docs/casvfs_patch_design.md`.
 ### 3.6 `dump` — extract plaintext
 
 ```bash
-casvfs_cli dump --store <dir> --file <virtual path> [--out <path>] [--key id:64hex...]
+casvfs_cli dump --store <dir> (--file <virtual path> | --file-id <id>) --out <path|-> [--key id:64hex...]
 ```
 
-Without `--out` it writes to stdout (switching to binary mode on Windows). Integrity is verified
-per chunk as each is decrypted, so all this checks on top is that the bytes read equal `raw_size`.
+The output argument is required. Use `--out -` for raw bytes on stdout. For a pathless
+manifest, specify the mounted version's `--file-id`.
 
 ### 3.7 `ls` — list readable files
 
@@ -596,6 +595,18 @@ Mark-sweep-compact. What stays alive:
 `--threshold` is the dead-chunk ratio at which a volume is compacted; `--max-volumes` caps how many
 are compacted per run.
 
+#### `scrub`
+
+```bash
+casvfs_cli scrub --store <dir> [--seed-dir <dir>] [--key id:secret] [--json]
+```
+
+End active updates first. The scan keeps healthy frames, evicts bad chunks from the writable
+index and truncates only unrecoverable tails. The seed stays read-only. Supply keys to check
+external copies of unlocked files. Damaged copies and copies missing verification metadata may
+be removed. Release busy handles and retry a failed scan, then use `plan` and `sync` to restore
+missing data.
+
 ### 3.9 `retain` — deterministic CDN collection (Mark → Verify → Sweep)
 
 ```bash
@@ -624,7 +635,7 @@ mtime and no system clock is consulted** — the same directory yields the same 
    `manifest`, `patch` and `pack` is re-hashed streaming: the first two against their full 32-byte
    digest, `pack` against the 16 bytes encoded in its filename. **A missing, truncated or
    hash-mismatched live object returns non-zero and deletes nothing.**
-3. **Sweep** — scan only files under `pack/`, `manifest/`, `patch/`, `build/[<ch>/]` and
+3. **Sweep** — scan only files under `pack/`, `manifest/`, `patch/` and
    `md5/[<ch>/]` that match their template and are not marked (`release/` and non-template files are
    never touched). Shared packs still referenced by any live channel are preserved. Dry-run by
    default; `--apply` performs the deletions.
@@ -648,7 +659,7 @@ casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash
 | `scope` | Location | Safe to send to object storage |
 |---|---|---|
 | `cdn` | `pack/`, `manifest/`, `patch/` under `--cdn` | yes |
-| `meta` | `build/`, `md5/` under `--meta-dir` | usually not — these are build-machine metadata |
+| `meta` | `md5/` under `--meta-dir` | usually not — these are build-machine metadata |
 
 When `--meta-dir` and `--cdn` are separated (metadata local, only `--cdn` synced to OSS/S3), a CI
 script must filter on `scope == "cdn"`, or it will send `md5/manifest_vNNNN.md5.zst`-style paths to
@@ -802,17 +813,17 @@ casvfs_cli activate --store ./s --manifest 261204 --cdn ./cdn --meta-dir ./meta 
 ### Core assets now, the rest while playing
 
 ```bash
-casvfs_cli sync     --store ./s --cdn ./cdn --manifest 261204 --tag core --key 0:<hex>
-casvfs_cli activate --store ./s --manifest 261204 --tag core --key 0:<hex>
+casvfs_cli sync     --store ./s --cdn ./cdn --meta-dir ./meta --manifest 261204 --tag core --key 0:<hex>
+casvfs_cli activate --store ./s --cdn ./cdn --meta-dir ./meta --manifest 261204 --tag core --key 0:<hex>
 # Later, on demand:
-casvfs_cli sync     --store ./s --cdn ./cdn --manifest 261204 --tag chapter_2 --key 0:<hex>
+casvfs_cli sync     --store ./s --cdn ./cdn --meta-dir ./meta --manifest 261204 --tag chapter_2 --key 0:<hex>
 ```
 
 ### Pre-download an event that is not live yet
 
 ```bash
-casvfs_cli plan --store ./s --manifest 261204 --locked-key-id 20101 --verbose
-casvfs_cli sync --store ./s --cdn ./cdn --manifest 261204 --locked-key-id 20101 --key 0:<hex>
+casvfs_cli plan --store ./s --cdn ./cdn --meta-dir ./meta --manifest 261204 --locked-key-id 20101 --verbose
+casvfs_cli sync --store ./s --cdn ./cdn --meta-dir ./meta --manifest 261204 --locked-key-id 20101 --key 0:<hex>
 # No key for 20101 is needed: the chunks are ciphertext and the client could not read them anyway
 # When the event opens, hand over the 20101 key and the files read immediately
 ```
@@ -891,7 +902,7 @@ Each `pack` appends new `<32hex>.bin` objects and prints them as an `Upload File
   `release_v<latest>.json` and verify them with `casvfs_blake3()`.
 - Retiring a version is: delete its `release_vNNNN.json`, then run
   `casvfs_cli retain --cdn ./cdn --meta-dir ./meta --apply --verify-hash` to deterministically
-  reclaim the `pack/`, `manifest/`, `patch/`, `build/` and `md5/` objects nothing references.
+  reclaim the `pack/`, `manifest/`, `patch/` and `md5/` objects nothing references.
 
 **`verify` moves "pack is missing" forward to release time.** `verify --manifest <version|path>
 --cdn <dir> [--meta-dir <dir>]` checks every volume's existence and range coverage; a non-zero exit

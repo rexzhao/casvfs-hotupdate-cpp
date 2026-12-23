@@ -679,7 +679,7 @@ bool CasVfs::rebuild_file_table_from_manifest_locked(const Manifest& base_manife
             opened.shards.push_back(std::move(data));
         }
     }
-    if (scrub && !scrub_external_locked(opened.shards, *scrub)) return false;
+    if (scrub) scrub_external_locked(opened.shards, *scrub);
     publish_compact_manifest_locked(std::move(opened));
     return true;
 }
@@ -953,24 +953,25 @@ bool CasVfs::bind_snapshot(FileTableSnapshot& table, size_t est_total_plan,
     // occupied, so linear probing always finds an empty slot. The plans stay immutable
     // throughout the build; only the encoded locations escape into the snapshot.
     const size_t bind_slots = est_total_plan + est_total_plan / 2 + 1;
-    std::vector<const Hash32*> bind_keys(bind_slots);
+    std::vector<const DownloadPlanEntry*> bind_keys(bind_slots);
     std::vector<uint32_t> bind_values(bind_slots);
 
-    const extstore::ExtDirSnapshot ext_snap =
-        extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+    const auto ext_snap = scan_external_files();
+    snap->ext_scan_failed = ext_snap.scan_failed;
     const std::unordered_set<uint64_t> ready_ext_sizes =
         ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
 
     auto bind_chunk = [&](const DownloadPlanEntry& dp) -> uint32_t {
         size_t slot = Hash32Hash{}(dp.chunk_id) % bind_slots;
         while (bind_keys[slot]) {
-            if (*bind_keys[slot] == dp.chunk_id) return bind_values[slot];
+            if (bind_keys[slot]->chunk_id == dp.chunk_id && bind_keys[slot]->comp_len == dp.comp_len)
+                return bind_values[slot];
             if (++slot == bind_slots) slot = 0;
         }
         bool is_seed = false;
         IndexRecord rec{};
         uint32_t encoded = 0;
-        if (store_.lookup_any(dp.chunk_id, is_seed, rec)) {
+        if (store_.lookup_any(dp.chunk_id, is_seed, rec) && rec.comp_len == dp.comp_len) {
             const uint32_t loc_idx = static_cast<uint32_t>(snap->chunk_locs.size());
             snap->chunk_locs.push_back(CompactChunkLoc{});
             snap->set_loc(loc_idx, true, is_seed, rec.vol_id, rec.offset, dp.comp_len);
@@ -981,7 +982,7 @@ bool CasVfs::bind_snapshot(FileTableSnapshot& table, size_t est_total_plan,
             snap->has_missing_chunks = true;
             encoded = CompactChunkRef::kMissingBit | miss_idx;
         }
-        bind_keys[slot]   = &dp.chunk_id;
+        bind_keys[slot]   = &dp;
         bind_values[slot] = encoded;
         return encoded;
     };
@@ -1232,9 +1233,9 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     {
         std::shared_lock<std::shared_mutex> lock(state_mu_);
         if (!has_current_release_ || !table_) return false;
-        if (!table_->has_missing_chunks ||
-            (store_.commit_epoch() == table_->bound_commit_epoch &&
-             ext_commit_epoch_.load(std::memory_order_acquire) == table_->bound_ext_epoch)) {
+        if (!table_->ext_scan_failed &&
+            (!table_->has_missing_chunks || store_.commit_epoch() == table_->bound_commit_epoch) &&
+            ext_commit_epoch_.load(std::memory_order_acquire) == table_->bound_ext_epoch) {
             return true; // Another thread refreshed the binding. Retry the lookup.
         }
         expected_gen      = table_->table_generation;
@@ -1286,6 +1287,7 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         if (!has_current_release_ || !table_) return false;
         if (table_->table_generation != expected_gen ||
+            new_snap->bound_ext_epoch != ext_commit_epoch_.load(std::memory_order_acquire) ||
             current_version_ != snap_version ||
             current_base_version_ != snap_base_version ||
             current_manifest_image_hash_ != snap_hash) {
@@ -2015,8 +2017,7 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
 
     std::shared_lock<std::shared_mutex> lock(state_mu_);
     const ExternalRule eff_rule = effective_external_rule_locked(external_rule);
-    const extstore::ExtDirSnapshot ext_snap =
-        extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+    const auto ext_snap = scan_external_files();
     const std::unordered_set<uint64_t> ready_ext_sizes =
         ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
     const MountedExtChunkMap mounted_ext_chunks =
@@ -2256,8 +2257,7 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
                                                filter.locked_key_ids.end());
 
     const ExternalRule eff_rule = effective_external_rule_locked(external_rule);
-    const extstore::ExtDirSnapshot ext_snap =
-        extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+    const auto ext_snap = scan_external_files();
     const std::unordered_set<uint64_t> ready_ext_sizes =
         ext_snap.has_any_ready() ? build_ready_size_set(ext_snap) : std::unordered_set<uint64_t>{};
     const MountedExtChunkMap mounted_ext_chunks =
@@ -2477,9 +2477,13 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
 }
 
 bool CasVfs::revert_patch() {
-    ReleaseTarget target = current_target();
-    if (target.base.version == 0) return true;
-    target.patches.clear();
+    ReleaseTarget target{};
+    {
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
+        if (!has_current_release_ || applied_patches_.empty()) return true;
+        if (!load_current_manifest_locked(target.base)) return false;
+        target.base_digest = current_manifest_image_hash_;
+    }
     return activate_target(target, nullptr);
 }
 
@@ -2652,6 +2656,7 @@ bool assemble_external_file(
     const VolumeStore& store,
     const MountedExtChunkMap& mounted_ext_chunks,
     const ExtFileTarget& ef,
+    const std::unordered_set<std::string>& quarantined,
     const std::unordered_map<Hash32, const VolumeStore::PendingChunk*, Hash32Hash>* incoming_map,
     bool allow_partial_write,
     PromotedExtFile& promoted,
@@ -2673,7 +2678,7 @@ bool assemble_external_file(
 
     // Already materialized in writable or read-only seed ext/.
     const std::string final_path = extstore::ext_file_path(storage_dir, ef.ext_name);
-    if (extstore::verify_external_file_size(final_path, ef.raw_size)) {
+    if (!quarantined.count(ef.ext_name) && extstore::verify_external_file_size(final_path, ef.raw_size)) {
         promote(final_path, false);
         return true;
     }
@@ -2684,6 +2689,8 @@ bool assemble_external_file(
             return true;
         }
     }
+    // Retry scrub after releasing the busy file before replacing it.
+    if (quarantined.count(ef.ext_name)) return set_err(VolumeStore::CommitFailure::ExternalWrite, EBUSY);
 
     // Empty (0-byte) external file: atomically materialize directly.
     if (ef.raw_size == 0 || ef.chunks.empty()) {
@@ -3162,31 +3169,34 @@ bool CasVfs::commit_for_target_with_cache(
     }
 
     // 2. Write plaintext chunks into matching external .part files and promote completed ones.
+    bool complete = true;
     std::vector<PromotedExtFile> promoted;
     for (const auto& ef : ext_targets) {
         PromotedExtFile pef{};
         if (!assemble_external_file(cfg_.storage_dir, cfg_.seed_dir, store_, mounted_ext_chunks,
-                                    ef, &incoming_map, true, pef, out_error)) {
-            return false;
+                                    ef, quarantined_ext_, &incoming_map, true, pef, out_error)) {
+            complete = false;
+            break;
         }
         if (pef.file_id != kInvalidFileId) {
             promoted.push_back(std::move(pef));
         }
     }
 
-    if (!promoted.empty()) {
+    // A failed finalize may already have renamed the file. Leave the epoch stale for a rescan.
+    if (!complete || !promoted.empty()) {
         const uint64_t new_ext_epoch =
             ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (matches_mounted_target) {
             std::unique_lock<std::shared_mutex> lock(state_mu_);
             if (table_ && view_epoch_ == expected_view_epoch) {
                 for (auto& pef : promoted) pef.bind(*table_);
-                table_->bound_ext_epoch  = new_ext_epoch;
-                table_->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (complete && table_->bound_ext_epoch == new_ext_epoch - 1)
+                    table_->bound_ext_epoch = new_ext_epoch;
             }
         }
     }
-    return true;
+    return complete;
 }
 
 bool CasVfs::materialize_external_with_cache(
@@ -3232,8 +3242,7 @@ bool CasVfs::materialize_external_with_cache(
         expected_view_epoch = view_epoch_;
         matches_mounted_target = matches_mounted_locked(target, cache->resolved->base_digest);
 
-        const extstore::ExtDirSnapshot ext_snap =
-            extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
+        const auto ext_snap = scan_external_files();
         const bool has_selector = filter.has_selector();
         const CompiledFilter compiled(filter);
 
@@ -3277,31 +3286,34 @@ bool CasVfs::materialize_external_with_cache(
         }
     }
 
+    bool complete = true;
     std::vector<PromotedExtFile> promoted;
     for (const auto& ef : ext_targets) {
         PromotedExtFile pef{};
         if (!assemble_external_file(cfg_.storage_dir, cfg_.seed_dir, store_, mounted_ext_chunks,
-                                    ef, nullptr, false, pef, out_error)) {
-            return false;
+                                    ef, quarantined_ext_, nullptr, false, pef, out_error)) {
+            complete = false;
+            break;
         }
         if (pef.file_id != kInvalidFileId) {
             promoted.push_back(std::move(pef));
         }
     }
 
-    if (!promoted.empty()) {
+    // A failed finalize may already have renamed the file. Leave the epoch stale for a rescan.
+    if (!complete || !promoted.empty()) {
         const uint64_t new_ext_epoch =
             ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (matches_mounted_target) {
             std::unique_lock<std::shared_mutex> lock(state_mu_);
             if (table_ && view_epoch_ == expected_view_epoch) {
                 for (auto& pef : promoted) pef.bind(*table_);
-                table_->bound_ext_epoch  = new_ext_epoch;
-                table_->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (complete && table_->bound_ext_epoch == new_ext_epoch - 1)
+                    table_->bound_ext_epoch = new_ext_epoch;
             }
         }
     }
-    return true;
+    return complete;
 }
 
 struct CasVfs::LoadedIndex {
@@ -3634,7 +3646,7 @@ std::vector<std::string> CasVfs::list_files_by_tag(const std::string& tag) const
     return out;
 }
 
-bool CasVfs::read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_id,
+bool CasVfs::read_chunk_slice(const FileEntry& file, const uint32_t* key_id, bool is_seed, uint32_t vol_id,
                               uint64_t offset, uint32_t comp_len, uint32_t raw_len, uint8_t flags,
                               size_t start, uint8_t* dst, size_t len) const {
     if (start > raw_len || len > raw_len - start || !comp_len || raw_len > kMaxChunkRawBytes ||
@@ -3650,8 +3662,9 @@ bool CasVfs::read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_
     // The same stored bytes may have different decoding rules in different releases.
     const ChunkLruCache::Key cache_key{offset, vol_id, raw_len,
                                        static_cast<uint8_t>(is_seed ? 1 : 0),
-                                       static_cast<uint8_t>(flags | (file.unencrypted ? 0x80 : 0))};
-    auto plain = cache_.get(cache_key);
+                                       static_cast<uint8_t>(flags | (file.unencrypted ? 0x80 : 0)),
+                                       comp_len, key_id ? *key_id : 0};
+    auto plain = key_id ? cache_.get(cache_key) : nullptr;
     if (!plain) {
         std::vector<uint8_t> stored;
         const size_t header = file.unencrypted && cfg_.verify_plaintext_reads ? kVolumeFrameHeaderSize : 0;
@@ -3666,7 +3679,7 @@ bool CasVfs::read_chunk_slice(const FileEntry& file, bool is_seed, uint32_t vol_
         auto raw = std::make_shared<std::vector<uint8_t>>();
         if (!decode_chunk(file.unencrypted, file.content_key, payload, comp_len,
                           flags, raw_len, *raw)) return false;
-        cache_.put(cache_key, raw);
+        if (key_id) cache_.put(cache_key, raw);
         plain = std::move(raw);
     }
     if (plain->size() != raw_len) return false;
@@ -3690,7 +3703,7 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
 
     if (pos >= fe.raw_size || len == 0 ||
         (fe.chunks.empty() && !(box != nullptr && box->is_external))) {
-        if (box != nullptr && box->has_key_id) {
+        if (box != nullptr) {
             std::shared_lock<std::shared_mutex> lock(state_mu_);
             if (!key_still_valid_locked(*box)) return -1;
         }
@@ -3735,7 +3748,7 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
                 in_chunk_off = static_cast<size_t>(cur_pos - c.raw_offset);
                 copy_n = std::min<size_t>(remaining, c.raw_len - in_chunk_off);
                 if (c.present) {
-                    if (!read_chunk_slice(box->entry, c.is_seed, c.vol_id, c.offset, c.comp_len,
+                    if (!read_chunk_slice(box->entry, &box->key_id, c.is_seed, c.vol_id, c.offset, c.comp_len,
                                           c.raw_len, c.flags, in_chunk_off, out_ptr, copy_n)) return -1;
                 } else if (view_epoch_ == box->view_epoch &&
                            store_.commit_epoch() != box->bound_commit_epoch) {
@@ -3770,7 +3783,7 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
                     }
                 });
                 if (!found || rlen != box->chunks[chunk_idx].raw_len ||
-                    !read_chunk_slice(box->entry, s, vid, off, clen, rlen, flg,
+                    !read_chunk_slice(box->entry, &box->key_id, s, vid, off, clen, rlen, flg,
                                       in_chunk_off, out_ptr, copy_n)) return -1;
             }
 
@@ -3792,17 +3805,18 @@ int64_t CasVfs::read_at(const VirtualFileHandle& handle, uint64_t pos, void* dst
 
     while (remaining > 0 && it != fe.chunks.end()) {
         const ChunkRef& c = *it;
-        if (cur_pos < c.raw_offset || cur_pos >= c.raw_offset + c.raw_len) {
+        if (cur_pos < c.raw_offset || cur_pos - c.raw_offset >= c.raw_len) {
             return -1;
         }
         bool is_seed = false;
         IndexRecord rec{};
+        std::shared_lock<std::shared_mutex> lock(state_mu_);
         if (!store_.lookup_any(c.chunk_id, is_seed, rec) || rec.comp_len != c.comp_len) {
             return -1;
         }
         const size_t in_chunk_off = static_cast<size_t>(cur_pos - c.raw_offset);
         const size_t copy_n = std::min<size_t>(remaining, c.raw_len - in_chunk_off);
-        if (!read_chunk_slice(fe, is_seed, rec.vol_id, rec.offset, rec.comp_len,
+        if (!read_chunk_slice(fe, nullptr, is_seed, rec.vol_id, rec.offset, rec.comp_len,
                               c.raw_len, c.flags, in_chunk_off, out_ptr, copy_n)) return -1;
 
         out_ptr   += copy_n;
@@ -3880,8 +3894,8 @@ bool CasVfs::get_external_path(FileRef file, std::string& out_os_path) const {
             if (it != table_->external_files.end()) {
                 candidate_path = it->second.os_path;
                 expected_size  = table_->file_raw_size(fi);
-            } else if (attempt == 0 &&
-                       ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch) {
+            } else if (attempt == 0 && (table_->ext_scan_failed ||
+                       ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
                 need_rebind = true;
             } else {
                 return false;
@@ -3924,6 +3938,7 @@ bool CasVfs::ensure_external(FileRef file,
                     "engine initialization failed");
     }
 
+    ensure_fresh_binding_for_missing();
     uint64_t expected_view_epoch = 0;
     const auto virtual_path = file.path.empty() ? "FileId " + std::to_string(file.id) : std::string(file.path);
     FileId requested = kInvalidFileId;
@@ -4040,11 +4055,12 @@ bool CasVfs::ensure_external(FileRef file,
     VolumeStore::CommitError cerr{};
     const MountedExtChunkMap no_ext_chunks;
     const bool ok = assemble_external_file(cfg_.storage_dir, cfg_.seed_dir, store_, no_ext_chunks,
-                                           eft, nullptr, false, pef, &cerr);
+                                           eft, quarantined_ext_, nullptr, false, pef, &cerr);
     if (active_update_sessions_.load(std::memory_order_acquire) == 0) {
         store_.unload_index();
     }
     if (!ok) {
+        ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel);
         std::string msg = "failed to materialize external file '" + virtual_path + "'";
         if (cerr.reason == VolumeStore::CommitFailure::CryptoOrCodec) {
             msg += ": chunk decryption or decompression failed";
@@ -4064,10 +4080,8 @@ bool CasVfs::ensure_external(FileRef file,
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         if (table_ && view_epoch_ == expected_view_epoch) {
-            if (pef.bind(*table_)) {
-                table_->bound_ext_epoch    = new_ext_epoch;
-                table_->table_generation   = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-            }
+            if (pef.bind(*table_) && table_->bound_ext_epoch == new_ext_epoch - 1)
+                table_->bound_ext_epoch = new_ext_epoch;
         }
     }
     return true;
@@ -4106,14 +4120,19 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         // so live_locs / live_ext_names see every kept file in the mounted table. Abort GC if the
         // on-disk manifest cannot be read rather than sweeping with an incomplete live set.
         if (has_current_release_ && table_ &&
-            ((table_->has_missing_chunks && store_.commit_epoch() != table_->bound_commit_epoch) ||
+            (table_->ext_scan_failed ||
+             (table_->has_missing_chunks && store_.commit_epoch() != table_->bound_commit_epoch) ||
              ext_commit_epoch_.load(std::memory_order_acquire) != table_->bound_ext_epoch)) {
             if (!rebuild_file_table_locked()) return {};
         }
 
-        const extstore::ExtDirSnapshot ext_snap =
-            extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir);
-
+        if (table_ && table_->ext_scan_failed) return {};
+        const auto ext_snap = scan_external_files(true);
+        if (ext_snap.scan_failed) return {};
+        // A prior process may have renamed a file and failed to sync ext/. Make
+        // that directory durable before GC can discard the last volume copy.
+        if (!ext_snap.writable_ready.empty() &&
+            !VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir))) return {};
         for (uint32_t kid : current_locked_keys_) locked_ext_key_ids.insert(kid);
         for (uint32_t kid : current_unreadable_keys_) locked_ext_key_ids.insert(kid);
 
@@ -4350,6 +4369,8 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             }
 
             if (table_ && !table_->chunk_locs.empty()) {
+                // Discard any off-lock rebind that captured the old offsets.
+                table_->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
                 const uint32_t nlocs = static_cast<uint32_t>(table_->chunk_locs.size());
                 for (uint32_t li = 0; li < nlocs; ++li) {
                     bool present = false, is_seed = false;
@@ -4430,9 +4451,9 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                     (void)extstore::try_remove_ext_file(full + ".auth.bin");
                     stats.bytes_reclaimed += freed;
                     any_ext_removed = true;
-                    if (duplicated_in_seed) {
+                    if (duplicated_in_seed && !mismatched_corrupt) {
                         moved_to_seed_names.insert(ename);
-                    } else if (!mismatched_corrupt) {
+                    } else {
                         removed_ext_names.insert(ename);
                     }
                 }
@@ -4471,6 +4492,23 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             }
         }
 
+        // The tag sidecar is written before the final rename. A crash can leave it alone.
+        for (const auto& base : ext_snap.auth_names) {
+            uint32_t kid = 0;
+            if (!extstore::parse_external_filename_key_id(base, kid) ||
+                ext_snap.writable_ready.count(base) || pending_ext_names.count(base)) continue;
+            const auto path = extstore::ext_file_path(cfg_.storage_dir, base);
+            std::error_code ec;
+            if (fs::exists(fsutf8::path_from_utf8(path), ec) || ec ||
+                fs::exists(fsutf8::path_from_utf8(path + ".part"), ec) || ec ||
+                fs::exists(fsutf8::path_from_utf8(path + ".part.meta"), ec) || ec) continue;
+            uint64_t freed = 0;
+            if (extstore::try_remove_ext_file(path + ".auth.bin", &freed, nullptr)) {
+                stats.bytes_reclaimed += freed;
+                any_ext_removed = true;
+            }
+        }
+
         for (const auto& tmp_name : ext_snap.stale_tmp_names) {
             uint64_t freed = 0;
             if (extstore::try_remove_ext_file(extstore::ext_file_path(cfg_.storage_dir, tmp_name),
@@ -4489,14 +4527,14 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             (!removed_ext_names.empty() || !moved_to_seed_names.empty())) {
             bool table_ext_changed = false;
             for (auto it = table_->external_files.begin(); it != table_->external_files.end();) {
-                if (!it->second.is_seed &&
-                    removed_ext_names.find(it->second.ext_name) != removed_ext_names.end()) {
+                const auto& name = it->second.ext_name;
+                const bool moved = !it->second.is_seed && moved_to_seed_names.count(name);
+                if (!it->second.is_seed && (removed_ext_names.count(name) ||
+                    (moved && ext_snap.seed_ready.at(name).file_size != table_->file_raw_size(it->first)))) {
                     it = table_->external_files.erase(it);
                     table_->has_missing_chunks = true;
                     table_ext_changed = true;
-                } else if (!it->second.is_seed &&
-                           moved_to_seed_names.find(it->second.ext_name) !=
-                               moved_to_seed_names.end()) {
+                } else if (moved) {
                     it->second.os_path = extstore::ext_file_path(cfg_.seed_dir, it->second.ext_name);
                     it->second.is_seed = true;
                     table_ext_changed = true;
@@ -4520,11 +4558,26 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
     }
 }
 
-bool CasVfs::scrub_external_locked(const std::vector<CompactEnvelopeData>& shards,
+extstore::ExtDirSnapshot CasVfs::scan_external_files(bool collect_auth) const {
+    auto snap = extstore::scan_external_dirs(cfg_.storage_dir, cfg_.seed_dir, collect_auth);
+    std::lock_guard<std::mutex> lock(quarantine_mu_);
+    for (const auto& name : quarantined_ext_) snap.writable_ready.erase(name);
+    return snap;
+}
+
+void CasVfs::scrub_external_locked(const std::vector<CompactEnvelopeData>& shards,
                                     ScrubStats& stats) const {
     // A truncated file may have been rejected at mount time, so enumerate the manifest.
     const auto ext = extstore::scan_external_dirs(cfg_.storage_dir, {});
-    if (ext.writable_ready.empty()) return true;
+    stats.ext_incomplete = ext.scan_failed;
+    std::lock_guard<std::mutex> lock(quarantine_mu_);
+    if (!ext.scan_failed) {
+        for (auto it = quarantined_ext_.begin(); it != quarantined_ext_.end();) {
+            if (!ext.writable_ready.count(*it)) it = quarantined_ext_.erase(it);
+            else ++it;
+        }
+    }
+    if (ext.writable_ready.empty()) return;
     std::unordered_set<std::string> checked;
     for (const auto& env : shards) {
         for (const auto& rf : env.files) {
@@ -4534,21 +4587,30 @@ bool CasVfs::scrub_external_locked(const std::vector<CompactEnvelopeData>& shard
             if (it == ext.writable_ready.end() || !checked.insert(name).second) continue;
             const auto& path = it->second.os_path;
             extstore::PartMeta auth;
+            bool io_error = false;
             if (it->second.file_size == rf.raw_size &&
-                (!rf.raw_size || (extstore::load_part_meta(path + ".auth.bin", auth) &&
+                (!rf.raw_size || (extstore::load_part_meta(path + ".auth.bin", auth, &io_error) &&
                  extstore::verify_external_chunks(path, env.content_key,
-                                                  env.file_chunks(rf), auth)))) continue;
-            if (!extstore::try_remove_ext_file(path)) return false;
-            (void)extstore::try_remove_ext_file(path + ".auth.bin");
-            ++stats.ext_files_removed;
+                                                  env.file_chunks(rf), auth, &io_error)))) {
+                quarantined_ext_.erase(name);
+                continue;
+            }
+            if (io_error || !extstore::try_remove_ext_file(path)) {
+                quarantined_ext_.insert(name);
+                stats.ext_incomplete = true;
+            } else {
+                quarantined_ext_.erase(name);
+                (void)extstore::try_remove_ext_file(path + ".auth.bin");
+                ++stats.ext_files_removed;
+            }
             for (const auto& weak : open_pins_) {
                 if (auto box = weak.lock(); box && box->ext_os_path == path) box->invalidated = true;
             }
         }
     }
-    if (!stats.ext_files_removed) return true;
+    if (!stats.ext_files_removed) return;
     ext_commit_epoch_.fetch_add(1, std::memory_order_acq_rel);
-    return VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir));
+    if (!VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir))) stats.ext_incomplete = true;
 }
 
 // state_mu_ is exclusive here. Preserve healthy pins (including previous versions), but
@@ -4603,6 +4665,7 @@ bool CasVfs::scrub_store(ScrubStats& out_stats,
     }
 
     // VolumeStore releases its own lock and checks the mutation epoch around this callback.
+    bool busy = false;
     std::function<bool(const ScrubProgress&)> report;
     if (progress_cb) {
         report = [&](const ScrubProgress& p) {
@@ -4612,6 +4675,7 @@ bool CasVfs::scrub_store(ScrubStats& out_stats,
             update_lock.lock();
             session_lock.lock();
             if (in_update_session()) {
+                busy = true;
                 if (out_rejected_busy) *out_rejected_busy = true;
                 return false;
             }
@@ -4620,9 +4684,10 @@ bool CasVfs::scrub_store(ScrubStats& out_stats,
     }
     const uint64_t before = store_.commit_epoch();
     const bool ok = store_.scrub_volumes(out_stats, report, out_cancelled);
+    if (busy && out_cancelled) *out_cancelled = false;
     if (!ok && before == store_.commit_epoch()) return false;
     std::unique_lock<std::shared_mutex> lock(state_mu_);
-    return refresh_after_repair_locked(ok ? &out_stats : nullptr) && ok;
+    return refresh_after_repair_locked(ok ? &out_stats : nullptr) && ok && !out_stats.ext_incomplete;
 }
 
 size_t CasVfs::indexed_chunk_count() const {

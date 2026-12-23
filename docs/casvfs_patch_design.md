@@ -193,18 +193,21 @@ format carries no asymmetric publisher signature.**
   and `pack_table` of the whole target through `base_manifest_blake3` and
   `target_manifest_blake3`, so shards cannot be dropped, reordered or swapped for an older
   release's.
-- **Cross-shard duplicate poisoning.** Both `open_key_shards()` and the `CasVfs` table builder /
-  planner reject a `Manifest` whose shards repeat a `virtual_path`, on the spot.
+- **Duplicate paths.** Named manifests allow duplicate checks during table construction.
+  Pathless manifests check names when loading the separate index. Locked shards reserve IDs.
 - **Key revocation takes effect immediately.** `remove_key(key_id)` zeroes the key, clears the
   plaintext LRU, and invalidates already-open file handles under that `key_id`.
 
 ### 3.2 What the AAD binds
 
-Each `EnvelopeShard`'s AEAD AAD is built by `envelope_aad_with_meta()` and covers:
+Encrypted shards build AAD with `indexed_aad()` and `envelope_aad_with_meta()`. Public shards
+use `kPlainKeyId` and a BLAKE3 checksum over the same metadata and stored payload. This detects
+corruption. The host still authenticates the publisher.
 
 | Field | Why |
 |---|---|
 | `"shard:v<shard_version>:key<key_id>"` | binds the last-changed version and the `key_id`; **not** the shard's array index, so a shard may shift position when earlier ones are added or removed while its ciphertext and nonce stay put |
+| `file_count`, `path_hash` | bind the count and ordered path digest while allowing a new starting FileId in the target |
 | `plain_flags`, `plain_raw_len` | stops a tampered compression parameter from manufacturing a decompression bomb |
 | `plan_meta_hash` (ordered BLAKE3 of every `(chunk_id, comp_len)` in `download_plan`) | the position table is plaintext; this stops it being reordered or pointed at different chunks |
 

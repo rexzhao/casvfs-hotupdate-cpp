@@ -90,6 +90,12 @@ bool parse_u32(const std::string& s, uint32_t& out) {
     }
 }
 
+bool parse_file_id(const char* text, uint32_t& id) {
+    if (text && parse_u32(text, id) && id != casvfs::kInvalidFileId) return true;
+    std::cerr << "Invalid --file-id (expected 0..4294967294)\n";
+    return false;
+}
+
 bool parse_u64(const std::string& s, uint64_t& out) {
     if (s.empty() || s[0] == '-') return false;
     try {
@@ -412,7 +418,7 @@ void print_sync_help(std::ostream& os, const char* prog) {
 }
 
 void print_dump_help(std::ostream& os, const char* prog) {
-    os << "Usage: " << prog << " dump --store <dir> --file <vpath> --out <path|-> [options]\n"
+    os << "Usage: " << prog << " dump --store <dir> (--file <vpath> | --file-id <id>) --out <path|-> [options]\n"
        << "Extract a virtual file from the local CAS store to disk or stdout.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
@@ -904,7 +910,11 @@ int cmd_pack(int argc, char** argv) {
             else if (std::string(v) == "true") opts.store_paths = true;
             else { std::cerr << "Invalid --store-paths (expected true or false)\n"; return 1; }
         } else if (a == "--export-file-index" || a == "--prev-file-index") {
-            const char* v = need_val(); if (!v || !*v) return 1;
+            const char* v = need_val();
+            if (!v || !*v) {
+                std::cerr << a << " requires a nonempty path\n";
+                return 1;
+            }
             (a == "--export-file-index" ? opts.export_file_index : opts.previous_file_index) = v;
         } else if (a == "--compression") {
             const char* v = need_val(); if (!v) return 1;
@@ -1652,7 +1662,7 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     } else if (a == "--file-id") {
         const char* v = value();
         uint32_t id;
-        if (!v || !parse_u32(v, id) || id == casvfs::kInvalidFileId) return ArgOutcome::bad_value;
+        if (!parse_file_id(v, id)) return ArgOutcome::bad_value;
         out.filter.file_ids.push_back(id);
     } else if (a == "--file") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
@@ -1709,6 +1719,10 @@ int cmd_plan(int argc, char** argv) {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
         }
+    }
+    if (targs.activate_after || targs.show_progress) {
+        std::cerr << "--activate and --progress are sync options\n";
+        return 1;
     }
     const std::string& store_dir     = targs.store_dir;
     const std::string& manifest_path = targs.manifest_path;
@@ -1836,11 +1850,11 @@ int cmd_plan(int argc, char** argv) {
     for (const auto& c : missing) missing_bytes += c.comp_len;
     uint64_t range_bytes = 0;
     for (const auto& r : ranges) range_bytes += (r.end_offset - r.start_offset + 1);
-    const bool filtered = !filter.tags.empty() || !filter.virtual_paths.empty() || !filter.file_ids.empty();
+    const bool filtered = filter.has_selector();
 
     // A filtered plan can legitimately be empty, but the common cause is a filter that matched
     // nothing because the target's envelopes are not openable here.
-    if (filtered && missing.empty()) {
+    if (filtered && filter.locked_key_ids.empty() && missing.empty()) {
         const auto key_ids = vfs.key_ids();
         bool target_openable = false;
         for (const auto& sh : target.shards) {
@@ -1850,7 +1864,7 @@ int cmd_plan(int argc, char** argv) {
             }
         }
         if (!target_openable) {
-            std::cerr << "warning: --tag/--file can only match files of unlocked envelopes, and no\n"
+            std::cerr << "warning: file and tag selectors can only match files of unlocked envelopes, and no\n"
                          "  envelope of this manifest is openable here. Pass --key <id>:<hex>;\n"
                          "  the unfiltered plan works without keys because it only reads the plan.\n";
         }
@@ -2297,7 +2311,7 @@ int cmd_dump(int argc, char** argv) {
             vpath = v;
         } else if (a == "--file-id") {
             const char* v = need_val();
-            if (!v || !parse_u32(v, id) || id == casvfs::kInvalidFileId) return 1;
+            if (!parse_file_id(v, id)) return 1;
         } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             out_path = v;
@@ -2415,6 +2429,10 @@ int cmd_ls(int argc, char** argv) {
             return 1;
         }
     }
+    if (has_tag && tag_filter.empty()) {
+        std::cerr << "--tag cannot be empty\n";
+        return 1;
+    }
     if (store_dir.empty()) {
         std::cerr << "Missing required argument (--store)\n\n";
         print_ls_help(std::cerr, argv[0]);
@@ -2498,7 +2516,7 @@ int cmd_activate(int argc, char** argv) {
             filter.virtual_paths.emplace_back(argv[++i]);
         } else if (a == "--file-id" && i + 1 < argc) {
             uint32_t id;
-            if (!parse_u32(argv[++i], id) || id == casvfs::kInvalidFileId) return 1;
+            if (!parse_file_id(argv[++i], id)) return 1;
             filter.file_ids.push_back(id);
         } else if (const ArgOutcome co = consume_channel_option(argc, argv, i, channel);
                    co != ArgOutcome::not_mine) {
@@ -2536,6 +2554,7 @@ int cmd_activate(int argc, char** argv) {
     // twice, and could disagree with the first if the store changed in between.
     casvfs::VfsConfig cfg{};
     cfg.storage_dir = store_dir;
+    cfg.seed_dir    = seed_dir;
     casvfs::CasVfs vfs(cfg);
     if (!vfs.init()) {
         std::cerr << "Failed to initialize local store: " << store_dir << "\n";
@@ -2616,7 +2635,7 @@ int cmd_gc(int argc, char** argv) {
             keep_filter.virtual_paths.emplace_back(argv[++i]);
         } else if (a == "--file-id" && i + 1 < argc) {
             uint32_t id;
-            if (!parse_u32(argv[++i], id) || id == casvfs::kInvalidFileId) return 1;
+            if (!parse_file_id(argv[++i], id)) return 1;
             keep_filter.file_ids.push_back(id);
         } else if (a == "--keep-manifest" && i + 1 < argc) {
             keep_manifest_paths.emplace_back(argv[++i]);
@@ -2672,7 +2691,7 @@ int cmd_gc(int argc, char** argv) {
     // Say it out loud rather than quietly keeping everything: a selective GC whose key is missing
     // looks like it worked (nothing is reclaimed, which is "safe") while actually reclaiming
     // nothing at all.
-    if (keys.empty() && (!keep_filter.tags.empty() || !keep_filter.virtual_paths.empty() || !keep_filter.file_ids.empty()) &&
+    if (keys.empty() && keep_filter.has_selector() &&
         vfs.unlocked_file_count() == 0) {
         std::cerr << "warning: --tag/--file without --key keeps every visible file, because no\n"
                      "  envelope can be opened. Pass --key (or --keep-manifest instead).\n";

@@ -36,6 +36,7 @@ namespace CasVfs
         public const int ERR_CORRUPT = -5;
         public const int ERR_INTERNAL = -6;
         public const int ERR_BUSY = -7;
+        public const int ERR_CANCELLED = -8;
 
         // ---- strings -----------------------------------------------------------------------
 

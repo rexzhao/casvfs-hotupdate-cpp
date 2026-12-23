@@ -89,6 +89,25 @@ the budget. `casvfs_trim_memory` also drops idle mappings and asks the process a
 release unused pages on glibc and Android API 28+. Reserve it for memory pressure. Release
 the target's decoded cache separately with `casvfs_target_release_cache`.
 
+## External files, GC and recovery
+
+A batch keeps files promoted before a later failure. Direct binding advances the external
+epoch only across consecutive updates. An unseen promotion by another target triggers a
+rescan on external path lookup or GC even when every volume chunk is ready. GC stops on
+directory scan errors and preserves tag sidecars with corresponding data or partial downloads.
+Before reclaiming volume data, GC syncs the writable external directory so a rename that
+previously failed its directory sync cannot cost the last durable copy.
+
+`scrub_store` checks writable volumes and unlocked external files. If an external copy cannot
+be read or a damaged copy cannot be removed, the engine excludes it in memory and invalidates
+its open handles. Other files and valid volume or seed copies remain available. Release the
+busy handles and rerun `scrub`. Failure to load the mounted manifest still invalidates the table.
+
+Failure to open the delta index rolls back this batch's appended frames and permits a retry.
+If a delta may have reached disk but durability is uncertain, the engine retains referenced
+frames and blocks mutations until index rebuild or restart. Recovery checks deltas and scans
+volume tails, syncing recovered data before publishing the index.
+
 ## Mobile reads and Android seeds
 
 Select `Auto`, `Pread`, or `Mmap` through `VfsConfig::reads` or `casvfs_create_with_options`.

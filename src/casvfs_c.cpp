@@ -120,6 +120,12 @@ int32_t fail(int32_t code, std::string why) {
     return code;
 }
 
+// Literal diagnostics, including catch handlers, must work without allocating.
+int32_t fail(int32_t code, const char* why) noexcept {
+    try { tl_last_error = why; } catch (...) { tl_last_error.clear(); }
+    return code;
+}
+
 // Clears the slot at entry to each entry point, so the answer always describes the call just made
 // rather than one that failed earlier on the same thread.
 struct ErrorScope {
@@ -128,6 +134,7 @@ struct ErrorScope {
 
 // For the entry points that return a handle instead of a code: they signal failure with NULL, and
 // the reason still has to reach the host.
+void note_failure(const char* why) noexcept { fail(CASVFS_ERR_INTERNAL, why); }
 void note_failure(std::string why) { tl_last_error = std::move(why); }
 
 // Every entry point needs the same three catches, and the three messages differ on purpose: "out of
@@ -143,7 +150,7 @@ void note_failure(std::string why) { tl_last_error = std::move(why); }
         return fail(CASVFS_ERR_INTERNAL, "out of memory");                                    \
     }                                                                                        \
     catch (const std::exception& ex) {                                                       \
-        return fail(CASVFS_ERR_INTERNAL, std::string("unexpected exception: ") + ex.what());  \
+        return fail(CASVFS_ERR_INTERNAL, ex.what());                                          \
     }                                                                                        \
     catch (...) {                                                                            \
         return fail(CASVFS_ERR_INTERNAL, "unexpected exception");                             \
@@ -166,6 +173,7 @@ namespace {
 // short buffer is rejected without a partial write, so the caller can size it first.
 int32_t write_list(const std::vector<std::string>& items, char* buf, size_t cap, size_t* out_len) {
     if (!out_len) return fail(CASVFS_ERR_INVALID_ARG, "out_len is NULL");
+    if (!buf && cap) return fail(CASVFS_ERR_INVALID_ARG, "buf is NULL but cap is not zero");
     std::string joined;
     for (size_t i = 0; i < items.size(); ++i) {
         if (i > 0) joined.push_back('\n');
@@ -384,7 +392,7 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_mount_mode(
         note_failure("out of memory while creating the engine");
         return nullptr;
     } catch (const std::exception& e) {
-        note_failure(std::string("creating the engine failed: ") + e.what());
+        note_failure(e.what());
         return nullptr;
     } catch (...) {
         note_failure("creating the engine failed for an unknown reason");
@@ -461,6 +469,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_add_key(
         casvfs::Key32 k{};
         std::memcpy(k.data(), key32, 32);
         engine->impl->add_key(key_id, k);
+        casvfs::secure_zero(k.data(), k.size());
         return CASVFS_OK;
     CASVFS_GUARD_END
 }
@@ -523,7 +532,7 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_create(const uint8_t* mani
         note_failure("out of memory while parsing the manifest");
         return nullptr;
     } catch (const std::exception& e) {
-        note_failure(std::string("parsing the manifest failed: ") + e.what());
+        note_failure(e.what());
         return nullptr;
     } catch (...) {
         note_failure("parsing the manifest failed for an unknown reason");
@@ -556,7 +565,7 @@ CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_mounted(casvfs_engine
         note_failure("out of memory while adopting the mounted release");
         return nullptr;
     } catch (const std::exception& e) {
-        note_failure(std::string("reading the mounted release failed: ") + e.what());
+        note_failure(e.what());
         return nullptr;
     } catch (...) {
         note_failure("reading the mounted release failed for an unknown reason");
@@ -657,20 +666,20 @@ CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine
     // every plan's commit_mu (no commit can be in flight) across both the check and the teardown
     // closes it. commit_range() re-checks the session under commit_mu, so it either lands before
     // this point or is refused.
-    std::lock_guard<std::mutex> registry(engine->plans_mu);
-    std::vector<std::unique_lock<std::mutex>> commits;
-    commits.reserve(engine->plans.size());
-    for (casvfs_plan* plan : engine->plans) commits.emplace_back(plan->commit_mu);
-    for (casvfs_plan* plan : engine->plans) {
-        if (plan->pending_bytes == 0) continue;
-        return fail(CASVFS_ERR_BUSY,
-                    "a plan still holds " + std::to_string(plan->pending_bytes) +
-                        " verified byte(s) that have not been written to the store; call "
-                        "casvfs_plan_flush() (or casvfs_plan_destroy() while the session is "
-                        "active) before casvfs_end_update_session()");
-    }
-
     CASVFS_GUARD_BEGIN
+        std::lock_guard<std::mutex> registry(engine->plans_mu);
+        std::vector<std::unique_lock<std::mutex>> commits;
+        commits.reserve(engine->plans.size());
+        for (casvfs_plan* plan : engine->plans) commits.emplace_back(plan->commit_mu);
+        for (casvfs_plan* plan : engine->plans) {
+            if (plan->pending_bytes == 0) continue;
+            return fail(CASVFS_ERR_BUSY,
+                        "a plan still holds " + std::to_string(plan->pending_bytes) +
+                            " verified byte(s) that have not been written to the store; call "
+                            "casvfs_plan_flush() (or casvfs_plan_destroy() while the session is "
+                            "active) before casvfs_end_update_session()");
+        }
+
         if (engine->impl->end_update_session(true)) return CASVFS_OK;
         return fail(CASVFS_ERR_INVALID_ARG, "no update session is active on this engine");
     CASVFS_GUARD_END
@@ -807,7 +816,7 @@ CASVFS_API casvfs_plan_t* CASVFS_CALL casvfs_plan_create(casvfs_engine_t* engine
         note_failure("out of memory while creating the plan");
         return nullptr;
     } catch (const std::exception& e) {
-        note_failure(std::string("creating the plan failed: ") + e.what());
+        note_failure(e.what());
         return nullptr;
     } catch (...) {
         note_failure("creating the plan failed for an unknown reason");
@@ -940,8 +949,6 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         // Freeze the effective external rule at build time so commit/flush match planning.
         casvfs::ExternalRule eff_rule =
             plan->external_rule.empty() ? impl->default_external_rule() : plan->external_rule;
-        plan->external_rule       = eff_rule;
-        plan->use_external_commit = !eff_rule.empty();
 
         std::string why;
         std::vector<casvfs::MergedRangeRequest> ranges;
@@ -949,10 +956,10 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
             plan->target_cache->share_base(plan->target);
             ranges = impl->build_range_sync_plan_cached_with_external_rule(
                 *plan->target, plan->target_cache->cache, plan->target_cache->resolved,
-                plan->target_cache->mu, plan->filter, plan->external_rule, plan->opts, &why);
+                plan->target_cache->mu, plan->filter, eff_rule, plan->opts, &why);
         } else {
             ranges = impl->build_range_sync_plan_with_external_rule(
-                *plan->target, plan->filter, plan->external_rule, plan->opts, &why);
+                *plan->target, plan->filter, eff_rule, plan->opts, &why);
         }
         if (!why.empty()) {
             // A chain that does not join (or inactive session) is INVALID_ARG; an envelope that
@@ -972,6 +979,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         for (const auto& r : plan->ranges) {
             plan->pack_hex.push_back(casvfs::pack_hash_hex(r.remote_pack_hash));
         }
+        plan->external_rule = std::move(eff_rule);
+        plan->use_external_commit = !plan->external_rule.empty();
         plan->built  = true;
         // Release the shared references immediately when no external materialization is needed;
         // otherwise keep them alive so commit_range / flush reuse the cached decoded target.
@@ -1076,33 +1085,33 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
     ErrorScope scope;
     if (!engine || !engine->impl || plan == nullptr)
         return fail(CASVFS_ERR_INVALID_ARG, "engine or plan is NULL");
-    // A plan's chunk ids were resolved against the engine that built it. Writing them into another
-    // store would land bytes that engine cannot describe, and the caller would never see an error.
-    auto impl = plan->impl_weak.lock();
-    if (plan->engine != engine || !impl || impl.get() != engine->impl.get() ||
-        !impl->in_update_session()) {
-        return fail(CASVFS_ERR_INVALID_ARG,
-                    !impl ? "the engine behind this plan is gone"
-                          : "the plan belongs to another engine or its session has ended");
-    }
-    if (!plan->built || range_index >= plan->ranges.size())
-        return fail(CASVFS_ERR_INVALID_ARG,
-                    plan->built ? "range_index is past the end of the plan"
-                                : "the plan has not been built");
-    const auto& r = plan->ranges[range_index];
-    if (!range_bytes && range_len > 0)
-        return fail(CASVFS_ERR_INVALID_ARG, "range_bytes is NULL but range_len is not zero");
-
-    // The buffer must hold exactly this range. Anything else is a truncated or over-read HTTP
-    // response, and slicing it would produce chunks that fail verification with a misleading
-    // cause - so it is refused here, before any byte is interpreted.
-    const uint64_t want = r.end_offset - r.start_offset + 1;
-    if (static_cast<uint64_t>(range_len) != want)
-        return fail(CASVFS_ERR_INVALID_ARG,
-                    "range_len is " + std::to_string(range_len) + " but this range is " +
-                        std::to_string(want) + " bytes; a truncated response must be re-fetched");
-
     CASVFS_GUARD_BEGIN
+        // A plan's chunk ids were resolved against the engine that built it. Writing them into another
+        // store would land bytes that engine cannot describe, and the caller would never see an error.
+        auto impl = plan->impl_weak.lock();
+        if (plan->engine != engine || !impl || impl.get() != engine->impl.get() ||
+            !impl->in_update_session()) {
+            return fail(CASVFS_ERR_INVALID_ARG,
+                        !impl ? "the engine behind this plan is gone"
+                              : "the plan belongs to another engine or its session has ended");
+        }
+        if (!plan->built || range_index >= plan->ranges.size())
+            return fail(CASVFS_ERR_INVALID_ARG,
+                        plan->built ? "range_index is past the end of the plan"
+                                    : "the plan has not been built");
+        const auto& r = plan->ranges[range_index];
+        if (!range_bytes && range_len > 0)
+            return fail(CASVFS_ERR_INVALID_ARG, "range_bytes is NULL but range_len is not zero");
+
+        // The buffer must hold exactly this range. Anything else is a truncated or over-read HTTP
+        // response, and slicing it would produce chunks that fail verification with a misleading
+        // cause - so it is refused here, before any byte is interpreted.
+        const uint64_t want = r.end_offset - r.start_offset + 1;
+        if (static_cast<uint64_t>(range_len) != want)
+            return fail(CASVFS_ERR_INVALID_ARG,
+                        "range_len is " + std::to_string(range_len) + " but this range is " +
+                            std::to_string(want) + " bytes; a truncated response must be re-fetched");
+
         std::vector<casvfs::VolumeStore::PendingChunk> batch;
         batch.reserve(r.chunks.size());
         size_t batch_bytes = 0;
@@ -1405,14 +1414,13 @@ CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
         f->impl_weak = engine->impl;
         return f.release();
     } catch (const std::bad_alloc&) {
-        note_failure("out of memory while opening '" + std::string(virtual_path) + "'");
+        note_failure("out of memory while opening file");
         return nullptr;
     } catch (const std::exception& e) {
-        note_failure("opening '" + std::string(virtual_path) + "' failed: " + e.what());
+        note_failure(e.what());
         return nullptr;
     } catch (...) {
-        note_failure("opening '" + std::string(virtual_path) +
-                     "' failed for an unknown reason");
+        note_failure("unexpected exception opening file");
         return nullptr;
     }
 }
@@ -1574,6 +1582,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
 CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_id(casvfs_engine_t* engine, uint32_t id,
     char* buf, size_t cap, size_t* out_len) {
     ErrorScope scope;
+    if (id == casvfs::kInvalidFileId) return fail(CASVFS_ERR_INVALID_ARG, "invalid FileId");
     return ensure_external_impl(engine, id, buf, cap, out_len);
 }
 

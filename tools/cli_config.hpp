@@ -287,7 +287,9 @@ inline bool resolve_secret(const std::string& raw, std::string& out, std::string
             return false;
         }
         bool ok = false;
-        const std::string contents = detail::trim(detail::read_whole_file(path, ok));
+        auto contents = detail::read_whole_file(path, ok);
+        if (contents.compare(0, 3, "\xEF\xBB\xBF") == 0) contents.erase(0, 3);
+        contents = detail::trim(contents);
         if (!ok) {
             err = "cannot read secret file: " + path;
             return false;

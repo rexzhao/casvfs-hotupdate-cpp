@@ -132,16 +132,19 @@ PatchManifest (CPAT fmt 4)  —— CDN patch/<32hex>.bin（覆盖全部 key_id�
 本库使用对称加密（ChaCha20-Poly1305）与内容哈希（BLAKE3），**线格式内不含非对称发布者签名**：
 - **发布者认证由宿主负责**：`key_id = 0` 是公开基线密钥，宿主必须通过可信通道获取 `release_vNNNN.json`，在将 manifest / patch 交给引擎前用 `casvfs_blake3()` 校验 `manifest.blake3` 与 `patches[].blake3`（或外层非对称验签）。
 - **分片完整性与防局部回滚**：`CPAT` fmt 4 通过 `base_manifest_blake3` 与 `target_manifest_blake3` 锁定整份目标清单的准确分片序列与 `pack_table`，防止删减、换序或混入旧版本分片。
-- **防跨分片重名投毒**：无论是 `open_key_shards()` 还是 `CasVfs` 运行时建表/规划，打开同一 `Manifest` 的分片时都会强制校验**不存在跨分片重复的 `virtual_path`**，发现重名立即拒绝。
+- **跨分片路径**。有路径清单可在建表时检查重名。无路径清单在加载独立索引时检查重名，锁定分片仍占用编号。
 - **密钥撤销立即生效**：`remove_key(key_id)` 清零密钥、清空明文 LRU 缓存并立即失效该 `key_id` 下已打开的文件句柄。
 
 ### 3.2 AAD 绑定
 
-每个 `EnvelopeShard` 的 AEAD AAD 由 `envelope_aad_with_meta()` 构造，覆盖：
+加密分片的 AAD 由 `indexed_aad()` 和 `envelope_aad_with_meta()` 构造。
+`kPlainKeyId` 标记免密分片，使用同一组元数据和存储载荷计算 BLAKE3 校验值，
+只能检测数据损坏。发布者身份仍需由宿主验证。
 
 | 内容 | 为什么 |
 |---|---|
 | `"shard:v<shard_version>:key<key_id>"` | 绑定最后变更版本与 `key_id`；**不绑分片数组下标**，允许前序增删导致分片移位而密文与 nonce 保持不变 |
+| `file_count`、`path_hash` | 绑定文件数及有序路径摘要，允许目标版本重新计算起始 FileId |
 | `plain_flags`、`plain_raw_len` | 防止篡改压缩参数制造解压炸弹 |
 | `plan_meta_hash`（`download_plan` 每行 `(chunk_id, comp_len)` 的有序 BLAKE3） | 位置表为明文，防止篡改或换序 `plan_pos` 指向的块 |
 

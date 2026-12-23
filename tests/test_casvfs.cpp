@@ -3,6 +3,7 @@
 #include "casvfs/crypto.hpp"
 #include "casvfs/fastcdc.hpp"
 #include "../src/compact_file_table.hpp"
+#include "../src/external_store.hpp"
 #include "casvfs/ingest.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/patch.hpp"
@@ -1114,7 +1115,19 @@ void test_incremental_index_recovery() {
         check(store.init() && store.append_and_commit_chunks(initial), "Snapshot setup failed");
         const auto snapshot = read_file(idx);
         check(snapshot.size() == 16 + n * 48, "Expected v1 snapshot");
+#if defined(_WIN32)
+        HANDLE held = CreateFileW(idx.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE && !store.append_and_commit_chunks({a}), "blocked delta");
+        CloseHandle(held);
+        check(!store.has_chunk(a.chunk_id) && read_file(idx) == snapshot, "blocked delta rollback");
+        held = CreateFileW(idx.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "shared index reader");
+#endif
         check(store.append_and_commit_chunks({a, a}), "Delta append failed");
+#if defined(_WIN32)
+        CloseHandle(held);
+#endif
         const auto delta = read_file(idx);
         check(delta.size() == snapshot.size() + 64 &&
               std::equal(snapshot.begin(), snapshot.end(), delta.begin()), "Snapshot was rewritten");
@@ -4261,7 +4274,16 @@ void test_packed_locations_and_rebinding() {
     check(!table.resolve_chunk_slot(missing, index, length) && length == kMaxChunkCipherBytes,
           "initial missing length");
 
+    table.bind_download(missing, false, {1, 0, 64});
+    check(table.chunk_locs.empty(), "wrong length bound to a missing slot");
+    table.bind_download(missing, false, {1, 0, kMaxChunkCipherBytes});
+    table.bind_download(missing, false, {1, 0, 64});
+    check(table.stored_length(0) == kMaxChunkCipherBytes, "wrong length replaced a binding");
+
     auto verify = [&](IndexRecord rec, bool seed) {
+        // Simulate a new manifest slot when exercising a different stored length.
+        if (table.stored_length(0) != rec.comp_len)
+            table.set_loc(0, false, false, 0, 0, rec.comp_len);
         table.bind_download(missing, seed, rec);
         check(table.resolve_chunk_slot(missing, index, length) && index == 0 &&
               table.chunk_locs.size() == 1, "reuse bound location");
@@ -4294,12 +4316,22 @@ void test_mount_modes() {
     const Key32 first{11}, second{22};
     Manifest release{};
     release.version = 10;
+    release.pack_table.push_back({PackHash16{1}, 4096, 1});
+    std::vector<VolumeStore::PendingChunk> batch;
     for (unsigned i = 0; i < 32; ++i) {
         FileEntry file{};
         file.virtual_path = "file_" + std::to_string(100 + i);
         const bool event = i >= 16;
-        release.shards.push_back(seal_shard(event ? 7 : 0, 10, event ? second : first,
-                                            {file}, {}, 3, true, false));
+        const auto& key = event ? second : first;
+        const std::vector<uint8_t> raw(32, i);
+        auto chunk = test_encrypt(key, raw.data(), raw.size());
+        const auto len = static_cast<uint32_t>(chunk.ciphertext.size());
+        batch.push_back({chunk.chunk_id, chunk.ciphertext});
+        file.tags = {event ? "event" : "base"};
+        file.raw_size = raw.size();
+        file.chunks.push_back({chunk.chunk_id, 0, 32, len, 0});
+        release.shards.push_back(seal_shard(event ? 7 : 0, 10, key, {file},
+            {DownloadPlanEntry(chunk.chunk_id, 0, 128 * i, len)}, 3, true, false));
     }
     const auto bytes = serialize_manifest(release);
     check(!bytes.empty() && deserialize_manifest(bytes.data(), bytes.size(), release), "mount fixture");
@@ -4312,6 +4344,10 @@ void test_mount_modes() {
         cfg.storage_dir = dir.string();
         const auto current = dir / "current_manifest.bin";
         write_file(current, bytes);
+        {
+            VolumeStore store({dir.string(), 4096, {}});
+            check(store.init() && store.append_and_commit_chunks(batch), "mount chunks");
+        }
         CasVfs v(cfg);
         v.add_key(7, second);
         check(v.init() && !v.file_exists(0u) && v.file_exists(16u) &&
@@ -4323,8 +4359,21 @@ void test_mount_modes() {
               "pipeline did not unlock all files");
         if (mode == MountMode::Serial) expected = content;
         check(content == expected, "pipeline changed per-key content hash");
-        for (FileId id = 0; id < 32; ++id)
-            check(v.file_exists(FileRef(id, &mapping)), "pipeline lost a FileId");
+        casvfs_key_t key{};
+        key.key_id = 7;
+        std::memcpy(key.key32, second.data(), second.size());
+        auto engine = casvfs_create_with_mount_mode(cfg.storage_dir.c_str(), nullptr, 4096, 4096,
+                                                   &key, 1, nullptr, static_cast<int>(mode));
+        check(engine && casvfs_is_file_ready_by_id(engine, 31) == 1 &&
+              casvfs_file_exists_by_id(engine, 0) == 0, "C mount mode lost locked prefix");
+        casvfs_destroy(engine);
+        for (FileId id = 0; id < 32; ++id) {
+            const auto file = v.open(FileRef(id, &mapping));
+            uint8_t value = 0;
+            check(file && v.read_at(*file, 7, &value, 1) == 1 && value == id &&
+                  v.file_tags(id) == std::vector<std::string>{id < 16 ? "base" : "event"},
+                  "pipeline changed FileId data or tags");
+        }
         auto bad = release;
         ++bad.version;
         bad.shards.back().cipher_blob.back() ^= 1;
@@ -4341,6 +4390,28 @@ void test_mount_modes() {
         check(v.init() && v.current_content_hash(content) && content == expected,
               "mount retry did not recover");
     }
+    // Two envelopes reference the same frame. Only the first can decode it.
+    {
+        auto mixed = release;
+        const auto& source = batch.front();
+        const auto size = static_cast<uint32_t>(source.ciphertext.size());
+        FileEntry alias{};
+        alias.virtual_path = "wrong-key";
+        alias.raw_size = 32;
+        alias.chunks.push_back({source.chunk_id, 0, 32, size, 0});
+        mixed.shards.back() = seal_shard(7, 10, second, {alias},
+            {DownloadPlanEntry(source.chunk_id, 0, 0, size)}, 3, true, false);
+        CasVfs v({(root / "cache").string(), 4096, 4096, {}});
+        v.add_key(0, first);
+        v.add_key(7, second);
+        check(assign_file_ids(mixed) && v.init() && v.begin_update_session() &&
+              v.commit_downloaded_chunks({source}) && v.activate_manifest(mixed), "cache fixture");
+        v.end_update_session();
+        auto valid = v.open(0u), wrong = v.open(31u);
+        uint8_t byte = 42;
+        check(valid && wrong && v.read_at(*valid, 0, &byte, 1) == 1 && !byte &&
+              v.read_at(*wrong, 0, &byte, 1) < 0, "cache crossed key IDs");
+    }
     const auto store = root.string();
     check(!casvfs_create_with_mount_mode(store.c_str(), nullptr, 0, 0, nullptr, 0, nullptr, 99),
           "unknown mount mode accepted");
@@ -4349,6 +4420,146 @@ void test_mount_modes() {
           "CRC32 split or unaligned input mismatch");
     fs::remove_all(root);
     std::cout << "[PASS] test_mount_modes\n";
+}
+
+void test_external_binding_recovery() {
+    const auto root = test_temp_root() / "casvfs_ext_recovery";
+    fs::remove_all(root);
+    std::vector<VolumeStore::PendingChunk> chunks;
+    std::vector<FileEntry> files;
+    std::vector<DownloadPlanEntry> plan;
+    for (unsigned i = 0; i < 2; ++i) {
+        std::vector<uint8_t> bytes(64, i + 1);
+        const auto id = blake3_hash(bytes.data(), bytes.size());
+        chunks.push_back({id, bytes});
+        FileEntry f{};
+        f.virtual_path = i ? "b.bin" : "a.bin";
+        f.raw_size = 64;
+        f.chunks.push_back({id, 0, 64, 64, 0});
+        files.push_back(f);
+        plan.emplace_back(id, 0, 64 * i, 64);
+    }
+    ReleaseTarget target{};
+    auto& m = target.base;
+    m.version = 1;
+    m.pack_table.push_back({PackHash16{1}, 128, 1});
+    m.shards.push_back(seal_shard(kPlainKeyId, 1, {}, files, plan, 3, false));
+    check(assign_file_ids(m), "external file IDs");
+    auto name = [&](unsigned i) {
+        return extstore::make_external_filename(kPlainKeyId,
+            extstore::compute_file_fp16(64, files[i].chunks.data(), 1), files[i].virtual_path);
+    };
+    std::string path;
+    {
+        const auto dir = (root / "partial").string();
+        CasVfs v({dir, 65536, 1024, {}});
+        check(v.init() && v.activate_manifest(m) && v.begin_update_session(), "external batch setup");
+        // Force the second write to fail after the first file was promoted.
+        write_file(fs::path(extstore::ext_part_path(dir, name(1))) / "busy", {1});
+        check(!v.commit_downloaded_chunks_for_target(target, chunks, ExternalRule{{"*.bin"}, {}}, true),
+              "external batch should fail");
+        check(v.get_external_path("a.bin", path) && v.is_file_ready("a.bin"), "lost partial promotion");
+        v.end_update_session();
+        v.run_gc();
+        check(read_file(path) == chunks[0].ciphertext, "GC lost promoted data");
+        write_file(path, chunks[1].ciphertext);
+        auto pin = v.open("a.bin");
+        ScrubStats stats{};
+        check(pin && v.scrub_store(stats) && stats.ext_files_removed == 1 &&
+              v.read_at(*pin, 64, nullptr, 0) < 0, "revoked public external EOF");
+    }
+    {
+        const auto dir = (root / "length").string();
+        CasVfs v({dir, 65536, 1024, {}});
+        auto wrong = files.front();
+        auto row = plan.front();
+        ++row.comp_len;
+        ++wrong.raw_size;
+        ++wrong.chunks[0].raw_len;
+        ++wrong.chunks[0].comp_len;
+        auto bad = m;
+        bad.shards[0] = seal_shard(kPlainKeyId, 1, {}, {wrong}, {row}, 3, false);
+        check(v.init() && v.begin_update_session() && v.commit_downloaded_chunks(chunks) &&
+              v.activate_manifest(bad) && !v.is_file_ready("a.bin") &&
+              v.file_missing_bytes("a.bin") == 65, "bound a frame of the wrong length");
+        v.end_update_session();
+    }
+    {
+        const auto dir = root / "mixed";
+        CasVfs v({dir.string(), 65536, 1024, {}});
+        const ExternalRule rule{{"a.bin"}, {}};
+        check(v.init() && v.activate_manifest(m) && v.begin_update_session() &&
+              v.compute_missing_chunks_with_external_rule(target, {}, rule).size() == 2 &&
+              v.commit_downloaded_chunks_for_target(target, {chunks[0]}, rule, true), "mixed batch setup");
+        // A promotion does not change the slot IDs recorded for the other file.
+        fs::rename(dir / "current_manifest.bin", dir / "offline");
+        check(v.commit_downloaded_chunks({chunks[1]}) && v.is_file_ready("b.bin"),
+              "promotion invalidated pending chunk hints");
+        fs::rename(dir / "offline", dir / "current_manifest.bin");
+        v.end_update_session();
+        v.run_gc();
+        check(v.is_file_ready("a.bin") && v.is_file_ready("b.bin"), "mixed GC");
+    }
+    {
+        const auto dir = root / "multivolume";
+        CasVfs v({dir.string(), 4096, 1024, {}});
+        check(v.init() && v.activate_manifest(m) && v.begin_update_session() &&
+              v.commit_downloaded_chunks({make_test_chunk(3880, 7), chunks[0], chunks[1]}) &&
+              v.end_update_session(), "scrub multiple volumes");
+        fs::resize_file(dir / "vol_0002.dat", 50);
+        ScrubStats stats{};
+        check(v.scrub_store(stats) && stats.volumes_scanned == 2 && v.is_file_ready("a.bin") &&
+              !v.is_file_ready("b.bin"), "scrub lost an unrelated volume");
+    }
+    for (bool bind_second : {false, true}) {
+        const auto dir = (root / (bind_second ? "both" : "first")).string();
+        CasVfs v({dir, 65536, 1024, {}});
+        check(v.init() && v.activate_manifest(m) && v.begin_update_session() &&
+              v.commit_downloaded_chunks(chunks), "external epoch setup");
+        check(v.is_file_ready("a.bin"), "missing volume binding");
+        auto next = target;
+        next.base.version = 2;
+        check(v.materialize_external_files(next, {}, ExternalRule{{"a.bin"}, {}}), "other target");
+        if (bind_second) check(v.ensure_external("b.bin", path), "direct promotion");
+        check(v.get_external_path("a.bin", path), "unobserved external epoch");
+        v.end_update_session();
+        const auto orphan = extstore::ext_file_path(dir, name(1)) + ".auth.bin";
+        if (!bind_second) write_file(orphan, {1});
+        v.run_gc();
+        check(fs::exists(orphan) == bind_second && read_file(path) == chunks[0].ciphertext,
+              "external GC data and auth");
+    }
+    {
+        const auto dir = (root / "unhinted").string();
+        CasVfs v({dir, 65536, 1024, {}});
+        check(v.init() && v.activate_manifest(m) && v.begin_update_session() &&
+              v.commit_downloaded_chunks(chunks) && v.ensure_external("a.bin", path), "unhinted ensure");
+        v.end_update_session();
+#if defined(_WIN32)
+        HANDLE held = CreateFileW(fs::path(path).c_str(), GENERIC_READ, 0, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold external");
+        ScrubStats stats{};
+        check(!v.scrub_store(stats) && v.is_file_ready("b.bin"), "busy scrub lost healthy files");
+        CloseHandle(held);
+        check(v.scrub_store(stats) && !stats.ext_files_removed && v.is_file_ready("a.bin"),
+              "scrub retry");
+        write_file(path, chunks[1].ciphertext);
+        held = CreateFileW(fs::path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold damaged external");
+        std::string ignored;
+        check(!v.scrub_store(stats) && stats.ext_incomplete && !v.get_external_path("a.bin", ignored) &&
+              v.is_file_ready("b.bin"), "failed deletion invalidated healthy files");
+        v.add_key(7, Key32{});
+        check(!v.get_external_path("a.bin", ignored), "rebound quarantined external");
+        CloseHandle(held);
+        check(v.scrub_store(stats) && stats.ext_files_removed == 1 && !fs::exists(path),
+              "retry damaged external");
+#endif
+    }
+    fs::remove_all(root);
+    std::cout << "[PASS] test_external_binding_recovery\n";
 }
 
 void test_versioned_file_ids() {
@@ -4379,6 +4590,9 @@ void test_versioned_file_ids() {
         check(run_ingest(o, rep, err) && load_manifest_file(rep.manifest_path, a), "ID ingest A");
         auto first = read_file(o.export_file_index);
         check(a.shards.size() == 2 && a.shards[1].first_file_id == 1, "ID layout A");
+        auto mixed = a;
+        mixed.shards[1].plain_flags ^= kOmitPaths;
+        check(serialize_manifest(mixed).empty(), "mixed path modes serialized");
         std::vector<FileEntry> decoded;
         check(open_shard(a.shards[1], event, decoded) && decoded.size() == 1 &&
               decoded[0].file_id == 1 && decoded[0].virtual_path.empty() != named &&
@@ -4468,6 +4682,10 @@ void test_versioned_file_ids() {
         o.previous_manifests = {a};
         o.previous_file_index = o.export_file_index;
         o.export_file_index = (dir / "two.idx").string();
+        auto malformed = o;
+        malformed.previous_manifests.front().shards.back().first_file_id = kInvalidFileId;
+        check(!run_ingest(malformed, rep, err) && err.find("FileId") != std::string::npos &&
+              !fs::exists(o.export_file_index), "invalid previous FileId range accepted");
         check(run_ingest(o, rep, err) && load_manifest_file(rep.manifest_path, b), "ID ingest B");
         auto second = read_file(o.export_file_index);
         PatchManifest patch;
@@ -4512,6 +4730,27 @@ void test_versioned_file_ids() {
         check(casvfs_load_file_index(engine, second.data(), second.size()) == CASVFS_OK &&
               casvfs_resolve_file_id(engine, "event/a.bundle", &id) == CASVFS_OK && id == 2 &&
               !casvfs_open_by_id_checked(engine, id, digest.data()), "ID C binding");
+        Hash32 mounted{};
+        size_t count = 0;
+        uint32_t listed = 0;
+        uint64_t size = 0;
+        check(casvfs_current_file_mapping_hash(engine, mounted.data()) == CASVFS_OK &&
+              mounted == file_mapping_hash(b) &&
+              casvfs_list_file_ids(engine, nullptr, &listed, 1, &count) == CASVFS_OK &&
+              count == 1 && listed == id && casvfs_file_exists_by_id(engine, id) == 1 &&
+              casvfs_file_exists_by_id(engine, 0) == 0 && casvfs_is_file_ready_by_id(engine, id) == 1 &&
+              casvfs_file_size_by_id(engine, id, &size) == CASVFS_OK && size == payload.size() &&
+              casvfs_file_missing_bytes_by_id(engine, id, &size) == CASVFS_OK && !size,
+              "ID C queries with locked prefix");
+        char buf[1024]{};
+        const auto dest = dir / "extract.bundle";
+        check(casvfs_file_tags_by_id(engine, id, buf, sizeof(buf), &count) == CASVFS_OK &&
+              casvfs_extract_to_file_by_id(engine, id, dest.string().c_str()) == CASVFS_OK &&
+              read_file(dest) == payload &&
+              casvfs_ensure_external_by_id(engine, kInvalidFileId, nullptr, 0, &count) == CASVFS_ERR_INVALID_ARG &&
+              casvfs_ensure_external_by_id(engine, id, buf, sizeof(buf), &count) == CASVFS_OK && buf == ext &&
+              casvfs_get_external_path_by_id(engine, id, buf, sizeof(buf), &count) == CASVFS_OK && buf == ext,
+              "ID C tags, extraction and external path");
         auto base_bytes = serialize_manifest(a);
         auto t = casvfs_target_create(base_bytes.data(), base_bytes.size());
         Hash32 target_hash{};
@@ -4538,6 +4777,52 @@ void test_versioned_file_ids() {
               "ID C read");
         casvfs_close(f);
         casvfs_destroy(engine);
+    }
+    const auto exe = cli_bin();
+    if (!exe.empty()) {
+        const auto src = root / "cli-src";
+        const auto cdn = (root / "cli-cdn").string();
+        const auto seed = (root / "seed").string();
+        const auto one = (root / "one.idx").string();
+        const auto two = (root / "two.idx").string();
+        const auto salt = to_hex(Key32{33});
+        const auto base = "0:" + to_hex(Key32{11}), event = "7:" + to_hex(Key32{22});
+        std::string log;
+        write_file(src / "event/a.bin", {1, 2, 3});
+        write_file(src / "b.bin", {4, 5});
+        check(run_cli(exe, {"pack", "--in", src.string(), "--out", cdn, "--version", "1",
+              "--salt", salt, "--key", base, "--key", event, "--rule", "event/:7",
+              "--store-paths", "false", "--export-file-index", one}, &log, false) == 0,
+              "pathless CLI pack");
+        check(run_cli(exe, {"sync", "--cdn", cdn, "--manifest", "1", "--store", seed,
+              "--prepare-seed", "--key", base, "--key", event}, &log, false) == 0 &&
+              run_cli(exe, {"activate", "--cdn", cdn, "--manifest", "1", "--seed", seed,
+              "--store", (root / "upper").string(), "--key", base, "--key", event}, &log, false) == 0,
+              "activate using seed only");
+        check(run_cli(exe, {"plan", "--cdn", cdn, "--store", seed, "--manifest", "1",
+              "--exclude-tag", "unused", "--key", base, "--json"}, &log, true) == 0 &&
+              log.find("\"filtered\": true") != std::string::npos, "exclude-only CLI filter");
+        check(run_cli(exe, {"plan", "--cdn", cdn, "--store", seed, "--manifest", "1",
+              "--activate"}, &log, false) != 0, "plan silently ignored activation");
+        const auto dest = root / "out.bin";
+        check(run_cli(exe, {"dump", "--store", seed, "--file-id", "1", "--key", event,
+              "--out", dest.string()}, &log, false) == 0 && read_file(dest) == read_file(src / "event/a.bin"),
+              "CLI dump by FileId with locked prefix");
+        const std::vector<std::string> pack = {"pack", "--in", src.string(), "--out", cdn,
+              "--version", "2", "--salt", salt, "--key", base, "--store-paths", "false",
+              "--prev-file-index", one, "--export-file-index", two};
+        check(run_cli(exe, pack, &log, false) != 0 && log.find("Duplicate path") != std::string::npos &&
+              !fs::exists(two), "CLI exported a duplicate path from a locked shard");
+        fs::remove(src / "event/a.bin");
+        write_file(src / "c.bin", {6});
+        check(run_cli(exe, pack, &log, false) == 0, "CLI locked carry retry");
+        auto index = read_file(two);
+        CasVfs v({(root / "check").string(), 4096, 0, {}});
+        Manifest m;
+        v.add_key(7, Key32{22});
+        check(load_manifest_file(manifest_path_of(cdn, 2).string(), m) && v.init() && v.activate_manifest(m) &&
+              v.load_file_index(index.data(), index.size()) && v.resolve_file_id("event/a.bin") == 2,
+              "CLI carried FileId shifted incorrectly");
     }
     fs::remove_all(root);
     std::cout << "[PASS] test_versioned_file_ids\n";
@@ -4705,6 +4990,21 @@ void test_chunk_storage_modes() {
             check(fallback.init(), "Seed fallback init failed");
             verify(fallback);
             cfg.verify_plaintext_reads = true;
+            {
+                auto damaged_cfg = cfg;
+                const auto copy = root / "damaged";
+                fs::copy(dir, copy, fs::copy_options::recursive);
+                damaged_cfg.storage_dir = copy.string();
+                CasVfs damaged(damaged_cfg);
+                check(damaged.init(), "strict fixture");
+                auto frame = read_file(copy / "vol_0001.dat");
+                frame.at(kVolumeFrameHeaderSize) ^= 1;
+                write_file(copy / "vol_0001.dat", frame);
+                auto handle = damaged.open("asset.bin");
+                std::vector<uint8_t> out(data.size());
+                check(handle && damaged.read_at(*handle, 0, out.data(), out.size()) < 0,
+                      "strict read accepted a corrupt raw frame");
+            }
             CasVfs strict(cfg);
             check(strict.init(), "Strict raw reopen failed");
             verify(strict);
@@ -20589,7 +20889,7 @@ void test_scrub_tail_cancel_busy_seed_c_api_and_cli() {
              "--seed-dir", fsutf8::utf8_from_path(seed_dir),
              "--key", "0:" + to_hex(key0),
              "--json"},
-            &out, true);
+            &out, false);
         check(rc == 0, ("casvfs_cli scrub failed: " + out).c_str());
         check(out.find("\"volumes_scanned\": 1") != std::string::npos,
               ("cli scrub JSON missing volumes_scanned: " + out).c_str());
@@ -20675,6 +20975,10 @@ void test_repair_and_release_regressions() {
             check(v.indexed_chunk_count() == 1 && v.begin_update_session(), "progress reentry");
             return v.end_update_session();
         }) && called, "reentrant progress callback");
+        bool busy = false, cancelled = false;
+        check(!v.scrub_store(stats, [&](const ScrubProgress&) {
+            return v.begin_update_session();
+        }, &busy, &cancelled) && busy && !cancelled && v.end_update_session(), "busy reported as cancel");
         check(!v.scrub_store(stats, [&](const ScrubProgress&) {
             put(v, b);
             return true;
@@ -20812,6 +21116,7 @@ int main() {
     test_end_to_end_lifecycle();
     test_packed_locations_and_rebinding();
     test_mount_modes();
+    test_external_binding_recovery();
     test_versioned_file_ids();
     test_chunk_storage_modes();
     test_prev_chain_reuses_the_newest_manifest_in_a_directory();
