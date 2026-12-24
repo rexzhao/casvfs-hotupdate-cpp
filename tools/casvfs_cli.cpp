@@ -308,9 +308,20 @@ void print_pack_help(std::ostream& os, const char* prog) {
     print_opt(os, "--out <dir>", "Output CDN directory for packs, manifests, and patches [required]");
     print_opt(os, "--version <N>", "Release version integer (>= 1) [required]");
     print_opt(os, "--salt <secret>", "Global 32-byte salt (64hex | env:NAME | file:PATH) [required for encryption]");
-    print_opt(os, "--key <id>:<secret>", "Envelope key (id:64hex | id:env:NAME | id:file:PATH) [required for encryption, repeatable]");
+    print_opt(os, "--key <id>:<secret>", "Envelope key (id:64hex | id:env:NAME | id:file:PATH) [required for new encrypted files, repeatable]");
     print_opt(os, "--meta-dir <dir>", "Directory for release_*.json and md5 sidecars [default: --out]");
     print_opt(os, "--channel <name>", "Channel name for release/md5 path isolation");
+    print_opt(os, "--pack-only", "Write packs, manifest and optional file index without publishing a release");
+    print_opt(os, "--reuse-manifest <path>", "Ordered reuse source for --pack-only; last is the baseline [repeatable]");
+    print_opt(os, "--pool-manifest <path>", "Additional read-only dedup pool for --pack-only [repeatable]");
+    print_opt(os, "--source-digests <path>", "Source digests for --pack-only (digest<TAB>virtual_path)");
+    print_opt(os, "--previous-digests <path>", "Baseline digests for --pack-only (same format)");
+    print_opt(os, "--default-tag <tag>", "Fallback tag [default: core; --pack-only: untagged]");
+    print_opt(os, "--no-default-tag", "Keep untagged files untagged");
+    print_opt(os, "--key-order <order>", "Physical order: legacy (0 last), input, numeric or comma-separated key IDs");
+    print_opt(os, "--carry-locked <keys>", "Carry locked keys without opening them: all, none or comma-separated IDs [pack-only: none]");
+    print_opt(os, "--append-to-tail <true|false>", "Rewrite the previous tail [default: true; --pack-only: false]");
+    print_opt(os, "--allow-empty", "Allow an empty input directory [automatic with --pack-only]");
     print_opt(os, "--prev-version <N>", "Explicit same-channel parent version (< --version) for branching/hotfix/reparenting");
     print_opt(os, "--prev-pack-dir <dir>", "Directory holding historical packs for carry-over/compaction [default: --out]");
     print_opt(os, "--reuse-same-version", "Reuse existing same-version release as a dev repack checkpoint");
@@ -362,18 +373,50 @@ void print_make_patch_help(std::ostream& os, const char* prog) {
     print_global_options(os, true);
 }
 
+void print_seed_help(std::ostream& os) {
+    print_opt(os, "--seed-policy <policy>", "auto: adopt newer/replaced seed (default); writable: fallback only; chunks: no fallback");
+}
+
+void print_target_help(std::ostream& os) {
+    print_seed_help(os);
+    print_opt(os, "--from-seed", "Use the seed manifest explicitly in place of --manifest");
+}
+
+void print_preview_help(std::ostream& os) {
+    print_target_help(os);
+    print_opt(os, "--manifest <path|ver>", "Preview a manifest without installing it");
+    print_opt(os, "--patch <path>", "Preview a patch on the selected or mounted base [repeatable]");
+    print_opt(os, "--cdn <dir>", "CDN root for version lookup; accepts --meta-dir and --channel");
+}
+
+void print_storage_help(std::ostream& os) {
+    print_target_help(os);
+    print_opt(os, "--select-none", "Clear all selectors; add new selectors after this flag");
+    print_opt(os, "--storage <mode>", "auto (default), volume (ignore ext/), both (keep chunks and matched files)");
+    print_opt(os, "--external-path-glob <glob>", "Materialize matching paths as plaintext under ext/ [repeatable]");
+    print_opt(os, "--external-tag-glob <glob>", "Materialize matching tags as plaintext under ext/ [repeatable]");
+}
+
+void print_activation_help(std::ostream& os) {
+    print_opt(os, "--mount-only", "Mount temporarily for this invocation; leave startup unchanged");
+    print_opt(os, "--persist-only", "Install the merged tip for next startup without switching readers");
+    print_opt(os, "--activate-persist", "Install and mount the merged tip including all patches");
+    print_opt(os, "--allow-locked", "Allow activation when no shard can be unlocked; supplied keys are checked");
+}
+
 void print_plan_help(std::ostream& os, const char* prog) {
     os << "Usage: " << prog
-       << " plan --store <dir> (--manifest <path|ver> | --patch <path>...) [options]\n"
+       << " plan --store <dir> [--manifest <path|ver> | --from-seed] [--patch <path>...] [options]\n"
        << "Compare a local CAS store against a manifest or patch chain and print the download plan.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
-    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version (required unless --patch is given)");
-    print_opt(os, "--patch <path>", "Patch file chained onto mounted release (required unless --manifest is given) [repeatable]");
+    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version");
+    print_opt(os, "--patch <path>", "Patch file chained onto selected or mounted release [repeatable]");
     print_opt(os, "--cdn <dir>", "CDN root directory (used to resolve bare version in --manifest)");
     print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
     print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_storage_help(os);
     print_opt(os, "--tag <tag>", "Include files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
@@ -390,16 +433,17 @@ void print_plan_help(std::ostream& os, const char* prog) {
 
 void print_sync_help(std::ostream& os, const char* prog) {
     os << "Usage: " << prog
-       << " sync --store <dir> --cdn <dir> (--manifest <path|ver> | --patch <path>...) [options]\n"
+       << " sync --store <dir> --cdn <dir> [--manifest <path|ver> | --from-seed] [--patch <path>...] [options]\n"
        << "Download missing chunks from local CDN pack files (simulated HTTP Range) into a local CAS store.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
     print_opt(os, "--cdn <dir>", "Local CDN root directory containing pack files [required]");
-    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version (required unless --patch is given)");
+    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version");
     print_opt(os, "--patch <path>", "Patch file chained onto mounted/target release [repeatable]");
     print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
     print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_storage_help(os);
     print_opt(os, "--tag <tag>", "Download only files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--exclude-tag <tag>", "Exclude files carrying this tag (encrypted shards require --key) [repeatable]");
     print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
@@ -410,7 +454,9 @@ void print_sync_help(std::ostream& os, const char* prog) {
     print_opt(os, "--max-gap <bytes>", "Max gap bytes to coalesce adjacent HTTP ranges [default: 65536]");
     print_opt(os, "--max-range <bytes>", "Max bytes per merged HTTP range request [default: 4194304]");
     print_opt(os, "--delay <ms>", "Simulated per-range latency in ms (0..600000) [default: 0]");
-    print_opt(os, "--activate", "Activate target manifest immediately after download completes");
+    print_opt(os, "--activate", "Install the base and mount patches as a temporary overlay");
+    print_activation_help(os);
+    print_opt(os, "--flush-bytes <N>", "Commit verified chunks in batches of at least N bytes [default: 67108864]");
     print_opt(os, "--prepare-seed", "Prepare --store as a standalone seed (sorted index + manifest; excludes --seed and --patch)");
     print_opt(os, "--progress", "Display live download progress bar");
     os << "\n";
@@ -423,7 +469,9 @@ void print_dump_help(std::ostream& os, const char* prog) {
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
     print_opt(os, "--file-id <id>", "Zero-based FileId in this target version");
-    print_opt(os, "--file <vpath>", "Virtual file path to extract [required]");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory");
+    print_preview_help(os);
+    print_opt(os, "--file <vpath>", "Virtual file path to extract (or use --file-id)");
     print_opt(os, "--out <path|->", "Destination file path, or '-' to write raw bytes to stdout [required]");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock the file's envelope [repeatable]");
     os << "\n";
@@ -431,11 +479,14 @@ void print_dump_help(std::ostream& os, const char* prog) {
 }
 
 void print_ls_help(std::ostream& os, const char* prog) {
-    os << "Usage: " << prog << " ls --store <dir> [options]\n"
+    os << "Usage: " << prog << " ls [--store <dir>] [--manifest <path|ver>] [options]\n"
        << "List unlocked virtual files in the local CAS store.\n\n"
        << "Options:\n";
-    print_opt(os, "--store <dir>", "Local CAS store directory [required]");
-    print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_opt(os, "--store <dir>", "Local store (optional for offline --manifest enumeration)");
+    print_opt(os, "--seed <dir>", "Read-only seed store directory");
+    print_preview_help(os);
+    print_opt(os, "--details", "List FileId, key ID, byte size, tags and optional path");
+    print_opt(os, "--seed-status", "Report seed version and binding change before automatic adoption");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock virtual files [repeatable]");
     print_opt(os, "--tag <tag>", "List only files carrying this tag");
     print_opt(os, "--status", "Show per-file availability ([READY] or [MISSING N B])");
@@ -444,11 +495,16 @@ void print_ls_help(std::ostream& os, const char* prog) {
 }
 
 void print_activate_help(std::ostream& os, const char* prog) {
-    os << "Usage: " << prog << " activate --store <dir> --manifest <path|ver> [options]\n"
+    os << "Usage: " << prog << " activate --store <dir> [--manifest <path|ver> | --from-seed] [--patch <path>...] [options]\n"
        << "Verify chunk readiness and activate a manifest on the local CAS store.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
-    print_opt(os, "--manifest <path|ver>", "Target manifest path or bare version number [required]");
+    print_opt(os, "--manifest <path|ver>", "Target path or version; defaults to mounted base with --patch");
+    print_opt(os, "--patch <path>", "Apply one patch step [repeatable; temporary unless persisted]");
+    print_target_help(os);
+    print_activation_help(os);
+    print_opt(os, "--select-none", "Start with an empty readiness check; add selectors after this flag");
+    print_opt(os, "--locked-key-id <id>", "Include this locked key in readiness checks [repeatable]");
     print_opt(os, "--cdn, --out <dir>", "CDN root directory (used to resolve bare version in --manifest)");
     print_opt(os, "--meta-dir <dir>", "Metadata directory for release_*.json (used to resolve bare version)");
     print_opt(os, "--channel <name>", "Channel name (used to resolve bare version in --manifest)");
@@ -468,6 +524,12 @@ void print_gc_help(std::ostream& os, const char* prog) {
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
     print_opt(os, "--seed <dir>", "Read-only seed store directory mounted underneath --store");
+    print_seed_help(os);
+    print_opt(os, "--no-files", "Keep no readable files except protected references");
+    print_opt(os, "--locked-key-id <id>", "Keep only these locked keys [repeatable; default: all]");
+    print_opt(os, "--no-locked-keys", "Keep no locked keys; independent of readable file selectors");
+    print_opt(os, "--keep-seed-copies", "Retain live writable copies of seed chunks and external files");
+    print_opt(os, "--keep-volume-copies", "Retain volume chunks for live external files");
     print_opt(os, "--threshold <ratio>", "Dead-byte ratio threshold to compact a volume [default: 0.35]");
     print_opt(os, "--max-volumes <N>", "Max volumes to compact in a single pass [default: 3]");
     print_opt(os, "--tag <tag>", "Keep only files carrying this tag (encrypted shards require --key) [repeatable]");
@@ -521,6 +583,7 @@ void print_scrub_help(std::ostream& os, const char* prog) {
        << "Unlocked ext/ files with damaged data or missing .auth.bin metadata may need re-download.\n\n"
        << "Options:\n";
     print_opt(os, "--store <dir>", "Local CAS store directory [required]");
+    print_seed_help(os);
     print_opt(os, "--seed-dir <dir>", "Read-only seed store directory mounted underneath --store");
     print_opt(os, "--key <id>:<secret>", "Envelope key to unlock mounted files for ext/ verification [repeatable]");
     print_opt(os, "--json", "Emit structured JSON report");
@@ -654,15 +717,12 @@ static void explain_commit_failure(const casvfs::VolumeStore::CommitError& why,
     }
 }
 
-// Commits downloaded chunks in bounded batches instead of holding the whole download in
-// memory. A first install is 12-43 GB: buffering it all meant peak RSS equal to the release
-// size, so a large sync failed with bad_alloc long before it was ever a disk problem. The
-// bytes are durable per batch and the pending manifest registered before the loop protects
-// them, so an interrupted run resumes instead of restarting.
+// Each completed batch is durable. On retry the plan skips chunks already committed.
 class ChunkBatchCommitter {
 public:
-    ChunkBatchCommitter(casvfs::CasVfs& vfs, const char* what, size_t threshold_bytes)
-        : vfs_(vfs), what_(what), threshold_(threshold_bytes ? threshold_bytes : (64u << 20)) {}
+    ChunkBatchCommitter(casvfs::CasVfs& vfs, const casvfs::ReleaseTarget& target,
+                        const casvfs::ExternalRule& rule, size_t threshold)
+        : vfs_(vfs), target_(target), rule_(rule), threshold_(threshold) {}
 
     // Returns false only after reporting the reason; the caller should stop.
     bool add(casvfs::VolumeStore::PendingChunk chunk) {
@@ -675,8 +735,10 @@ public:
     bool flush() {
         if (pending_.empty()) return true;
         casvfs::VolumeStore::CommitError why{};
-        if (!vfs_.commit_downloaded_chunks(pending_, true, &why)) {
-            explain_commit_failure(why, what_);
+        const bool ok = rule_.empty() ? vfs_.commit_downloaded_chunks(pending_, true, &why)
+            : vfs_.commit_downloaded_chunks_for_target(target_, pending_, rule_, true, &why);
+        if (!ok) {
+            explain_commit_failure(why, "the downloaded chunks");
             return false;
         }
         committed_chunks_ += pending_.size();
@@ -691,13 +753,49 @@ public:
 
 private:
     casvfs::CasVfs&                                      vfs_;
-    const char*                                          what_;
+    const casvfs::ReleaseTarget&                         target_;
+    const casvfs::ExternalRule&                          rule_;
     size_t                                               threshold_;
     std::vector<casvfs::VolumeStore::PendingChunk>        pending_;
     uint64_t                                             pending_bytes_ = 0;
     uint64_t                                             committed_chunks_ = 0;
     uint64_t                                             committed_bytes_ = 0;
 };
+
+bool read_pack_digests(const std::string& path, std::unordered_map<std::string, std::string>& out) {
+    std::ifstream in(casvfs::fsutf8::path_from_utf8(path), std::ios::binary);
+    std::string line;
+    size_t number = 0;
+    while (std::getline(in, line)) {
+        ++number;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos || tab == 0 || tab + 1 == line.size() ||
+            !out.emplace(line.substr(tab + 1), line.substr(0, tab)).second) {
+            std::cerr << "Invalid or duplicate digest at " << path << ":" << number << "\n";
+            return false;
+        }
+    }
+    if (in.eof() && !in.bad()) return true;
+    std::cerr << "Cannot read digests: " << path << "\n";
+    return false;
+}
+
+bool parse_key_list(const std::string& text, std::map<uint32_t, uint32_t>& ranks) {
+    size_t start = 0;
+    for (;;) {
+        const auto end = text.find(',', start);
+        uint32_t id;
+        if (!parse_u32(text.substr(start, end - start), id) || id == casvfs::kPlainKeyId ||
+            !ranks.emplace(id, static_cast<uint32_t>(ranks.size())).second) {
+            std::cerr << "Expected a list of distinct key IDs: " << text << "\n";
+            return false;
+        }
+        if (end == std::string::npos) return true;
+        start = end + 1;
+    }
+}
 
 int cmd_pack(int argc, char** argv) {
     if (has_help_flag(argc, argv)) {
@@ -721,7 +819,10 @@ int cmd_pack(int argc, char** argv) {
     casvfs::IngestOptions opts{};
     std::string channel;
     bool has_version = false;
-    bool has_prev_version = false;
+    bool pack_only = false;
+    bool custom_tag = false, custom_tail = false, custom_compact = false;
+    std::string key_order, carry_locked, source_digests, previous_digests;
+    bool release_flags = false;
     uint32_t prev_version = 0;
     bool has_salt = false;
     std::string file_list_path;
@@ -737,7 +838,36 @@ int cmd_pack(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--in") {
+        if (a == "--no-patch" || a.rfind("--patch", 0) == 0 || a == "--no-patch-rollup" ||
+            a == "--allow-salt-change" || a == "--reuse-same-version") release_flags = true;
+        if (a == "--pack-only") {
+            pack_only = true;
+        } else if (a == "--reuse-manifest" || a == "--pool-manifest") {
+            const char* v = need_val(); if (!v) return 1;
+            auto& sources = a == "--reuse-manifest" ? opts.previous_manifests : opts.shared_pool_manifests;
+            if (!load_manifest_or_explain(v, sources.emplace_back())) return 1;
+        } else if (a == "--source-digests" || a == "--previous-digests") {
+            const char* v = need_val(); if (!v || !*v) return 1;
+            (a == "--source-digests" ? source_digests : previous_digests) = v;
+        } else if (a == "--default-tag" || a == "--no-default-tag") {
+            const char* v = a == "--default-tag" ? need_val() : "";
+            if (!v) return 1;
+            opts.default_tag = v;
+            custom_tag = true;
+        } else if (a == "--key-order" || a == "--carry-locked") {
+            const char* v = need_val(); if (!v || !*v) return 1;
+            (a == "--key-order" ? key_order : carry_locked) = v;
+        } else if (a == "--append-to-tail") {
+            const char* v = need_val(); if (!v) return 1;
+            if (std::string(v) != "true" && std::string(v) != "false") {
+                std::cerr << "--append-to-tail expects true or false\n";
+                return 1;
+            }
+            custom_tail = true;
+            opts.append_to_tail = std::string(v) == "true";
+        } else if (a == "--allow-empty") {
+            opts.allow_empty_input = true;
+        } else if (a == "--in") {
             const char* v = need_val(); if (!v) return 1;
             opts.input_dirs.emplace_back(v);
         } else if (a == "--out") {
@@ -771,7 +901,7 @@ int cmd_pack(int argc, char** argv) {
                 std::cerr << "Invalid --prev-version (expected an integer >= 1): " << val << "\n";
                 return 1;
             }
-            has_prev_version = true;
+            release_flags = true;
         } else if (a == "--salt-id") {
             const char* v = need_val(); if (!v) return 1;
             if (!parse_u32(v, opts.salt_id)) { std::cerr << "Invalid --salt-id: " << v << "\n"; return 1; }
@@ -831,6 +961,7 @@ int cmd_pack(int argc, char** argv) {
             const char* v = need_val(); if (!v) return 1;
             opts.prev_pack_dir = v;
         } else if (a == "--compact-dead-ratio") {
+            custom_compact = true;
             const char* v = need_val(); if (!v) return 1;
             if (!parse_double(v, opts.compact_dead_ratio)) {
                 std::cerr << "Invalid --compact-dead-ratio: " << v << "\n";
@@ -950,26 +1081,63 @@ int cmd_pack(int argc, char** argv) {
         }
     }
 
+    // A standalone pack can carry locked shards without any keys. build_pack
+    // checks the key for each newly supplied file.
     if (opts.input_dirs.empty() || opts.output_dir.empty() || !has_version ||
-        (opts.enable_encryption && (!has_salt || opts.envelope_keys.empty()))) {
-        std::cerr << "Missing required arguments (--in, --out, --version, and for encryption --salt and --key)\n\n";
+        (opts.enable_encryption && (!has_salt || (!pack_only && opts.envelope_keys.empty())))) {
+        std::cerr << "Missing required arguments (--in, --out, --version, and for encryption --salt and keys for new files)\n\n";
         print_pack_help(std::cerr, argv[0]);
         return 1;
     }
 
     std::string err;
     const casvfs::PathLayout base_layout = opts.path_layout;
-    if (!casvfs::validate_layout(base_layout, err)) {
-        std::cerr << "Invalid path layout: " << err << "\n";
-        return 1;
+    if (pack_only) {
+        if (release_flags || !channel.empty() || !opts.meta_dir.empty()) {
+            std::cerr << "--pack-only cannot use release options; use --reuse-manifest for history\n";
+            return 1;
+        }
+        if ((!source_digests.empty() || !previous_digests.empty()) &&
+            (opts.previous_manifests.empty() || previous_digests.empty() ||
+             (source_digests.empty() && file_list_path.empty()))) {
+            std::cerr << "Digest reuse requires --reuse-manifest, --previous-digests and "
+                         "--source-digests or --file-list\n";
+            return 1;
+        }
+        if (!custom_tag) opts.default_tag.clear();
+        if (!custom_tail) opts.append_to_tail = false;
+        if (!custom_compact) opts.compact_dead_ratio = 0;
+        opts.allow_empty_input = true;
+        if (key_order.empty()) key_order = "input";
+        if (carry_locked.empty()) carry_locked = "none";
+    } else {
+        if (!opts.previous_manifests.empty() || !opts.shared_pool_manifests.empty() ||
+            !source_digests.empty() || !previous_digests.empty()) {
+            std::cerr << "Explicit manifest sources and digest files require --pack-only\n";
+            return 1;
+        }
+        if (!casvfs::validate_layout(base_layout, err) ||
+            !casvfs::apply_channel_to_layout(opts.path_layout, channel, err) ||
+            !casvfs::validate_layout(opts.path_layout, err)) {
+            std::cerr << "Invalid path layout or channel: " << err << "\n";
+            return 1;
+        }
     }
-    if (!casvfs::apply_channel_to_layout(opts.path_layout, channel, err)) {
-        std::cerr << "Invalid channel: " << err << "\n";
-        return 1;
+    if (key_order == "input") opts.key_order = {};
+    else if (key_order == "numeric") opts.key_order = [](uint32_t id) { return id; };
+    else if (!key_order.empty() && key_order != "legacy") {
+        std::map<uint32_t, uint32_t> ranks;
+        if (!parse_key_list(key_order, ranks)) return 1;
+        opts.key_order = [ranks](uint32_t id) -> uint64_t {
+            const auto it = ranks.find(id);
+            return it == ranks.end() ? ranks.size() : it->second;
+        };
     }
-    if (!casvfs::validate_layout(opts.path_layout, err)) {
-        std::cerr << "Invalid path layout: " << err << "\n";
-        return 1;
+    if (carry_locked == "none") opts.carry_locked_key = {};
+    else if (!carry_locked.empty() && carry_locked != "all") {
+        std::map<uint32_t, uint32_t> allowed;
+        if (!parse_key_list(carry_locked, allowed)) return 1;
+        opts.carry_locked_key = [allowed](uint32_t id) { return allowed.count(id) != 0; };
     }
 
     // --file-list turns the run into a strict whitelist: --in becomes only the root
@@ -1022,272 +1190,278 @@ int cmd_pack(int argc, char** argv) {
         return 1;
     }
 
-    // Auto-discover THIS channel's existing releases (meta_dir first, then output_dir), enforce
-    // the DAG leaf gate, and load the predecessor chain into opts.previous_manifests:
-    //   - With --prev-version <P>: P must be > 0, < opts.version, and exist in this channel;
-    //     loads P + its retained_versions ancestors (never mixing old opts.version into the chain).
-    //   - Without --prev-version: defaults to max_ver (linear mode: rejects opts.version < max_ver).
-    //   - In both modes: any downstream release depending on opts.version (or any corrupt release
-    //     index in this channel) rejects the pack; overwriting an existing leaf still requires
-    //     explicit --reuse-same-version.
-    const std::string eff_meta = opts.meta_dir.empty() ? opts.output_dir : opts.meta_dir;
-    const std::string ch_desc =
-        channel.empty() ? std::string() : (" in channel '" + channel + "'");
-    std::map<uint32_t, std::string> channel_releases;
-    {
-        std::string scan_err;
-        if (!casvfs::detail::scan_channel_release_indexes(opts.meta_dir, opts.output_dir,
-                                                          opts.path_layout, channel_releases,
-                                                          scan_err)) {
-            std::cerr << scan_err << "\n";
-            return 1;
-        }
-
-        if (has_prev_version) {
-            if (prev_version >= opts.version) {
-                std::cerr << "Invalid --prev-version " << prev_version << ch_desc
-                          << ": must be strictly less than --version " << opts.version << "\n";
-                return 1;
-            }
-            if (channel_releases.find(prev_version) == channel_releases.end()) {
-                std::cerr << "Cannot pack v" << opts.version << ch_desc
-                          << ": --prev-version v" << prev_version << " ("
-                          << casvfs::release_rel_path(opts.path_layout, prev_version)
-                          << ") does not exist in " << eff_meta << "\n";
-                return 1;
-            }
-        }
-
+    if (!pack_only) {
+        const bool has_prev_version = prev_version != 0;
+        // Auto-discover THIS channel's existing releases (meta_dir first, then output_dir), enforce
+        // the DAG leaf gate, and load the predecessor chain into opts.previous_manifests:
+        //   - With --prev-version <P>: P must be > 0, < opts.version, and exist in this channel;
+        //     loads P + its retained_versions ancestors (never mixing old opts.version into the chain).
+        //   - Without --prev-version: defaults to max_ver (linear mode: rejects opts.version < max_ver).
+        //   - In both modes: any downstream release depending on opts.version (or any corrupt release
+        //     index in this channel) rejects the pack; overwriting an existing leaf still requires
+        //     explicit --reuse-same-version.
+        const std::string eff_meta = opts.meta_dir.empty() ? opts.output_dir : opts.meta_dir;
+        const std::string ch_desc =
+            channel.empty() ? std::string() : (" in channel '" + channel + "'");
+        std::map<uint32_t, std::string> channel_releases;
         {
-            std::vector<uint32_t> dependents;
-            std::string dep_err;
-            if (!casvfs::detail::find_downstream_dependents(channel_releases, opts.version,
-                                                            dependents, dep_err)) {
-                std::cerr << dep_err << "\n";
+            std::string scan_err;
+            if (!casvfs::detail::scan_channel_release_indexes(opts.meta_dir, opts.output_dir,
+                                                              opts.path_layout, channel_releases,
+                                                              scan_err)) {
+                std::cerr << scan_err << "\n";
                 return 1;
             }
-            if (!dependents.empty()) {
-                std::cerr << "Cannot pack v" << opts.version << ch_desc
-                          << ": downstream release(s) "
-                          << casvfs::detail::format_dependent_versions(dependents)
-                          << " depend on it in " << eff_meta << ".\n"
-                          << "Re-packing a referenced version would invalidate the patches and\n"
-                          << "retention chains that descend from it.\n";
+
+            if (has_prev_version) {
+                if (prev_version >= opts.version) {
+                    std::cerr << "Invalid --prev-version " << prev_version << ch_desc
+                              << ": must be strictly less than --version " << opts.version << "\n";
+                    return 1;
+                }
+                if (channel_releases.find(prev_version) == channel_releases.end()) {
+                    std::cerr << "Cannot pack v" << opts.version << ch_desc
+                              << ": --prev-version v" << prev_version << " ("
+                              << casvfs::release_rel_path(opts.path_layout, prev_version)
+                              << ") does not exist in " << eff_meta << "\n";
+                    return 1;
+                }
+            }
+
+            {
+                std::vector<uint32_t> dependents;
+                std::string dep_err;
+                if (!casvfs::detail::find_downstream_dependents(channel_releases, opts.version,
+                                                                dependents, dep_err)) {
+                    std::cerr << dep_err << "\n";
+                    return 1;
+                }
+                if (!dependents.empty()) {
+                    std::cerr << "Cannot pack v" << opts.version << ch_desc
+                              << ": downstream release(s) "
+                              << casvfs::detail::format_dependent_versions(dependents)
+                              << " depend on it in " << eff_meta << ".\n"
+                              << "Re-packing a referenced version would invalidate the patches and\n"
+                              << "retention chains that descend from it.\n";
+                    return 1;
+                }
+            }
+
+            if (channel_releases.find(opts.version) != channel_releases.end() &&
+                !opts.reuse_same_version) {
+                std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << opts.version
+                          << " already exists in " << eff_meta << ".\n"
+                          << "Pass --reuse-same-version to repack v" << opts.version
+                          << " as a development checkpoint, or bump --version.\n";
                 return 1;
+            }
+
+            if (has_prev_version) {
+                const std::string& prev_rel_path = channel_releases.at(prev_version);
+                casvfs::detail::ReleaseIndexData prev_idx{};
+                std::string idx_err;
+                if (!casvfs::detail::read_release_index(prev_rel_path, prev_idx, &idx_err)) {
+                    std::cerr << "Cannot read previous release index " << prev_rel_path << ": "
+                              << idx_err << "\n";
+                    return 1;
+                }
+                if (prev_idx.version != prev_version) {
+                    std::cerr << "Release index " << prev_rel_path << " declares version "
+                              << prev_idx.version << ", expected " << prev_version << "\n";
+                    return 1;
+                }
+                const std::string prev_manifest = casvfs::join_layout_path(
+                    opts.output_dir,
+                    casvfs::manifest_rel_path(opts.path_layout,
+                                              casvfs::hash32_to_pack_hash16(prev_idx.manifest_blake3)));
+                std::set<std::string> seen;
+                if (!casvfs::load_previous_manifest_chain(prev_manifest, opts.previous_manifests, err,
+                                                          opts.meta_dir, &seen, opts.path_layout)) {
+                    std::cerr << err << "\n";
+                    return 1;
+                }
+            } else if (!channel_releases.empty()) {
+                const uint32_t max_ver = channel_releases.rbegin()->first;
+                const std::string& max_rel_path = channel_releases.rbegin()->second;
+
+                if (opts.version < max_ver) {
+                    std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << max_ver
+                              << " already exists in " << eff_meta << " and is newer.\n"
+                              << "Pass --prev-version <P> (with P < " << opts.version
+                              << ") to pack a parallel branch or hotfix, or bump --version past v"
+                              << max_ver << ".\n";
+                    return 1;
+                }
+
+                casvfs::detail::ReleaseIndexData max_idx{};
+                std::string idx_err;
+                if (!casvfs::detail::read_release_index(max_rel_path, max_idx, &idx_err)) {
+                    std::cerr << "Cannot read latest release index " << max_rel_path << ": "
+                              << idx_err << "\n";
+                    return 1;
+                }
+                if (max_idx.version != max_ver) {
+                    std::cerr << "Release index " << max_rel_path << " declares version "
+                              << max_idx.version << ", expected " << max_ver << "\n";
+                    return 1;
+                }
+                const std::string max_manifest = casvfs::join_layout_path(
+                    opts.output_dir,
+                    casvfs::manifest_rel_path(opts.path_layout,
+                                              casvfs::hash32_to_pack_hash16(max_idx.manifest_blake3)));
+                std::set<std::string> seen;
+                if (!casvfs::load_previous_manifest_chain(max_manifest, opts.previous_manifests, err,
+                                                          opts.meta_dir, &seen, opts.path_layout)) {
+                    std::cerr << err << "\n";
+                    return 1;
+                }
             }
         }
 
-        if (channel_releases.find(opts.version) != channel_releases.end() &&
-            !opts.reuse_same_version) {
-            std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << opts.version
-                      << " already exists in " << eff_meta << ".\n"
-                      << "Pass --reuse-same-version to repack v" << opts.version
-                      << " as a development checkpoint, or bump --version.\n";
-            return 1;
+        // Populate the read-only CAS dedup pool (`opts.shared_pool_manifests`) with:
+        //   1. THIS channel's existing releases NOT in `opts.previous_manifests` (prior same-version
+        //      manifest when reparenting/repacking with explicit --prev-version, plus sibling branches);
+        //   2. OTHER channels' latest releases (when `base_layout.release` contains `<channel>`).
+        // Strictly read-only: never pollutes patch chains, base_version, or retained_versions.
+        {
+            std::set<casvfs::Hash32> loaded_pool_hashes;
+            auto try_load_pool_manifest = [&](const std::string& rel_full, uint32_t expected_ver,
+                                              const casvfs::PathLayout& man_layout,
+                                              const char* kind_label) {
+                casvfs::detail::ReleaseIndexData idx{};
+                std::string idx_err;
+                if (!casvfs::detail::read_release_index(rel_full, idx, &idx_err) ||
+                    idx.version != expected_ver) {
+                    std::cerr << "warning: skipping unreadable " << kind_label << " release "
+                              << rel_full << " for shared CAS pool"
+                              << (idx_err.empty() ? "" : (": " + idx_err)) << "\n";
+                    return;
+                }
+                if (!loaded_pool_hashes.insert(idx.manifest_blake3).second) return;
+
+                const std::string man_rel = casvfs::manifest_rel_path(
+                    man_layout, casvfs::hash32_to_pack_hash16(idx.manifest_blake3));
+                const std::string man_full = casvfs::join_layout_path(opts.output_dir, man_rel);
+                std::error_code man_ec;
+                if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(man_full), man_ec) || man_ec) {
+                    std::cerr << "warning: " << kind_label
+                              << " manifest missing on disk, skipping for shared pool: " << man_full
+                              << "\n";
+                    return;
+                }
+                casvfs::Hash32 got_hash{};
+                uint64_t got_size = 0;
+                std::string hash_err;
+                if (!stream_blake3_file(man_full, got_hash, got_size, hash_err) ||
+                    got_size != idx.manifest_bytes || got_hash != idx.manifest_blake3) {
+                    std::cerr << "warning: " << kind_label
+                              << " manifest BLAKE3 mismatch, skipping for shared pool: " << man_full
+                              << "\n";
+                    return;
+                }
+                casvfs::Manifest sm{};
+                if (!casvfs::load_manifest_file(man_full, sm)) {
+                    std::cerr << "warning: cannot deserialize " << kind_label
+                              << " manifest, skipping for shared pool: " << man_full << "\n";
+                    return;
+                }
+                opts.shared_pool_manifests.push_back(std::move(sm));
+            };
+
+            // 1. Same-channel releases outside opts.previous_manifests (old opts.version first, then
+            //    sibling branches newest-first).
+            if (!channel_releases.empty()) {
+                std::set<uint32_t> prev_versions;
+                for (const auto& pm : opts.previous_manifests) {
+                    prev_versions.insert(pm.version);
+                }
+                const auto self_it = channel_releases.find(opts.version);
+                if (self_it != channel_releases.end() && prev_versions.count(opts.version) == 0) {
+                    try_load_pool_manifest(self_it->second, self_it->first, opts.path_layout,
+                                           "previous same-version");
+                }
+                for (auto it = channel_releases.rbegin(); it != channel_releases.rend(); ++it) {
+                    if (it->first == opts.version) continue;
+                    if (prev_versions.count(it->first) != 0) continue;
+                    try_load_pool_manifest(it->second, it->first, opts.path_layout, "sibling-branch");
+                }
+            }
+
+            // 2. Other channels' latest active releases.
+            if (casvfs::detail::template_has_placeholder(base_layout.release, "channel")) {
+                std::map<std::string, std::map<uint32_t, std::string>> other_releases;
+                std::vector<std::string> scan_dirs;
+                if (!opts.meta_dir.empty()) scan_dirs.push_back(opts.meta_dir);
+                if (opts.output_dir != opts.meta_dir) scan_dirs.push_back(opts.output_dir);
+
+                for (const std::string& rdir : scan_dirs) {
+                    std::vector<casvfs::ChannelScannedFile> found;
+                    std::string scan_err;
+                    if (!casvfs::scan_layout_files_with_channels(rdir, base_layout.release, found,
+                                                                 scan_err)) {
+                        std::cerr << "warning: failed scanning sibling channels in " << rdir << ": "
+                                  << scan_err << "\n";
+                        continue;
+                    }
+                    for (const auto& entry : found) {
+                        if (entry.channel == channel) continue;
+                        const casvfs::PathLayout ch_layout =
+                            casvfs::apply_channel_to_layout(base_layout, entry.channel);
+                        uint32_t v = 0;
+                        if (!casvfs::parse_release_rel_path(ch_layout, entry.rel, v)) continue;
+                        other_releases[entry.channel].emplace(v, entry.full);
+                    }
+                }
+
+                for (const auto& ch_kv : other_releases) {
+                    if (ch_kv.second.empty()) continue;
+                    const uint32_t latest_ver = ch_kv.second.rbegin()->first;
+                    const std::string& rel_full = ch_kv.second.rbegin()->second;
+                    try_load_pool_manifest(rel_full, latest_ver, base_layout, "sibling");
+                }
+            }
         }
 
-        if (has_prev_version) {
-            const std::string& prev_rel_path = channel_releases.at(prev_version);
-            casvfs::detail::ReleaseIndexData prev_idx{};
-            std::string idx_err;
-            if (!casvfs::detail::read_release_index(prev_rel_path, prev_idx, &idx_err)) {
-                std::cerr << "Cannot read previous release index " << prev_rel_path << ": "
-                          << idx_err << "\n";
-                return 1;
-            }
-            if (prev_idx.version != prev_version) {
-                std::cerr << "Release index " << prev_rel_path << " declares version "
-                          << prev_idx.version << ", expected " << prev_version << "\n";
-                return 1;
-            }
-            const std::string prev_manifest = casvfs::join_layout_path(
-                opts.output_dir,
-                casvfs::manifest_rel_path(opts.path_layout,
-                                          casvfs::hash32_to_pack_hash16(prev_idx.manifest_blake3)));
-            std::set<std::string> seen;
-            if (!casvfs::load_previous_manifest_chain(prev_manifest, opts.previous_manifests, err,
-                                                      opts.meta_dir, &seen, opts.path_layout)) {
-                std::cerr << err << "\n";
-                return 1;
-            }
-        } else if (!channel_releases.empty()) {
-            const uint32_t max_ver = channel_releases.rbegin()->first;
-            const std::string& max_rel_path = channel_releases.rbegin()->second;
-
-            if (opts.version < max_ver) {
-                std::cerr << "Cannot pack v" << opts.version << ch_desc << ": v" << max_ver
-                          << " already exists in " << eff_meta << " and is newer.\n"
-                          << "Pass --prev-version <P> (with P < " << opts.version
-                          << ") to pack a parallel branch or hotfix, or bump --version past v"
-                          << max_ver << ".\n";
-                return 1;
-            }
-
-            casvfs::detail::ReleaseIndexData max_idx{};
-            std::string idx_err;
-            if (!casvfs::detail::read_release_index(max_rel_path, max_idx, &idx_err)) {
-                std::cerr << "Cannot read latest release index " << max_rel_path << ": "
-                          << idx_err << "\n";
-                return 1;
-            }
-            if (max_idx.version != max_ver) {
-                std::cerr << "Release index " << max_rel_path << " declares version "
-                          << max_idx.version << ", expected " << max_ver << "\n";
-                return 1;
-            }
-            const std::string max_manifest = casvfs::join_layout_path(
-                opts.output_dir,
-                casvfs::manifest_rel_path(opts.path_layout,
-                                          casvfs::hash32_to_pack_hash16(max_idx.manifest_blake3)));
-            std::set<std::string> seen;
-            if (!casvfs::load_previous_manifest_chain(max_manifest, opts.previous_manifests, err,
-                                                      opts.meta_dir, &seen, opts.path_layout)) {
-                std::cerr << err << "\n";
-                return 1;
-            }
-        }
-    }
-
-    // Populate the read-only CAS dedup pool (`opts.shared_pool_manifests`) with:
-    //   1. THIS channel's existing releases NOT in `opts.previous_manifests` (prior same-version
-    //      manifest when reparenting/repacking with explicit --prev-version, plus sibling branches);
-    //   2. OTHER channels' latest releases (when `base_layout.release` contains `<channel>`).
-    // Strictly read-only: never pollutes patch chains, base_version, or retained_versions.
-    {
-        std::set<casvfs::Hash32> loaded_pool_hashes;
-        auto try_load_pool_manifest = [&](const std::string& rel_full, uint32_t expected_ver,
-                                          const casvfs::PathLayout& man_layout,
-                                          const char* kind_label) {
-            casvfs::detail::ReleaseIndexData idx{};
-            std::string idx_err;
-            if (!casvfs::detail::read_release_index(rel_full, idx, &idx_err) ||
-                idx.version != expected_ver) {
-                std::cerr << "warning: skipping unreadable " << kind_label << " release "
-                          << rel_full << " for shared CAS pool"
-                          << (idx_err.empty() ? "" : (": " + idx_err)) << "\n";
-                return;
-            }
-            if (!loaded_pool_hashes.insert(idx.manifest_blake3).second) return;
-
-            const std::string man_rel = casvfs::manifest_rel_path(
-                man_layout, casvfs::hash32_to_pack_hash16(idx.manifest_blake3));
-            const std::string man_full = casvfs::join_layout_path(opts.output_dir, man_rel);
-            std::error_code man_ec;
-            if (!fs::is_regular_file(casvfs::fsutf8::path_from_utf8(man_full), man_ec) || man_ec) {
-                std::cerr << "warning: " << kind_label
-                          << " manifest missing on disk, skipping for shared pool: " << man_full
-                          << "\n";
-                return;
-            }
-            casvfs::Hash32 got_hash{};
-            uint64_t got_size = 0;
-            std::string hash_err;
-            if (!stream_blake3_file(man_full, got_hash, got_size, hash_err) ||
-                got_size != idx.manifest_bytes || got_hash != idx.manifest_blake3) {
-                std::cerr << "warning: " << kind_label
-                          << " manifest BLAKE3 mismatch, skipping for shared pool: " << man_full
-                          << "\n";
-                return;
-            }
-            casvfs::Manifest sm{};
-            if (!casvfs::load_manifest_file(man_full, sm)) {
-                std::cerr << "warning: cannot deserialize " << kind_label
-                          << " manifest, skipping for shared pool: " << man_full << "\n";
-                return;
-            }
-            opts.shared_pool_manifests.push_back(std::move(sm));
-        };
-
-        // 1. Same-channel releases outside opts.previous_manifests (old opts.version first, then
-        //    sibling branches newest-first).
-        if (!channel_releases.empty()) {
-            std::set<uint32_t> prev_versions;
+        // Digests of the newest previous release of THIS channel, so an unchanged file can be carried
+        // over instead of re-read. Missing or malformed is not an error: the sidecar only accelerates.
+        if (!opts.source_digests.empty() && !opts.previous_manifests.empty()) {
+            uint32_t newest_version = 0;
             for (const auto& pm : opts.previous_manifests) {
-                prev_versions.insert(pm.version);
+                if (!opts.reuse_same_version && pm.version == opts.version) continue;
+                newest_version = std::max(newest_version, pm.version);
             }
-            const auto self_it = channel_releases.find(opts.version);
-            if (self_it != channel_releases.end() && prev_versions.count(opts.version) == 0) {
-                try_load_pool_manifest(self_it->second, self_it->first, opts.path_layout,
-                                       "previous same-version");
-            }
-            for (auto it = channel_releases.rbegin(); it != channel_releases.rend(); ++it) {
-                if (it->first == opts.version) continue;
-                if (prev_versions.count(it->first) != 0) continue;
-                try_load_pool_manifest(it->second, it->first, opts.path_layout, "sibling-branch");
-            }
-        }
-
-        // 2. Other channels' latest active releases.
-        if (casvfs::detail::template_has_placeholder(base_layout.release, "channel")) {
-            std::map<std::string, std::map<uint32_t, std::string>> other_releases;
-            std::vector<std::string> scan_dirs;
-            if (!opts.meta_dir.empty()) scan_dirs.push_back(opts.meta_dir);
-            if (opts.output_dir != opts.meta_dir) scan_dirs.push_back(opts.output_dir);
-
-            for (const std::string& rdir : scan_dirs) {
-                std::vector<casvfs::ChannelScannedFile> found;
-                std::string scan_err;
-                if (!casvfs::scan_layout_files_with_channels(rdir, base_layout.release, found,
-                                                             scan_err)) {
-                    std::cerr << "warning: failed scanning sibling channels in " << rdir << ": "
-                              << scan_err << "\n";
-                    continue;
+            const auto release = channel_releases.find(newest_version);
+            if (release != channel_releases.end()) {
+                // A missing cache after an interrupted repack must not fall back to
+                // another metadata root's digests for the same version number.
+                const auto rel = casvfs::release_rel_path(opts.path_layout, newest_version);
+                const std::string zst_rel = casvfs::md5_sidecar_rel_path(opts.path_layout, newest_version);
+                std::string side;
+                for (const auto& dir : {eff_meta, opts.output_dir}) {
+                    if (casvfs::fsutf8::path_from_utf8(casvfs::join_layout_path(dir, rel)) !=
+                        casvfs::fsutf8::path_from_utf8(release->second)) continue;
+                    std::error_code sec;
+                    const std::string zst_cand = casvfs::join_layout_path(dir, zst_rel);
+                    if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(zst_cand), sec)) {
+                        side = zst_cand;
+                    }
+                    break;
                 }
-                for (const auto& entry : found) {
-                    if (entry.channel == channel) continue;
-                    const casvfs::PathLayout ch_layout =
-                        casvfs::apply_channel_to_layout(base_layout, entry.channel);
-                    uint32_t v = 0;
-                    if (!casvfs::parse_release_rel_path(ch_layout, entry.rel, v)) continue;
-                    other_releases[entry.channel].emplace(v, entry.full);
-                }
-            }
-
-            for (const auto& ch_kv : other_releases) {
-                if (ch_kv.second.empty()) continue;
-                const uint32_t latest_ver = ch_kv.second.rbegin()->first;
-                const std::string& rel_full = ch_kv.second.rbegin()->second;
-                try_load_pool_manifest(rel_full, latest_ver, base_layout, "sibling");
-            }
-        }
-    }
-
-    // Digests of the newest previous release of THIS channel, so an unchanged file can be carried
-    // over instead of re-read. Missing or malformed is not an error: the sidecar only accelerates.
-    if (!opts.source_digests.empty() && !opts.previous_manifests.empty()) {
-        uint32_t newest_version = 0;
-        for (const auto& pm : opts.previous_manifests) {
-            if (!opts.reuse_same_version && pm.version == opts.version) continue;
-            newest_version = std::max(newest_version, pm.version);
-        }
-        const auto release = channel_releases.find(newest_version);
-        if (release != channel_releases.end()) {
-            // A missing cache after an interrupted repack must not fall back to
-            // another metadata root's digests for the same version number.
-            const auto rel = casvfs::release_rel_path(opts.path_layout, newest_version);
-            const std::string zst_rel = casvfs::md5_sidecar_rel_path(opts.path_layout, newest_version);
-            std::string side;
-            for (const auto& dir : {eff_meta, opts.output_dir}) {
-                if (casvfs::fsutf8::path_from_utf8(casvfs::join_layout_path(dir, rel)) !=
-                    casvfs::fsutf8::path_from_utf8(release->second)) continue;
-                std::error_code sec;
-                const std::string zst_cand = casvfs::join_layout_path(dir, zst_rel);
-                if (fs::is_regular_file(casvfs::fsutf8::path_from_utf8(zst_cand), sec)) {
-                    side = zst_cand;
-                }
-                break;
-            }
-            if (!side.empty()) {
-                const long loaded = casvfs::read_digest_sidecar(side, opts.previous_digests);
-                if (loaded < 0) {
-                    std::cerr << "warning: digest sidecar is unreadable: " << side
-                              << " (packing every file in full)\n";
-                    opts.previous_digests.clear();
-                } else if (loaded > 0) {
-                    std::cout << "Previous digests: " << loaded << " from " << side << "\n";
+                if (!side.empty()) {
+                    const long loaded = casvfs::read_digest_sidecar(side, opts.previous_digests);
+                    if (loaded < 0) {
+                        std::cerr << "warning: digest sidecar is unreadable: " << side
+                                  << " (packing every file in full)\n";
+                        opts.previous_digests.clear();
+                    } else if (loaded > 0) {
+                        std::cout << "Previous digests: " << loaded << " from " << side << "\n";
+                    }
                 }
             }
         }
+    } else if (!previous_digests.empty()) {
+        if (!read_pack_digests(previous_digests, opts.previous_digests) ||
+            (!source_digests.empty() && !read_pack_digests(source_digests, opts.source_digests))) return 1;
     }
 
     // The content transform is an optional plugin that sits next to this executable. Its absence
@@ -1337,7 +1511,8 @@ int cmd_pack(int argc, char** argv) {
     casvfs::IngestReport rep{};
     cli_progress::PackReporter reporter;
     opts.on_progress = std::ref(reporter);
-    const bool ingested = casvfs::run_ingest(opts, rep, err);
+    const bool ingested = pack_only ? casvfs::build_pack(opts, rep, err)
+                                    : casvfs::run_ingest(opts, rep, err);
     reporter.finish(); // close the in-place line before the summary
     if (!ingested) {
         std::cerr << "Pack failed: " << err << "\n";
@@ -1348,7 +1523,7 @@ int cmd_pack(int argc, char** argv) {
     if (!channel.empty()) {
         std::cout << "  Channel:         " << channel << "\n";
     }
-    std::cout << "  Release Index:   " << rep.release_index_path << "\n";
+    if (!pack_only) std::cout << "  Release Index:   " << rep.release_index_path << "\n";
     std::cout << "  Manifest:        " << rep.manifest_path << "\n"
               << "  Pack Volumes:    " << rep.pack_paths.size()
               << " (sealed=" << rep.sealed_pack_count
@@ -1377,10 +1552,11 @@ int cmd_pack(int argc, char** argv) {
               << "  Content Hash:    " << casvfs::to_hex(rep.content_hash) << "\n"
               << "  Manifest:        " << rep.manifest_bytes << " bytes, blake3 "
               << casvfs::to_hex(rep.manifest_hash) << "\n";
+    if (pack_only && rep.files_skipped) std::cout << "  Files Reused:    " << rep.files_skipped << "\n";
     if (!rep.patch_path.empty()) {
         std::cout << "  Patch:           " << rep.patch_path << " (" << rep.patch_bytes
                   << " bytes)\n";
-    } else if (!opts.previous_manifests.empty()) {
+    } else if (!pack_only && !opts.previous_manifests.empty()) {
         std::cout << "  Patch:           none\n";
     }
     if (!rep.rollup_patch_path.empty()) {
@@ -1518,38 +1694,76 @@ int cmd_make_patch(int argc, char** argv) {
 // Release targets
 // ---------------------------------------------------------------------------
 //
-// A release on disk is one file: manifest_vNNNN.bin. Every command that takes --manifest loads it
-// through here, so a file that is not a valid manifest is refused in one place.
+// Seed choice belongs to the CLI. Preview operations never replace the startup manifest.
 
-// Fetches one (pack_hash, offset, len) slice from the local CDN directory.
-bool read_cdn_slice(const std::string& cdn_dir, const casvfs::PathLayout& layout,
-                    const casvfs::PackHash16& pack_hash,
-                    uint64_t offset, uint32_t len, std::vector<uint8_t>& out) {
-    const std::string pack = cdn_pack_path(cdn_dir, layout, pack_hash);
-    std::ifstream ifs(casvfs::fsutf8::path_from_utf8(pack), std::ios::binary);
-    if (!ifs) {
-        std::cerr << "Failed to open local CDN pack: " << pack << "\n";
-        return false;
-    }
-    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    out.resize(len);
-    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(len));
-    if (ifs.gcount() != static_cast<std::streamsize>(len)) {
-        std::cerr << "Short read from " << pack << " at " << offset << " (" << len << " bytes)\n";
-        return false;
-    }
-    return true;
-}
+enum class SeedPolicy { Auto, Writable, Chunks };
+enum class SeedAdoption { Skip, Preview, Install };
+enum class Action { None, Activate, Mount, Persist, ActivatePersist };
 
-// The options `plan` and `sync` share: what to plan against, how to narrow it, and where the keys
-// come from. Each command used to have its own copy of this loop, so every new selector - the
-// --locked-key-id addition is the most recent - had to be written twice and kept in step by hand.
-struct TargetArgs {
+struct SeedOptions {
     std::string seed_dir;
-    // sync only: mount the release once its chunks are on disk. Off by default because mounting is
-    // a decision - a client that downloads a tag at a time is not finished when the first one
-    // lands, and switching then would serve a half-present release.
-    bool activate_after = false;
+    SeedPolicy policy = SeedPolicy::Auto;
+
+    ArgOutcome consume(int argc, char** argv, int& i) {
+        const std::string a = argv[i];
+        if (a != "--seed" && a != "--seed-dir" && a != "--seed-policy") return ArgOutcome::not_mine;
+        if (i + 1 == argc || !*argv[i + 1]) {
+            std::cerr << "Missing value for " << a << "\n";
+            return ArgOutcome::bad_value;
+        }
+        const std::string v = argv[++i];
+        if (a != "--seed-policy") seed_dir = v;
+        else if (v == "auto") policy = SeedPolicy::Auto;
+        else if (v == "writable") policy = SeedPolicy::Writable;
+        else if (v == "chunks") policy = SeedPolicy::Chunks;
+        else {
+            std::cerr << "--seed-policy expects auto, writable or chunks\n";
+            return ArgOutcome::bad_value;
+        }
+        return ArgOutcome::consumed;
+    }
+
+    casvfs::VfsConfig config(const std::string& store) const {
+        casvfs::VfsConfig cfg{};
+        cfg.storage_dir = store;
+        cfg.seed_dir = seed_dir;
+        cfg.seed_chunks_only = policy == SeedPolicy::Chunks;
+        return cfg;
+    }
+
+    bool start(casvfs::CasVfs& vfs, SeedAdoption adoption) const {
+        std::string why;
+        if (!vfs.init(&why)) {
+            std::cerr << "Failed to initialize local store: " << why << "\n";
+            return false;
+        }
+        if (adoption == SeedAdoption::Skip || seed_dir.empty() || policy != SeedPolicy::Auto) return true;
+        // Mirror the original storefront policy. A fresh store already falls back to
+        // the seed. Only replace an existing writable manifest on a takeover.
+        std::error_code ec;
+        const auto store = casvfs::fsutf8::path_from_utf8(vfs.store().root_dir());
+        if (!fs::exists(store / "current_manifest.bin", ec) && !ec) return true;
+        const auto name = casvfs::fsutf8::path_from_utf8(seed_dir) / "current_manifest.bin";
+        if (!fs::exists(name, ec) && !ec) return true;
+        const auto seed = vfs.seed_target();
+        if (!seed.base.version) {
+            std::cerr << "Cannot load seed manifest in " << seed_dir << "\n";
+            return false;
+        }
+        if (seed.base.version <= vfs.current_version() && !vfs.seed_binding_changed()) return true;
+        const bool ok = adoption == SeedAdoption::Install ? vfs.activate_target_persist(seed, &why)
+                                                          : vfs.mount_target(seed, &why);
+        if (ok) return true;
+        std::cerr << "Cannot select seed: " << why << "\n";
+        return false;
+    }
+};
+
+struct TargetArgs : SeedOptions {
+    Action action = Action::None;
+    bool allow_locked = false;
+    bool from_seed = false;
+    casvfs::ExternalRule external{};
     // sync only: draw the download in progress. A first install is tens of gigabytes, which is a
     // long time to spend looking at nothing.
     bool show_progress = false;
@@ -1563,6 +1777,85 @@ struct TargetArgs {
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     casvfs::SyncPlanOptions                         plan_opts{};
     casvfs::PathLayout                              path_layout{};
+
+    bool has_target() const { return from_seed || !manifest_path.empty() || !patch_paths.empty(); }
+
+    bool validate() {
+        if (from_seed && (seed_dir.empty() || !manifest_path.empty())) {
+            std::cerr << "--from-seed requires --seed and excludes --manifest\n";
+            return false;
+        }
+        if (external.storage == casvfs::ExternalStorage::Both && external.empty()) {
+            std::cerr << "--storage both needs --external-path-glob or --external-tag-glob\n";
+            return false;
+        }
+        std::string err;
+        if (!casvfs::validate_layout(path_layout, err) ||
+            !casvfs::apply_channel_to_layout(path_layout, channel, err) ||
+            !casvfs::validate_layout(path_layout, err)) {
+            std::cerr << "Invalid path layout or channel: " << err << "\n";
+            return false;
+        }
+        return true;
+    }
+
+    bool open(casvfs::CasVfs& vfs, SeedAdoption adoption = SeedAdoption::Preview) const {
+        // A patch without an explicit base still needs the same view as plan.
+        // Neither one-sided mode should install a seed as a side effect.
+        if (action == Action::Mount || action == Action::Persist) adoption = SeedAdoption::Preview;
+        if (from_seed || (adoption == SeedAdoption::Preview && !manifest_path.empty()))
+            adoption = SeedAdoption::Skip;
+        if (!store_dir.empty() && !start(vfs, adoption)) return false;
+        for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+        return true;
+    }
+
+    bool load_target(const casvfs::CasVfs& vfs, casvfs::ReleaseTarget& target) const {
+        if (from_seed) target = vfs.seed_target();
+        else if (manifest_path.empty()) target = vfs.current_target();
+        else if (!load_manifest_arg(manifest_path, cdn_dir, meta_dir, path_layout, target.base)) return false;
+        if (!target.base.version) {
+            std::cerr << (from_seed ? "No readable seed manifest\n" : "No mounted release\n");
+            return false;
+        }
+        for (const auto& path : patch_paths) {
+            casvfs::PatchManifest patch{};
+            if (!casvfs::load_patch_manifest_file(path, patch)) {
+                std::cerr << "Cannot read patch " << path << "\n";
+                return false;
+            }
+            if (patch.base_version != target.tip_version()) {
+                std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
+                          << " but the chain is at v" << target.tip_version() << "\n";
+                return false;
+            }
+            target.patches.push_back(std::move(patch));
+        }
+        return true;
+    }
+
+    bool apply(casvfs::CasVfs& vfs, const casvfs::ReleaseTarget& target, std::string& why) const {
+        if (!allow_locked) {
+            const auto ids = vfs.key_ids();
+            casvfs::Manifest tip;
+            if (!target.patches.empty() && !target.resolve_merged(tip, &why)) return false;
+            const auto& shards = target.patches.empty() ? target.base.shards : tip.shards;
+            if (!shards.empty() && std::none_of(shards.begin(), shards.end(), [&](const auto& sh) {
+                    return sh.key_id == casvfs::kPlainKeyId || std::binary_search(ids.begin(), ids.end(), sh.key_id);
+                })) {
+                why = "no usable envelope key; pass --key or --allow-locked";
+                return false;
+            }
+        }
+        switch (action) {
+            case Action::Mount: return vfs.mount_target(target, &why);
+            case Action::Persist: return vfs.persist_target(target, &why);
+            case Action::ActivatePersist: return vfs.activate_target_persist(target, &why);
+            case Action::Activate: return vfs.activate_target(target, &why);
+            case Action::None: return true;
+        }
+        return false;
+    }
 };
 
 // --tag and --exclude-tag, shared by every command that takes them (plan, sync, activate, gc).
@@ -1611,10 +1904,18 @@ ArgOutcome consume_tag_option(int argc, char** argv, int& i, casvfs::SyncFilter&
 ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     const std::string a = argv[i];
 
+    const std::string cmd = argv[1];
+    const bool sync = cmd == "sync";
+    const bool download = sync || cmd == "plan";
+    const bool activate = cmd == "activate";
+    const auto seed = out.consume(argc, argv, i);
+    if (seed != ArgOutcome::not_mine) return seed;
+
     // --tag / --exclude-tag first: they have their own names and accept both spellings, so they
     // do not fit the plain `a == "--x"` chain below.
     {
-        const ArgOutcome tag = consume_tag_option(argc, argv, i, out.filter);
+        const ArgOutcome tag = download || activate ? consume_tag_option(argc, argv, i, out.filter)
+                                                    : ArgOutcome::not_mine;
         if (tag != ArgOutcome::not_mine) return tag;
     }
     {
@@ -1636,35 +1937,64 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
     if (a == "--store") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.store_dir = v;
-    } else if (a == "--cdn") {
+    } else if (a == "--cdn" || (activate && a == "--out")) {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.cdn_dir = v;
     } else if (a == "--meta-dir") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.meta_dir = v;
-    } else if (a == "--seed") {
-        const char* v = value(); if (!v) return ArgOutcome::bad_value;
-        out.seed_dir = v;
-    } else if (a == "--activate") {
-        out.activate_after = true;
-    } else if (a == "--progress") {
+    } else if (a == "--from-seed") {
+        out.from_seed = true;
+    } else if ((sync || activate) && a == "--allow-locked") {
+        out.allow_locked = true;
+    } else if ((sync && a == "--activate") || ((sync || activate) &&
+               (a == "--mount-only" || a == "--persist-only" || a == "--activate-persist"))) {
+        const auto action = a == "--mount-only" ? Action::Mount :
+                            a == "--persist-only" ? Action::Persist :
+                            a == "--activate-persist" ? Action::ActivatePersist : Action::Activate;
+        if (out.action != Action::None && out.action != action) {
+            std::cerr << "Conflicting activation modes\n";
+            return ArgOutcome::bad_value;
+        }
+        out.action = action;
+    } else if (sync && a == "--progress") {
         out.show_progress = true;
+    } else if ((download || activate) && a == "--select-none") {
+        out.filter = {};
+        out.filter.explicit_selection = true;
+    } else if (download && a == "--storage") {
+        const char* v = value(); if (!v) return ArgOutcome::bad_value;
+        const std::string mode = v;
+        if (mode == "auto") out.external.storage = casvfs::ExternalStorage::Auto;
+        else if (mode == "volume") out.external.storage = casvfs::ExternalStorage::VolumeOnly;
+        else if (mode == "both") out.external.storage = casvfs::ExternalStorage::Both;
+        else {
+            std::cerr << "--storage expects auto, volume or both\n";
+            return ArgOutcome::bad_value;
+        }
+    } else if (download && (a == "--external-path-glob" || a == "--external-tag-glob")) {
+        const char* v = value(); if (!v || !*v) return ArgOutcome::bad_value;
+        (a == "--external-path-glob" ? out.external.path_globs : out.external.tag_globs).emplace_back(v);
     } else if (a == "--manifest") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.manifest_path = v;
     } else if (a == "--patch") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.patch_paths.emplace_back(v);
-    } else if (a == "--locked-key-id") {
-        const char* v = value(); if (!v) return ArgOutcome::bad_value;
-        out.filter.locked_key_ids.push_back(
-            static_cast<uint32_t>(std::strtoul(v, nullptr, 10)));
-    } else if (a == "--file-id") {
+    } else if ((download || activate) && a == "--locked-key-id") {
+        const char* v = value();
+        uint32_t id;
+        if (!v || !parse_u32(v, id) || id == casvfs::kPlainKeyId) {
+            std::cerr << "Invalid --locked-key-id\n";
+            return ArgOutcome::bad_value;
+        }
+        out.filter.locked_key_ids.push_back(id);
+    } else if ((download || activate) && a == "--file-id") {
         const char* v = value();
         uint32_t id;
         if (!parse_file_id(v, id)) return ArgOutcome::bad_value;
         out.filter.file_ids.push_back(id);
-    } else if (a == "--file") {
+    } else if ((download || activate) && a == "--file") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         out.filter.virtual_paths.emplace_back(v);
     } else if (a == "--key") {
@@ -1679,13 +2009,13 @@ ArgOutcome parse_target_option(int argc, char** argv, int& i, TargetArgs& out) {
             return ArgOutcome::bad_value;
         }
         out.keys.emplace_back(kid, k);
-    } else if (a == "--max-gap") {
+    } else if (download && a == "--max-gap") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         if (!parse_u64(v, out.plan_opts.max_gap_bytes)) {
             std::cerr << "Invalid --max-gap\n";
             return ArgOutcome::bad_value;
         }
-    } else if (a == "--max-range") {
+    } else if (download && a == "--max-range") {
         const char* v = value(); if (!v) return ArgOutcome::bad_value;
         if (!parse_u64(v, out.plan_opts.max_range_bytes)) {
             std::cerr << "Invalid --max-range\n";
@@ -1720,131 +2050,35 @@ int cmd_plan(int argc, char** argv) {
             return 1;
         }
     }
-    if (targs.activate_after || targs.show_progress) {
-        std::cerr << "--activate and --progress are sync options\n";
-        return 1;
-    }
-    const std::string& store_dir     = targs.store_dir;
-    const std::string& manifest_path = targs.manifest_path;
-    const auto&        patch_paths   = targs.patch_paths;
-    const auto&        filter        = targs.filter;
-    const auto&        keys          = targs.keys;
-    const auto&        opts          = targs.plan_opts;
-    // --cdn is not read for pack access during a plan, but a bare --manifest version is resolved
-    // against it, so the flag is not decorative any more.
-
-    // A pure hotfix plan needs no --manifest: it is priced against the mounted release.
-    if (store_dir.empty() || (manifest_path.empty() && patch_paths.empty())) {
-        std::cerr << "Missing required arguments (--store and either --manifest or --patch)\n\n";
+    if (targs.store_dir.empty() || !targs.has_target()) {
+        std::cerr << "Missing required arguments (--store and a target)\n\n";
         print_plan_help(std::cerr, argv[0]);
         return 1;
     }
-    {
-        std::string layout_err;
-        if (!casvfs::validate_layout(targs.path_layout, layout_err)) {
-            std::cerr << "Invalid path layout: " << layout_err << "\n";
-            return 1;
-        }
-        if (!casvfs::apply_channel_to_layout(targs.path_layout, targs.channel, layout_err)) {
-            std::cerr << "Invalid channel: " << layout_err << "\n";
-            return 1;
-        }
-        if (!casvfs::validate_layout(targs.path_layout, layout_err)) {
-            std::cerr << "Invalid path layout: " << layout_err << "\n";
-            return 1;
-        }
-    }
-
-    // Only load a release when one was named: a pure hotfix plan is priced against what the
-    // store already has mounted, and an empty --manifest is not an error there. A bare version
-    // number is resolved through the layout, so the caller does not have to know where the
-    // manifest lives.
-    casvfs::Manifest release{};
-    if (!manifest_path.empty() &&
-        !load_manifest_arg(manifest_path, targs.cdn_dir, targs.meta_dir, targs.path_layout, release)) {
-        return 1;
-    }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir        = store_dir;
-    cfg.seed_dir           = targs.seed_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir
-                  << (targs.seed_dir.empty() ? "" : " (seed " + targs.seed_dir + ")") << "\n";
-        return 1;
-    }
-    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
+    if (!targs.validate()) return 1;
+    const auto& store_dir = targs.store_dir;
+    const auto& filter = targs.filter;
+    casvfs::CasVfs vfs(targs.config(store_dir));
+    casvfs::ReleaseTarget chain;
+    if (!targs.open(vfs) || !targs.load_target(vfs, chain)) return 1;
 
     casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
     if (!update_session) {
         std::cerr << "Failed to load local store index for planning\n";
         return 1;
     }
-
-    // Every run is narrowed by what the command line says and nothing else: the store keeps no
-    // notion of what it "owns", so there is nothing to fall back to.
-    const std::string default_filter;
-
-    // Patches are priced as a chain on top of the mounted release. Several --patch arguments are
-    // one target, in order: v100 plus p100_101 plus p101_102 is v102, and the plan asks only for
-    // what v102 needs - a file a later patch overwrote or deleted contributes nothing from the
-    // earlier step. Pricing each patch separately would over-count exactly that.
-    if (!patch_paths.empty()) {
-        // Saying both is not "price both": this branch prices the patches and returns, so a
-        // --manifest passed alongside would be dropped without a word.
-        if (!manifest_path.empty()) {
-            std::cerr << "plan takes --manifest or --patch, not both: patches are priced against "
-                         "what the store already has mounted\n";
-            return 1;
-        }
-        if (vfs.current_version() == 0) {
-            std::cerr << "plan --patch needs a store with a mounted version\n";
-            return 1;
-        }
-
-        casvfs::ReleaseTarget target = vfs.current_target();
-        for (const auto& path : patch_paths) {
-            casvfs::PatchManifest patch{};
-            if (!casvfs::load_patch_manifest_file(path, patch)) {
-                std::cerr << "Cannot read patch " << path << "\n";
-                return 1;
-            }
-            const uint32_t expected_base = target.tip_version();
-            if (expected_base == 0 || patch.base_version != expected_base) {
-                std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
-                          << " but the chain is at v" << expected_base << "\n";
-                return 1;
-            }
-            target.patches.push_back(std::move(patch));
-        }
-
-        const auto patch_missing = vfs.compute_missing_chunks(target, filter);
-        const auto patch_ranges  = vfs.build_range_sync_plan(target, filter, opts);
-
-        uint64_t payload = 0;
-        for (const auto& c : patch_missing) payload += c.comp_len;
-        uint64_t read_bytes = 0;
-        for (const auto& r : patch_ranges) read_bytes += (r.end_offset - r.start_offset + 1);
-
-        std::cout << "Patch chain v" << target.base.version << " -> v" << target.tip_version()
-                  << " (" << target.patches.size() << " patch(es))\n";
-        for (const auto& p : target.patches) {
-            std::cout << "  p" << p.patch_id << ": v"
-                      << p.base_version << " -> v" << p.target_version << ", "
-                      << p.new_shards.size() << "/" << p.target_shard_keys.size()
-                      << " changed shard(s)\n";
-        }
-        std::cout << "  missing chunks:  " << patch_missing.size() << "\n"
-                  << "  data payload:    " << cli_progress::human_bytes(payload) << "\n"
-                  << "  CDN read:        " << cli_progress::human_bytes(read_bytes) << "  in "
-                  << patch_ranges.size() << " range(s)\n";
-        return 0;
+    std::string why;
+    const auto missing = vfs.compute_missing_chunks_with_external_rule(chain, filter, targs.external, &why);
+    if (!why.empty()) { std::cerr << "Cannot plan: " << why << "\n"; return 1; }
+    const auto ranges = vfs.build_range_sync_plan_with_external_rule(
+        chain, filter, targs.external, targs.plan_opts, &why);
+    if (!why.empty()) { std::cerr << "Cannot plan: " << why << "\n"; return 1; }
+    casvfs::Manifest tip;
+    if (!chain.patches.empty() && !chain.resolve_merged(tip, &why)) {
+        std::cerr << "Cannot resolve patches: " << why << "\n";
+        return 1;
     }
-
-    casvfs::Manifest target = release;
-    const auto missing = vfs.compute_missing_chunks(target, filter);
-    const auto ranges  = vfs.build_range_sync_plan(target, filter, opts);
+    const auto& target = chain.patches.empty() ? chain.base : tip;
 
     uint64_t missing_bytes = 0;
     for (const auto& c : missing) missing_bytes += c.comp_len;
@@ -1854,7 +2088,7 @@ int cmd_plan(int argc, char** argv) {
 
     // A filtered plan can legitimately be empty, but the common cause is a filter that matched
     // nothing because the target's envelopes are not openable here.
-    if (filtered && filter.locked_key_ids.empty() && missing.empty()) {
+    if (filtered && !filter.explicit_selection && filter.locked_key_ids.empty() && missing.empty()) {
         const auto key_ids = vfs.key_ids();
         bool target_openable = false;
         for (const auto& sh : target.shards) {
@@ -1896,11 +2130,25 @@ int cmd_plan(int argc, char** argv) {
         return 0;
     }
 
+    if (!chain.patches.empty()) {
+        std::cout << "Patch chain v" << chain.base.version << " -> v" << chain.tip_version()
+                  << " (" << chain.patches.size() << " patch(es))\n";
+        for (const auto& p : chain.patches) {
+            std::cout << "  p" << p.patch_id << ": v" << p.base_version << " -> v" << p.target_version
+                      << ", " << p.new_shards.size() << "/" << p.target_shard_keys.size()
+                      << " changed shard(s)\n";
+        }
+        std::cout << "  missing chunks:  " << missing.size() << "\n"
+                  << "  data payload:    " << cli_progress::human_bytes(missing_bytes) << "\n"
+                  << "  CDN read:        " << cli_progress::human_bytes(range_bytes) << "  in "
+                  << ranges.size() << " range(s)\n";
+        return 0;
+    }
     std::cout << "Download Plan (target v" << target.version
               << ", local v" << vfs.current_version() << ")\n"
               << "  Local Store:          " << store_dir << " (" << vfs.indexed_chunk_count()
               << " chunks indexed)\n";
-    if (filtered) {
+    if (!filter.tags.empty()) {
         std::cout << "  Filter:               ";
         // A profile carries hundreds of tags; listing them all buried the numbers this command
         // exists to print, so long lists are summarised and --verbose still shows the rest.
@@ -1915,7 +2163,7 @@ int cmd_plan(int argc, char** argv) {
     }
     std::cout << "  Manifest Chunks:      " << target.total_plan_entries() << "\n"
               << "  In Scope:             " << (filtered
-                        ? "see Missing Chunks (tags/paths only)"
+                        ? "see Missing Chunks for the selection"
                         : std::to_string(target.total_plan_entries()))
               << "\n"
               << "  Missing Chunks:       " << missing.size() << " (" << missing_bytes << " B)\n"
@@ -1938,220 +2186,25 @@ int cmd_plan(int argc, char** argv) {
     return 0;
 }
 
-// Downloads and applies one patch on top of what `vfs` currently serves.
-//
-// Shared by the pure-hotfix path and the main sync path so the two cannot drift: a patch is a
-// manifest operation, so "sync a patch" is exactly "fetch the chunks it names, then apply it".
-// Returns 0 on success, a command exit code otherwise.
-int sync_patch_chain(casvfs::CasVfs& vfs, const std::string& cdn_dir,
-                     const casvfs::PathLayout& layout,
-                     const std::vector<std::string>& patch_paths,
-                     const casvfs::SyncFilter& filter,
-                     const casvfs::SyncPlanOptions& plan_opts) {
-    if (vfs.current_version() == 0) {
-        std::cerr << "A patch needs a mounted release: pass --manifest to install one, or "
-                     "activate your current version first" << char(10);
-        return 1;
-    }
-
-    // Patches form one chain on top of what is mounted, in the order given. Pricing them together
-    // is what makes a chain cheap: a file a later patch overwrote contributes nothing from the
-    // earlier step, so the download is what the tip needs rather than the sum of the steps.
-    casvfs::ReleaseTarget target = vfs.current_target();
-    for (const auto& path : patch_paths) {
-        casvfs::PatchManifest patch{};
-        if (!casvfs::load_patch_manifest_file(path, patch)) {
-            std::cerr << "Cannot read patch " << path << char(10);
-            return 1;
-        }
-        const uint32_t expected_base = target.tip_version();
-        if (expected_base == 0 || patch.base_version != expected_base) {
-            std::cerr << "Broken chain: " << path << " applies to v" << patch.base_version
-                      << " but the chain is at v" << expected_base << char(10);
-            return 1;
-        }
-        target.patches.push_back(std::move(patch));
-    }
-
-    casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
-    if (!update_session) {
-        std::cerr << "Failed to load local store index for patch sync\n";
-        return 1;
-    }
-
-    const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts);
-    std::vector<casvfs::VolumeStore::PendingChunk> chunks;
+struct DownloadStats {
+    uint64_t ranges = 0;
     uint64_t fetched = 0;
-    for (const auto& r : ranges) {
-        for (const auto& dp : r.chunks) {
-            if (vfs.store().has_chunk(dp.chunk_id)) continue;
-            std::vector<uint8_t> bytes;
-            if (!read_cdn_slice(cdn_dir, layout, r.remote_pack_hash,
-                                dp.remote_offset, dp.comp_len, bytes)) {
-                return 1;
-            }
-            fetched += bytes.size();
-            casvfs::VolumeStore::PendingChunk pc{};
-            pc.chunk_id   = dp.chunk_id;
-            pc.ciphertext = std::move(bytes);
-            chunks.push_back(std::move(pc));
-        }
-    }
-    if (!chunks.empty() && !vfs.commit_downloaded_chunks(chunks, true)) {
-        std::cerr << "Failed to commit the patch chunks" << char(10);
-        return 1;
-    }
-    // Nothing was recorded before the download: a chain is not persisted, so there is no state to
-    // protect between "chunks committed" and "activated". A crash in that window costs the caller
-    // one re-apply, not a corrupt store.
-    //
-    // Switching is part of syncing a patch chain, not a separate activation: the base is already
-    // mounted and `activate --manifest` has nothing new to switch to.
-    std::string why;
-    if (!vfs.activate_target(target, &why)) {
-        std::cerr << "Cannot apply the patch chain: " << why << char(10);
-        return 1;
-    }
-    std::cout << "Patch chain v" << target.base.version << " -> v" << target.tip_version()
-              << " (" << target.patches.size() << " patch(es), " << fetched << " B fetched)"
-              << char(10);
-    return 0;
-}
+    uint64_t chunks = 0;
+    uint64_t payload = 0;
+};
 
-int cmd_sync(int argc, char** argv) {
-    if (has_help_flag(argc, argv)) {
-        print_sync_help(std::cout, argv[0]);
-        return 0;
-    }
-    TargetArgs targs{};
-    uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
-    // Artificial per-Range latency, so slow-link and crash/resume behaviour can be exercised
-    // against a local pack file.
-    uint32_t delay_ms = 0;
-    bool prepare_seed = false;
+int download_target(casvfs::CasVfs& vfs, const TargetArgs& targs, const casvfs::ReleaseTarget& target,
+                    uint32_t delay_ms, size_t flush_bytes, DownloadStats& stats) {
+    ChunkBatchCommitter batcher(vfs, target, targs.external, flush_bytes);
 
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        const ArgOutcome outcome = parse_target_option(argc, argv, i, targs);
-        if (outcome == ArgOutcome::bad_value) return 1;
-        if (outcome == ArgOutcome::consumed) continue;
-        if (a == "--prepare-seed") {
-            prepare_seed = true;
-        } else if (a == "--max-vol") {
-            if (i + 1 >= argc) { std::cerr << "Missing value for --max-vol\n"; return 1; }
-            if (!parse_u64(argv[++i], max_volume_size)) {
-                std::cerr << "Invalid --max-vol\n";
-                return 1;
-            }
-        } else if (a == "--delay") {
-            if (i + 1 >= argc) { std::cerr << "Missing value for --delay\n"; return 1; }
-            if (!parse_u32(argv[++i], delay_ms) || delay_ms > 600000u) {
-                std::cerr << "Invalid --delay (milliseconds per Range, 0..600000)\n";
-                return 1;
-            }
-        } else {
-            std::cerr << "Unknown option for sync: " << a << "\n";
-            return 1;
-        }
-    }
-    const std::string& store_dir     = targs.store_dir;
-    const std::string& cdn_dir       = targs.cdn_dir;
-    const std::string& manifest_path = targs.manifest_path;
-    const auto&        patch_paths   = targs.patch_paths;
-    const auto&        filter        = targs.filter;
-    const auto&        keys          = targs.keys;
-    const auto&        plan_opts     = targs.plan_opts;
-    const bool         patch_only    = !patch_paths.empty() && manifest_path.empty();
-
-    if (store_dir.empty() || cdn_dir.empty() || (manifest_path.empty() && !patch_only)) {
-        std::cerr << "Missing required arguments (--store, --cdn, and either --manifest or --patch)\n\n";
-        print_sync_help(std::cerr, argv[0]);
-        return 1;
-    }
-    {
-        std::string layout_err;
-        if (!casvfs::validate_layout(targs.path_layout, layout_err)) {
-            std::cerr << "Invalid path layout: " << layout_err << "\n";
-            return 1;
-        }
-        if (!casvfs::apply_channel_to_layout(targs.path_layout, targs.channel, layout_err)) {
-            std::cerr << "Invalid channel: " << layout_err << "\n";
-            return 1;
-        }
-        if (!casvfs::validate_layout(targs.path_layout, layout_err)) {
-            std::cerr << "Invalid path layout: " << layout_err << "\n";
-            return 1;
-        }
-    }
-
-    if (prepare_seed && (!targs.seed_dir.empty() || !patch_paths.empty())) {
-        std::cerr << "--prepare-seed needs a standalone --manifest without --seed or --patch\n";
-        return 1;
-    }
-
-    // Pure hotfix: no release to sync, just the patch on top of what is already mounted. Kept as
-    // its own short path because everything below assumes a release was loaded.
-    if (patch_only) {
-        casvfs::VfsConfig cfg{};
-        cfg.storage_dir     = store_dir;
-        cfg.max_volume_size = max_volume_size;
-        cfg.seed_dir        = targs.seed_dir;
-        casvfs::CasVfs vfs(cfg);
-        if (!vfs.init()) {
-            std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-            return 1;
-        }
-        for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-        // --activate is meaningless here: a patch is an overlay that applies to the mounted release
-        // immediately, so there is nothing left to switch to.
-        if (targs.activate_after) {
-            std::cout << "note: --activate has no effect with --patch; the patch is already applied\n";
-        }
-        return sync_patch_chain(vfs, cdn_dir, targs.path_layout, patch_paths, filter, plan_opts);
-    }
-
-    casvfs::ReleaseTarget target{};
-    auto& release = target.base;
-    // A bare version number is resolved through the layout templates against --cdn, so the caller
-    // names a release instead of reproducing where this particular project files its manifests.
-    if (!load_manifest_arg(manifest_path, cdn_dir, targs.meta_dir, targs.path_layout, release)) return 1;
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir        = store_dir;
-    cfg.max_volume_size    = max_volume_size;
-    cfg.seed_dir           = targs.seed_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& kv : keys) {
-        vfs.add_key(kv.first, kv.second);
-    }
-
-    casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
-    if (!update_session) {
-        std::cerr << "Failed to load local store index for sync\n";
-        return 1;
-    }
-
-    // Chunks land in bounded batches: a first install is 12-43 GB, and buffering the whole
-    // download before committing meant peak RSS equal to the release size.
-    ChunkBatchCommitter batcher(vfs, "the downloaded chunks", size_t(64) << 20);
-
-    const bool first_install = vfs.current_version() == 0;
     std::string plan_error;
-    const auto ranges = vfs.build_range_sync_plan(target, filter, plan_opts, &plan_error);
+    const auto ranges = vfs.build_range_sync_plan_with_external_rule(
+        target, targs.filter, targs.external, targs.plan_opts, &plan_error);
     if (!plan_error.empty()) {
         std::cerr << "Cannot plan sync: " << plan_error << "\n";
         return 1;
     }
     uint64_t bytes_fetched_from_cdn = 0;
-    uint64_t chunk_payload_bytes = 0;
-    uint64_t data_chunks = 0;
-
-    // Simulate HTTP Range GET by reading exact [start_offset, end_offset] slices from local pack volumes
-    const auto sync_started = std::chrono::steady_clock::now();
 
     // The denominator is the sum of the planned spans, computed once: a range's cost is its whole
     // span, not just the chunks inside it, so that is what the bar has to count.
@@ -2170,7 +2223,7 @@ int cmd_sync(int argc, char** argv) {
         if (delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         }
-        const std::string ppath = cdn_pack_path(cdn_dir, targs.path_layout, r.remote_pack_hash);
+        const std::string ppath = cdn_pack_path(targs.cdn_dir, targs.path_layout, r.remote_pack_hash);
         std::ifstream pfs(casvfs::fsutf8::path_from_utf8(ppath), std::ios::binary);
         if (!pfs) {
             std::cerr << "Failed to open local CDN pack: " << ppath << "\n";
@@ -2212,51 +2265,139 @@ int cmd_sync(int argc, char** argv) {
             pc.chunk_id = c.chunk_id;
             pc.ciphertext.assign(range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off),
                                  range_buf.begin() + static_cast<std::ptrdiff_t>(rel_off + c.comp_len));
-            chunk_payload_bytes += pc.ciphertext.size();
-            ++data_chunks;
             if (!batcher.add(std::move(pc))) return 1;
         }
     }
 
-    // Step 1: land whatever is still buffered. Only a real commit failure is reported as such.
     if (!batcher.flush()) {
         if (progress) progress->finish();
         return 1;
     }
     if (progress) progress->finish();
 
-    // Step 2: mount, when asked. Before the patch step, because a patch chains onto whatever is
-    // mounted - applying it to the previous version and then switching would leave the chain
-    // describing a release that is no longer active.
-    //
-    // A refusal is reported as "not ready", not as a failure of the download: the bytes really did
-    // land, and the usual cause is a filter that fetched only part of the release.
-    // Publish the manifest last. A failed seed checkpoint leaves the previous
-    // manifest and the downloaded batches available for a retry.
+    // A matching file may already be in local volumes, or have no chunks at all.
+    if (!targs.external.empty()) {
+        casvfs::VolumeStore::CommitError error{};
+        if (!vfs.materialize_external_files(target, targs.filter, targs.external, &error)) {
+            explain_commit_failure(error, "local external files");
+            return 1;
+        }
+    }
+    stats.ranges += ranges.size();
+    stats.fetched += bytes_fetched_from_cdn;
+    stats.chunks += batcher.committed_chunks();
+    stats.payload += batcher.committed_bytes();
+    return 0;
+}
+
+int cmd_sync(int argc, char** argv) {
+    if (has_help_flag(argc, argv)) {
+        print_sync_help(std::cout, argv[0]);
+        return 0;
+    }
+    TargetArgs targs{};
+    uint64_t max_volume_size = casvfs::kDefaultMaxVolumeSize;
+    // Artificial per-Range latency, so slow-link and crash/resume behaviour can be exercised
+    // against a local pack file.
+    uint32_t delay_ms = 0;
+    bool prepare_seed = false;
+    size_t flush_bytes = 64u << 20;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        const ArgOutcome outcome = parse_target_option(argc, argv, i, targs);
+        if (outcome == ArgOutcome::bad_value) return 1;
+        if (outcome == ArgOutcome::consumed) continue;
+        if (a == "--prepare-seed") {
+            prepare_seed = true;
+        } else if (a == "--flush-bytes") {
+            uint64_t bytes;
+            if (i + 1 == argc || !parse_u64(argv[++i], bytes) ||
+                bytes == 0 || bytes > std::numeric_limits<size_t>::max()) {
+                std::cerr << "Invalid --flush-bytes\n";
+                return 1;
+            }
+            flush_bytes = static_cast<size_t>(bytes);
+        } else if (a == "--max-vol") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --max-vol\n"; return 1; }
+            if (!parse_u64(argv[++i], max_volume_size)) {
+                std::cerr << "Invalid --max-vol\n";
+                return 1;
+            }
+        } else if (a == "--delay") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --delay\n"; return 1; }
+            if (!parse_u32(argv[++i], delay_ms) || delay_ms > 600000u) {
+                std::cerr << "Invalid --delay (milliseconds per Range, 0..600000)\n";
+                return 1;
+            }
+        } else {
+            std::cerr << "Unknown option for sync: " << a << "\n";
+            return 1;
+        }
+    }
+    const auto& store_dir = targs.store_dir;
+    const auto& cdn_dir = targs.cdn_dir;
+    if (store_dir.empty() || cdn_dir.empty() || !targs.has_target()) {
+        std::cerr << "Missing required arguments (--store, --cdn and a target)\n\n";
+        print_sync_help(std::cerr, argv[0]);
+        return 1;
+    }
+    if (!targs.validate()) return 1;
+    if (prepare_seed) {
+        if (!targs.seed_dir.empty() || !targs.patch_paths.empty() ||
+            (targs.action != Action::None && targs.action != Action::Activate)) {
+            std::cerr << "--prepare-seed needs a standalone --manifest without --seed or --patch\n";
+            return 1;
+        }
+        targs.action = Action::Activate;
+    }
+    if (targs.allow_locked && targs.action == Action::None && targs.patch_paths.empty()) {
+        std::cerr << "--allow-locked requires an activation mode\n";
+        return 1;
+    }
+    auto cfg = targs.config(store_dir);
+    cfg.max_volume_size = max_volume_size;
+    casvfs::CasVfs vfs(cfg);
+    casvfs::ReleaseTarget target;
+    if (!targs.open(vfs, SeedAdoption::Install) || !targs.load_target(vfs, target)) return 1;
+    if (!target.patches.empty() && targs.action == Action::None) targs.action = Action::Mount;
+    casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
+    if (!update_session) {
+        std::cerr << "Failed to load local store index for sync\n";
+        return 1;
+    }
+
+    const bool first_install = vfs.current_version() == 0;
+    const auto sync_started = std::chrono::steady_clock::now();
+    DownloadStats stats;
+    // Legacy --activate persists the explicit base and overlays patches only in this process.
+    // Fetch the base first so that, after restart, even files replaced by the patch still read.
+    if (targs.action == Action::Activate && !targs.manifest_path.empty() && !target.patches.empty()) {
+        auto patches = std::move(target.patches);
+        target.patches.clear();
+        if (download_target(vfs, targs, target, delay_ms, flush_bytes, stats)) return 1;
+        target.patches = std::move(patches);
+    }
+    if (download_target(vfs, targs, target, delay_ms, flush_bytes, stats)) return 1;
     if (prepare_seed && !vfs.store().prepare_seed_index()) {
         std::cerr << "Failed to persist sorted seed index in " << store_dir << "\n";
         return 1;
     }
-    bool activated = false;
-    if (targs.activate_after || prepare_seed) {
-        std::string why;
-        if (vfs.activate_target(target, &why)) {
-            activated = true;
-            if (prepare_seed) std::cout << "Seed prepared in " << store_dir << "\n";
+    std::string why;
+    bool applied = false;
+    if (targs.action != Action::None) {
+        applied = targs.apply(vfs, target, why);
+        if (!applied) {
+            std::cerr << "Downloaded, but not mounted: " << why << "\n";
+            if (prepare_seed || !target.patches.empty() || targs.action != Action::Activate) return 1;
         } else if (prepare_seed) {
-            std::cerr << "Failed to activate seed manifest: " << why << "\n";
-            return 1;
-        } else {
-            std::cerr << "Downloaded, but not mounted: " << why << "\n"
-                      << "  The chunks are on disk; run activate once the rest is in.\n";
+            std::cout << "Seed prepared in " << store_dir << "\n";
         }
     }
-
-    // Step 3: the patch, on top of the release this run's chunks belong to. A patch is an overlay
-    // on whatever is already mounted, not a version of its own, so it is applied here; mounting the
-    // release itself is `activate`'s job unless --activate asked for it above.
-    if (!patch_paths.empty()) {
-        return sync_patch_chain(vfs, cdn_dir, targs.path_layout, patch_paths, filter, plan_opts);
+    if (!target.patches.empty()) {
+        std::cout << "Patch chain v" << target.base.version << " -> v" << target.tip_version()
+                  << " (" << target.patches.size() << " patch(es), " << stats.fetched
+                  << " B fetched)\n";
     }
 
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2264,23 +2405,25 @@ int cmd_sync(int argc, char** argv) {
 
     // Said explicitly, because "Sync succeeded" alone suggests the new version is being served.
     const std::string mode =
-        activated     ? "downloaded and activated"
+        applied && targs.action == Action::Persist ? "downloaded and persisted for next startup"
+        : applied && targs.action == Action::Mount ? "downloaded and mounted for this process only"
+        : applied ? "downloaded and activated"
         : first_install ? "downloaded (nothing is mounted yet; run activate to switch)"
                         : "downloaded (the mounted version is unchanged until you activate)";
 
     std::cout << "Sync succeeded (manifest v"
-              << release.version << ")\n"
-              << "  Ranges Fetched:        " << ranges.size() << " (" << bytes_fetched_from_cdn << " B read from local CDN)\n"
-              << "  Chunks Committed:      " << batcher.committed_chunks() << " ("
-              << batcher.committed_bytes() << " B stored)\n"
-              << "  Data Chunks:           " << data_chunks << " (" << chunk_payload_bytes
+              << target.tip_version() << ")\n"
+              << "  Ranges Fetched:        " << stats.ranges << " (" << stats.fetched << " B read from local CDN)\n"
+              << "  Chunks Committed:      " << stats.chunks << " ("
+              << stats.payload << " B stored)\n"
+              << "  Data Chunks:           " << stats.chunks << " (" << stats.payload
               << " B stored)\n"
               << "  Total Indexed Chunks:  " << vfs.indexed_chunk_count() << "\n"
               << "  Mode:                  " << mode << "\n"
               << "  Active Version:        v" << vfs.current_version() << "\n"
               << "  Unlocked Files:        " << vfs.unlocked_file_count() << "\n";
     if (delay_ms > 0) {
-        std::cout << "  Simulated Latency:     " << delay_ms << " ms/range x " << ranges.size()
+        std::cout << "  Simulated Latency:     " << delay_ms << " ms/range x " << stats.ranges
                   << " (transfer took " << elapsed_ms << " ms)\n";
     }
     return 0;
@@ -2291,22 +2434,20 @@ int cmd_dump(int argc, char** argv) {
         print_dump_help(std::cout, argv[0]);
         return 0;
     }
-    std::string store_dir;
+    TargetArgs args{};
     std::string vpath;
     uint32_t id = casvfs::kInvalidFileId;
     std::string out_path;
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
-
     for (int i = 2; i < argc; ++i) {
+        const auto outcome = parse_target_option(argc, argv, i, args);
+        if (outcome == ArgOutcome::bad_value) return 1;
+        if (outcome == ArgOutcome::consumed) continue;
         std::string a = argv[i];
         auto need_val = [&]() -> const char* {
             if (i + 1 >= argc) { std::cerr << "Missing value for " << a << "\n"; return nullptr; }
             return argv[++i];
         };
-        if (a == "--store") {
-            const char* v = need_val(); if (!v) return 1;
-            store_dir = v;
-        } else if (a == "--file") {
+        if (a == "--file") {
             const char* v = need_val(); if (!v) return 1;
             vpath = v;
         } else if (a == "--file-id") {
@@ -2315,38 +2456,29 @@ int cmd_dump(int argc, char** argv) {
         } else if (a == "--out") {
             const char* v = need_val(); if (!v) return 1;
             out_path = v;
-        } else if (a == "--key") {
-            const char* v = need_val(); if (!v) return 1;
-            uint32_t kid = 0; casvfs::Key32 k{};
-            std::string sec_err;
-            if (!parse_key_arg(v, kid, k, &sec_err)) {
-                std::cerr << "Invalid --key ("
-                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
-                          << ")\n";
-                return 1;
-            }
-            keys.emplace_back(kid, k);
         } else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
         }
     }
 
-    if (store_dir.empty() || (vpath.empty() == (id == casvfs::kInvalidFileId)) || out_path.empty()) {
+    if (args.store_dir.empty() || (vpath.empty() == (id == casvfs::kInvalidFileId)) || out_path.empty()) {
         std::cerr << "Expected --store, exactly one of --file / --file-id, and --out\n\n";
         print_dump_help(std::cerr, argv[0]);
         return 1;
     }
 
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& kv : keys) {
-        vfs.add_key(kv.first, kv.second);
+    if (!args.validate()) return 1;
+    casvfs::CasVfs vfs(args.config(args.store_dir));
+    if (!args.open(vfs)) return 1;
+    if (args.has_target()) {
+        casvfs::ReleaseTarget target;
+        if (!args.load_target(vfs, target)) return 1;
+        std::string why;
+        if (!vfs.mount_target(target, &why)) {
+            std::cerr << "Cannot mount for extraction: " << why << "\n";
+            return 1;
+        }
     }
 
     const casvfs::FileRef file = vpath.empty() ? casvfs::FileRef(id) : casvfs::FileRef(vpath);
@@ -2402,29 +2534,19 @@ int cmd_ls(int argc, char** argv) {
         print_ls_help(std::cout, argv[0]);
         return 0;
     }
-    std::string store_dir;
-    std::string seed_dir;
+    TargetArgs args{};
     std::string tag_filter;
-    bool has_tag = false;
-    bool show_status = false;
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
+    bool has_tag = false, show_status = false, seed_status = false, details = false;
     for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
-        else if (a == "--tag" && i + 1 < argc) { tag_filter = argv[++i]; has_tag = true; }
+        const auto outcome = parse_target_option(argc, argv, i, args);
+        if (outcome == ArgOutcome::bad_value) return 1;
+        if (outcome == ArgOutcome::consumed) continue;
+        const std::string a = argv[i];
+        if (a == "--tag" && i + 1 < argc) { tag_filter = argv[++i]; has_tag = true; }
         else if (a == "--status") show_status = true;
-        else if (a == "--key" && i + 1 < argc) {
-            uint32_t kid = 0; casvfs::Key32 k{};
-            std::string sec_err;
-            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
-                std::cerr << "Invalid --key ("
-                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
-                          << ")\n";
-                return 1;
-            }
-            keys.emplace_back(kid, k);
-        } else {
+        else if (a == "--seed-status") seed_status = true;
+        else if (a == "--details") details = true;
+        else {
             std::cerr << "Unknown option for ls: " << a << "\n";
             return 1;
         }
@@ -2433,22 +2555,55 @@ int cmd_ls(int argc, char** argv) {
         std::cerr << "--tag cannot be empty\n";
         return 1;
     }
-    if (store_dir.empty()) {
-        std::cerr << "Missing required argument (--store)\n\n";
+    const auto& store_dir = args.store_dir;
+    if (store_dir.empty() && (args.manifest_path.empty() || show_status || !args.seed_dir.empty())) {
+        std::cerr << "Missing --store (optional only for offline --manifest listings)\n";
         print_ls_help(std::cerr, argv[0]);
         return 1;
     }
-
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    cfg.seed_dir    = seed_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
+    if (seed_status && args.seed_dir.empty()) {
+        std::cerr << "--seed-status requires --seed\n";
         return 1;
     }
-    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-
+    if (!args.validate()) return 1;
+    casvfs::CasVfs vfs(args.config(store_dir));
+    if (!args.open(vfs, seed_status ? SeedAdoption::Skip : SeedAdoption::Preview)) return 1;
+    if (seed_status) {
+        std::cout << "Seed version: v" << vfs.seed_target().base.version
+                  << "\nSeed binding changed: " << (vfs.seed_binding_changed() ? "yes" : "no") << "\n";
+    }
+    if (args.has_target() || (details && vfs.current_version())) {
+        casvfs::ReleaseTarget target;
+        if (!args.load_target(vfs, target)) return 1;
+        std::string why;
+        if (show_status && args.has_target() && !vfs.mount_target(target, &why)) {
+            std::cerr << "Cannot mount for status: " << why << "\n";
+            return 1;
+        }
+        std::vector<casvfs::CasVfs::TargetEntry> files;
+        if (!vfs.merge_target(target, files, &why)) {
+            std::cerr << "Cannot enumerate target: " << why << "\n";
+            return 1;
+        }
+        std::cout << "Target v" << target.tip_version() << "\n";
+        for (const auto& f : files) {
+            const auto& e = f.entry;
+            if (has_tag && std::find(e.tags.begin(), e.tags.end(), tag_filter) == e.tags.end()) continue;
+            std::cout << "  #" << e.file_id << " key=" << f.key_id << " bytes=" << e.raw_size
+                      << " tags=[";
+            for (size_t i = 0; i < e.tags.size(); ++i)
+                std::cout << (i ? "," : "") << std::quoted(e.tags[i]);
+            std::cout << "]";
+            if (!e.virtual_path.empty()) std::cout << " " << e.virtual_path;
+            if (show_status) {
+                const auto missing = vfs.file_missing_bytes(e.file_id);
+                if (missing) std::cout << " [MISSING " << missing << " B]";
+                else std::cout << " [READY]";
+            }
+            std::cout << "\n";
+        }
+        return 0;
+    }
     const auto files = has_tag ? vfs.list_files_by_tag(tag_filter) : vfs.list_files();
     const auto ids = files.empty() ? vfs.list_file_ids(has_tag ? tag_filter : "") : std::vector<uint32_t>{};
     std::cout << "Store: " << store_dir << " (active v" << vfs.current_version()
@@ -2482,127 +2637,57 @@ int cmd_activate(int argc, char** argv) {
         print_activate_help(std::cout, argv[0]);
         return 0;
     }
-    std::string store_dir;
-    std::string seed_dir;
-    std::string manifest_path;
-    std::string cdn_dir;
-    std::string meta_dir;
-    std::string channel;
-    casvfs::PathLayout layout{};
-    std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
-    casvfs::SyncFilter filter{};
+    TargetArgs args{};
     for (int i = 2; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--manifest" && i + 1 < argc) manifest_path = argv[++i];
-        else if ((a == "--cdn" || a == "--out") && i + 1 < argc) cdn_dir = argv[++i];
-        else if (a == "--meta-dir" && i + 1 < argc) meta_dir = argv[++i];
-        else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
-        else if (a == "--key" && i + 1 < argc) {
-            uint32_t kid = 0;
-            casvfs::Key32 k{};
-            std::string sec_err;
-            if (!parse_key_arg(argv[++i], kid, k, &sec_err)) {
-                std::cerr << "Invalid --key ("
-                          << (sec_err.empty() ? "expected id:64hex|env:NAME|file:PATH" : sec_err)
-                          << ")\n";
-                return 1;
-            }
-            keys.emplace_back(kid, k);
-        } else if (const ArgOutcome tag = consume_tag_option(argc, argv, i, filter);
-                   tag != ArgOutcome::not_mine) {
-            if (tag == ArgOutcome::bad_value) return 1;
-        } else if (a == "--file" && i + 1 < argc) {
-            filter.virtual_paths.emplace_back(argv[++i]);
-        } else if (a == "--file-id" && i + 1 < argc) {
-            uint32_t id;
-            if (!parse_file_id(argv[++i], id)) return 1;
-            filter.file_ids.push_back(id);
-        } else if (const ArgOutcome co = consume_channel_option(argc, argv, i, channel);
-                   co != ArgOutcome::not_mine) {
-            if (co == ArgOutcome::bad_value) return 1;
-        } else if (const ArgOutcome lo = consume_layout_option(argc, argv, i, layout);
-                   lo != ArgOutcome::not_mine) {
-            if (lo == ArgOutcome::bad_value) return 1;
-        } else {
-            std::cerr << "Unknown option for activate: " << a << "\n";
+        const auto outcome = parse_target_option(argc, argv, i, args);
+        if (outcome == ArgOutcome::bad_value) return 1;
+        if (outcome == ArgOutcome::not_mine) {
+            std::cerr << "Unknown option for activate: " << argv[i] << "\n";
             return 1;
         }
     }
-    if (store_dir.empty() || manifest_path.empty()) {
-        std::cerr << "Missing required arguments (--store, --manifest)\n\n";
+    if (args.store_dir.empty() || !args.has_target()) {
+        std::cerr << "Missing required arguments (--store and a target)\n\n";
         print_activate_help(std::cerr, argv[0]);
         return 1;
     }
+    if (!args.validate()) return 1;
+    if (args.action == Action::None) args.action = Action::Activate;
+    casvfs::CasVfs vfs(args.config(args.store_dir));
+    casvfs::ReleaseTarget target;
+    if (!args.open(vfs) || !args.load_target(vfs, target)) return 1;
+    const auto version = target.tip_version();
+    std::string why;
+    // The CLI checks readiness unless the caller explicitly selects no files.
     {
-        std::string layout_err;
-        if (!casvfs::validate_layout(layout, layout_err)) {
-            std::cerr << "Invalid path layout: " << layout_err << "\n";
-            return 1;
-        }
-        if (!casvfs::apply_channel_to_layout(layout, channel, layout_err)) {
-            std::cerr << "Invalid channel: " << layout_err << "\n";
-            return 1;
-        }
-        if (!casvfs::validate_layout(layout, layout_err)) {
-            std::cerr << "Invalid path layout: " << layout_err << "\n";
-            return 1;
-        }
-    }
-
-    // One store for the whole command: a second CasVfs just to peek would open every file
-    // twice, and could disagree with the first if the store changed in between.
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    cfg.seed_dir    = seed_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
-    for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-
-    casvfs::Manifest release{};
-    if (!load_manifest_arg(manifest_path, cdn_dir, meta_dir, layout, release)) return 1;
-    casvfs::Manifest m = release;
-    // Readiness is this command's policy, not the library's: activate_manifest authenticates the
-    // manifest and mounts it, and deliberately says nothing about which chunks are on disk (a
-    // client that downloaded one tag must be able to mount and fetch the rest on demand).
-    //
-    // With --tag/--file the caller has said what this install needs now, so only those files are
-    // checked - that is the per-tag first install. Without them the whole release is checked, which
-    // is the guard an operator wants when the intent is "switch to the complete version".
-    {
-        // Always checked. An earlier version skipped this when the store already had a version
-        // mounted and no selector was given - which is exactly the upgrade case, the one where an
-        // operator most needs to be told the download is incomplete.
         casvfs::CasVfs::UpdateSessionGuard update_session(vfs);
         if (!update_session) {
-            std::cerr << "Cannot activate v" << m.version
-                      << ": failed to load local store index.\n";
+            std::cerr << "Cannot activate v" << version << ": failed to load local store index.\n";
             return 1;
         }
-        const auto missing = vfs.compute_missing_chunks(m, filter);
+        const auto missing = vfs.compute_missing_chunks(target, args.filter, &why);
+        if (!why.empty()) {
+            std::cerr << "Cannot activate v" << version << ": " << why << "\n";
+            return 1;
+        }
         if (!missing.empty()) {
-            std::cerr << "Cannot activate v" << m.version << ": " << missing.size()
-                      << " chunk(s) of "
-                      << (filter.tags.empty() && filter.virtual_paths.empty() && filter.file_ids.empty()
-                              ? std::string("the release")
-                              : std::string("the files this filter wants"))
-                      << " are missing.\n"
-                      << "  Nothing was changed; re-run sync for this manifest to finish the"
-                         " download.\n";
+            std::cerr << "Cannot activate v" << version << ": " << missing.size()
+                      << " chunk(s) of " << (args.filter.has_selector()
+                              ? "the files this filter wants" : "the release")
+                      << " are missing.\n  Nothing was changed; re-run sync for this manifest to finish the download.\n";
             return 1;
         }
     }
-    std::string why;
-    if (!vfs.activate_manifest(m, &why)) {
-        std::cerr << "Cannot activate v" << m.version << ": " << why << "\n"
-                  << "  Nothing was changed.\n";
+    if (!args.apply(vfs, target, why)) {
+        std::cerr << "Cannot activate v" << version << ": " << why << "\n";
         return 1;
     }
-    std::cout << "Activated manifest v" << m.version
-              << " (unlocked files: " << vfs.unlocked_file_count() << ")\n";
+    if (args.action == Action::Persist) {
+        std::cout << "Persisted manifest v" << version << " (current view v" << vfs.current_version() << ")\n";
+    } else {
+        std::cout << (args.action == Action::Mount ? "Temporarily mounted manifest v" : "Activated manifest v")
+                  << version << " (unlocked files: " << vfs.unlocked_file_count() << ")\n";
+    }
     return 0;
 }
 
@@ -2612,7 +2697,8 @@ int cmd_gc(int argc, char** argv) {
         return 0;
     }
     std::string store_dir;
-    std::string seed_dir;
+    SeedOptions seed;
+    casvfs::GcOptions options{};
     double threshold = 0.35;
     uint32_t max_vols = 3;
     casvfs::SyncFilter keep_filter{};
@@ -2623,8 +2709,20 @@ int cmd_gc(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) store_dir = argv[++i];
-        else if (a == "--seed" && i + 1 < argc) seed_dir = argv[++i];
-        else if (a == "--threshold" && i + 1 < argc) {
+        else if (const auto result = seed.consume(argc, argv, i); result != ArgOutcome::not_mine) {
+            if (result == ArgOutcome::bad_value) return 1;
+        } else if (a == "--keep-seed-copies") options.keep_seed_copies = true;
+        else if (a == "--keep-volume-copies") options.keep_volume_copies = true;
+        else if (a == "--no-files") keep_filter.explicit_selection = true;
+        else if (a == "--no-locked-keys") options.select_locked_keys = true;
+        else if (a == "--locked-key-id") {
+            uint32_t id;
+            if (i + 1 == argc || !parse_u32(argv[++i], id) || id == casvfs::kPlainKeyId) {
+                std::cerr << "Invalid --locked-key-id\n";
+                return 1;
+            }
+            keep_filter.locked_key_ids.push_back(id);
+        } else if (a == "--threshold" && i + 1 < argc) {
             if (!parse_double(argv[++i], threshold)) { std::cerr << "Invalid --threshold\n"; return 1; }
         } else if (a == "--max-volumes" && i + 1 < argc) {
             if (!parse_u32(argv[++i], max_vols)) { std::cerr << "Invalid --max-volumes\n"; return 1; }
@@ -2664,6 +2762,13 @@ int cmd_gc(int argc, char** argv) {
         return 1;
     }
 
+    const bool file_selectors = !keep_filter.tags.empty() || !keep_filter.exclude_tags.empty() ||
+        !keep_filter.virtual_paths.empty() || !keep_filter.file_ids.empty();
+    if ((options.select_locked_keys && !keep_filter.locked_key_ids.empty()) ||
+        (keep_filter.explicit_selection && file_selectors)) {
+        std::cerr << "Conflicting GC selectors for files or locked keys\n";
+        return 1;
+    }
     // Every protected manifest is loaded before anything is collected: a path that does not
     // parse means this pass has no complete live set, and collecting on an incomplete one is
     // what deletes data still in use.
@@ -2678,26 +2783,14 @@ int cmd_gc(int argc, char** argv) {
         extra.push_back(std::move(m));
     }
 
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    cfg.seed_dir    = seed_dir;
-    casvfs::CasVfs vfs(cfg);
-    if (!vfs.init()) {
-        std::cerr << "Failed to initialize local store: " << store_dir << "\n";
-        return 1;
-    }
+    casvfs::CasVfs vfs(seed.config(store_dir));
+    if (!seed.start(vfs, SeedAdoption::Install)) return 1;
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
-
-    // Say it out loud rather than quietly keeping everything: a selective GC whose key is missing
-    // looks like it worked (nothing is reclaimed, which is "safe") while actually reclaiming
-    // nothing at all.
-    if (keys.empty() && keep_filter.has_selector() &&
-        vfs.unlocked_file_count() == 0) {
-        std::cerr << "warning: --tag/--file without --key keeps every visible file, because no\n"
-                     "  envelope can be opened. Pass --key (or --keep-manifest instead).\n";
+    if (file_selectors && keys.empty() && vfs.unlocked_file_count() == 0) {
+        std::cerr << "warning: file selectors only match readable files; pass --key to unlock files\n";
     }
 
-    const auto s = vfs.run_gc(threshold, max_vols, keep_filter, extra);
+    const auto s = vfs.run_gc(threshold, max_vols, keep_filter, extra, nullptr, options);
     std::cout << "GC completed:\n"
               << "  Volumes Scanned:   " << s.volumes_scanned << "\n"
               << "  Volumes Deleted:   " << s.volumes_deleted << "\n"
@@ -2747,7 +2840,7 @@ int cmd_scrub(int argc, char** argv) {
         return 0;
     }
     std::string store_dir;
-    std::string seed_dir;
+    SeedOptions seed;
     std::vector<std::pair<uint32_t, casvfs::Key32>> keys;
     bool json_out = false;
 
@@ -2755,8 +2848,8 @@ int cmd_scrub(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--store" && i + 1 < argc) {
             store_dir = argv[++i];
-        } else if ((a == "--seed-dir" || a == "--seed") && i + 1 < argc) {
-            seed_dir = argv[++i];
+        } else if (const auto result = seed.consume(argc, argv, i); result != ArgOutcome::not_mine) {
+            if (result == ArgOutcome::bad_value) return 1;
         } else if (a == "--key" && i + 1 < argc) {
             uint32_t kid = 0;
             casvfs::Key32 k{};
@@ -2781,17 +2874,8 @@ int cmd_scrub(int argc, char** argv) {
         return 1;
     }
 
-    casvfs::VfsConfig cfg{};
-    cfg.storage_dir = store_dir;
-    cfg.seed_dir    = seed_dir;
-    casvfs::CasVfs vfs(cfg);
-    std::string init_why;
-    if (!vfs.init(&init_why)) {
-        std::cerr << "Failed to initialize local store: " << store_dir;
-        if (!init_why.empty()) std::cerr << " (" << init_why << ")";
-        std::cerr << "\n";
-        return 1;
-    }
+    casvfs::CasVfs vfs(seed.config(store_dir));
+    if (!seed.start(vfs, SeedAdoption::Install)) return 1;
     for (const auto& kv : keys) vfs.add_key(kv.first, kv.second);
 
     casvfs::ScrubStats stats{};

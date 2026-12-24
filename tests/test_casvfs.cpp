@@ -5163,6 +5163,142 @@ void test_chunk_storage_modes() {
     std::cout << "[PASS] test_chunk_storage_modes\n";
 }
 
+void test_cli_policy_options() {
+    const auto exe = cli_bin();
+    if (exe.empty()) {
+        std::cout << "[SKIP] test_cli_policy_options (CASVFS_CLI_BIN unset)\n";
+        return;
+    }
+    const auto root = test_temp_root() / "casvfs_cli_policy";
+    fs::remove_all(root);
+    const auto src = (root / "src").string();
+    const auto cdn = (root / "cdn").string();
+    const auto store = (root / "store").string();
+    const auto seed = (root / "seed").string();
+    const auto raw = (root / "raw").string();
+    const auto key = "0:" + to_hex(Key32{3});
+    const auto salt = to_hex(Key32{5});
+    auto run = [&](const std::vector<std::string>& args, bool success = true) {
+        std::string out;
+        const int rc = run_cli(exe, args, &out);
+        check((rc == 0) == success, ("unexpected CLI result for " + args.front() + ": " + out).c_str());
+        return out;
+    };
+    write_file(root / "src/a", {1, 2, 3});
+    for (const auto* version : {"10", "11"}) {
+        write_file(root / "src/b", {static_cast<uint8_t>(version[1])});
+        run({"pack", "--in", src, "--out", cdn, "--version", version, "--key", key, "--salt", salt});
+    }
+    const auto m10 = manifest_path_of(cdn, 10).string();
+    const auto m11 = manifest_path_of(cdn, 11).string();
+    const auto patch = patch_path_of(cdn, 11, 10, 11).string();
+    const auto current = root / "store/current_manifest.bin";
+    const auto files = run({"ls", "--manifest", m10, "--key", key});
+    check(files.find("#0 key=0 bytes=3") != std::string::npos && files.find("core") != std::string::npos,
+          "offline target enumeration or CLI default tag");
+
+    const auto digests = (root / "tokens.tsv").string();
+    std::ofstream(digests) << "source-a\ta\n";
+    const auto report = run({"pack", "--pack-only", "--in", src, "--out", raw, "--version", "3",
+         "--source-digests", digests, "--previous-digests", digests,
+         "--reuse-manifest", m11, "--key", key, "--salt", salt, "--key-order", "0",
+         "--carry-locked", "none", "--append-to-tail", "false", "--store-paths", "false"});
+    check(report.find("Files Reused:    1") != std::string::npos, "explicit digest reuse");
+    check(!fs::exists(root / "raw/release") && !fs::exists(root / "raw/md5") &&
+          !fs::exists(root / "raw/patch") && !fs::exists(root / "raw/pack"),
+          "bare pack published metadata or rewrote a reused volume");
+    const auto bare = fs::directory_iterator(root / "raw/manifest")->path().string();
+    check(run({"ls", "--manifest", bare, "--key", key}).find("#0 key=0 bytes=3 tags=[]") !=
+          std::string::npos, "pathless enumeration or untagged bare pack");
+    run({"pack", "--pack-only", "--in", src, "--out", raw, "--version", "4",
+         "--encryption", "none", "--prev-version", "3"}, false);
+
+    const auto empty = root / "empty";
+    const auto carried = root / "carried";
+    fs::create_directories(empty);
+    run({"pack", "--pack-only", "--in", empty.string(), "--out", carried.string(), "--version", "4",
+         "--reuse-manifest", m11, "--carry-locked", "0", "--salt", salt});
+    const auto locked = fs::directory_iterator(carried / "manifest")->path().string();
+    check(run({"ls", "--manifest", locked, "--key", key}).find("#1 key=0") != std::string::npos,
+          "standalone pack lost locked files");
+    run({"pack", "--pack-only", "--in", src, "--out", carried.string(), "--version", "5",
+         "--reuse-manifest", m11, "--carry-locked", "0", "--salt", salt}, false);
+    check(run({"plan", "--store", store, "--manifest", m10, "--file-id", "0",
+               "--select-none", "--json", "--key", key}).find("\"missing_chunks\": 0") !=
+          std::string::npos, "empty plan did not reset selection");
+    check(run({"plan", "--store", store, "--manifest", m10, "--select-none", "--file-id", "0",
+               "--json", "--key", key}).find("\"missing_chunks\": 1") !=
+          std::string::npos, "selector after --select-none ignored");
+    run({"sync", "--store", store, "--manifest", m10, "--cdn", cdn, "--activate"});
+    check(!fs::exists(current), "legacy sync activated a fully locked target");
+    run({"activate", "--store", store, "--manifest", m10}, false);
+    run({"activate", "--store", store, "--manifest", m10, "--allow-locked"});
+    run({"activate", "--store", store, "--manifest", m11, "--mount-only", "--persist-only"}, false);
+    run({"activate", "--store", store, "--patch", patch, "--key", key}, false);
+    run({"sync", "--store", store, "--cdn", cdn, "--patch", patch, "--key", key, "--mount-only"});
+    run({"dump", "--store", store, "--patch", patch, "--file", "b", "--key", key,
+         "--out", (root / "dump").string()});
+    check(read_file(root / "dump") == read_file(root / "src/b") && read_file(current) == read_file(m10),
+          "temporary overlay modified the base or served stale bytes");
+    run({"activate", "--store", store, "--patch", patch, "--persist-only", "--key", key});
+    check(read_file(current) == read_file(m11), "persistent patch tip does not match release");
+
+    run({"sync", "--store", seed, "--cdn", cdn, "--manifest", m11, "--prepare-seed", "--key", key});
+    run({"activate", "--store", store, "--manifest", m10, "--key", key});
+    check(run({"ls", "--store", store, "--seed", seed, "--seed-status"}).find("active v10") !=
+          std::string::npos, "seed status triggered takeover");
+    check(run({"ls", "--store", store, "--seed", seed, "--seed-policy", "writable"}).find("active v10") !=
+          std::string::npos, "writable precedence ignored");
+    check(run({"ls", "--store", store, "--seed", seed}).find("active v11") != std::string::npos &&
+          read_file(current) == read_file(m10), "seed preview changed the writable manifest");
+    run({"gc", "--store", store, "--seed", seed, "--keep-seed-copies", "--key", key});
+    check(read_file(current) == read_file(m11), "legacy seed takeover");
+    const auto older = (root / "older").string();
+    run({"sync", "--store", older, "--cdn", cdn, "--manifest", m10, "--prepare-seed", "--key", key});
+    check(run({"ls", "--store", store, "--seed", older, "--seed-status"}).find("Seed binding changed: yes") !=
+          std::string::npos, "seed replacement not detected");
+    check(run({"ls", "--store", store, "--seed", older}).find("active v10") != std::string::npos &&
+          read_file(current) == read_file(m11), "changed seed did not override a newer version in preview");
+    const auto other = (root / "other").string();
+    check(run({"ls", "--store", other, "--seed", seed, "--seed-policy", "chunks"}).find("active v0") !=
+          std::string::npos, "chunks-only seed was mounted");
+    run({"activate", "--store", other, "--seed", seed, "--from-seed", "--activate-persist", "--key", key});
+    check(read_file(root / "other/current_manifest.bin") == read_file(m11), "explicit seed activation");
+
+    const auto tip = (root / "tip").string();
+    run({"sync", "--store", tip, "--manifest", m10, "--patch", patch, "--cdn", cdn,
+         "--activate-persist", "--key", key});
+    check(read_file(root / "tip/current_manifest.bin") == read_file(m11) &&
+          run({"plan", "--store", tip, "--manifest", m10, "--key", key, "--json"}).find(
+              "\"missing_chunks\": 1") != std::string::npos, "merged install downloaded obsolete base chunks");
+
+    const auto rollback = (root / "rollback").string();
+    run({"sync", "--store", rollback, "--manifest", m10, "--patch", patch, "--cdn", cdn,
+         "--activate", "--key", key});
+    run({"dump", "--store", rollback, "--file", "b", "--out", (root / "base-b").string(), "--key", key});
+    check(read_file(root / "base-b") == std::vector<uint8_t>{'0'}, "missing rollback base after patch sync");
+
+    const auto ext = (root / "external").string();
+    auto volume_plan = [&] {
+        return run({"plan", "--store", ext, "--manifest", m11, "--storage", "volume", "--json", "--key", key});
+    };
+    run({"sync", "--store", ext, "--cdn", cdn, "--manifest", m11, "--external-path-glob", "a",
+         "--key", key, "--activate", "--flush-bytes", "1"});
+    check(volume_plan().find("\"missing_chunks\": 1") != std::string::npos, "volume plan used ext copy");
+    run({"sync", "--store", ext, "--cdn", cdn, "--manifest", m11, "--storage", "both",
+         "--external-tag-glob", "core", "--key", key});
+    run({"gc", "--store", ext, "--key", key, "--keep-volume-copies"});
+    check(volume_plan().find("\"missing_chunks\": 0") != std::string::npos, "GC dropped volume copies");
+    run({"gc", "--store", ext, "--no-files", "--file-id", "0"}, false);
+    run({"gc", "--store", ext, "--no-locked-keys", "--locked-key-id", "0"}, false);
+    run({"gc", "--store", ext, "--no-files", "--locked-key-id", "0"});
+    check(volume_plan().find("\"missing_chunks\": 0") != std::string::npos, "locked key not retained");
+    run({"gc", "--store", ext, "--no-locked-keys"});
+    check(volume_plan().find("\"missing_chunks\": 2") != std::string::npos, "unselected key retained");
+    fs::remove_all(root);
+    std::cout << "[PASS] test_cli_policy_options\n";
+}
+
 void test_cli_filtered_sync_end_to_end() {
     const std::string exe = cli_bin();
     if (exe.empty()) {
@@ -21418,6 +21554,7 @@ int main() {
     test_cli_plan_follows_the_filter();
     test_content_transform_applies_above_the_prefetch_cap();
     test_manifest_fmt_probe();
+    test_cli_policy_options();
     test_cli_filtered_sync_end_to_end();
     test_manifest_varint_roundtrip_and_malformed_rejection();
     test_meta_dir_and_compressed_md5_sidecar();

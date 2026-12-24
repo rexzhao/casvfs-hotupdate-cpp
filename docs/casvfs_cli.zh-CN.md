@@ -327,10 +327,34 @@ hd/tex/hero.ab = hd
 
 三个筛选器作用在这张表上：`--tags` 与 `--tag-prefix` 取并集，`--exclude-tags` 从中剔除。没有 tag 的文件归入 `core`，所以「没分类」不会变成「永远不下」。
 
+#### 只打包或调整发布策略
+
+普通 `pack` 仍生成发布索引和补丁，执行版本、依赖与盐变更检查。`--pack-only` 直接构建清单和新增卷，跳过发布历史扫描、发布门禁、索引、补丁和摘要 sidecar。请自行管理输出对象的上传和保留，`retain` 无法从发布索引发现独立清单。
+
+```bash
+casvfs_cli pack --pack-only --in ./assets --out ./objects --version 101 \
+    --reuse-manifest ./base.bin --prev-pack-dir ./cdn --key 0:env:BASE_KEY --salt env:SALT
+```
+
+`--reuse-manifest` 可重复，按顺序提供历史，最后一份作为基线。复用的卷不会自动复制到输出目录。`--pool-manifest` 可重复提供共享块池。共享池只复用 `--out` 下已存在、大小符合清单的卷，`--prev-pack-dir` 不改变共享池的查找位置。
+
+只继承锁定信封时，可用空输入目录和 `--carry-locked`，加密模式仍需 `--salt`，无需提供旧密钥。新增文件需要对应的密钥。
+
+要跳过未变化文件的读取，传入基线及 `--previous-digests` 和 `--source-digests`。每行用制表符分隔摘要和虚拟路径，路径唯一。也可用 `--file-list` 的 MD5 作为当前摘要。仅使用可信的摘要，相同的值可能直接复用旧内容。
+
+| 选项 | 普通发布默认值 | `--pack-only` 默认值 |
+|---|---|---|
+| `--default-tag T` 或 `--no-default-tag` | `core` | 无标签 |
+| `--key-order legacy\|numeric\|input` 或逗号分隔的 key ID | `legacy`，0 排最后 | `input`，不按 key 重排 |
+| `--carry-locked all\|none` 或逗号分隔的 key ID | 继承所有锁定信封 | 不继承 |
+| `--append-to-tail true\|false` | 追加到尾卷 | 不追加 |
+| `--compact-dead-ratio` | 0.40 | 0，关闭自动整理 |
+| `--allow-empty` | 拒绝空目录 | 允许空目录 |
+
 ### 3.2 `plan` — 看还缺什么
 
 ```bash
-casvfs_cli plan --store <dir> --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>] [--verbose] [--json] \
+casvfs_cli plan --store <dir> [--manifest <path|version> | --from-seed] [--cdn <dir>] [--meta-dir <dir>] [--verbose] [--json] \
                 [--tag T...] [--file P...] [--locked-key-id N...] [--patch <path>...] \
                 [--key id:64hex...]
 ```
@@ -373,9 +397,10 @@ CLI 打包默认给未分类的文件加上 `core`，可用 `--exclude-tag core`
 ### 3.3 `sync` — 下载并落盘
 
 ```bash
-casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...] \
+casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path|version> | --from-seed] [--patch <path>...] \
                 [--key id:64hex...] [--tag T...] [--file P...] [--locked-key-id N...] \
-                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms] [--activate] [--prepare-seed]
+                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms] [--flush-bytes N] \
+                [--activate | --mount-only | --persist-only | --activate-persist] [--prepare-seed]
 ```
 
 默认情况下，`sync --manifest` 下载内容并更新索引。用 `--activate` 同时尝试激活目标版本。
@@ -401,17 +426,38 @@ casvfs_cli sync --store ./s --cdn ./cdn \
 
 链的价值在**只下末端需要的块**：patch1 改过、patch2 又改的文件只按 v102 下载；patch1 加了、patch2 删了的文件一块都不下。断链（`base_version` 接不上）会被拒绝并指出差在哪一步。
 
-`sync --patch` 会顺带切换（patch 链是已挂载版本之上的覆盖层，没有第二个版本可切）；`sync --manifest` 永远不切换，那是 `activate` 的事。
+`plan` 和 `sync` 都可以用 `--manifest` 或 `--from-seed` 指定补丁基线。省略基线时，从当前挂载版本开始。单用 `sync --patch` 只在本次进程挂载末端。旧用法 `sync --manifest … --patch … --activate` 还会下载并持久化基线，保证重启后可读取基线文件。
+
+`plan`、`sync`、`activate` 的 `--select-none` 清空前面所有选择器，后续可以重新添加。空集让 `activate` 跳过缺块检查。`sync --flush-bytes N` 指定批量提交阈值，默认 64 MiB。成功退出前会提交最后一批。
+
+`plan` 和 `sync` 使用相同的存储选项。`--external-path-glob` 和 `--external-tag-glob` 可重复，匹配文件会以**明文**导出到 `ext/`。请给通配符加引号。
+
+- `--storage auto` 默认允许复用外部副本，独占块可以只保存在外部文件中。
+- `--storage volume` 忽略外部规则并要求卷内副本。
+- `--storage both` 需要至少一条外部规则，同时保存匹配文件和卷内副本。要在 GC 后保留双份，使用 `gc --keep-volume-copies`。
+
+```bash
+casvfs_cli sync --store ./s --cdn ./cdn --manifest 101 --key 0:env:BASE_KEY \
+    --external-path-glob 'video/*' --storage both --activate-persist
+```
 
 `--delay` 给每个 Range 加人工延迟，用来在本地模拟慢链路、中途 Ctrl+C 观察崩溃恢复。
 
 ### 3.4 `activate` — 挂载
 
 ```bash
-casvfs_cli activate --store <dir> --manifest <path> [--tag T...] [--file P...] [--key id:64hex...]
+casvfs_cli activate --store <dir> [--manifest <path|version> | --from-seed] [--patch <path>...] \
+                    [--mount-only | --persist-only | --activate-persist] [--allow-locked] \
+                    [--tag T...] [--file P...] [--key id:64hex...]
 ```
 
-原子替换 `current_manifest.bin`，然后建立文件表。
+`activate` 和 `sync --activate` 默认持久化基线并在当前进程挂载补丁链。以下模式互斥，两条命令都支持，使用 `sync` 时直接用所选模式替换 `--activate`。
+
+- `--mount-only` 只在当前进程挂载，不改可写清单。
+- `--persist-only` 将合并后的末端清单写入 `current_manifest.bin`，下次启动生效。
+- `--activate-persist` 写入末端清单并立即挂载。
+
+默认要求非空目标至少有一个可解锁的分片。`--allow-locked` 允许全锁定目标，已有密钥仍需通过认证。
 
 传了 `--tag` / `--file` 就只校验所选文件就绪；都没传就校验全量。**库本身不检查 store**——「准备好可以挂载了」是宿主的判断（先跑 `plan` 到 `missing_chunks == 0`，或者靠 `is_file_ready` 驱动）。这让「只下 core 就先进游戏」成为可能。
 
@@ -440,7 +486,9 @@ casvfs_cli dump --store <dir> (--file <virtual path> | --file-id <id>) --out <pa
 casvfs_cli ls --store <dir> [--tag T] [--status]
 ```
 
-只列当前挂载版本里、密钥齐备因而可读的文件。锁着的信封没有可读的文件表，自然不在列表里。
+默认列出当前挂载版本的可读文件。`ls --details` 显示文件 ID、key ID、大小、标签及可用路径。`ls --manifest ./base.bin --key 0:env:BASE_KEY` 可离线列出目标，无需 `--store`。`--status` 需要本地仓库。
+
+`ls` 和 `dump` 均可临时指定 `--manifest` 或 `--from-seed` 并叠加多个 `--patch`，不会替换可写清单。`dump` 只读取本地已有数据。
 
 ### 3.8 `gc` — 回收
 
@@ -454,11 +502,13 @@ casvfs_cli gc --store <dir> [--threshold 0.35] [--max-volumes 3] \
 | 对象 | 规则 |
 |---|---|
 | 已挂载版本中匹配过滤条件的文件 | 保活 |
-| 未解锁的信封 | 整份保活（解不开，就无从知道宿主愿意失去哪些块） |
+| 未解锁的信封 | 默认全部保留，可按 key ID 独立选择 |
 | 认证失败的封套 | 整份保活（只限这一封，不连累其他） |
 | 仍被打开的文件句柄引用 | 保活 |
 | 已应用 patch 的基准版本 | 保活（重启后还要服务它） |
 | `--keep-manifest` 指定的清单 | 整份保活（预下载未挂载、留作回滚） |
+
+`--no-files` 将可读文件选为空集。`--locked-key-id N` 可重复，限定保留的锁定信封，`--no-locked-keys` 全部取消。两个维度互相独立，`--keep-manifest` 等保护仍然生效。`--keep-seed-copies` 保留与 Seed 重复的存活副本，`--keep-volume-copies` 保留已有外部文件的存活卷内副本。两者都不会保留无引用数据。
 
 `--threshold` 是卷的死块比例，超过就整理；`--max-volumes` 限制单次整理的卷数。
 
@@ -685,21 +735,29 @@ casvfs_cli gc     --store ./s --tag core
 ## 5. 只读 Seed 层（`--seed`）
 
 商店安装包可以内置一份只读 store（例如用 `sync --tag starter` 预构建的 2 GB 目录），挂到可写
-目录**下面**。`plan` / `sync` / `activate` / `gc` / `ls` 都接受 `--seed <dir>`。
+目录**下面**。`plan` / `sync` / `activate` / `gc` / `scrub` / `ls` / `dump` 都接受 `--seed <dir>`。
 
 ```bash
 casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
 ```
 
-Seed 中已有的块直接读取。可写层有清单时始终优先挂载它。只有可写层清单缺失时，才默认挂载 Seed 清单。两边都没有清单时，等待宿主选择目标。
+Seed 中已有的块直接读取。`--seed-policy` 控制如何选择清单。
 
-例如，客户端已热更到 v105，商店包带来 v200，下次启动仍使用 v105。宿主可以用 `casvfs_target_from_seed` 读取 v200，确认要切换后再调用 `casvfs_activate_target_persist`。只想复用块时可设置 `seed_chunks_only`。
+- `auto` 是 CLI 默认值。可写清单缺失、Seed 版本更新或已有绑定指向另一份 Seed 时，优先使用 Seed。查询命令只预览，`sync`、`gc` 和 `scrub` 接管已有可写清单时会持久化选择。
+- `writable` 采用库默认值，只有可写清单缺失才回退到 Seed。
+- `chunks` 只复用 Seed 数据，不自动挂载 Seed 清单。
+
+`ls --store ./s --seed ./seed --seed-status` 可在自动接管前查看版本和绑定变化。显式指定 `--from-seed` 可以在任何策略下选取 Seed 清单，不能与 `--manifest` 同用。例如，确认就绪后执行以下命令。
+
+```bash
+casvfs_cli activate --store ./s --seed ./seed --from-seed --activate-persist --key 0:env:BASE_KEY
+```
 
 **seed 目录只读。** 任何路径都不会向它写入、截断、重命名或删除文件。`local_index.bin` 缺失、
 损坏，或它引用的某个 `vol_XXXX.dat` 不存在/被截断，`init()` 直接失败而不是静默忽略——否则客户端
 会无声重下整份 seed 的内容。
 
-`gc` 只扫可写层，默认回收 Seed 已提供的重复块和外部文件。设置 `keep_seed_copies` 可保留仍有引用的可写副本，无引用的副本照常回收。
+`gc` 只扫可写层，默认回收 Seed 已提供的重复块和外部文件。设置 `--keep-seed-copies` 可保留仍有引用的可写副本，无引用的副本照常回收。
 
 ## 6. 发布运维
 

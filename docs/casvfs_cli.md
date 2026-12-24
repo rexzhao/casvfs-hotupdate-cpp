@@ -435,10 +435,34 @@ hd/tex/hero.ab = hd
 Three selectors work on that table: `--tags` and `--tag-prefix` union, `--exclude-tags` subtracts.
 A file with no tag lands in `core`, so "unclassified" never means "never downloaded".
 
+#### Standalone packs and publishing defaults
+
+Regular `pack` still handles release indexes, patches, versions, dependencies and salt changes. `--pack-only` builds a manifest and any new volumes directly. It skips release discovery, publishing checks, release indexes, patches and digest sidecars. Manage uploads and retention separately. `retain` cannot discover standalone manifests through a release index.
+
+```bash
+casvfs_cli pack --pack-only --in ./assets --out ./objects --version 101 \
+    --reuse-manifest ./base.bin --prev-pack-dir ./cdn --key 0:env:BASE_KEY --salt env:SALT
+```
+
+Repeat `--reuse-manifest` to supply history in order, with the baseline last. Reused volumes are not copied into the output directory. Repeat `--pool-manifest` to supply shared chunk pools. The pool only reuses volumes already present under `--out` with the expected size. `--prev-pack-dir` does not change the pool lookup location.
+
+To carry only locked envelopes, use an empty input directory and `--carry-locked`. Encrypted mode still needs `--salt`. Only new input files need keys in this mode.
+
+To skip reading unchanged files, supply a baseline, `--previous-digests` and `--source-digests`. Use one digest, a tab and a unique virtual path per line. MD5 entries from `--file-list` can also supply current digests. Only use trusted digests because equal values can cause reuse of old content.
+
+| Option | Regular release | `--pack-only` |
+|---|---|---|
+| `--default-tag T` or `--no-default-tag` | `core` | Untagged |
+| `--key-order legacy\|numeric\|input` or comma-separated key IDs | `legacy`, key 0 last | `input`, no key reordering |
+| `--carry-locked all\|none` or comma-separated key IDs | Carry all locked envelopes | Carry none |
+| `--append-to-tail true\|false` | Append to the tail | Disabled |
+| `--compact-dead-ratio` | 0.40 | 0, no automatic compaction |
+| `--allow-empty` | Reject empty directories | Allow empty directories |
+
 ### 3.2 `plan` — see what is still missing
 
 ```bash
-casvfs_cli plan --store <dir> --manifest <path|version> [--cdn <dir>] [--meta-dir <dir>] [--verbose] [--json] \
+casvfs_cli plan --store <dir> [--manifest <path|version> | --from-seed] [--cdn <dir>] [--meta-dir <dir>] [--verbose] [--json] \
                 [--tag T...] [--file P...] [--locked-key-id N...] [--patch <path>...] \
                 [--key id:64hex...]
 ```
@@ -489,9 +513,10 @@ Boundary semantics:
 ### 3.3 `sync` — download and commit
 
 ```bash
-casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path>] [--patch <path>...] \
+casvfs_cli sync --store <dir> --cdn <dir> [--manifest <path|version> | --from-seed] [--patch <path>...] \
                 [--key id:64hex...] [--tag T...] [--file P...] [--locked-key-id N...] \
-                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms] [--activate] [--prepare-seed]
+                [--max-vol N] [--max-gap N] [--max-range N] [--delay ms] [--flush-bytes N] \
+                [--activate | --mount-only | --persist-only | --activate-persist] [--prepare-seed]
 ```
 
 By default, `sync --manifest` downloads chunks and updates the index. Add `--activate` to attempt activation after downloading.
@@ -520,8 +545,20 @@ patch2 changed again is fetched at its v102 chunks, and a file patch1 added and 
 downloads nothing at all. A broken chain (a `base_version` that does not meet) is refused with the
 step it failed at.
 
-`sync --patch` also switches, because a patch chain is an overlay on the mounted version and there is
-no second version to switch to; `sync --manifest` never switches — that is `activate`'s job.
+Both `plan` and `sync` accept `--manifest` or `--from-seed` as the patch base. Omit the base to use the mounted version. By default `sync --patch` mounts the tip for this process only. The legacy `sync --manifest … --patch … --activate` invocation also downloads and persists the base so its files remain readable after restart.
+
+For `plan`, `sync` and `activate`, `--select-none` clears all preceding selectors. Add selectors after it to build a new selection. An empty selection skips the readiness check in `activate`. `sync --flush-bytes N` sets the batch threshold, which defaults to 64 MiB. A successful run always commits the final batch.
+
+`plan` and `sync` share storage options. Repeat `--external-path-glob` and `--external-tag-glob` to export matching files as **plaintext** under `ext/`. Quote the patterns to avoid shell expansion.
+
+- `--storage auto` allows reuse of external files. Chunks exclusive to matching files may live only in those files.
+- `--storage volume` ignores external rules and requires volume copies.
+- `--storage both` requires at least one external rule and keeps matching files as well as volume copies. Use `gc --keep-volume-copies` to retain both during collection.
+
+```bash
+casvfs_cli sync --store ./s --cdn ./cdn --manifest 101 --key 0:env:BASE_KEY \
+    --external-path-glob 'video/*' --storage both --activate-persist
+```
 
 `--delay` adds an artificial pause per range, for simulating a slow link locally and interrupting
 mid-flight to watch crash recovery.
@@ -529,10 +566,18 @@ mid-flight to watch crash recovery.
 ### 3.4 `activate` — mount
 
 ```bash
-casvfs_cli activate --store <dir> --manifest <path> [--tag T...] [--file P...] [--key id:64hex...]
+casvfs_cli activate --store <dir> [--manifest <path|version> | --from-seed] [--patch <path>...] \
+                    [--mount-only | --persist-only | --activate-persist] [--allow-locked] \
+                    [--tag T...] [--file P...] [--key id:64hex...]
 ```
 
-Atomically replaces `current_manifest.bin`, then builds the file table.
+By default, `activate` and `sync --activate` persist the base and overlay patches in this process. Both commands support the following mutually exclusive modes. For `sync` use the chosen mode in place of `--activate`.
+
+- `--mount-only` mounts for this process and leaves the writable manifest unchanged.
+- `--persist-only` writes the merged tip to `current_manifest.bin` for the next startup.
+- `--activate-persist` writes the merged tip and mounts it immediately.
+
+A nonempty target normally needs at least one unlockable shard. `--allow-locked` permits fully locked targets. Supplied keys still undergo authentication.
 
 With `--tag` / `--file`, only the selected files are checked for readiness; with neither, all of
 them. **The library does not inspect the store for you** — "ready to mount" is the host's call (run
@@ -571,8 +616,9 @@ manifest, specify the mounted version's `--file-id`.
 casvfs_cli ls --store <dir> [--tag T] [--status] [--key id:64hex...]
 ```
 
-Lists only files in the mounted version whose keys are present and which therefore read. A locked
-envelope has no readable file table, so it never appears.
+By default, `ls` lists readable files in the mounted version. `ls --details` shows file IDs, key IDs, sizes, tags and available paths. `ls --manifest ./base.bin --key 0:env:BASE_KEY` lists an offline target without a store. `--status` requires a local store.
+
+Both `ls` and `dump` accept `--manifest` or `--from-seed` and repeated `--patch` options to preview a target without replacing the writable manifest. `dump` reads locally available data only.
 
 ### 3.8 `gc` — reclaim the local store
 
@@ -586,11 +632,13 @@ Mark-sweep-compact. What stays alive:
 | Object | Rule |
 |---|---|
 | files in the mounted version matching the filter | live |
-| locked envelopes | live wholesale (they cannot be opened, so there is no way to know which of their chunks the host would accept losing) |
+| locked envelopes | All by default, independently selectable by key ID |
 | envelopes that failed authentication | live wholesale, that envelope only, nothing else follows it |
 | chunks referenced by an open file handle | live |
 | the base release of an applied patch | live (it must still serve after a restart) |
 | manifests named by `--keep-manifest` | live wholesale (pre-downloaded, unmounted, kept for rollback) |
+
+`--no-files` selects no readable files. Repeat `--locked-key-id N` to retain only specific locked envelopes, or use `--no-locked-keys` to select none. These choices are independent. Protections such as `--keep-manifest` still apply. `--keep-seed-copies` retains live writable duplicates of seed data. `--keep-volume-copies` retains live volume copies of external data. Unreferenced copies remain collectible.
 
 `--threshold` is the dead-chunk ratio at which a volume is compacted; `--max-volumes` caps how many
 are compacted per run.
@@ -854,19 +902,24 @@ casvfs_cli gc     --store ./s --tag core
 ## 5. Read-only seed layer (`--seed`)
 
 A store installer can ship a read-only store (say a 2 GB directory prebuilt with `sync --tag
-starter`) that mounts **underneath** the writable one. `plan`, `sync`, `activate`, `gc` and `ls` all
+starter`) that mounts **underneath** the writable one. `plan`, `sync`, `activate`, `gc`, `scrub`, `ls` and `dump` all
 accept `--seed <dir>`.
 
 ```bash
 casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
 ```
 
-Chunks already in the seed are read in place. The writable manifest always takes precedence.
-If it is missing, the seed manifest is mounted by default. If both are missing, the host selects a target.
+Chunks already in the seed are read in place. Choose the manifest with `--seed-policy`.
 
-For example, a client updated to v105 still starts on v105 when a store package ships v200.
-The host can read v200 with `casvfs_target_from_seed` and switch with `casvfs_activate_target_persist`.
-Set `seed_chunks_only` to use the seed solely as a source of chunks at startup.
+- `auto` is the CLI default. It prefers the seed when the writable manifest is absent, the seed is newer or an existing binding points to a different seed. Queries preview the choice. When replacing an existing writable manifest, `sync`, `gc` and `scrub` persist it.
+- `writable` follows the library default and falls back to the seed only if the writable manifest is missing.
+- `chunks` uses seed data without automatically mounting its manifest.
+
+Use `ls --store ./s --seed ./seed --seed-status` to inspect the version and binding before automatic adoption. With any policy, `--from-seed` explicitly selects the seed in place of `--manifest`. To install and mount it after checking readiness, run
+
+```bash
+casvfs_cli activate --store ./s --seed ./seed --from-seed --activate-persist --key 0:env:BASE_KEY
+```
 
 **The seed directory is read-only.** No path writes, truncates, renames or deletes anything in it.
 A missing or corrupt `local_index.bin`, or a `vol_XXXX.dat` it references being absent or truncated,
@@ -874,7 +927,7 @@ fails `init()` rather than being ignored — otherwise the client would silently
 seed.
 
 `gc` scans the writable layer and reclaims duplicate seed chunks by default.
-Set `keep_seed_copies` to retain writable copies of live seed chunks and external files.
+Set `--keep-seed-copies` to retain writable copies of live seed chunks and external files.
 Unreferenced copies remain eligible for collection.
 
 ## 6. Release operations
