@@ -210,42 +210,6 @@ void split_lines(const char* list, std::vector<std::string>& out) {
     }
 }
 
-casvfs::SyncFilter make_filter(const char* tags_nl, const char* files_nl,
-                               const uint32_t* locked_key_ids, size_t locked_key_id_count) {
-    // A caller that builds the list with a Windows newline leaves a '\r' on every entry but the
-    // last. getline() splits on '\n' only, so "core\r" would be appended verbatim and then match
-    // no tag at all - the filter looks applied and quietly selects nothing.
-    auto split = [](const char* list, std::vector<std::string>& out) {
-        if (list == nullptr || list[0] == '\0') return;
-        std::stringstream ss(list);
-        std::string line;
-        while (std::getline(ss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty()) out.push_back(line);
-        }
-    };
-    casvfs::SyncFilter filter{};
-    // A leading '-' marks an exclusion, so one list can carry both. The signature stays the same:
-    // there is exactly one tag list, and a host that wants a denylist writes "-starter".
-    split(tags_nl, filter.tags);
-    {
-        std::vector<std::string> included;
-        for (auto& tag : filter.tags) {
-            if (tag.size() > 1 && tag.front() == '-') {
-                filter.exclude_tags.push_back(tag.substr(1));
-            } else {
-                included.push_back(std::move(tag));
-            }
-        }
-        filter.tags = std::move(included);
-    }
-    split(files_nl, filter.virtual_paths);
-    if (locked_key_ids != nullptr) {
-        filter.locked_key_ids.assign(locked_key_ids, locked_key_ids + locked_key_id_count);
-    }
-    return filter;
-}
-
 } // namespace
 
 #if defined(__ANDROID__)
@@ -356,6 +320,7 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_mount_mode(
                 note_failure("invalid read backend");
                 return nullptr;
             }
+            cfg.seed_chunks_only = options->seed_chunks_only != 0;
             cfg.reads.backend = static_cast<casvfs::ReadBackend>(options->backend);
             if (options->mmap_window_bytes) cfg.reads.mmap_window_bytes = options->mmap_window_bytes;
             if (options->mmap_cache_bytes) cfg.reads.mmap_cache_bytes = options->mmap_cache_bytes;
@@ -683,12 +648,82 @@ CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine
             return fail(CASVFS_ERR_BUSY,
                         "a plan still holds " + std::to_string(plan->pending_bytes) +
                             " verified byte(s) that have not been written to the store; call "
-                            "casvfs_plan_flush() (or casvfs_plan_destroy() while the session is "
-                            "active) before casvfs_end_update_session()");
+                            "casvfs_plan_flush() or discard the plan before ending the session");
         }
 
         if (engine->impl->end_update_session(true)) return CASVFS_OK;
         return fail(CASVFS_ERR_INVALID_ARG, "no update session is active on this engine");
+    CASVFS_GUARD_END
+}
+
+CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_seed(casvfs_engine_t* engine) {
+    ErrorScope scope;
+    try {
+        if (engine && engine->impl) {
+            auto t = std::make_unique<casvfs_target>();
+            *t->value = engine->impl->seed_target();
+            if (t->value->base.version) return t.release();
+        }
+        note_failure("no readable seed manifest");
+    } catch (...) {
+        note_failure("cannot load seed target");
+    }
+    return nullptr;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_seed_binding_changed(casvfs_engine_t* engine) {
+    ErrorScope scope;
+    if (!engine || !engine->impl) return fail(CASVFS_ERR_INVALID_ARG, "engine is NULL");
+    CASVFS_GUARD_BEGIN
+        return engine->impl->seed_binding_changed() ? 1 : 0;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_target_visit_files(
+    casvfs_engine_t* engine, const casvfs_target_t* target,
+    casvfs_target_file_cb visit, void* context) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !target || !visit)
+        return fail(CASVFS_ERR_INVALID_ARG, "NULL argument");
+    CASVFS_GUARD_BEGIN
+        std::vector<casvfs::CasVfs::TargetEntry> files;
+        std::string why;
+        if (!engine->impl->merge_target(*target->value, files, &why))
+            return fail(CASVFS_ERR_CORRUPT, why);
+        std::vector<const char*> tags;
+        for (const auto& f : files) {
+            const auto& e = f.entry;
+            tags.clear();
+            for (const auto& tag : e.tags) tags.push_back(tag.c_str());
+            if (!visit(context, e.file_id, f.key_id,
+                       e.virtual_path.empty() ? nullptr : e.virtual_path.c_str(),
+                       e.raw_size, tags.data(), tags.size()))
+                return fail(CASVFS_ERR_CANCELLED, "file enumeration stopped");
+        }
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_mount_target(casvfs_engine_t* engine,
+                                                  const casvfs_target_t* target) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !target) return fail(CASVFS_ERR_INVALID_ARG, "NULL argument");
+    CASVFS_GUARD_BEGIN
+        std::string why;
+        if (!engine->impl->mount_target(*target->value, &why)) return fail(CASVFS_ERR_CORRUPT, why);
+        return CASVFS_OK;
+    CASVFS_GUARD_END
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_persist_target(casvfs_engine_t* engine,
+                                                    const casvfs_target_t* target) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !target) return fail(CASVFS_ERR_INVALID_ARG, "NULL argument");
+    CASVFS_GUARD_BEGIN
+        std::string why;
+        int32_t code = CASVFS_ERR_INTERNAL;
+        if (!engine->impl->persist_target(*target->value, &why, &code)) return fail(code, why);
+        return CASVFS_OK;
     CASVFS_GUARD_END
 }
 
@@ -925,6 +960,22 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_tag_glob(casvfs_plan_t* 
     CASVFS_GUARD_END
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_select_none(casvfs_plan_t* plan) {
+    ErrorScope scope;
+    if (!configure_allowed(plan)) return fail(CASVFS_ERR_INVALID_ARG, "invalid or built plan");
+    plan->filter = {};
+    plan->filter.explicit_selection = true;
+    return CASVFS_OK;
+}
+
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_storage(casvfs_plan_t* plan, int storage) {
+    ErrorScope scope;
+    if (!configure_allowed(plan) || storage < CASVFS_STORAGE_AUTO || storage > CASVFS_STORAGE_BOTH)
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid plan or storage mode");
+    plan->external_rule.storage = static_cast<casvfs::ExternalStorage>(storage);
+    return CASVFS_OK;
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_range_limits(casvfs_plan_t* plan,
                                                             uint64_t max_gap_bytes,
                                                             uint64_t max_range_bytes) {
@@ -956,6 +1007,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_build(casvfs_plan_t* plan,
         // Freeze the effective external rule at build time so commit/flush match planning.
         casvfs::ExternalRule eff_rule =
             plan->external_rule.empty() ? impl->default_external_rule() : plan->external_rule;
+        if (plan->external_rule.storage != casvfs::ExternalStorage::Auto)
+            eff_rule.storage = plan->external_rule.storage;
 
         std::string why;
         std::vector<casvfs::MergedRangeRequest> ranges;
@@ -1199,24 +1252,7 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     if (plan == nullptr) return;
     casvfs_engine_t* engine = plan->engine;
     if (engine != nullptr) {
-        // Flushed while it is *still registered*, and under the same locks casvfs_end_update_session()
-        // takes.
-        //
-        // Deregistering first opened a window: a concurrent end_session() would no longer see this
-        // plan, would see no pending bytes anywhere, and would end the session - after which
-        // flush_pending() has nowhere to write and the buffer is dropped. Flushing first, inside
-        // plans_mu, means either that thread waits for this flush or this call finds the session
-        // already ended (in which case end_session() only got there because nothing was pending).
         std::lock_guard<std::mutex> registry(engine->plans_mu);
-        try {
-            std::lock_guard<std::mutex> guard(plan->commit_mu);
-            if (auto impl = plan->impl_weak.lock()) {
-                if (impl->in_update_session()) flush_pending(*impl, *plan, true);
-            }
-        } catch (...) {
-            // Deliberately swallowed: the return type is void and the handle is going away
-            // regardless. A caller that needs to know must call casvfs_plan_flush.
-        }
         engine->plans.erase(plan);
     }
     delete plan;
@@ -1614,8 +1650,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     casvfs_engine_t* engine,
     double compaction_threshold,
     uint32_t max_volumes,
-    const char* tags_nl,
-    const char* files_nl,
+    const casvfs_gc_options_t* options,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,
     size_t extra_manifest_count,
@@ -1630,7 +1665,31 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
         double thr = (compaction_threshold > 0.0 && compaction_threshold <= 1.0)
             ? compaction_threshold : 0.35;
 
-        const casvfs::SyncFilter filter = make_filter(tags_nl, files_nl, nullptr, 0);
+        casvfs::SyncFilter filter{};
+        casvfs::GcOptions gc{};
+        if (options) {
+            const auto& o = *options;
+            auto strings = [](const char* const* p, size_t n, std::vector<std::string>& out) {
+                if (n && !p) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    if (!p[i] || !*p[i]) return false;
+                    out.emplace_back(p[i]);
+                }
+                return true;
+            };
+            if (!strings(o.tags, o.tag_count, filter.tags) ||
+                !strings(o.exclude_tags, o.exclude_tag_count, filter.exclude_tags) ||
+                !strings(o.files, o.file_count, filter.virtual_paths) ||
+                (o.file_id_count && !o.file_ids) || (o.locked_key_count && !o.locked_key_ids))
+                return fail(CASVFS_ERR_INVALID_ARG, "invalid GC selection");
+            if (o.file_id_count) filter.file_ids.assign(o.file_ids, o.file_ids + o.file_id_count);
+            if (o.locked_key_count)
+                filter.locked_key_ids.assign(o.locked_key_ids, o.locked_key_ids + o.locked_key_count);
+            filter.explicit_selection = o.select_files != 0;
+            gc.select_locked_keys = o.select_locked_keys != 0;
+            gc.keep_seed_copies = o.keep_seed_copies != 0;
+            gc.keep_volume_copies = o.keep_volume_copies != 0;
+        }
         // A host-protected manifest that does not parse is an argument error, not "no list":
         // dropping it would let this pass reclaim every chunk it still references.
         std::vector<casvfs::Manifest> extra;
@@ -1657,7 +1716,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
         // max_volumes is taken literally: 0 means "delete dead volumes, compact nothing", the
         // cheapest pass a host can ask for. Substituting a default here would remove that.
         bool rejected_busy = false;
-        auto s = engine->impl->run_gc(thr, max_volumes, filter, extra, &rejected_busy);
+        auto s = engine->impl->run_gc(thr, max_volumes, filter, extra, &rejected_busy, gc);
         if (rejected_busy) {
             if (out_stats) {
                 *out_stats = casvfs_gc_stats_t{};

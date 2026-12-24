@@ -112,6 +112,7 @@ namespace CasVfs
             internal IntPtr AndroidJavaVm;
             internal IntPtr AndroidAssetManager;
             public MountMode Mount;
+            public bool SeedChunksOnly;
         }
 
         // Exact casvfs_read_options_t layout. Mount is a separate native argument.
@@ -123,6 +124,7 @@ namespace CasVfs
             public UIntPtr MmapCacheBytes;
             public IntPtr AndroidJavaVm;
             public IntPtr AndroidAssetManager;
+            public int SeedChunksOnly;
         }
 
         public static IntPtr casvfs_create_with_options(byte[] storageDir, byte[] seedDir,
@@ -136,7 +138,8 @@ namespace CasVfs
                 MmapWindowBytes = options.MmapWindowBytes,
                 MmapCacheBytes = options.MmapCacheBytes,
                 AndroidJavaVm = options.AndroidJavaVm,
-                AndroidAssetManager = options.AndroidAssetManager
+                AndroidAssetManager = options.AndroidAssetManager,
+                SeedChunksOnly = options.SeedChunksOnly ? 1 : 0
             };
             return casvfs_create_with_options_native(storageDir, seedDir, maxVolumeBytes,
                 cacheBytes, keys, (UIntPtr)keys.Length, ref native, options.Mount);
@@ -252,6 +255,15 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_target_manifest(IntPtr target, byte[] outBuf, UIntPtr cap, out UIntPtr outLen);
 
+        // Pointers are borrowed for one callback. Path is null for pathless manifests.
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate int TargetFileVisitor(IntPtr context, uint fileId, uint keyId,
+            IntPtr path, ulong size, IntPtr tags, UIntPtr tagCount);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_target_visit_files(IntPtr engine, IntPtr target,
+            TargetFileVisitor visit, IntPtr context);
+
         // ---- update session and plan --------------------------------------------------------
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
@@ -262,6 +274,23 @@ namespace CasVfs
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr casvfs_plan_create(IntPtr engine, IntPtr target);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_select_none(IntPtr plan);
+
+        public enum Storage { Auto, VolumeOnly, Both }
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_set_storage(IntPtr plan, Storage storage);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_add_locked_key_id(IntPtr plan, uint keyId);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_add_external_tag_glob(IntPtr plan, byte[] glob);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_plan_add_external_path_glob(IntPtr plan, byte[] glob);
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_plan_add_tag(IntPtr plan, byte[] tag);
@@ -287,7 +316,40 @@ namespace CasVfs
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern void casvfs_plan_destroy(IntPtr plan);
 
+        // Arrays must remain pinned for the call. String arrays contain UTF-8 pointers.
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GcOptions
+        {
+            public IntPtr Tags;
+            public UIntPtr TagCount;
+            public IntPtr ExcludeTags;
+            public UIntPtr ExcludeTagCount;
+            public IntPtr Files;
+            public UIntPtr FileCount;
+            public IntPtr FileIds;
+            public UIntPtr FileIdCount;
+            public IntPtr LockedKeyIds;
+            public UIntPtr LockedKeyCount;
+            public int SelectFiles, SelectLockedKeys, KeepSeedCopies, KeepVolumeCopies;
+        }
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_run_gc(IntPtr engine, double threshold, uint maxVolumes,
+            ref GcOptions options, IntPtr manifests, IntPtr lengths, UIntPtr count, IntPtr stats);
+
         // ---- activation --------------------------------------------------------------------
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr casvfs_target_from_seed(IntPtr engine);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_seed_binding_changed(IntPtr engine);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_mount_target(IntPtr engine, IntPtr target);
+
+        [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int casvfs_persist_target(IntPtr engine, IntPtr target);
 
         [DllImport(LibResolved, CallingConvention = CallingConvention.Cdecl)]
         public static extern int casvfs_activate_target(IntPtr engine, IntPtr target);

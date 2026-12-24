@@ -162,7 +162,7 @@ Single-step and epoch roll-up patches share this logic entirely.
 
 ### 2.3 Packer-side shard reuse (`src/ingest.cpp`)
 
-After `run_ingest` cuts the new release's Sorted-CDC shards per `key_id`, each is compared with the
+After `build_pack` cuts the new release's Sorted-CDC shards per `key_id`, each is compared with the
 previous release's shard for the same `key_id` (and `salt_id`) on
 `(serialized_plaintext_bytes, plan_meta_hash)`, where `plan_meta_hash` is the ordered BLAKE3 of the
 `(chunk_id, comp_len)` pairs in that shard's `download_plan`:
@@ -224,16 +224,20 @@ remote_offset)` instead, so a moved chunk's new coordinates are carried by the p
 ```
 <store>/vol_XXXX.dat         chunk storage; each chunk is a 44 B header (Magic+ChunkID+CompLen+CRC32) + ciphertext
 <store>/local_index.bin      ChunkID -> (vol_id, offset, comp_len)
-<store>/current_manifest.bin the mounted CMNF fmt 13 manifest (byte-identical to the CDN's copy)
+<store>/current_manifest.bin the next startup CMNF fmt 13 manifest (byte-identical to the CDN's copy)
 ```
 
 ### 4.2 Activate and persist
+
+`casvfs_mount_target` switches the in-memory view only. `casvfs_persist_target` writes the merged
+manifest for the next startup while readers keep the current view. Both allow fully locked
+targets. The two combined operations below also switch the view.
 
 ```
 casvfs_activate_target(eng, target)           mount as an in-memory overlay:
      ↓                                        - keyless merge_patch() produces the CMNF fmt 13
      ↓                                        - mounts the merged view in memory only; current_version_ = tip_version()
-     ↓                                        - same_base compares current_base_version_, so nothing on disk is rewritten
+     ↓                                        - persist the base if needed and keep the patches in memory
      ↓                                        - revert_patch() returns to current_base_version_; a restart drops the patches
 
 casvfs_activate_target_persist(eng, target)   keyless merge, then atomic persist:
@@ -251,10 +255,10 @@ performs the same fold in memory and returns bytes identical to the CDN's `manif
 ### 4.3 GC liveness rules
 
 - **Unlocked shard**: mark file chunks live per `keep_filter`.
-- **Unlocked-by-key-missing or failed-authentication shard**: protect that shard's own
-  `download_plan` — that shard only, nothing else follows it.
-- **While an in-memory overlay exists (unpersisted `activate_target`)**: also protect the chunks of
-  the on-disk `current_manifest.bin`, so a restart-rollback loses nothing.
+- Locked shards are retained by default. Select a subset with `locked_key_ids` or set
+  `select_locked_keys` with an empty list to drop all. Failed authentication always protects a shard.
+- With an overlay, also mark the selected base chunks. If a temporary mount or a staged install
+  leaves a different startup target, GC also protects that target's chunks.
 - **After `activate_target_persist`**: `applied_patches_` is empty and only the merged `CMNF` fmt 13
   is marked, so old versions and the dead chunks of files deleted from locked envelopes are
   reclaimable immediately.

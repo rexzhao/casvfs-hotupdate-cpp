@@ -87,10 +87,6 @@ struct DownloadPlanEntry {
 constexpr uint32_t kManifestMagic  = 0x464E4D43u; // "CMNF" little-endian
 constexpr uint32_t kManifestFmtVer = 13u;
 
-// Tag given to a file that the packager did not classify. A caller that filters by tag usually
-// wants to include it, since "no tag" must not silently mean "never downloaded".
-inline constexpr const char* kDefaultTag = "core";
-
 // Ser-invariant physical size of one ChunkRef on the wire: plan_pos(4) + raw_len(4) + flags(1).
 //
 // chunk_id, comp_len and raw_offset are not stored. They are rehydrated when the envelope is
@@ -162,9 +158,7 @@ struct ChunkRef {
 struct FileEntry {
     std::string           virtual_path;
     uint64_t              raw_size = 0;
-    // Routing tags carried by the manifest's tag table (sorted, unique). A file with
-    // no tags is treated as belonging to kDefaultTag, so an unclassified entry can
-    // never be silently excluded from every subscription.
+    // Sorted, unique routing tags. An empty set is valid.
     std::vector<std::string> tags;
     // Runtime only, never serialized: derived from the envelope key that carried this entry,
     // so the manifest does not have to publish (or store) a key per chunk.

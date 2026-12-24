@@ -136,18 +136,9 @@ bool external_rule_matches(const ExternalRule& rule,
     for (const auto& pg : rule.path_globs) {
         if (glob_match_path(pg, virtual_path)) return true;
     }
-    if (!rule.tag_globs.empty()) {
-        if (tags.empty()) {
-            const std::string_view def_tag(kDefaultTag);
-            for (const auto& tg : rule.tag_globs) {
-                if (glob_match_simple(tg, def_tag)) return true;
-            }
-        } else {
-            for (const auto& t : tags) {
-                for (const auto& tg : rule.tag_globs) {
-                    if (glob_match_simple(tg, t)) return true;
-                }
-            }
+    for (const auto& t : tags) {
+        for (const auto& tg : rule.tag_globs) {
+            if (glob_match_simple(tg, t)) return true;
         }
     }
     return false;
@@ -414,13 +405,6 @@ EnvelopeExternalMatcher EnvelopeExternalMatcher::compile(
     m.has_tag_globs  = !rule.tag_globs.empty();
     if (!m.has_tag_globs) return m;
 
-    const std::string_view def_tag(kDefaultTag);
-    for (const auto& tg : rule.tag_globs) {
-        if (glob_match_simple(tg, def_tag)) {
-            m.default_tag_matches = true;
-            break;
-        }
-    }
     m.tag_matches.assign(env_tag_names.size(), 0u);
     for (size_t i = 0; i < env_tag_names.size(); ++i) {
         for (const auto& tg : rule.tag_globs) {
@@ -438,13 +422,9 @@ bool EnvelopeExternalMatcher::matches(const ExternalRule& rule,
                                       const CompactEnvelopeData& env,
                                       const CompactEnvelopeData::RawFile& rf) const noexcept {
     if (has_tag_globs) {
-        if (rf.tag_count == 0) {
-            if (default_tag_matches) return true;
-        } else {
-            for (uint16_t j = 0; j < rf.tag_count; ++j) {
-                const uint16_t tid = env.tag_indices[rf.tag_begin + j];
-                if (tid < tag_matches.size() && tag_matches[tid] != 0) return true;
-            }
+        for (uint16_t j = 0; j < rf.tag_count; ++j) {
+            const uint16_t tid = env.tag_indices[rf.tag_begin + j];
+            if (tid < tag_matches.size() && tag_matches[tid] != 0) return true;
         }
     }
     if (env.stores_paths && has_path_globs) {

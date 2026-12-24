@@ -38,6 +38,10 @@ std::string current_manifest_path(const std::string& storage_dir) {
     return storage_dir + "/current_manifest.bin";
 }
 
+std::string seed_manifest_path(const VfsConfig& cfg, const VolumeStore& store) {
+    return (cfg.reads.packaged_seed() ? "asset://" : "") + current_manifest_path(store.seed_dir());
+}
+
 bool patches_version_contiguous(const Manifest& base, const std::vector<PatchManifest>& patches,
                                 std::string* why = nullptr) {
     if (base.version == 0) {
@@ -82,6 +86,15 @@ ImageLoad read_manifest_file_with_hash(const VfsConfig& cfg, const std::string& 
     return ImageLoad::Loaded;
 }
 
+ImageLoad read_startup_manifest(const VfsConfig& cfg, const VolumeStore& store, std::string& path,
+                                Manifest& out, Hash32& hash) {
+    path = current_manifest_path(cfg.storage_dir);
+    const auto state = read_manifest_file_with_hash(cfg, path, out, hash);
+    if (state != ImageLoad::Missing || cfg.seed_chunks_only || store.seed_dir().empty()) return state;
+    path = seed_manifest_path(cfg, store);
+    return read_manifest_file_with_hash(cfg, path, out, hash);
+}
+
 std::string seed_binding_path(const std::string& storage_dir) {
     return storage_dir + "/seed_binding.bin";
 }
@@ -107,20 +120,6 @@ BindingState read_seed_binding(const std::string& storage_dir, const Hash32& exp
     char extra = 0;
     if (ifs.read(&extra, 1)) return BindingState::Mismatch;
     return recorded == expected ? BindingState::Match : BindingState::Mismatch;
-}
-
-std::string describe_key_ids(const Manifest& manifest) {
-    std::string out;
-    bool first = true;
-    uint32_t prev = 0;
-    for (const auto& sh : manifest.shards) {
-        if (!first && sh.key_id == prev) continue;
-        if (!first) out += ", ";
-        first = false;
-        prev  = sh.key_id;
-        out += std::to_string(sh.key_id);
-    }
-    return out;
 }
 
 // Helper to iterate a file's chunks in FileTableSnapshot regardless of 0-chunk / 1-chunk / multi-chunk.
@@ -437,7 +436,27 @@ CasVfs::CasVfs(const VfsConfig& cfg)
 
 CasVfs::~CasVfs() = default;
 
+ReleaseTarget CasVfs::seed_target() const {
+    ReleaseTarget t{};
+    if (store_.has_seed()) {
+        const auto path = seed_manifest_path(cfg_, store_);
+        if (read_manifest_file_with_hash(cfg_, path, t.base, t.base_digest) != ImageLoad::Loaded)
+            return {};
+    }
+    return t;
+}
+
+bool CasVfs::seed_binding_changed() const {
+    std::shared_lock<std::shared_mutex> lock(state_mu_);
+    return store_.has_seed() &&
+           read_seed_binding(cfg_.storage_dir, store_.seed_fingerprint()) == BindingState::Mismatch;
+}
+
 bool CasVfs::load_current_manifest_locked(Manifest& out) const {
+    if (memory_base_) {
+        out = *memory_base_;
+        return true;
+    }
     if (!has_current_release_ || current_manifest_source_path_.empty()) return false;
     Hash32 hash{};
     return read_manifest_file_with_hash(cfg_, current_manifest_source_path_, out, hash) == ImageLoad::Loaded &&
@@ -452,20 +471,14 @@ bool CasVfs::init(std::string* why) {
         return false;
     };
 
-    Manifest next_release{}, seed_release{};
-    Hash32 next_hash{}, seed_hash{};
-    const auto p = current_manifest_path(cfg_.storage_dir);
-    const auto seed_p = (cfg_.reads.packaged_seed() ? "asset://" : "") +
-                        current_manifest_path(store_.seed_dir());
-    ImageLoad st = ImageLoad::Missing, seed_st = ImageLoad::Missing;
+    Manifest next_release{};
+    Hash32 next_hash{};
+    ImageLoad st = ImageLoad::Missing;
+    std::string next_source_path;
     auto load_images = [&] {
-        st = read_manifest_file_with_hash(cfg_, p, next_release, next_hash);
-        if (st != ImageLoad::Unreadable && !store_.seed_dir().empty())
-            seed_st = read_manifest_file_with_hash(cfg_, seed_p, seed_release, seed_hash);
+        st = read_startup_manifest(cfg_, store_, next_source_path, next_release, next_hash);
     };
 
-    // Only speculate on reads. Keep seed selection, recovery errors and publication ordered.
-    // A deferred launch also works when the platform cannot start another thread.
     std::future<void> images;
     if (cfg_.mount_mode == MountMode::Parallel)
         images = std::async(std::launch::async | std::launch::deferred, load_images);
@@ -476,66 +489,10 @@ bool CasVfs::init(std::string* why) {
     }
     if (images.valid()) images.get();
     else load_images();
-    if (st == ImageLoad::Unreadable) {
-        return fail("'" + p +
-                    "' is present but cannot be read as a manifest; it is damaged or was "
-                    "written by an incompatible build");
-    }
-    bool has_next_release = st == ImageLoad::Loaded;
-    std::string next_source_path = has_next_release ? p : std::string{};
-    bool persistence_uncertain = false;
-    if (!store_.seed_dir().empty()) {
-        if (seed_st == ImageLoad::Unreadable) {
-            return fail("'" + seed_p +
-                        "' is present but cannot be read as a manifest; the seed directory is "
-                        "damaged or was written by an incompatible build");
-        }
-
-        bool adopt_seed = false;
-        if (seed_st == ImageLoad::Loaded) {
-            if (!has_next_release) {
-                adopt_seed = true;
-            } else {
-                switch (read_seed_binding(cfg_.storage_dir, store_.seed_fingerprint())) {
-                    case BindingState::Mismatch:
-                        adopt_seed = true;
-                        break;
-                    case BindingState::Match:
-                        adopt_seed = seed_release.version > next_release.version;
-                        break;
-                    case BindingState::Missing:
-                        adopt_seed = seed_release.version > next_release.version;
-                        break;
-                }
-            }
-        }
-        if (adopt_seed) {
-            next_release     = std::move(seed_release);
-            next_hash        = seed_hash;
-            next_source_path = seed_p;
-            has_next_release = true;
-
-            std::error_code rm_ec;
-            bool removed = false;
-            removed |= fs::remove(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir)),
-                                  rm_ec);
-            rm_ec.clear();
-            removed |= fs::remove(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)),
-                                  rm_ec);
-            std::error_code ex1;
-            std::error_code ex2;
-            const bool still_there =
-                fs::exists(fsutf8::path_from_utf8(current_manifest_path(cfg_.storage_dir)), ex1) ||
-                ex1 ||
-                fs::exists(fsutf8::path_from_utf8(seed_binding_path(cfg_.storage_dir)), ex2) ||
-                ex2;
-            if ((removed && !VolumeStore::fsync_directory(cfg_.storage_dir)) || still_there) {
-                persistence_uncertain = true;
-            }
-        }
-    }
-
-    seed_release = {};
+    if (st == ImageLoad::Unreadable)
+        return fail("'" + next_source_path + "' is present but cannot be read as a manifest");
+    const bool has_next_release = st == ImageLoad::Loaded;
+    if (!has_next_release) next_source_path.clear();
     {
         std::unique_lock<std::shared_mutex> lock(state_mu_);
         ++view_epoch_;
@@ -543,6 +500,7 @@ bool CasVfs::init(std::string* why) {
         current_version_              = has_next_release ? next_release.version : 0u;
         current_base_version_         = current_version_;
         current_manifest_image_hash_  = next_hash;
+        memory_base_.reset();
         current_manifest_source_path_ = std::move(next_source_path);
         has_current_release_          = has_next_release;
         applied_patches_.clear();
@@ -553,7 +511,7 @@ bool CasVfs::init(std::string* why) {
         }
     }
     init_failed_ = false;
-    manifest_persistence_uncertain_ = persistence_uncertain;
+    manifest_persistence_uncertain_ = false;
     return true;
 }
 
@@ -1234,6 +1192,7 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
     uint32_t snap_version = 0;
     uint32_t snap_base_version = 0;
     Hash32 snap_hash{};
+    std::shared_ptr<const Manifest> memory_base;
     std::string snap_source;
     std::vector<PatchManifest> snap_patches;
     Keyring snap_keyring;
@@ -1247,15 +1206,17 @@ bool CasVfs::ensure_fresh_binding_for_missing() const {
         snap_version      = current_version_;
         snap_base_version = current_base_version_;
         snap_hash         = current_manifest_image_hash_;
+        memory_base = memory_base_;
         snap_source       = current_manifest_source_path_;
         snap_patches      = applied_patches_;
         snap_keyring      = keyring_;
     }
 
-    if (snap_source.empty()) return false;
+    if (!memory_base && snap_source.empty()) return false;
     Manifest base_manifest{};
     Hash32 disk_hash{};
-    if (read_manifest_file_with_hash(cfg_, snap_source, base_manifest, disk_hash) != ImageLoad::Loaded ||
+    if (memory_base) base_manifest = *memory_base;
+    else if (read_manifest_file_with_hash(cfg_, snap_source, base_manifest, disk_hash) != ImageLoad::Loaded ||
         disk_hash != snap_hash) return false;
 
     Manifest active_storage{};
@@ -1410,7 +1371,6 @@ bool CasVfs::CompiledFilter::matches(const FileEntry& entry) const {
     if (!entry.virtual_path.empty() && paths.find(entry.virtual_path) != paths.end()) return true;
 
     const auto tag_present = [&](const std::unordered_set<std::string>& set) {
-        if (entry.tags.empty()) return set.find(kDefaultTag) != set.end();
         for (const auto& tag : entry.tags) {
             if (set.find(tag) != set.end()) return true;
         }
@@ -1431,8 +1391,6 @@ CasVfs::CompiledFilter::EnvelopeMask CasVfs::CompiledFilter::compile_for_envelop
     m.has_tags     = !tags.empty();
     if (all) return m;
 
-    m.default_inc = tags.find(kDefaultTag) != tags.end();
-    m.default_exc = exclude.find(kDefaultTag) != exclude.end();
     m.tag_inc.assign(env_tag_names.size(), 0u);
     m.tag_exc.assign(env_tag_names.size(), 0u);
     for (size_t tid = 0; tid < env_tag_names.size(); ++tid) {
@@ -1451,22 +1409,12 @@ bool CasVfs::CompiledFilter::matches_compact(const EnvelopeMask& mask,
     if (env.stores_paths && mask.has_paths && paths.find(virtual_path) != paths.end()) return true;
 
     const auto& rf = env.files[file_idx];
-    bool excluded = false;
     bool included = false;
-    if (rf.tag_count == 0) {
-        excluded = mask.default_exc;
-        included = mask.default_inc;
-    } else {
-        for (uint16_t j = 0; j < rf.tag_count; ++j) {
-            const uint16_t tid = env.tag_indices[rf.tag_begin + j];
-            if (mask.tag_exc[tid]) {
-                excluded = true;
-                break;
-            }
-            if (mask.tag_inc[tid]) included = true;
-        }
+    for (uint16_t j = 0; j < rf.tag_count; ++j) {
+        const uint16_t tid = env.tag_indices[rf.tag_begin + j];
+        if (mask.tag_exc[tid]) return false;
+        if (mask.tag_inc[tid]) included = true;
     }
-    if (excluded) return false;
     if (mask.has_tags) return included;
     return mask.exclude_only;
 }
@@ -1540,15 +1488,19 @@ const std::vector<CompactEnvelopeData>* CasVfs::activation_shards_locked(
         }
         if (!opened.shards.empty() || merged.shards.empty()) return &opened.shards;
     }
-    if (why) *why = "no usable envelope key: none of the target's key ids (" +
-                    describe_key_ids(merged) + ") is in the keyring";
-    return nullptr;
+    return &opened.shards;
+}
+
+bool CasVfs::mount_target(const ReleaseTarget& target, std::string* why) {
+    Manifest merged{};
+    if (!target.resolve_merged(merged, why)) return false;
+    return activate_target_with_resolved(target, merged, why, Activation::Mount);
 }
 
 bool CasVfs::activate_target(const ReleaseTarget& target, std::string* why) {
     Manifest merged{};
     if (!target.resolve_merged(merged, why)) return false;
-    return activate_target_with_resolved(target, merged, why);
+    return activate_target_with_resolved(target, merged, why, Activation::BaseAndOverlay);
 }
 
 bool CasVfs::activate_target_cached(const ReleaseTarget& target,
@@ -1560,109 +1512,8 @@ bool CasVfs::activate_target_cached(const ReleaseTarget& target,
         return false;
     }
     const auto plan = resolved->decoded_plan();
-    return activate_target_with_resolved(target, *resolved->merged_manifest, why, plan.get());
-}
-
-bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
-                                           const Manifest& merged,
-                                           std::string* why,
-                                           const TargetPlanCache* plan) {
-    std::lock_guard<std::mutex> update_lock(update_mu_);
-
-    const auto fail = [&](std::string message) {
-        if (why) *why = std::move(message);
-        return false;
-    };
-
-    std::unique_lock<std::shared_mutex> lock(state_mu_);
-
-    CompactOpenedManifest opened{};
-
-    // The merge composes shards from the base manifest and from every patch in the chain, and the
-    // per-manifest bounds each of those passed do not bound the sum. This is the last point before
-    // the shards are inflated, so it is where the composite budget has to be applied.
-    if (!manifest_plain_total_within_budget(merged.shards)) {
-        return fail("the merged target declares more than " +
-                    std::to_string(kMaxManifestPlainTotalBytes / (1024ull * 1024ull)) +
-                    " MiB of plaintext across its shards");
-    }
-
-    const auto* shards = activation_shards_locked(target, merged, plan, opened, why);
-    if (!shards) return false;
-
-    // Build and validate snapshot (including cross-shard duplicate virtual_path check) BEFORE
-    // touching disk or mutating mounted state.
-    std::map<uint32_t, Hash32> env_hashes;
-    std::string dup_path;
-    auto snap = opened.stream
-        ? build_pathless_snapshot(*opened.stream, keyring_, &env_hashes, why)
-        : build_snapshot_from_shards(*shards, &env_hashes, &dup_path);
-    if (snap) snap->mapping_hash = file_mapping_hash(merged);
-    if (!snap) {
-        if (opened.stream) return false;
-        return fail("manifest contains duplicate virtual_path across shards: " + dup_path);
-    }
-
-    const std::vector<uint8_t> target_base_bytes = serialize_manifest(target.base);
-    if (target_base_bytes.empty()) {
-        return fail("target base manifest could not be serialized");
-    }
-    const Hash32 target_base_hash = blake3_hash(target_base_bytes.data(), target_base_bytes.size());
-
-    const bool same_base =
-        has_current_release_ && current_base_version_ == target.base.version &&
-        current_manifest_image_hash_ == target_base_hash;
-    if (!same_base) {
-        if (store_.has_seed()) {
-            const Hash32& fp = store_.seed_fingerprint();
-            if (read_seed_binding(cfg_.storage_dir, fp) != BindingState::Match) {
-                if (!VolumeStore::atomic_write_file(seed_binding_path(cfg_.storage_dir), fp.data(),
-                                                    fp.size())) {
-                    manifest_persistence_uncertain_ = true;
-                    return fail("seed_binding.bin could not be written");
-                }
-            }
-        }
-        const std::string dst = current_manifest_path(cfg_.storage_dir);
-        if (!VolumeStore::atomic_write_file(dst, target_base_bytes.data(), target_base_bytes.size())) {
-            manifest_persistence_uncertain_ = true;
-            return fail("current_manifest.bin could not be written");
-        }
-        current_base_version_         = target.base.version;
-        current_manifest_image_hash_  = target_base_hash;
-        current_manifest_source_path_ = dst;
-        has_current_release_          = true;
-    }
-
-    current_version_ = merged.version;
-    ++view_epoch_;
-    applied_patches_ = target.patches;
-
-    current_envelope_content_hashes_ = std::move(env_hashes);
-    if (!current_envelope_content_hashes_.empty()) {
-        current_content_hash_     = compute_view_content_hash(current_envelope_content_hashes_);
-        has_current_content_hash_ = true;
-    } else {
-        current_content_hash_     = Hash32{};
-        has_current_content_hash_ = false;
-    }
-    current_locked_keys_     = std::move(opened.locked_keys);
-    current_unreadable_keys_.clear();
-    clear_rebind_hints();
-    {
-        std::lock_guard<std::mutex> guard(open_pins_mu_);
-        auto expired = std::remove_if(open_pins_.begin(), open_pins_.end(),
-            [](const std::weak_ptr<OpenEntryBox>& w) { return w.expired(); });
-        open_pins_.erase(expired, open_pins_.end());
-    }
-    snap->table_generation = table_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const bool has_files = !snap->files.empty();
-    if (!table_ || table_->mapping_hash != snap->mapping_hash) file_index_.reset();
-    table_ = std::move(snap);
-    if (has_files && active_update_sessions_.load(std::memory_order_acquire) == 0) {
-        store_.unload_index();
-    }
-    return true;
+    return activate_target_with_resolved(target, *resolved->merged_manifest, why,
+                                         Activation::BaseAndOverlay, plan.get());
 }
 
 bool CasVfs::serialize_target_manifest(const ReleaseTarget& target,
@@ -1675,6 +1526,15 @@ bool CasVfs::serialize_target_manifest(const ReleaseTarget& target,
 bool CasVfs::activate_target_persist(const ReleaseTarget& target,
                                      std::string* why,
                                      int32_t* out_err_code) {
+    return install_target(target, Activation::InstallAndMount, why, out_err_code);
+}
+
+bool CasVfs::persist_target(const ReleaseTarget& target, std::string* why, int32_t* out_err_code) {
+    return install_target(target, Activation::Install, why, out_err_code);
+}
+
+bool CasVfs::install_target(const ReleaseTarget& target, Activation action,
+                            std::string* why, int32_t* out_err_code) {
     auto fail = [&](int32_t code, std::string msg) {
         if (out_err_code) *out_err_code = code;
         if (why) *why = std::move(msg);
@@ -1696,11 +1556,8 @@ bool CasVfs::activate_target_persist(const ReleaseTarget& target,
     if (merged_bytes.empty()) {
         return fail(CASVFS_ERR_INTERNAL, "merged CMNF fmt 13 manifest could not be serialized");
     }
-    const Hash32 merged_hash = target.patches.empty()
-        ? blake3_hash(merged_bytes.data(), merged_bytes.size())
-        : target.patches.back().target_manifest_blake3;
-    return activate_target_persist_with_resolved(target, merged, merged_bytes, merged_hash, why,
-                                                 out_err_code);
+    return activate_target_with_resolved(target, merged, why, action, nullptr,
+                                         &merged_bytes, out_err_code);
 }
 
 bool CasVfs::activate_target_persist_cached(
@@ -1715,18 +1572,16 @@ bool CasVfs::activate_target_persist_cached(
         return false;
     }
     const auto plan = resolved->decoded_plan();
-    return activate_target_persist_with_resolved(
-        target, *resolved->merged_manifest, resolved->merged_bytes, resolved->merged_hash, why,
-        out_err_code, plan.get());
+    return activate_target_with_resolved(target, *resolved->merged_manifest, why,
+                                         Activation::InstallAndMount, plan.get(),
+                                         &resolved->merged_bytes, out_err_code);
 }
 
-bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
-                                                   const Manifest& merged,
-                                                   const std::vector<uint8_t>& merged_bytes,
-                                                   const Hash32& merged_hash,
-                                                   std::string* why,
-                                                   int32_t* out_err_code,
-                                                   const TargetPlanCache* plan) {
+bool CasVfs::activate_target_with_resolved(const ReleaseTarget& target,
+                                           const Manifest& merged, std::string* why,
+                                           Activation action, const TargetPlanCache* plan,
+                                           const std::vector<uint8_t>* tip_bytes,
+                                           int32_t* out_err_code) {
     std::lock_guard<std::mutex> update_lock(update_mu_);
 
     auto fail = [&](int32_t code, std::string msg) {
@@ -1737,6 +1592,8 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
 
     std::unique_lock<std::shared_mutex> lock(state_mu_);
 
+    if (!manifest_plain_total_within_budget(merged.shards))
+        return fail(CASVFS_ERR_CORRUPT, "merged manifest exceeds its plaintext budget");
     CompactOpenedManifest opened{};
     const auto* shards = activation_shards_locked(target, merged, plan, opened, why);
     if (!shards) {
@@ -1759,14 +1616,24 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
                     "manifest contains duplicate virtual_path across shards: " + dup_path);
     }
 
-    if (merged_bytes.empty()) {
-        return fail(CASVFS_ERR_INTERNAL, "merged CMNF fmt 13 manifest could not be serialized");
-    }
+    const auto base_bytes = tip_bytes ? std::vector<uint8_t>{} : serialize_manifest(target.base);
+    const auto& bytes = tip_bytes ? *tip_bytes : base_bytes;
+    if (bytes.empty()) return fail(CASVFS_ERR_INTERNAL, "cannot serialize target manifest");
+    const auto hash = blake3_hash(bytes.data(), bytes.size());
+    const auto dst = current_manifest_path(cfg_.storage_dir);
+    const bool same = has_current_release_ && current_manifest_image_hash_ == hash;
+    const bool write = action != Activation::Mount &&
+        (!same || memory_base_ || (tip_bytes && current_manifest_source_path_ != dst));
 
-    const bool same_base =
-        has_current_release_ && current_base_version_ == merged.version &&
-        current_manifest_image_hash_ == merged_hash;
-    if (!same_base) {
+    // Detach a disk-backed view before replacing its backing file. Subsequent key changes,
+    // late downloads and external materialization must still resolve that same view.
+    std::shared_ptr<Manifest> previous;
+    if (action == Activation::Install && write && current_manifest_source_path_ == dst) {
+        previous = std::make_shared<Manifest>();
+        if (!load_current_manifest_locked(*previous))
+            return fail(CASVFS_ERR_IO, "cannot retain the mounted base");
+    }
+    if (write) {
         if (store_.has_seed()) {
             const Hash32& fp = store_.seed_fingerprint();
             if (read_seed_binding(cfg_.storage_dir, fp) != BindingState::Match) {
@@ -1777,20 +1644,33 @@ bool CasVfs::activate_target_persist_with_resolved(const ReleaseTarget& target,
                 }
             }
         }
-        const std::string dst = current_manifest_path(cfg_.storage_dir);
-        if (!VolumeStore::atomic_write_file(dst, merged_bytes.data(), merged_bytes.size())) {
+        if (!VolumeStore::atomic_write_file(dst, bytes.data(), bytes.size())) {
             manifest_persistence_uncertain_ = true;
             return fail(CASVFS_ERR_IO, "current_manifest.bin could not be written");
         }
-        current_base_version_         = merged.version;
-        current_manifest_image_hash_  = merged_hash;
-        current_manifest_source_path_ = dst;
-        has_current_release_          = true;
     }
-
+    if (action == Activation::Install) {
+        if (previous) {
+            memory_base_ = std::move(previous);
+            current_manifest_source_path_.clear();
+        }
+        if (out_err_code) *out_err_code = CASVFS_OK;
+        return true;
+    }
+    if (write) {
+        memory_base_.reset();
+        current_manifest_source_path_ = dst;
+    } else if (!same) {
+        memory_base_ = std::make_shared<Manifest>(target.base);
+        current_manifest_source_path_.clear();
+    }
+    current_manifest_image_hash_ = hash;
+    current_base_version_ = tip_bytes ? merged.version : target.base.version;
+    has_current_release_ = true;
     current_version_ = merged.version;
     ++view_epoch_;
-    applied_patches_.clear();
+    if (tip_bytes) applied_patches_.clear();
+    else applied_patches_ = target.patches;
 
     current_envelope_content_hashes_ = std::move(env_hashes);
     if (!current_envelope_content_hashes_.empty()) {
@@ -1880,7 +1760,10 @@ ExternalRule CasVfs::default_external_rule() const {
 }
 
 ExternalRule CasVfs::effective_external_rule_locked(const ExternalRule& rule) const {
-    return rule.empty() ? cfg_.default_external_rule : rule;
+    if (!rule.empty() || rule.storage == ExternalStorage::VolumeOnly) return rule;
+    ExternalRule inherited = cfg_.default_external_rule;
+    if (rule.storage == ExternalStorage::Both) inherited.storage = rule.storage;
+    return inherited;
 }
 
 bool CasVfs::matches_mounted_locked(const ReleaseTarget& target, const Hash32& digest) const {
@@ -2099,8 +1982,9 @@ std::vector<CasVfs::LocatedMissingChunk> CasVfs::compute_missing_located_chunks(
                 continue;
             }
 
-            const bool is_ext_rule = !eff_rule.empty() && ext_matcher.matches(eff_rule, psv, data, rf);
-            const bool might_be_ready_ext =
+            const bool is_ext_rule = eff_rule.storage == ExternalStorage::Auto &&
+                                     !eff_rule.empty() && ext_matcher.matches(eff_rule, psv, data, rf);
+            const bool might_be_ready_ext = eff_rule.storage == ExternalStorage::Auto &&
                 ext_snap.has_any_ready() &&
                 ready_ext_sizes.find(rf.raw_size) != ready_ext_sizes.end();
 
@@ -2289,8 +2173,9 @@ std::vector<MergedRangeRequest> CasVfs::build_range_sync_plan_cached_with_extern
         const std::string_view psv = env.file_path(rf);
 
         const bool is_ext_rule =
-            !eff_rule.empty() && env_ext_matchers[me.env_idx].matches(eff_rule, psv, env, rf);
-        const bool might_be_ready_ext =
+            eff_rule.storage == ExternalStorage::Auto && !eff_rule.empty() &&
+            env_ext_matchers[me.env_idx].matches(eff_rule, psv, env, rf);
+        const bool might_be_ready_ext = eff_rule.storage == ExternalStorage::Auto &&
             ext_snap.has_any_ready() &&
             ready_ext_sizes.find(rf.raw_size) != ready_ext_sizes.end();
 
@@ -2478,7 +2363,7 @@ bool CasVfs::apply_patch(const PatchManifest& patch, std::string* why) {
         return false;
     }
     target.patches.push_back(patch);
-    return activate_target(target, why);
+    return mount_target(target, why);
 }
 
 bool CasVfs::revert_patch() {
@@ -2489,7 +2374,7 @@ bool CasVfs::revert_patch() {
         if (!load_current_manifest_locked(target.base)) return false;
         target.base_digest = current_manifest_image_hash_;
     }
-    return activate_target(target, nullptr);
+    return mount_target(target, nullptr);
 }
 
 std::vector<DownloadPlanEntry> CasVfs::compute_missing_chunks(const Manifest& target_manifest) const {
@@ -3103,7 +2988,7 @@ bool CasVfs::commit_for_target_with_cache(
         const bool only_ext =
             (used_by_ext_ids.find(c.chunk_id) != used_by_ext_ids.end()) &&
             (needs_volume_ids.find(c.chunk_id) == needs_volume_ids.end());
-        if (!only_ext) {
+        if (!only_ext || eff_rule.storage == ExternalStorage::Both) {
             vol_chunks.push_back(c);
         }
     }
@@ -3944,6 +3829,7 @@ bool CasVfs::ensure_external(FileRef file,
     uint32_t file_key_id = 0;
     uint64_t raw_size = 0;
     Hash32 expected_hash{};
+    std::shared_ptr<const Manifest> memory_base;
     std::string manifest_source;
     std::vector<PatchManifest> patches_copy;
     Key32 env_key{};
@@ -3985,6 +3871,7 @@ bool CasVfs::ensure_external(FileRef file,
         expected_view_epoch = view_epoch_;
         requested = table_->file_id(fi);
         file_key_id         = table_->file_key_id(fi);
+        memory_base = memory_base_;
         manifest_source     = current_manifest_source_path_;
         expected_hash       = current_manifest_image_hash_;
         patches_copy        = applied_patches_;
@@ -3995,14 +3882,15 @@ bool CasVfs::ensure_external(FileRef file,
     }
 
     // Resolve the FileEntry (including chunk_ids needed for file_fp) from the active manifest.
-    if (manifest_source.empty()) {
+    if (!memory_base && manifest_source.empty()) {
         secure_zero(env_key.data(), env_key.size());
         return fail(VolumeStore::CommitFailure::InvalidTarget, 0,
                     "mounted manifest source path is unavailable");
     }
     Manifest base_manifest{};
     Hash32 disk_hash{};
-    if (read_manifest_file_with_hash(cfg_, manifest_source, base_manifest, disk_hash) != ImageLoad::Loaded ||
+    if (memory_base) base_manifest = *memory_base;
+    else if (read_manifest_file_with_hash(cfg_, manifest_source, base_manifest, disk_hash) != ImageLoad::Loaded ||
         disk_hash != expected_hash) {
         secure_zero(env_key.data(), env_key.size());
         return fail(VolumeStore::CommitFailure::ExternalWrite, EIO,
@@ -4089,7 +3977,7 @@ bool CasVfs::ensure_external(FileRef file,
 GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                        const SyncFilter& keep_filter,
                        const std::vector<Manifest>& extra_live_manifests,
-                       bool* out_rejected_busy) {
+                       bool* out_rejected_busy, const GcOptions& options) {
     if (out_rejected_busy != nullptr) *out_rejected_busy = false;
     std::lock_guard<std::mutex> update_lock(update_mu_);
     if (init_failed_) return {};
@@ -4104,7 +3992,14 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         return {};
     }
 
-    CompiledFilter compiled(keep_filter);
+    SyncFilter readable = keep_filter;
+    readable.locked_key_ids.clear();
+    CompiledFilter compiled(readable);
+    const std::unordered_set<uint32_t> selected(keep_filter.locked_key_ids.begin(),
+                                                keep_filter.locked_key_ids.end());
+    auto keep_locked = [&](uint32_t kid) {
+        return (selected.empty() && !options.select_locked_keys) || selected.count(kid);
+    };
     std::unordered_set<Hash32, Hash32Hash> live_hashes;
     std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> live_locs;
     std::unordered_map<std::string, uint64_t> live_ext_sizes;
@@ -4129,7 +4024,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
         // that directory durable before GC can discard the last volume copy.
         if (!ext_snap.writable_ready.empty() &&
             !VolumeStore::fsync_directory(extstore::ext_dir_path(cfg_.storage_dir))) return {};
-        for (uint32_t kid : current_locked_keys_) locked_ext_key_ids.insert(kid);
+        for (uint32_t kid : current_locked_keys_) if (keep_locked(kid)) locked_ext_key_ids.insert(kid);
         for (uint32_t kid : current_unreadable_keys_) locked_ext_key_ids.insert(kid);
 
         if (has_current_release_ && table_ && !table_->files.empty()) {
@@ -4172,7 +4067,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 if (ext_it != table_->external_files.end() &&
                     extstore::verify_external_file_size(ext_it->second.os_path, expected_rsize)) {
                     live_ext_sizes[ext_it->second.ext_name] = expected_rsize;
-                    continue;
+                    if (!options.keep_volume_copies) continue;
                 }
 
                 for_each_file_chunk(*table_, fi, [&](uint32_t loc_or_miss, uint32_t, uint8_t) {
@@ -4182,8 +4077,8 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                     uint32_t vol_id = 0, comp_len = 0;
                     uint64_t offset = 0;
                     table_->resolve_loc(loc_idx, present, is_seed, vol_id, offset, comp_len);
-                    if (present && !is_seed) {
-                        live_locs.insert(VolumeStore::GcLocKey{vol_id, offset});
+                    if (present && (!is_seed || options.keep_seed_copies)) {
+                        live_locs.emplace(vol_id, offset, is_seed);
                     }
                 });
             }
@@ -4220,6 +4115,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             for (const auto& sh : active->shards) {
                 Key32 key{};
                 const bool locked = !keyring_.get_key(sh.key_id, key);
+                if (locked && !keep_locked(sh.key_id)) continue;
                 if (locked || current_unreadable_keys_.find(sh.key_id) !=
                                   current_unreadable_keys_.end()) {
                     secure_zero(key.data(), key.size());
@@ -4259,6 +4155,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 for (const auto& sh : base_manifest.shards) {
                     Key32 key{};
                     if (!keyring_.get_key(sh.key_id, key)) {
+                        if (!keep_locked(sh.key_id)) continue;
                         locked_ext_key_ids.insert(sh.key_id);
                         for (const auto& dp : sh.download_plan) live_hashes.insert(dp.chunk_id);
                         continue;
@@ -4282,7 +4179,7 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                                 extstore::make_external_filename(sh.key_id, fp16, sh.stores_paths() ? fe.virtual_path : "_" + fe.external_suffix);
                             if (ext_snap.find_ready(ename, fe.raw_size) != nullptr) {
                                 live_ext_sizes[ename] = fe.raw_size;
-                                continue;
+                                if (!options.keep_volume_copies) continue;
                             }
                         }
                         for (const auto& c : fe.chunks) live_hashes.insert(c.chunk_id);
@@ -4311,17 +4208,17 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                 continue;
             }
             for (const auto& c : box->chunks) {
-                if (c.present && !c.is_seed) {
-                    live_locs.insert(VolumeStore::GcLocKey{c.vol_id, c.offset});
+                if (c.present && (!c.is_seed || options.keep_seed_copies)) {
+                    live_locs.emplace(c.vol_id, c.offset, c.is_seed);
                 }
             }
         }
 
         const bool inspect_extra_ext = ext_snap.has_any_ready() || ext_snap.has_any_parts();
-        for (const auto& m : extra_live_manifests) {
+        auto mark_manifest = [&](const Manifest& m) {
             m.for_each_plan_entry(
                 [&](const DownloadPlanEntry& dp) { live_hashes.insert(dp.chunk_id); });
-            if (!inspect_extra_ext) continue;
+            if (!inspect_extra_ext) return;
             for (const auto& sh : m.shards) {
                 Key32 key{};
                 if (!keyring_.get_key(sh.key_id, key)) {
@@ -4347,13 +4244,26 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
                     }
                 }
             }
+        };
+        for (const auto& m : extra_live_manifests) mark_manifest(m);
+
+        // A temporary mount or a staged install can leave a different restart target.
+        const auto persisted = current_manifest_path(cfg_.storage_dir);
+        if (current_manifest_source_path_ != persisted) {
+            Manifest disk{};
+            Hash32 digest{};
+            std::string source;
+            const auto state = read_startup_manifest(cfg_, store_, source, disk, digest);
+            if (state == ImageLoad::Unreadable) return {};
+            if (state == ImageLoad::Loaded && digest != current_manifest_image_hash_)
+                mark_manifest(disk);
         }
 
         std::vector<VolumeStore::GcRelocation> relocations;
         std::unordered_set<VolumeStore::GcLocKey, VolumeStore::GcLocKeyHash> deleted_locs;
         GcStats stats = store_.run_gc_with_locs(
             live_hashes, live_locs, compaction_threshold, max_volumes,
-            &relocations, &deleted_locs);
+            &relocations, &deleted_locs, options.keep_seed_copies);
 
         // Apply relocations and deletions in place to the mounted table and all open handles.
         if (!relocations.empty() || !deleted_locs.empty()) {
@@ -4426,18 +4336,11 @@ GcStats CasVfs::run_gc(double compaction_threshold, uint32_t max_volumes,
             const bool mismatched_corrupt =
                 (lit != live_ext_sizes.end() && lit->second != wsize);
 
-            bool should_remove = false;
-            if (duplicated_in_seed || mismatched_corrupt) {
-                should_remove = true;
-            } else {
-                uint32_t kid = 0;
-                const bool known_kid = extstore::parse_external_filename_key_id(ename, kid);
-                if (known_kid && locked_ext_key_ids.find(kid) != locked_ext_key_ids.end()) {
-                    should_remove = false;
-                } else if (lit == live_ext_sizes.end()) {
-                    should_remove = true;
-                }
-            }
+            uint32_t kid = 0;
+            const bool live = lit != live_ext_sizes.end() ||
+                (extstore::parse_external_filename_key_id(ename, kid) && locked_ext_key_ids.count(kid));
+            const bool should_remove = mismatched_corrupt || !live ||
+                (duplicated_in_seed && !options.keep_seed_copies);
 
             if (should_remove) {
                 uint64_t freed = 0;

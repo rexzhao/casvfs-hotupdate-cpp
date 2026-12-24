@@ -354,16 +354,12 @@ public:
             store.tag_set_offsets_.push_back(0);
         }
 
-        // Registers a file's tag set (empty is normalized to {kDefaultTag}) and returns the
+        // Registers a file's tag set and returns the
         // 16-bit tag_set_id (recording into overflow map if >= 65535 distinct sets exist).
         // False when the tag table is full; see intern_tag().
         bool assign_file_tags(uint32_t file_idx, std::vector<uint16_t>& tag_ids,
                               uint16_t& out_set_id) {
-            if (tag_ids.empty()) {
-                uint16_t default_id = 0;
-                if (!store.intern_tag(kDefaultTag, default_id)) return false;
-                tag_ids.push_back(default_id);
-            } else if (tag_ids.size() > 1) {
+            if (tag_ids.size() > 1) {
                 std::sort(tag_ids.begin(), tag_ids.end());
                 tag_ids.erase(std::unique(tag_ids.begin(), tag_ids.end()), tag_ids.end());
             }

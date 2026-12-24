@@ -1851,7 +1851,8 @@ GcStats VolumeStore::run_gc_with_locs(
     double compaction_dead_ratio_threshold,
     uint32_t max_volumes_to_compact,
     std::vector<GcRelocation>* out_relocations,
-    std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs) {
+    std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs,
+    bool keep_seed_copies) {
     GcStats stats{};
     std::unique_lock<std::shared_mutex> lock(mu_);
     if (repair_pending_ || !ensure_index_loaded_locked()) return stats;
@@ -1880,20 +1881,18 @@ GcStats VolumeStore::run_gc_with_locs(
         bool        in_seed = false;
         IndexRecord seed_rec{};
     };
-    // A chunk the seed already serves counts as dead here even when the caller says it is live:
-    // the seed is read-only and mounted, so the writable copy is pure duplication. That is what
-    // reclaims a store that was hot-updated to v200 and then had v200 installed underneath it -
-    // the new lower layer makes the downloaded copies redundant with no extra bookkeeping.
+    // Seed-backed locations normally release their redundant writable copy.
     std::unordered_map<uint32_t, std::vector<VolChunk>> by_vol;
     stats.chunks_in_seed = 0;
     for (const auto& entry : index_->entries()) {
         const CompactIndexEntry* se = seed_loaded_ ? seed_index_->find(entry.chunk_id) : nullptr;
         const bool in_seed = se != nullptr;
         if (in_seed) ++stats.chunks_in_seed;
-        const GcLocKey loc_key{entry.vol_id, entry.offset};
-        const bool alive = !in_seed &&
-            (live_hashes.find(entry.chunk_id) != live_hashes.end() ||
-             live_locs.find(loc_key) != live_locs.end());
+        // A mounted file may point at the seed even when a writable copy exists.
+        const bool alive = (!in_seed || keep_seed_copies) &&
+            (live_hashes.count(entry.chunk_id) ||
+             live_locs.count(GcLocKey{entry.vol_id, entry.offset}) ||
+             (se && live_locs.count(GcLocKey{se->vol_id, se->offset, true})));
         VolChunk vc{};
         vc.chunk_id = entry.chunk_id;
         vc.rec      = entry.to_record();

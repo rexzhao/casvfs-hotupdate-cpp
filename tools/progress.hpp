@@ -1,7 +1,7 @@
 #pragma once
 // Progress rendering for `pack`.
 //
-// The library only reports snapshots (IngestOptions::on_progress); terminal policy lives
+// The library only reports snapshots (PackOptions::on_progress); terminal policy lives
 // here so the core stays free of it and both tools render identically.
 //
 // On a TTY the line is redrawn in place with '\r'. When stderr is redirected (CI logs,
@@ -58,8 +58,8 @@ inline std::string human_bytes(uint64_t bytes) {
     return std::string(buf);
 }
 
-// Feeds IngestOptions::on_progress. Copying it into the options is fine: the callback is
-// invoked from the same thread that called run_ingest().
+// Feeds PackOptions::on_progress. Copying it into the options is fine: the callback is
+// invoked on the thread running the packer.
 class PackReporter {
 public:
     PackReporter() : tty_(stderr_is_tty()) {}

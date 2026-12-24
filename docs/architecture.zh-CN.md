@@ -9,7 +9,7 @@
 
 - **库管机制，宿主管策略。** 库负责格式、加密、原子写入和 GC 的机制；「何时下载、下载哪些、准备好没有」是宿主的判断。按 tag 分包进游戏（只下 `core` 2 GB，其余边玩边下）是核心场景，库不该替宿主决定。
 - **磁盘只有一个真值。** `current_manifest.bin`（`CMNF` fmt 13）是客户端唯一的版本持久化文件，与 CDN 发布的 `manifest/<32hex>.bin` 采用 **100% 相同的字节格式**。`casvfs_activate_target()` 将 patch 链作为内存覆盖层挂载；`casvfs_activate_target_persist()` 通过完全无密钥的分片合并把 `base + patches` 合成标准 `CMNF` fmt 13（强制校验 `BLAKE3 == target_manifest_blake3`，与服务端全量打包结果逐字节完全一致）并原子写回 `current_manifest.bin`（零 `current_patches.bin`）。密钥只在内存，订阅状态是宿主的。
-- **改一处的过滤条件只有一处实现。** `CompiledFilter` 统一 plan / activate / gc 的判定；三份拷贝意味着修一处另两处仍错。
+- **文件选择。** `CompiledFilter` 统一下载和 GC 的文件匹配规则。宿主决定激活时机，GC 独立选择未解锁的密钥。
 
 ### 统一分片解码
 
@@ -28,18 +28,23 @@
 | **文件 Tag 与按需下载** | `include/casvfs/vfs.hpp`, `src/vfs.cpp` | 打包侧 `TagResolver` / `--file-list`；运行期 `SyncFilter`（tag ∪ 单文件 ∪ 未解锁 `key_id`）按需同步，`is_file_ready` / `file_missing_bytes` / `list_files_by_tag` 纯内存查询。订阅状态属于宿主，库只接收过滤条件 |
 | **分卷容器与索引** | `include/casvfs/volume_store.hpp`, `src/volume_store.cpp` | 256 MB 只追加分卷 `vol_XXXX.dat` + 44 B 定长帧头（`Magic 4B \| ChunkID 32B \| CompLen 4B \| CRC32 4B`）+ 内存索引。损坏尾帧自动截断重建，三段式崩溃安全提交。读路径的缓存句柄以 `shared_ptr` 持有、I/O 在锁外进行 |
 | **流式 VFS 与 LRU** | `include/casvfs/vfs.hpp`, `include/casvfs/lru_cache.hpp`, `src/vfs.cpp` | `open / read_at / close`，线程安全字节预算 LRU 明文缓存（默认 32 MB），HTTP Range 区间合并计划，EOF 优雅截断，按需导出 `extract_to_file` |
-| **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁或认证失败的整片保活（只限该片，不连累其他）。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
+| **分卷垃圾回收** | `src/volume_store.cpp`, `src/vfs.cpp` | Mark-Sweep-Compact。标活**逐信封/分片**判定：解开的按过滤条件，未解锁的默认整片保活，也可按密钥选择，认证失败的始终保护。`DeadRatio==100%` 先更新索引再删盘，`>35%` 搬迁存活块并限制单次整理卷数 |
 | **无密钥分片 Patch 热修** | `include/casvfs/patch.hpp`, `src/patch.cpp` | `CPAT` fmt 4：覆盖全部 `key_id` 的统一分片差量补丁，**构建、Roll-up 与客户端合并落盘均完全无需任何密钥**、零解密、零重加密、零明文墓碑（删除仅体现为新分片不再包含该条目）。以 16 B 内容身份 `ShardKey16` 索引复用未改动分片，合并时强制校验 `BLAKE3 == target_manifest_blake3`，产出与服务端全量 `CMNF` fmt 13 **逐字节一致**的清单。读/合并在 `patch.cpp`，构建在 `patch_build.cpp` |
 | **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 `CASVFS_API` 入口（含 `casvfs_activate_target_persist`、4 参无密钥 `casvfs_target_manifest` 及 5 个外部落盘入口）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
-| **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，商店大包版本更高时自动接管挂载，`gc` 回收被它取代的热更残留 |
+| **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，优先挂载可写层清单，仅在它缺失时默认使用 Seed |
 | **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
 
 ### 开发版调用迁移
 
-- C++ 打包统一设置 `IngestOptions::input_dirs`，单目录用 `opts.input_dirs = {dir}`。CLI 的全量和增量打包均使用 `--out`。
+- C++ 打包统一设置 `PackOptions::input_dirs`，单目录用 `opts.input_dirs = {dir}`。CLI 的全量和增量打包均使用 `--out`。
+- `build_pack` 只生成卷、清单和可选文件索引。`previous_manifests` 按传入顺序复用，最后一份作为基线。默认直接引用历史卷，启用 `append_to_tail` 才重写上一版尾卷。通过 `carry_locked_key` 选择沿用的锁定分片。可用 `source_digests` 和 `previous_digests` 传入两版文件的摘要，库仅比较非空值是否相等。
+- 默认允许无标签文件，无标签和 `core` 的内容摘要不同。`tools/release.cpp` 中的 `run_ingest` 负责 CLI 的版本检查、补丁链、发布索引和 MD5 旁文件，并保留 CLI 的 `core` 默认值。
+- `casvfs_mount_target` 只切换内存视图，`casvfs_persist_target` 只写入下次启动的清单。两者均允许所有分片锁定，已提供的密钥仍需通过认证。可用 `casvfs_target_visit_files` 在挂载前枚举可读文件，再按 FileId 选择。`casvfs_plan_select_none` 清空已有选择，包括排除标签和锁定密钥，之后可以重新添加选择器。
+- `casvfs_run_gc` 改为接收 `casvfs_gc_options_t`。标签按原文匹配，排除标签单独传入。`select_files` 和 `select_locked_keys` 可分别表示空集。用 `keep_seed_copies` 保留仍被引用的 Seed 块和外部文件的可写副本，用 `keep_volume_copies` 保留已导出文件的卷副本。下载时可用 `casvfs_plan_set_storage` 选择只写卷或同时生成匹配的外部文件。
+- 需要持久化下载结果时，显式调用并检查 `casvfs_plan_flush`。`casvfs_plan_destroy` 丢弃仍在缓冲区的数据，已刷盘的批次保留。
 - 清单路径确定后，调用 `load_manifest_file(path, manifest)` 或 `load_release_snapshot(path, keys, snapshot, error)`。路径模板只参与文件定位，解析时不再传入。使用 `path_layout.hpp` 的 `*_rel_path` 和 `parse_*_rel_path` 生成、识别相对路径。
-- 增量缓存只读取 zstd 压缩的 MD5 文件。缺少可用缓存时，打包器会重新处理输入文件。
+- CLI 增量缓存只读取 zstd 压缩的 MD5 文件。缺少可用缓存时，打包器会重新处理输入文件。
 
 ## 版本内 FileId
 
@@ -84,7 +89,7 @@ GC 在目录扫描失败时停止回收。若存在可写层的外部文件，GC
 
 使用 `sync --prepare-seed` 制作预排序的只读目录。可通过 C++ 的 `VfsConfig::mount_mode`、C 的 `casvfs_create_with_mount_mode` 或 Unity 的 `ReadOptions.Mount` 选择挂载模式。三种模式都同步返回，建议创建时一次传入已知密钥。
 
-C 接口的 `casvfs_read_options_t` 布局固定。Unity 只传入与该结构体对应的字段，挂载模式单独传参。后续扩展字段需要提供带版本的新入口，以兼容旧调用方。
+`casvfs_read_options_t` 增加了 `seed_chunks_only`，启用后即使可写层没有清单也不会自动挂载 Seed。用 `casvfs_target_from_seed` 取得目标，`casvfs_seed_binding_changed` 查询已有绑定是否变化。持久化操作跳过清单写入时，已有绑定保持不变。C 和 Unity 调用方需与本次开发版一起重新编译。
 
 - `Balanced`（默认）在无路径表时按顺序绑定文件，同时用一个工作线程解密后续分片并计算各密钥的摘要。队列最多 8 个分片，总明文预算 2 MiB，另计正在处理的分片和解码开销。只有一个可读分片或单个可读分片超过预算时使用串行路径。
 - `Parallel` 还会并行加载索引和清单，峰值内存较高。

@@ -49,7 +49,6 @@ bool parse_external_filename_key_id(std::string_view filename, uint32_t& out_key
 struct EnvelopeExternalMatcher {
     bool                 has_path_globs = false;
     bool                 has_tag_globs  = false;
-    bool                 default_tag_matches = false;
     std::vector<uint8_t> tag_matches;
 
     static EnvelopeExternalMatcher compile(const ExternalRule& rule,

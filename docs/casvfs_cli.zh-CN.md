@@ -357,7 +357,7 @@ tag 在那种方案下永远无法表达。一个选项一个值，就没有这�
 
 空值（`--tag=`、`--tag ""`）直接报错，不会静默跳过。
 
-没有 tag 的文件归入 `core`，所以 `--exclude-tag core` 能排除未分类的文件。
+CLI 打包默认给未分类的文件加上 `core`，可用 `--exclude-tag core` 排除它们。库直接打包时允许标签列表为空，这些文件不会匹配 `core`。
 
 **`--locked-key-id`**：预下载某个尚未解锁的活动。未解锁的信封没有可读的文件表，tag / 文件路径都够不着它，只能按 key_id 指名——指名后它自己的 `download_plan` 整份纳入。
 
@@ -691,28 +691,15 @@ casvfs_cli gc     --store ./s --tag core
 casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
 ```
 
-好处有两个：
+Seed 中已有的块直接读取。可写层有清单时始终优先挂载它。只有可写层清单缺失时，才默认挂载 Seed 清单。两边都没有清单时，等待宿主选择目标。
 
-* **首装零拷贝**：seed 里已有的块直接从它读，不往 `storage_dir` 复制任何字节。全新安装甚至不需要
-  写卷文件。
-* **商店大包覆盖升级**：客户端曾热更到 v105，之后商店装的包内置了 v200——下次启动 seed 版本更高，
-  自动改挂 v200，随后 `gc` 把 `storage_dir` 里被 seed 取代的块收回。
-
-规则：
-
-| 情形 | 挂载 |
-|---|---|
-| `storage` 无清单，seed 有 | seed 的清单（全新安装） |
-| 两边都有，seed 版本更高 | seed 的清单，并原子改写 `storage/current_manifest.bin` |
-| 两边都有，seed 版本相同或更低 | `storage` 的清单（热更已领先） |
-| 两边都没有 | 未挂载，等宿主 `activate` |
+例如，客户端已热更到 v105，商店包带来 v200，下次启动仍使用 v105。宿主可以用 `casvfs_target_from_seed` 读取 v200，确认要切换后再调用 `casvfs_activate_target_persist`。只想复用块时可设置 `seed_chunks_only`。
 
 **seed 目录只读。** 任何路径都不会向它写入、截断、重命名或删除文件。`local_index.bin` 缺失、
 损坏，或它引用的某个 `vol_XXXX.dat` 不存在/被截断，`init()` 直接失败而不是静默忽略——否则客户端
 会无声重下整份 seed 的内容。
 
-`gc` 只扫可写层，并且把 seed 已提供的块一律视为可回收：seed 是只读且已挂载的，可写层里的副本
-是纯重复。
+`gc` 只扫可写层，默认回收 Seed 已提供的重复块和外部文件。设置 `keep_seed_copies` 可保留仍有引用的可写副本，无引用的副本照常回收。
 
 ## 6. 发布运维
 

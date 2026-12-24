@@ -2,10 +2,8 @@
 
 cJSON **v1.7.18**, MIT (`LICENSE`), from https://github.com/DaveGamble/cJSON.
 
-Used by `src/ingest_json.hpp` to read `release/release_vNNNN.json`, replacing a hand-written
-recursive-descent reader. **Offline only**: it is compiled into `casvfs_static`, the CLI and the
-tests, never into `casvfs_shared`. A game client reads release indexes with whatever JSON parser its
-own platform already provides.
+Used by `tools/ingest_json.hpp` to read `release/release_vNNNN.json`, replacing a hand-written
+recursive-descent reader. Only the CLI release pipeline and its tests link cJSON.
 
 ## What the wrapper must keep doing
 

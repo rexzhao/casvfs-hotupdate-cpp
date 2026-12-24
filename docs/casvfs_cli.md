@@ -471,7 +471,7 @@ Only `--exclude-tag` without `--tag` means "everything this client can read, exc
 
 An empty value (`--tag=`, `--tag ""`) is an error rather than a silent skip.
 
-Untagged files land in `core`, so `--exclude-tag core` drops the unclassified set.
+The CLI packer assigns `core` to unclassified files by default, so `--exclude-tag core` drops them. Files packed through the library with an empty tag list do not match `core`.
 
 **`--locked-key-id`**: pre-download an event that is not unlocked yet. A locked envelope has no
 readable file table, so tags and paths cannot reach it; naming its `key_id` is the only way, and it
@@ -861,30 +861,21 @@ accept `--seed <dir>`.
 casvfs_cli plan --store ./storage --seed ./seed_store --manifest 100 --cdn ./cdn --meta-dir ./meta
 ```
 
-Two things this buys you:
+Chunks already in the seed are read in place. The writable manifest always takes precedence.
+If it is missing, the seed manifest is mounted by default. If both are missing, the host selects a target.
 
-* **Zero-copy first install.** Chunks already in the seed are read from it; not one byte is copied
-  into `storage_dir`. A fresh install need not even write a volume file.
-* **Store package beats hot update.** A client that had hot-updated to v105 installs a package
-  containing v200; on the next start the seed is newer, so v200 is mounted and the following `gc`
-  reclaims whatever in `storage_dir` the seed superseded.
-
-Rules:
-
-| Situation | Mounted |
-|---|---|
-| `storage` has no manifest, seed does | the seed's (fresh install) |
-| both have one, seed is newer | the seed's, and `storage/current_manifest.bin` is atomically rewritten |
-| both have one, seed is same or older | `storage`'s (the hot update is ahead) |
-| neither has one | nothing mounted; wait for the host's `activate` |
+For example, a client updated to v105 still starts on v105 when a store package ships v200.
+The host can read v200 with `casvfs_target_from_seed` and switch with `casvfs_activate_target_persist`.
+Set `seed_chunks_only` to use the seed solely as a source of chunks at startup.
 
 **The seed directory is read-only.** No path writes, truncates, renames or deletes anything in it.
 A missing or corrupt `local_index.bin`, or a `vol_XXXX.dat` it references being absent or truncated,
 fails `init()` rather than being ignored — otherwise the client would silently re-download the entire
 seed.
 
-`gc` only scans the writable layer and treats every chunk the seed already provides as reclaimable:
-the seed is read-only and mounted, so a copy in the writable layer is pure duplication.
+`gc` scans the writable layer and reclaims duplicate seed chunks by default.
+Set `keep_seed_copies` to retain writable copies of live seed chunks and external files.
+Unreferenced copies remain eligible for collection.
 
 ## 6. Release operations
 

@@ -110,8 +110,7 @@ set_source_files_properties(${CASVFS_ZSTD_DEC_SRC} ${CASVFS_ZSTD_FULL_SRC} PROPE
     # nothing here (a PE DLL exports only what it is asked to).
     COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w;-fvisibility=hidden>")
 
-# cJSON reads release indexes, which only the offline half does. A game client parses them with
-# whatever its platform already ships, so this never reaches casvfs_shared.
+# Only the CLI release pipeline and its tests parse release indexes.
 set(CASVFS_CJSON_SRC third_party/cjson/cJSON.c)
 set(CASVFS_JSON_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson")
 set_source_files_properties(${CASVFS_CJSON_SRC} PROPERTIES
@@ -119,13 +118,13 @@ set_source_files_properties(${CASVFS_CJSON_SRC} PROPERTIES
     COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
 
 # Every target that compiles this project's sources reaches into third_party/: codec*.cpp include
-# <zstd.h>, and tools/casvfs_cli.cpp includes ../src/ingest_json.hpp which includes <cJSON.h>.
+# <zstd.h>, and tools/casvfs_cli.cpp includes ingest_json.hpp which includes <cJSON.h>.
 # A directory-level include keeps that in one place instead of repeating it per target.
 include_directories(${CASVFS_ZSTD_INCLUDES} ${CASVFS_JSON_INCLUDES})
 
 # Shared library (.so on Linux/Android, .dll on Windows, .dylib on macOS)
 if(CASVFS_BUILD_SHARED AND NOT IOS)
-    # Runtime sources only. The offline half (run_ingest, build_patch_between, FastCDC) is not
+    # Runtime sources only. The offline half (build_pack, build_patch_between, FastCDC) is not
     # linked in: a game client never packs, and shipping the packer in the .so/.dll would carry
     # the chunker plus the whole ingest pipeline on every phone. Anything that needs both links
     # casvfs_static instead.
@@ -173,7 +172,7 @@ endif()
 # Static library (.a on Linux/Android/iOS/macOS, .lib on Windows)
 if(CASVFS_BUILD_STATIC)
     add_library(casvfs_static STATIC ${CASVFS_SOURCES}
-        ${CASVFS_ZSTD_FULL_SRC} ${CASVFS_CJSON_SRC})
+        ${CASVFS_ZSTD_FULL_SRC})
     if(CASVFS_BUILD_SHARED AND NOT IOS AND NOT WIN32)
         set_target_properties(casvfs_static PROPERTIES OUTPUT_NAME "casvfs")
     elseif(WIN32)
@@ -197,13 +196,10 @@ if(CASVFS_BUILD_STATIC)
     endif()
     target_link_libraries(casvfs_static PUBLIC ${CASVFS_EXTRA_LIBS})
     # PRIVATE: CMake folds an OBJECT library's objects into this archive, so a consumer of
-    # libcasvfs.a already has zstd and cJSON inside it and needs nothing else. PUBLIC would put
+    # libcasvfs.a already has zstd inside it and needs nothing else. PUBLIC would put
     # those object libraries into the export set and make find_package demand them.
     if(TARGET casvfs_zstd_declib_full)
         target_link_libraries(casvfs_static PRIVATE casvfs_zstd_declib_full)
-    endif()
-    if(TARGET casvfs_cjson)
-        target_link_libraries(casvfs_static PRIVATE casvfs_cjson)
     endif()
     if(MSVC)
         target_compile_options(casvfs_static PRIVATE /W4 /utf-8)
@@ -218,7 +214,7 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     # plugin loaded at run time from next to this executable; see
     # include/casvfs/casvfs_transform.h. Absent plugin, bytes are packed as they sit on disk.
     add_executable(casvfs_cli
-        tools/casvfs_cli.cpp
+        tools/casvfs_cli.cpp tools/release.cpp ${CASVFS_CJSON_SRC}
         tools/transform_plugin.cpp
     )
     target_link_libraries(casvfs_cli PRIVATE casvfs_static)
@@ -311,7 +307,7 @@ endif()
 # Tests
 if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     enable_testing()
-    add_executable(casvfs_tests tests/test_casvfs.cpp)
+    add_executable(casvfs_tests tests/test_casvfs.cpp tools/release.cpp ${CASVFS_CJSON_SRC})
     target_link_libraries(casvfs_tests PRIVATE casvfs_static)
     add_test(NAME casvfs_unit_and_e2e COMMAND casvfs_tests)
     # The CLI end-to-end cases drive the real binary; without this the suite reports a
@@ -378,7 +374,7 @@ if(CASVFS_BUILD_TESTS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
 
     # Fault-inject POSIX durability syscalls without test hooks in the library.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_executable(casvfs_durability_tests tests/test_durability.cpp)
+        add_executable(casvfs_durability_tests tests/test_durability.cpp tools/release.cpp ${CASVFS_CJSON_SRC})
         target_link_libraries(casvfs_durability_tests PRIVATE casvfs_static)
         target_link_options(casvfs_durability_tests PRIVATE -Wl,--wrap=fsync -Wl,--wrap=rename)
         add_test(NAME casvfs_posix_durability COMMAND casvfs_durability_tests)

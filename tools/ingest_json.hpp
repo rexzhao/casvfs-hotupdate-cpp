@@ -5,17 +5,15 @@
 // (pack, manifest, patch) is content-addressed by <32hex>.bin, so release/release_v<version>.json
 // is the sole versioned entry point and the sole GC root for retain.
 //
-// Internal to the library (src/, not include/), and offline-only: it is compiled into
-// casvfs_static, the CLI and the tests, never into the client runtime. A game client reads release
-// indexes with whatever JSON parser its own platform ships.
+// Used by the release tool and its tests.
 //
 // Parsing used to be a hand-written recursive-descent reader. cJSON is permissive where that reader
 // was strict, so the strictness is re-imposed below and each rule has a test: no trailing garbage,
 // no embedded NUL, no duplicate keys, and integers must be actual non-negative whole numbers.
 
-#include "casvfs/ingest.hpp"
-#include "fs_utf8.hpp"
-#include "pack_name.hpp"
+#include "release.hpp"
+#include "../src/fs_utf8.hpp"
+#include "../src/pack_name.hpp"
 
 #include <cJSON.h>
 

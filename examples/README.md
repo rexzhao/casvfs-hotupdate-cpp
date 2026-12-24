@@ -87,10 +87,11 @@ var engine = Native.casvfs_create_with_keys(Native.Utf8(storeDir), null, 256UL <
 if (engine == IntPtr.Zero) throw new InvalidOperationException(Native.LastError());
 
 var target = Native.casvfs_target_create(manifestBytes, (UIntPtr)manifestBytes.Length);
-Native.casvfs_begin_update_session(engine);
+Native.ThrowIfFailed(Native.casvfs_begin_update_session(engine), "begin");
+IntPtr plan = IntPtr.Zero;
 try
 {
-    var plan = Native.casvfs_plan_create(engine, target);
+    plan = Native.casvfs_plan_create(engine, target);
     // outRangeCount is a UIntPtr, so read it once into a loop-friendly type rather than comparing
     // UIntPtr against ulong (which does not compile).
     Native.casvfs_plan_build(plan, out var rangeCount, out _);
@@ -114,19 +115,19 @@ try
             "commit_range");
     }
     Native.ThrowIfFailed(Native.casvfs_plan_flush(engine, plan), "flush");
-    Native.casvfs_plan_destroy(plan);
 
     // Keyless merge of base + patches, persisted byte-identically to the CDN manifest.
     Native.ThrowIfFailed(Native.casvfs_activate_target_persist(engine, target), "activate");
 }
 finally
 {
+    if (plan != IntPtr.Zero) Native.casvfs_plan_destroy(plan);
     Native.casvfs_end_update_session(engine);   // must pair with begin, even on failure
     Native.casvfs_target_destroy(target);
 }
 ```
 
-`casvfs_plan_destroy` writes anything still buffered, so call it before `end_update_session`.
+Check `casvfs_plan_flush` before destroying the plan. Destruction discards buffered data and leaves earlier flushes intact. Destroy the plan on cancellation too, before `end_update_session`.
 
 ### Unity FileIds
 

@@ -26,11 +26,17 @@ namespace extstore { struct ExtDirSnapshot; }
 // <storage_dir>/ext/ (bypassing local vol_XXXX.dat for their exclusive chunks).
 //
 // Union matching: a file matches if ANY path_glob matches virtual_path OR ANY tag_glob matches any
-// of its tags (untagged files normalize to kDefaultTag). Empty rule matches nothing.
+// of its tags. Empty rule matches nothing.
+enum class ExternalStorage { Auto, VolumeOnly, Both };
 struct ExternalRule {
     std::vector<std::string> path_globs; // POSIX path boundaries: *, ?, **
     std::vector<std::string> tag_globs;  // flat string matching: *, ?
-    bool empty() const noexcept { return path_globs.empty() && tag_globs.empty(); }
+    // Auto inherits the engine rule if no glob is set. VolumeOnly bypasses
+    // materialization. Both requires volume chunks even for ready external files.
+    ExternalStorage storage = ExternalStorage::Auto;
+    bool empty() const noexcept {
+        return storage == ExternalStorage::VolumeOnly || (path_globs.empty() && tag_globs.empty());
+    }
 };
 
 // Non-recursive O(N*M) glob helpers (zero external dependencies, no ReDoS).
@@ -62,11 +68,8 @@ struct VfsConfig {
     // Read-only lower layer shipped inside the installer, mounted underneath storage_dir.
     // With reads.android_assets, use an assets-relative prefix such as "seed".
     //
-    // Two things it buys: a fresh install reads its starter content without copying anything, and
-    // a store that was hot-updated to a version the installer now also ships is superseded by it
-    // on the next start (see init()). Nothing here ever writes to this directory.
-    //
-    // Empty means "no seed", which is the behaviour every caller had before it existed.
+    // A writable manifest takes precedence regardless of versions or seed changes.
+    // If absent, init uses the seed manifest unless the seed is for chunks only.
     std::string seed_dir;
     // Default materialization rule when the caller supplies none.
     ExternalRule default_external_rule{};
@@ -75,6 +78,15 @@ struct VfsConfig {
     bool verify_plaintext_reads = false;
     ReadOptions reads{};
     MountMode mount_mode = MountMode::Balanced;
+    bool seed_chunks_only = false;
+};
+
+struct GcOptions {
+    // Without a list, keep all locked keys unless explicitly selecting none.
+    bool select_locked_keys = false;
+    // Retain writable copies of live seed chunks and external files only.
+    bool keep_seed_copies = false;
+    bool keep_volume_copies = false;
 };
 
 struct SyncPlanOptions {
@@ -85,9 +97,8 @@ struct SyncPlanOptions {
 // Tags, virtual paths and target FileIds form a union. Without selectors all files match.
 // For targets without embedded paths, use FileIds or tags when planning downloads.
 //
-// Stateless and passed per call: what an install owns is the host's business, not the VFS's. The
-// same filter drives planning, activation readiness and GC, so the three cannot disagree about
-// which files this operation is responsible for.
+// Planning and GC share file selectors. GC treats locked keys separately.
+// Activation never requires file readiness.
 //
 // Only files inside an envelope the keyring can open are addressable by tag or path: a locked
 // envelope hides its file table, so its chunks are reachable only through the unfiltered form or
@@ -112,10 +123,12 @@ struct SyncFilter {
     // for as long as it kept passing the same argument.
     std::vector<uint32_t> locked_key_ids;
     std::vector<FileId> file_ids{};
+    // Allow an explicit empty set (e.g. after host-side filtering).
+    bool explicit_selection = false;
 
     // A filter that names something, regardless of which selector did.
     bool has_selector() const {
-        return !tags.empty() || !exclude_tags.empty() || !virtual_paths.empty() ||
+        return explicit_selection || !tags.empty() || !exclude_tags.empty() || !virtual_paths.empty() ||
                !locked_key_ids.empty() || !file_ids.empty();
     }
 };
@@ -217,7 +230,6 @@ public:
     // Keyring, memory only. There is no keyring file: a host that wants keys back after a restart
     // writes them where it already keeps secrets, and one that must not (an event key) simply
     // keeps the engine alive.
-    // key_id 0 is the public base key; others are pre-release/event keys.
     void add_key(uint32_t key_id, const Key32& key);
     // Drops a key, clears the plaintext chunk cache, and invalidates any open handles belonging
     // to that key_id. Files locked by that envelope disappear from the file table immediately, as
@@ -226,20 +238,15 @@ public:
     // Diagnostics: key ids currently held (ascending).
     std::vector<uint32_t> key_ids() const;
 
-    // Mounts a manifest as the active version, recording it by atomically replacing
-    // current_manifest.bin so the mount survives a restart. There is no "this process only" form:
-    // a mount that memory remembers and the disk does not is a state divergence that a later GC
-    // settles by deleting one side's chunks. A temporary overlay is apply_patch(), which is
-    // already runtime-only and says so.
-    //
-    // Mounting is all-or-nothing: every envelope this keyring can open is authenticated and every
-    // chunk of every file in them must already be here, or the switch is refused. There is no
-    // filter parameter, because a partial mount is not something a reader could act on - "which
-    // tags must be present first" is the host's policy, decided with compute_missing_chunks()
-    // before it calls this.
-    //
-    // `why`, when given, says which check refused the mount: missing chunks (a download that has
-    // not finished) or an envelope that would not authenticate (a damaged manifest).
+    // Select without writing, or install the merged tip for the next startup without
+    // switching readers. Neither requires downloaded chunks or any unlocked shard.
+    bool mount_target(const ReleaseTarget& target, std::string* why = nullptr);
+    bool persist_target(const ReleaseTarget& target, std::string* why = nullptr,
+                        int32_t* out_err_code = nullptr);
+    ReleaseTarget seed_target() const;
+    bool seed_binding_changed() const;
+
+    // Convenience operation: install and mount a complete manifest.
     bool activate_manifest(const Manifest& manifest, std::string* why = nullptr);
 
     // ---- Manifest patch (docs/casvfs_patch_design.md) ----
@@ -247,14 +254,14 @@ public:
     // A patch is the file-table delta between two releases; the bytes it references are already
     // in the packs those releases describe. Applying one is therefore a manifest operation, not a
     // storage one: the merged file table lives in memory for this process, and nothing about the
-    // patch is written to disk. A restart returns to the release current_root.bin names, and the
+    // patch is written to disk. A restart returns to the release current_manifest.bin names, and the
     // caller re-applies if it still wants the hotfix.
     //
     // That is the whole point of the model: no stack file, no per-layer GC rules, no ordering to
     // keep consistent between client and server. A client is either on a release or on
     // "that release plus the one patch it just applied".
 
-    // Appends one step to the mounted chain: a convenience for activate_target() with the current
+    // Appends one step to the mounted chain: a convenience for mount_target() with the current
     // release plus this patch. `patch.base_version` must equal the chain's tip.
     //
     // On success the merged table is live for this process. `why`, when given, says which check
@@ -263,7 +270,7 @@ public:
     bool apply_patch(const PatchManifest& patch, std::string* why = nullptr);
 
     // Drops every applied patch at once, returning the mounted release's own file table. Same as
-    // activate_target() with the release and no patches.
+    // mount_target() with the release and no patches.
     bool revert_patch();
 
     // Chunks a patch still needs, computed against this store. The patch's own plan names where
@@ -513,10 +520,9 @@ public:
 
     // Mark-Sweep-Compact GC.
     //
-    // What is always live: the mounted manifest's files the `keep_filter` selects, every plan
-    // chunk no openable envelope accounts for (a locked envelope's content must survive until its
-    // key arrives), and every entry still held by an open handle - a track that is playing keeps
-    // its chunks even if its tag is no longer wanted.
+    // Select readable files with the file selectors. Locked keys are independent:
+    // locked_key_ids selects whole keys, empty keeps all unless select_locked_keys.
+    // Unreadable shards and open handles stay protected.
     //
     // `extra_live_manifests` are marked wholesale. That is how a caller protects something the VFS
     // cannot see: a manifest it pre-downloaded but has not mounted, or a version it keeps for
@@ -529,7 +535,8 @@ public:
                    uint32_t max_volumes = 3,
                    const SyncFilter& keep_filter = SyncFilter{},
                    const std::vector<Manifest>& extra_live_manifests = {},
-                   bool* out_rejected_busy = nullptr);
+                   bool* out_rejected_busy = nullptr,
+                   const GcOptions& options = {});
 
     // Maintenance & diagnostics
     bool rebuild_index();
@@ -686,17 +693,15 @@ private:
     const std::vector<CompactEnvelopeData>* activation_shards_locked(
         const ReleaseTarget& target, const Manifest& merged, const TargetPlanCache* plan,
         CompactOpenedManifest& opened, std::string* why) const;
+    enum class Activation { Mount, BaseAndOverlay, Install, InstallAndMount };
     bool activate_target_with_resolved(const ReleaseTarget& target,
                                        const Manifest& merged,
                                        std::string* why,
-                                       const TargetPlanCache* plan = nullptr);
-    bool activate_target_persist_with_resolved(const ReleaseTarget& target,
-                                               const Manifest& merged,
-                                               const std::vector<uint8_t>& merged_bytes,
-                                               const Hash32& merged_hash,
-                                               std::string* why,
-                                               int32_t* out_err_code,
-                                               const TargetPlanCache* plan = nullptr);
+                                       Activation action, const TargetPlanCache* plan = nullptr,
+                                       const std::vector<uint8_t>* tip_bytes = nullptr,
+                                       int32_t* out_err_code = nullptr);
+    bool install_target(const ReleaseTarget& target, Activation action,
+                        std::string* why, int32_t* out_err_code);
     // Sorted entries in, merged requests out. Shared by every plan flavour so a patch's ranges
     // are shaped exactly like a release's.
     static std::vector<MergedRangeRequest> merge_missing_into_ranges(
@@ -708,9 +713,6 @@ private:
     // comparisons per activate or GC - and a GC holds the state lock the whole time.
     struct CompiledFilter {
         explicit CompiledFilter(const SyncFilter& filter);
-        // True when the entry is selected. Untagged entries answer for kDefaultTag: a filter
-        // asking for that tag means the unclassified content too.
-        //
         // Order is fixed and matters: an explicit path wins outright, then any excluded tag
         // rejects, then inclusion decides. A path beating exclusion is deliberate - a caller that
         // named the file has said what it wants more precisely than a tag list can.
@@ -721,8 +723,6 @@ private:
             bool                 exclude_only = false;
             bool                 has_paths    = false;
             bool                 has_tags     = false;
-            bool                 default_inc  = false;
-            bool                 default_exc  = false;
             std::vector<uint8_t> tag_inc;
             std::vector<uint8_t> tag_exc;
         };
@@ -767,6 +767,8 @@ private:
     uint32_t    current_base_version_ = 0;
     Hash32      current_manifest_image_hash_{};
     std::string current_manifest_source_path_;
+    // Owned only while the mounted base has no stable backing file.
+    std::shared_ptr<const Manifest> memory_base_;
     bool        has_current_release_ = false;
     // Compact runtime file table (P1 Front-Coding + 12B CompactFileRecord + 8B CompactChunkLoc).
     mutable std::shared_ptr<FileTableSnapshot> table_;

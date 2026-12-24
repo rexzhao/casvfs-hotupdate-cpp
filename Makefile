@@ -40,7 +40,7 @@ ZSTD_FULL_OBJ = $(BUILD_DIR)/zstd_full.o
 ZSTD_CPPFLAGS := -Ithird_party/zstd
 ZSTD_LDFLAGS  :=
 
-# cJSON reads release indexes, which the offline half does; it is bundled for the same reason zstd is.
+# The CLI release pipeline and its tests parse release indexes.
 ZSTD_CPPFLAGS += -Ithird_party/cjson
 
 # The tools read the process command line with GetCommandLineW + CommandLineToArgvW
@@ -61,8 +61,6 @@ RUNTIME_SRCS := src/crypto.cpp src/codec.cpp src/manifest.cpp \
                 src/vfs.cpp src/casvfs_c.cpp
 OFFLINE_SRCS := src/fastcdc.cpp src/ingest.cpp src/patch_build.cpp \
                 src/codec_encode.cpp src/manifest_seal.cpp
-# cJSON lives only in the offline half: a client reads release indexes with its own platform parser.
-OFFLINE_CJSON := third_party/cjson/cJSON.c
 LIB_SRCS  := $(RUNTIME_SRCS) $(OFFLINE_SRCS)
 
 RUNTIME_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(RUNTIME_SRCS))
@@ -194,24 +192,29 @@ $(ZSTD_FULL_OBJ): third_party/zstd/zstd.c | $(BUILD_DIR)
 $(SHARED_LIB): $(RUNTIME_OBJS) $(ZSTD_DEC_OBJ)
 	$(CXX) -shared -o $@ $^ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
-$(STATIC_LIB): $(LIB_OBJS) $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o
+$(STATIC_LIB): $(LIB_OBJS) $(ZSTD_FULL_OBJ)
 	$(AR) rcs $@ $^
 
 # The tools include their headers from this directory (quoted includes resolve next to
 # the source), so track them as prerequisites or a header edit leaves a stale binary.
+RELEASE_OBJS := $(BUILD_DIR)/release.o $(BUILD_DIR)/cJSON.o
+$(BUILD_DIR)/release.o: tools/release.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -c $< -o $@
+-include $(BUILD_DIR)/release.d
+
 TOOL_HEADERS := $(wildcard tools/*.hpp)
 # The content transform is a plugin loaded at run time from next to this binary
 # (include/casvfs/casvfs_transform.h), so the CLI links the loader and nothing else.
-$(CLI_BIN): tools/casvfs_cli.cpp tools/transform_plugin.cpp $(TOOL_HEADERS) $(STATIC_LIB)
+$(CLI_BIN): tools/casvfs_cli.cpp tools/transform_plugin.cpp $(TOOL_HEADERS) $(RELEASE_OBJS) $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools \
-		tools/casvfs_cli.cpp tools/transform_plugin.cpp $(STATIC_LIB) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
+		tools/casvfs_cli.cpp tools/transform_plugin.cpp $(RELEASE_OBJS) $(STATIC_LIB) -o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(MEASURE_BIN): tools/measure_memory.cpp $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
 		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
-$(TEST_BIN): tests/test_casvfs.cpp $(STATIC_LIB)
-	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(STATIC_LIB) \
+$(TEST_BIN): tests/test_casvfs.cpp $(RELEASE_OBJS) $(STATIC_LIB)
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC $< $(RELEASE_OBJS) $(STATIC_LIB) \
 		-o $@ $(LDFLAGS) $(ZSTD_LDFLAGS)
 
 $(CLI_TEST_BIN): tests/test_cli_config.cpp tools/cli_config.hpp tools/file_list.hpp $(STATIC_LIB)
@@ -235,9 +238,9 @@ $(PLUGIN_TEST_BIN): tests/test_transform_plugin.cpp tools/transform_plugin.cpp \
 		-o $@ $(LDFLAGS)
 
 ifneq ($(DURABILITY_TEST_BIN),)
-$(DURABILITY_TEST_BIN): tests/test_durability.cpp $(STATIC_LIB)
+$(DURABILITY_TEST_BIN): tests/test_durability.cpp $(RELEASE_OBJS) $(STATIC_LIB)
 	# Links the zstd-enabled libcasvfs.a, so the zstd flags are part of this rule too.
-	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC $< $(STATIC_LIB) -o $@ $(LDFLAGS) \
+	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC $< $(RELEASE_OBJS) $(STATIC_LIB) -o $@ $(LDFLAGS) \
 		$(ZSTD_LDFLAGS) -Wl,--wrap=fsync -Wl,--wrap=rename
 endif
 
@@ -300,7 +303,7 @@ cs-check:
 assert-test: $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o
 	@mkdir -p $(BUILD_DIR)/tmp
 	$(CXX) $(CXXFLAGS) $(ASSERT_FLAGS) $(ZSTD_CPPFLAGS) -DCASVFS_STATIC -o $(ASSERT_BIN) \
-		$(LIB_SRCS) tests/test_casvfs.cpp $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o \
+		$(LIB_SRCS) tools/release.cpp tests/test_casvfs.cpp $(ZSTD_FULL_OBJ) $(BUILD_DIR)/cJSON.o \
 		$(LDFLAGS) $(ZSTD_LDFLAGS)
 	CASVFS_CLI_BIN="$(CLI_BIN_ABS)" $(RUN_ENV)./$(ASSERT_BIN)
 

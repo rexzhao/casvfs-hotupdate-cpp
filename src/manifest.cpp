@@ -1157,14 +1157,10 @@ Hash32 compute_envelope_content_hash(uint32_t key_id,
         HashU64(h, e->raw_size);
 
         tags.clear();
-        if (e->tags.empty()) {
-            tags.emplace_back(kDefaultTag);
-        } else {
-            tags.reserve(e->tags.size());
-            for (const auto& t : e->tags) tags.emplace_back(t);
-            std::sort(tags.begin(), tags.end());
-            tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
-        }
+        tags.reserve(e->tags.size());
+        for (const auto& t : e->tags) tags.emplace_back(t);
+        std::sort(tags.begin(), tags.end());
+        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
         HashU32(h, static_cast<uint32_t>(tags.size()));
         for (const auto& t : tags) HashString(h, t);
 
@@ -1209,16 +1205,12 @@ void CompactContentHasher::append(const CompactEnvelopeData& env, uint32_t file_
     HashU64(h, f.raw_size);
 
     tags.clear();
-    if (f.tag_count == 0) {
-        tags.emplace_back(kDefaultTag);
-    } else {
-        tags.reserve(f.tag_count);
-        for (uint16_t j = 0; j < f.tag_count; ++j) {
-            tags.emplace_back(env.tag_names[env.tag_indices[f.tag_begin + j]]);
-        }
-        std::sort(tags.begin(), tags.end());
-        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+    tags.reserve(f.tag_count);
+    for (uint16_t j = 0; j < f.tag_count; ++j) {
+        tags.emplace_back(env.tag_names[env.tag_indices[f.tag_begin + j]]);
     }
+    std::sort(tags.begin(), tags.end());
+    tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
     HashU32(h, static_cast<uint32_t>(tags.size()));
     for (const auto& t : tags) HashString(h, t);
 

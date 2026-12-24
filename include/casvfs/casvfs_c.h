@@ -56,9 +56,8 @@ typedef int32_t (CASVFS_CALL *casvfs_scrub_progress_cb)(
  * Neither this call nor anything the engine does later writes, truncates, renames or deletes
  * anything under seed_dir.
  *
- * When the seed carries its own current_manifest.bin, it is adopted if storage_dir has none
- * (fresh install) or if its version is newer (a storefront update that supersedes an online
- * update). Equal or older, storage_dir keeps what it has.
+ * The writable manifest wins. Only a missing manifest falls back to the seed.
+ * Use casvfs_target_from_seed to explicitly select a different seed release.
  *
  * seed_dir NULL or "" behaves exactly like casvfs_create. Returns NULL on any failure. */
 CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_seed(
@@ -101,6 +100,7 @@ typedef struct casvfs_read_options {
     size_t mmap_cache_bytes;
     void* android_java_vm;
     void* android_asset_manager;
+    int seed_chunks_only; /* Skip even the initial seed manifest fallback. */
 } casvfs_read_options_t;
 
 CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_options(
@@ -307,15 +307,37 @@ CASVFS_API int32_t CASVFS_CALL casvfs_begin_update_session(casvfs_engine_t* engi
  * accumulated or the caller asks. That buffering is what makes a burst of small ranges cost one
  * write instead of thousands - but it means a plan can hold data after the last commit.
  *
- * casvfs_plan_destroy() writes whatever is still buffered, and this function refuses to end the
- * session while any live plan still holds unwritten bytes (CASVFS_ERR_BUSY, with
- * casvfs_last_error() naming the count). So destroying the plan before ending the session is safe,
- * and ending the session first is reported rather than silently losing downloads.
+ * A live plan with a pending buffer blocks session end (CASVFS_ERR_BUSY).
+ * Flush to commit or destroy to discard the remaining buffer.
  *
  * A plan that has not been built refuses to build after the session ends, returning
  * CASVFS_ERR_INVALID_ARG with casvfs_last_error() naming the reason. A plan that was already built
  * keeps serving its range list, which is plain data and stays valid until casvfs_plan_destroy(). */
 CASVFS_API int32_t CASVFS_CALL casvfs_end_update_session(casvfs_engine_t* engine);
+
+/* Inspect the read-only seed, including APK assets. The returned target is caller-owned.
+ * A missing seed/manifest returns NULL. Binding change returns 1 on mismatch, 0 if
+ * unchanged or no binding exists, or a negative error. Persisting an unchanged
+ * writable manifest keeps the previous binding. Neither query switches versions. */
+CASVFS_API casvfs_target_t* CASVFS_CALL casvfs_target_from_seed(casvfs_engine_t* engine);
+CASVFS_API int32_t CASVFS_CALL casvfs_seed_binding_changed(casvfs_engine_t* engine);
+
+/* Mount only, or install only for restart. Fully locked targets are supported.
+ * The GC protects a distinct installed release until it is replaced. */
+CASVFS_API int32_t CASVFS_CALL casvfs_mount_target(casvfs_engine_t* engine,
+                                                 const casvfs_target_t* target);
+CASVFS_API int32_t CASVFS_CALL casvfs_persist_target(casvfs_engine_t* engine,
+                                                   const casvfs_target_t* target);
+
+/* Enumerate readable files of a target before mounting. Path is NULL for pathless
+ * targets. All pointers are borrowed during the callback, which runs without
+ * engine locks. Return 0 to stop with CASVFS_ERR_CANCELLED. */
+typedef int32_t (CASVFS_CALL *casvfs_target_file_cb)(
+    void* context, uint32_t file_id, uint32_t key_id, const char* path,
+    uint64_t size, const char* const* tags, size_t tag_count);
+CASVFS_API int32_t CASVFS_CALL casvfs_target_visit_files(
+    casvfs_engine_t* engine, const casvfs_target_t* target,
+    casvfs_target_file_cb visit, void* context);
 
 /* Publishes a target: its base becomes the mounted release and its patches become the runtime
  * overlay (casvfs_mounted_version() returns target's tip version; restarts return to the persisted
@@ -453,9 +475,18 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_path_glob(casvfs_plan_t*
                                                                   const char* path_glob);
 
 /* Adds a tag glob (*, ?) to this plan's external materialization rule. Must be called before
- * casvfs_plan_build(). Untagged files normalize to the default tag ("core"). */
+ * casvfs_plan_build(). */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_external_tag_glob(casvfs_plan_t* plan,
                                                                  const char* tag_glob);
+
+/* Clear all selectors, including exclusions and locked keys. The plan selects
+ * nothing until new selectors are added. Storage and range options are unchanged. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_select_none(casvfs_plan_t* plan);
+
+/* VOLUME ignores external copies. BOTH also writes matched files under ext/.
+ * With no plan globs BOTH uses the engine's globs. */
+enum { CASVFS_STORAGE_AUTO = 0, CASVFS_STORAGE_VOLUME = 1, CASVFS_STORAGE_BOTH = 2 };
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_set_storage(casvfs_plan_t* plan, int storage);
 
 /* max_gap_bytes: merge two chunks into one request when the hole between them is at most this
  * (0 merges only byte-adjacent chunks, UINT64_MAX disables the limit). The bytes in the hole are
@@ -517,17 +548,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_commit_range(casvfs_engine_t* engine,
 
 /* Writes anything still buffered and reports whether it landed.
  *
- * Call it after the loop and check the result. Without this call the same write happens inside
- * casvfs_plan_destroy, which cannot report anything - and a full disk during the last batch would
- * then look like a successful download: the mount succeeds, and reads of those chunks fail later,
- * far from the cause. */
+ * Call it after the loop and check the result before destroying the plan. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_flush(casvfs_engine_t* engine, casvfs_plan_t* plan);
 
-/* Releases the handle, writing anything still buffered first. Never throws.
- *
- * Safe to call before casvfs_end_update_session() and is the recommended order: the session must
- * still be active for the buffered chunks to be writable. If the engine was destroyed already,
- * there is nothing left to write to and the buffer is dropped silently - so call this first. */
+/* Discards buffered chunks and releases the plan without I/O. Previously flushed
+ * batches, including automatic threshold flushes, remain committed. */
 CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 
 /* Error codes */
@@ -670,35 +695,34 @@ CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
  * casvfs_activate_target, back to the base. */
 CASVFS_API int32_t CASVFS_CALL casvfs_revert_patch(casvfs_engine_t* engine);
 
-/* Mark-Sweep-Compact Volume GC.
- *
- * What is always kept: the mounted manifest's files the filter selects, the *entire* plan of every
- * envelope that is not openable - no key, or a key that does not authenticate it - and every entry
- * still held by an open handle.
- *
- * There is deliberately no locked_key_ids parameter here. tags/files can only name readable
- * content, and an unreadable envelope is never partially collectable: the VFS cannot decrypt it,
- * so it cannot know which of its chunks the host would accept losing. All of them stay, and a
- * parameter that suggested otherwise would be a trap.
- *
- * The decision is per envelope. One damaged or spliced envelope protects its own plan and nothing
- * else, so a corrupt event lock cannot keep a whole releasable release alive.
- *
- * tags_nl is one tag per line. A line starting with '-' is an exclusion ("-starter"), so the same
- * list can express "keep main but drop starter" without a second parameter.
- *
- * extra_manifests are marked wholesale. That is how a host protects something the VFS cannot see:
- * a release it pre-downloaded but has not mounted, or a version it keeps for rollback. Pass 0 for
- * none. The VFS stores no such list, so what survives is exactly what the host says survives.
- *
- * Refuses with CASVFS_ERR_BUSY while an update session is active (between
- * casvfs_begin_update_session and casvfs_end_update_session). */
+/* All arrays are borrowed for the call. Tags are literal, including leading '-'.
+ * NULL or zero-initialization selects all readable files and all locked keys.
+ * select_files and select_locked_keys make an empty selection explicit.
+ * keep_seed_copies retains only live writable duplicates of seed chunks and files.
+ * Open handles and unreadable shards remain protected. Extra manifests are
+ * protected wholesale. Active update sessions return CASVFS_ERR_BUSY. */
+typedef struct casvfs_gc_options {
+    const char* const* tags;
+    size_t tag_count;
+    const char* const* exclude_tags;
+    size_t exclude_tag_count;
+    const char* const* files;
+    size_t file_count;
+    const uint32_t* file_ids;
+    size_t file_id_count;
+    const uint32_t* locked_key_ids;
+    size_t locked_key_count;
+    int select_files;
+    int select_locked_keys;
+    int keep_seed_copies;
+    int keep_volume_copies;
+} casvfs_gc_options_t;
+
 CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     casvfs_engine_t* engine,
     double compaction_threshold,
     uint32_t max_volumes,
-    const char* tags_nl,
-    const char* files_nl,
+    const casvfs_gc_options_t* options,
     const uint8_t* const* extra_manifests,
     const size_t* extra_manifest_lens,
     size_t extra_manifest_count,

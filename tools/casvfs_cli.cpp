@@ -1,6 +1,6 @@
 #include "casvfs/codec.hpp"
 #include "casvfs/crypto.hpp"
-#include "casvfs/ingest.hpp"
+#include "release.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/vfs.hpp"
 #include "cli_config.hpp"
@@ -9,7 +9,7 @@
 #include "transform_plugin.hpp"
 #include "utf8_argv.hpp"
 #include "../src/fs_utf8.hpp"
-#include "../src/ingest_json.hpp"
+#include "ingest_json.hpp"
 #include "../src/pack_name.hpp"
 #include "../src/virtual_path.hpp"
 #include <algorithm>
@@ -998,7 +998,7 @@ int cmd_pack(int argc, char** argv) {
             opts.include_files.push_back(entry.path);
             (*tags_by_path)[entry.path] = entry.tags;
             if (!entry.md5.empty()) {
-                opts.expected_md5[entry.path] = entry.md5;
+                opts.source_digests[entry.path] = entry.md5;
                 ++with_md5;
             }
         }
@@ -1254,7 +1254,7 @@ int cmd_pack(int argc, char** argv) {
 
     // Digests of the newest previous release of THIS channel, so an unchanged file can be carried
     // over instead of re-read. Missing or malformed is not an error: the sidecar only accelerates.
-    if (!opts.expected_md5.empty() && !opts.previous_manifests.empty()) {
+    if (!opts.source_digests.empty() && !opts.previous_manifests.empty()) {
         uint32_t newest_version = 0;
         for (const auto& pm : opts.previous_manifests) {
             if (!opts.reuse_same_version && pm.version == opts.version) continue;
@@ -1278,11 +1278,11 @@ int cmd_pack(int argc, char** argv) {
                 break;
             }
             if (!side.empty()) {
-                const long loaded = casvfs::read_digest_sidecar(side, opts.previous_md5);
+                const long loaded = casvfs::read_digest_sidecar(side, opts.previous_digests);
                 if (loaded < 0) {
                     std::cerr << "warning: digest sidecar is unreadable: " << side
                               << " (packing every file in full)\n";
-                    opts.previous_md5.clear();
+                    opts.previous_digests.clear();
                 } else if (loaded > 0) {
                     std::cout << "Previous digests: " << loaded << " from " << side << "\n";
                 }

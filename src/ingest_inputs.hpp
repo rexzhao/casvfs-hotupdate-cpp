@@ -66,7 +66,7 @@ struct InputSet {
 //
 // The result is sorted by virtual path so two runs over the same tree publish identical bytes,
 // and `opts.input_sizes` is carried along with its file through that sort.
-inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string& out_error) {
+inline bool collect_inputs(const PackOptions& opts, InputSet& out, std::string& out_error) {
     out = InputSet{};
     const auto& dirs = opts.input_dirs;
     if (dirs.empty()) {
@@ -227,7 +227,7 @@ inline bool collect_inputs(const IngestOptions& opts, InputSet& out, std::string
 
     // An empty candidate set almost always means the input path is wrong or the enumeration
     // silently failed; publishing a release with no files is worse than stopping.
-    if (files.empty()) {
+    if (files.empty() && !opts.allow_empty_input) {
         std::string dir_desc = dirs[0];
         for (size_t i = 1; i < dirs.size(); ++i) dir_desc += ", " + dirs[i];
         out_error = "No files found under " + dir_desc +

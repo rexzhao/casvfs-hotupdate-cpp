@@ -144,16 +144,21 @@ public:
 
     struct GcLocKey {
         uint32_t vol_id = 0;
+        bool is_seed = false;
         uint64_t offset = 0;
+
+        GcLocKey() = default;
+        GcLocKey(uint32_t vol, uint64_t off, bool seed = false) noexcept
+            : vol_id(vol), is_seed(seed), offset(off) {}
         bool operator==(const GcLocKey& o) const noexcept {
-            return vol_id == o.vol_id && offset == o.offset;
+            return vol_id == o.vol_id && offset == o.offset && is_seed == o.is_seed;
         }
     };
     struct GcLocKeyHash {
         size_t operator()(const GcLocKey& k) const noexcept {
             size_t h = std::hash<uint64_t>{}(k.offset);
             h ^= std::hash<uint32_t>{}(k.vol_id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-            return h;
+            return h ^ static_cast<size_t>(k.is_seed);
         }
     };
     struct GcRelocation {
@@ -177,7 +182,8 @@ public:
                              double compaction_dead_ratio_threshold = 0.35,
                              uint32_t max_volumes_to_compact = 3,
                              std::vector<GcRelocation>* out_relocations = nullptr,
-                             std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs = nullptr);
+                             std::unordered_set<GcLocKey, GcLocKeyHash>* out_deleted_locs = nullptr,
+                             bool keep_seed_copies = false);
 
     // Create the directory tree and persist newly created entries on POSIX.
     // Already-existing ancestors are assumed to have been prepared by the caller/OS.

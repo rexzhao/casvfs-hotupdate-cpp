@@ -117,7 +117,7 @@ PatchManifest (CPAT fmt 4)  —— CDN patch/<32hex>.bin（覆盖全部 key_id�
 
 ### 2.3 打包端分片复用（`src/ingest.cpp`）
 
-`run_ingest` 切出新版本各 `key_id` 的 Sorted-CDC 分片后，与上一版本同 `key_id`（同 `salt_id`）的已有分片比对 `(serialized_plaintext_bytes, plan_meta_hash)`（其中 `plan_meta_hash` 为该分片 `download_plan` 中 `(chunk_id, comp_len)` 的有序 BLAKE3）：
+`build_pack` 切出新版本各 `key_id` 的 Sorted-CDC 分片后，与上一版本同 `key_id`（同 `salt_id`）的已有分片比对 `(serialized_plaintext_bytes, plan_meta_hash)`（其中 `plan_meta_hash` 为该分片 `download_plan` 中 `(chunk_id, comp_len)` 的有序 BLAKE3）：
 - 若完全一致：**直接复用上一版该分片的 `shard_version`、`plain_flags`、`plain_raw_len` 与 `cipher_blob`（保持原 nonce 与密文不变）**，仅按新版本的 `pack_table` 填充 `download_plan` 的 `remote_pack_idx` 与 `remote_offset`；
 - 若发生变化：令 `shard_version = opts.version`，重新 AEAD 加密封装。
 
@@ -159,16 +159,18 @@ PatchManifest (CPAT fmt 4)  —— CDN patch/<32hex>.bin（覆盖全部 key_id�
 ```
 <store>/vol_XXXX.dat         块存储，每块 44 B 帧头(Magic+ChunkID+CompLen+CRC32) + 密文
 <store>/local_index.bin      ChunkID -> (vol_id, offset, comp_len)
-<store>/current_manifest.bin 当前挂载的 CMNF fmt 13 清单（与 CDN 字节完全一致）
+<store>/current_manifest.bin 下次启动使用的 CMNF fmt 13 清单（与 CDN 字节完全一致）
 ```
 
 ### 4.2 激活与持久化生命周期
+
+`casvfs_mount_target` 只切换内存视图。`casvfs_persist_target` 将合并后的清单写入可写层，当前读者继续使用原版本。两个操作均允许所有分片锁定。下面两个组合操作还会切换读者使用的版本。
 
 ```
 casvfs_activate_target(eng, target)           内存覆盖层激活：
      ↓                                        - 无密钥 merge_patch() 算出合并后的 CMNF fmt 13
      ↓                                        - 仅内存挂载合并视图，current_version_ = tip_version()
-     ↓                                        - same_base 比较 current_base_version_，不覆写磁盘
+     ↓                                        - 需要时持久化基准清单，补丁留在内存
      ↓                                        - revert_patch() 回到 current_base_version_；重启后补丁消失
 
 casvfs_activate_target_persist(eng, target)   无密钥合并并原子落盘：
@@ -182,8 +184,8 @@ casvfs_activate_target_persist(eng, target)   无密钥合并并原子落盘：
 ### 4.3 GC 标活规则
 
 - **已解锁分片**：按 `keep_filter` 标活文件块。
-- **未解锁 / 认证失败分片**：保护该分片自己的 `download_plan`（只限该分片，不连累其他）。
-- **存在内存覆盖层（未持久化 `activate_target`）**：同时保护磁盘基准 `current_manifest.bin` 的对应块，确保重启回退不丢数据。
+- 未解锁分片默认保留，可按 `locked_key_ids` 选择。设置 `select_locked_keys` 并传空列表可全部放弃。认证失败的分片始终保护。
+- 挂载补丁时也标记基准版本需要的块。若临时挂载或单独持久化使启动目标与当前基准不同，GC 还会保留启动目标的块。
 - **持久化后（`activate_target_persist`）**：`applied_patches_` 为空，仅标活合并后的 `CMNF` fmt 13，旧版本与未解锁信封中被删文件的死块均可直接回收。
 - **活跃更新会话期间**：`run_gc()` 返回 `CASVFS_ERR_BUSY`，防止下载中的块被并发回收。
 

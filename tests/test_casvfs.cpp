@@ -4,7 +4,7 @@
 #include "casvfs/fastcdc.hpp"
 #include "../src/compact_file_table.hpp"
 #include "../src/external_store.hpp"
-#include "casvfs/ingest.hpp"
+#include "../tools/release.hpp"
 #include "casvfs/manifest.hpp"
 #include "casvfs/patch.hpp"
 #include "test_temp_dir.hpp"
@@ -12,7 +12,7 @@
 #include "../src/bin_io.hpp"
 #include "../src/pack_name.hpp"
 #include "../src/manifest_internal.hpp"
-#include "../src/ingest_json.hpp"
+#include "../tools/ingest_json.hpp"
 #include "../src/virtual_path.hpp"
 #include "casvfs/vfs.hpp"
 #include <algorithm>
@@ -534,24 +534,22 @@ void test_end_to_end_lifecycle() {
     {
         const uint8_t* extra_list[1] = {m2_bytes.data()};
         const size_t   extra_lens[1] = {m2_bytes.size()};
-        check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, extra_list, extra_lens, 1,
+        check(casvfs_run_gc(eng, 0.35, 3, nullptr, extra_list, extra_lens, 1,
                             &gc1) == CASVFS_OK,
               "GC with a protected pre-download failed");
     }
     // A length array without the matching bytes is an argument error, not "protect nothing":
     // silently protecting nothing is what deletes a pre-download.
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, nullptr, 1,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 1,
                         &gc1) == CASVFS_ERR_INVALID_ARG,
           "run_gc must reject extra manifest count without arrays");
 
-    // Keys are memory-only, so the re-created engine has none at all. Activating in that state
-    // is refused rather than mounting an empty file table - that would look like a store that
-    // lost its data instead of a host that has not delivered any key yet.
+    // A fully locked target is mountable before login.
     {
         casvfs_target_t* t = casvfs_target_create(m2_bytes.data(), m2_bytes.size());
         check(t != nullptr, "target for v2 must parse");
-        check(casvfs_activate_target(eng, t) != CASVFS_OK,
-              "activation with no usable key must be refused");
+        check(casvfs_activate_target(eng, t) == CASVFS_OK,
+              "activation before key delivery failed");
         casvfs_target_destroy(t);
     }
     check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "re-add public key failed");
@@ -647,7 +645,7 @@ void test_end_to_end_lifecycle() {
         casvfs_target_destroy(t);
     }
     casvfs_gc_stats_t gc2{};
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, nullptr, 0,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0,
                         &gc2) == CASVFS_OK,
           "Final GC failed");
     // Verify v2 files are still 100% intact after GC
@@ -2042,6 +2040,53 @@ void test_manifest_wire_format_holds_its_stated_sizes() {
 
 // Step 2: a whitelist file plus a tag callback decide what is packed and how it is
 // classified. Everything the packager was told is verifiable from the sealed manifest.
+void test_pack_without_release() {
+    const auto dir = test_temp_root() / "casvfs_pack_only";
+    fs::remove_all(dir);
+    write_file(dir / "src" / "a", {1, 2});
+    write_file(dir / "src" / "b", {3});
+    PackOptions opts{};
+    opts.input_dirs = {(dir / "src").string()};
+    opts.output_dir = (dir / "out").string();
+    opts.version = 12;
+    opts.envelope_keys = {{0, Key32{1}}, {7, Key32{2}}};
+    opts.rules = {EnvelopeRule{"b", 7, false, {}}};
+    opts.path_layout.patch.clear();
+    opts.path_layout.release.clear();
+    opts.path_layout.md5.clear();
+    PackReport report{};
+    std::string why;
+    Manifest first;
+    check(build_pack(opts, report, why) && load_manifest_file(report.manifest_path, first) &&
+          first.shards.size() == 2, "standalone pack");
+    check(!fs::exists(dir / "out/release") && !fs::exists(dir / "out/md5") &&
+          !fs::exists(dir / "out/patch"), "bare pack created publishing metadata");
+    std::vector<FileEntry> files;
+    check(open_shard(first.shards.front(), Key32{1}, files) && files.size() == 1 &&
+          files.front().tags.empty(), "bare pack injected a tag");
+    opts.version = 9;
+    opts.previous_manifests = {first};
+    opts.prev_pack_dir = (dir / "unavailable").string();
+    opts.include_files = {"a"};
+    opts.envelope_keys.erase(7);
+    Manifest next;
+    auto build = [&] {
+        return build_pack(opts, report, why) && load_manifest_file(report.manifest_path, next);
+    };
+    check(build() && next.shards.size() == 1 && report.reused_chunks == 1 &&
+          report.pack_paths.empty() && !report.has_unsealed_tail,
+          "using a newer baseline implicitly carried a locked shard");
+    opts.carry_locked_key = [](uint32_t id) { return id == 7; };
+    check(build() && next.shards.size() == 2, "explicit locked carry");
+    opts = PackOptions{};
+    fs::create_directories(dir / "empty");
+    opts.input_dirs = {(dir / "empty").string()};
+    opts.output_dir = (dir / "out").string();
+    check(build() && next.shards.empty(), "empty pack");
+    fs::remove_all(dir);
+    std::cout << "[PASS] test_pack_without_release\n";
+}
+
 void test_tag_whitelist_packing() {
     const fs::path root = test_temp_root() / "casvfs_test_tags";
     fs::remove_all(root);
@@ -2431,6 +2476,16 @@ void test_gc_trims_unsubscribed_content_next_to_a_locked_envelope() {
         check(vfs.store().has_chunk(id),
               "GC collected a chunk that only a locked envelope references");
     }
+
+    SyncFilter locked{};
+    locked.locked_key_ids = {7};
+    vfs.run_gc(0.0, 8, locked);
+    for (const auto& id : kept_ids) check(vfs.store().has_chunk(id), "locked list changed readable set");
+    for (const auto& id : sealed_ids) check(vfs.store().has_chunk(id), "selected key reclaimed");
+    GcOptions gc{};
+    gc.select_locked_keys = true;
+    vfs.run_gc(0.0, 8, core_only, {}, nullptr, gc);
+    for (const auto& id : sealed_ids) check(!vfs.store().has_chunk(id), "dropped locked key retained");
 
     fs::remove_all(dir, ec);
     std::cout << "[PASS] test_gc_trims_unsubscribed_content_next_to_a_locked_envelope" << '\n';
@@ -4800,9 +4855,25 @@ void test_versioned_file_ids() {
               target_hash == file_mapping_hash(b), "ID target cache invalidation");
         check(casvfs_add_key(engine, 0, base.data()) == CASVFS_OK &&
               casvfs_begin_update_session(engine) == CASVFS_OK, "ID plan session");
+        auto empty_plan = casvfs_plan_create(engine, t);
+        size_t n = 1;
+        check(casvfs_plan_add_file_id(empty_plan, 0) == CASVFS_OK &&
+              casvfs_plan_select_none(empty_plan) == CASVFS_OK &&
+              casvfs_plan_build(empty_plan, &n, nullptr) == CASVFS_OK && n == 0,
+              "empty selection downloaded files");
+        casvfs_plan_destroy(empty_plan);
+        size_t enumerated = 0;
+        check(casvfs_target_visit_files(engine, t,
+            [](void* ctx, uint32_t fid, uint32_t, const char* path, uint64_t,
+               const char* const*, size_t) -> int32_t {
+                check(fid != kInvalidFileId && (!path || *path), "invalid enumerated entry");
+                ++*static_cast<size_t*>(ctx);
+                return 1;
+            }, &enumerated) == CASVFS_OK && enumerated == 3, "target enumeration");
         auto plan = casvfs_plan_create(engine, t);
         size_t ranges = 0;
-        check(plan && casvfs_plan_add_file_id(plan, 0) == CASVFS_OK &&
+        check(plan && casvfs_plan_select_none(plan) == CASVFS_OK &&
+              casvfs_plan_add_file_id(plan, 0) == CASVFS_OK &&
               casvfs_plan_build(plan, &ranges, nullptr) == CASVFS_OK && ranges == 1,
               "ID cached download plan");
         casvfs_target_release_cache(t);
@@ -4812,6 +4883,11 @@ void test_versioned_file_ids() {
         casvfs_plan_destroy(plan);
         casvfs_target_destroy(t);
         check(casvfs_end_update_session(engine) == CASVFS_OK, "ID plan close");
+        casvfs_gc_options_t keep{};
+        keep.file_ids = &id;
+        keep.file_id_count = 1;
+        check(casvfs_run_gc(engine, 0.35, 3, &keep, nullptr, nullptr, 0, nullptr) == CASVFS_OK &&
+              casvfs_is_file_ready_by_id(engine, id) == 1, "C GC by ID");
         auto f = casvfs_open_by_id(engine, id);
         check(f && casvfs_read_at(engine, f, 0, got.data(), got.size()) == 1024 && got == payload,
               "ID C read");
@@ -4881,7 +4957,7 @@ void test_chunk_storage_modes() {
     o.output_dir = cdn.string();
     const Key32 key{42};
     o.global_salt = Key32{73};
-    o.expected_md5["asset.bin"] = std::string(32, 'a');
+    o.source_digests["asset.bin"] = std::string(32, 'a');
     Manifest previous;
     // Keep the input and digest identical across policy changes. The last two
     // releases check normal carry-over and switching back to encryption.
@@ -4891,7 +4967,7 @@ void test_chunk_storage_modes() {
             o.enable_encryption = version == 2 || version == 6;
             o.enable_compression = version == 3 || version == 6;
             o.previous_manifests = {previous};
-            o.previous_md5 = o.expected_md5;
+            o.previous_digests = o.source_digests;
         }
         o.envelope_keys.clear();
         if (o.enable_encryption) o.envelope_keys[0] = key;
@@ -7418,8 +7494,8 @@ void test_carry_over_refuses_cross_envelope_reuse() {
         o.envelope_keys[0] = key0;
         o.envelope_keys[2] = key2;
         o.include_files    = {"event/a.bin"};
-        o.expected_md5     = {{"event/a.bin", digest}};
-        o.previous_md5     = previous;
+        o.source_digests     = {{"event/a.bin", digest}};
+        o.previous_digests     = previous;
         o.previous_manifests = prev;
         EnvelopeRule rule{};
         rule.path_prefix = "event/";
@@ -7635,8 +7711,8 @@ void test_unchanged_files_are_carried_over() {
         o.salt_id            = 1;
         o.envelope_keys[0]   = key0;
         o.include_files      = {"ab/stable.bin", "ab/shared.bin", "ab/edited.bin"};
-        o.expected_md5       = expected;
-        o.previous_md5       = previous;
+        o.source_digests       = expected;
+        o.previous_digests       = previous;
         o.previous_manifests = prev;
         IngestReport rep{};
         std::string err;
@@ -8510,7 +8586,7 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     o200.salt_id          = 1;
     o200.envelope_keys[0] = key0;
     o200.include_files    = {"ab/keep_a.bin", "ab/keep_b.bin", "ab/edit.bin"};
-    o200.expected_md5     = {
+    o200.source_digests     = {
         {"ab/keep_a.bin", d_keep_a},
         {"ab/keep_b.bin", d_keep_b},
         {"ab/edit.bin",   d_edit_1},
@@ -8561,8 +8637,8 @@ void test_meta_dir_and_compressed_md5_sidecar() {
     IngestOptions o201 = o200;
     o201.input_dirs   = {src_v2.string()};
     o201.version     = 201;
-    o201.expected_md5["ab/edit.bin"] = d_edit_2;
-    o201.previous_md5 = loaded_zst;
+    o201.source_digests["ab/edit.bin"] = d_edit_2;
+    o201.previous_digests = loaded_zst;
     check(load_previous_manifest_chain(cdn.string(), o201.previous_manifests, err, meta.string()),
           ("load_previous_manifest_chain with meta_dir failed: " + err).c_str());
 
@@ -9679,7 +9755,14 @@ void test_tag_exclude_filter_plan_gc_and_cli() {
         casvfs_target_destroy(gt);
 
         casvfs_gc_stats_t stats{};
-        const int32_t rc = casvfs_run_gc(eng, 0.0, 0, "main\n-starter", nullptr, nullptr, nullptr, 0,
+        const char* tags[] = {"main"};
+        const char* excluded[] = {"starter"};
+        casvfs_gc_options_t gc{};
+        gc.tags = tags;
+        gc.tag_count = 1;
+        gc.exclude_tags = excluded;
+        gc.exclude_tag_count = 1;
+        const int32_t rc = casvfs_run_gc(eng, 0.0, 0, &gc, nullptr, nullptr, 0,
                                          &stats);
         check(rc == CASVFS_OK, "run_gc with -starter must succeed");
         check(before > 0, "the fixture must have indexed chunks before the sweep");
@@ -10011,6 +10094,7 @@ void test_readonly_seed_overlay_lifecycle() {
             if (name.rfind("vol_", 0) == 0) storage_vol_bytes += fs::file_size(it->path(), ec);
         }
         check(storage_vol_bytes > 0, "the hot update must be written to storage_dir");
+        check(vfs->activate_manifest(m101), "persist v101 before replacing the seed");
     }
 
     // ---- GC never touches the seed and reclaims nothing it cannot replace ----
@@ -10041,10 +10125,41 @@ void test_readonly_seed_overlay_lifecycle() {
 
     set_readonly(seed_dir, false);
 
+    {
+        auto duplicate = cfg;
+        duplicate.storage_dir = (dir / "duplicate").string();
+        fs::copy(seed_dir, dir / "duplicate", fs::copy_options::recursive);
+        CasVfs v(duplicate);
+        check(v.init(), "init with duplicate writable chunks");
+        GcOptions keep{};
+        keep.keep_seed_copies = true;
+        const auto kept = v.run_gc(0, 8, {}, {}, nullptr, keep);
+        check(kept.chunks_in_seed > 0 && !kept.volumes_deleted, "retain writable seed copies");
+        v.add_key(0, key0);
+        const auto selected = v.run_gc(0, 8, {}, {}, nullptr, keep);
+        check(selected.chunks_in_seed > 0 && !selected.volumes_deleted,
+              "seed-bound file lost its writable copies");
+        SyncFilter none{};
+        none.explicit_selection = true;
+        auto pin = v.open("ab/starter.bin");
+        check(pin && !v.run_gc(0, 8, none, {}, nullptr, keep).volumes_deleted,
+              "open seed-backed handle lost its writable copies");
+        pin.reset();
+        check(v.run_gc(0, 8, none, {}, nullptr, keep).volumes_deleted > 0,
+              "unreferenced seed copies survived GC");
+        check(v.is_file_ready("ab/starter.bin"), "removing writable copies broke seed reads");
+
+        duplicate.storage_dir = (dir / "duplicate-default").string();
+        fs::copy(seed_dir, dir / "duplicate-default", fs::copy_options::recursive);
+        CasVfs default_gc(duplicate);
+        check(default_gc.init() && default_gc.run_gc(0, 8).volumes_deleted > 0,
+              "default GC must reclaim writable seed copies");
+    }
+
     // ---- a storefront update supersedes an online one ----
     //
-    // The client was hot-updated to v105; the installer now ships v200. On the next start the
-    // seed wins, and GC must then reclaim the v101..v105 residue from storage_dir.
+    // The client was hot-updated to v101. The installer now ships v200.
+    // The host selects the new seed and GC can then reclaim the old version.
     {
         Files v200;
         v200.bytes["ab/starter.bin"] = shaped(9, 96 * 1024);
@@ -10066,6 +10181,15 @@ void test_readonly_seed_overlay_lifecycle() {
         auto v2 = std::make_unique<CasVfs>(cfg);
         check(v2->init(), "init after a storefront update must succeed");
         v2->add_key(0, key0);
+        check(v2->current_version() == 101, "init replaced the hot update");
+        check(v2->seed_binding_changed(), "changed seed fingerprint not reported");
+        const auto hot = v2->current_target();
+        check(v2->persist_target(hot) && v2->seed_binding_changed(),
+              "no-op persist silently rebound the seed");
+        check(v2->activate_target_persist(hot) && v2->seed_binding_changed(),
+              "no-op activation silently rebound the seed");
+        check(v2->activate_target_persist(v2->seed_target()), "cannot select seed");
+        check(!v2->seed_binding_changed(), "new manifest did not bind the new seed");
         check(v2->current_version() == 200,
               ("the storefront's newer release must win, got v" +
                std::to_string(v2->current_version())).c_str());
@@ -10137,6 +10261,17 @@ void test_readonly_seed_overlay_lifecycle() {
         casvfs_engine_t* e = casvfs_create_with_seed((dir / "storage_abi").string().c_str(),
                                                      seed_dir.string().c_str(), 0, 0);
         check(e != nullptr, "casvfs_create_with_seed must succeed");
+        casvfs_read_options_t options{};
+        options.seed_chunks_only = 1;
+        auto chunks = casvfs_create_with_options((dir / "chunks_only").string().c_str(),
+                                                seed_dir.string().c_str(), 0, 0, nullptr, 0, &options);
+        auto seed = casvfs_target_from_seed(chunks);
+        check(chunks && seed && casvfs_mounted_version(chunks) == 0 &&
+              casvfs_persist_target(chunks, seed) == CASVFS_OK && casvfs_mounted_version(chunks) == 0 &&
+              casvfs_mount_target(chunks, seed) == CASVFS_OK && casvfs_mounted_version(chunks) == 100,
+              "manual seed selection");
+        casvfs_target_destroy(seed);
+        casvfs_destroy(chunks);
         if (e) {
             check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "abi add key failed");
             check(casvfs_is_file_ready(e, "ab/starter.bin") != 0 ||
@@ -10198,10 +10333,7 @@ void test_readonly_seed_overlay_lifecycle() {
 // be newer, older, or the same version rebuilt, and the stored release is not necessarily still
 // mounted against the seed it was written for.
 //
-// The contract this pins: a release mounted from the seed is never copied into storage_dir, and a
-// storage_dir release is bound to the seed it was written against. When the seed changes underneath
-// it - in any direction - the stored release is discarded rather than served against chunks that
-// may no longer exist. The volumes are left alone either way, so their chunks stay reusable.
+// Replacing a seed never changes a persisted version without a host decision.
 void test_seed_rebinding_across_cover_installs() {
     const fs::path dir = test_temp_root() / "casvfs_seed_rebind";
     std::error_code ec;
@@ -10419,11 +10551,8 @@ void test_seed_rebinding_across_cover_installs() {
         check(!fs::exists(storage / "seed_binding.bin", ec), "the other store stays untouched");
     }
 
-    // ---- 4. Replacing the seed discards the stored release and its binding ----
+    // ---- 4. Replacing the seed leaves the persisted choice intact ----
     {
-        // A cover install of an OLDER build. The stored release is v105; a version comparison
-        // alone would keep it, because 105 > 90. Only the seed having changed explains why it
-        // must go: the chunks v105 was built from are not in this installer.
         Release v90;
         v90.version = 90;
         v90.bytes["ab/a.bin"] = shaped(7, 64 * 1024);
@@ -10437,15 +10566,27 @@ void test_seed_rebinding_across_cover_installs() {
         auto vfs = std::make_unique<CasVfs>(cfg);
         check(vfs->init(), "rebind to an older seed failed");
         vfs->add_key(0, key0);
-        check(vfs->current_version() == 90,
-              ("a replaced seed must win even when it is older; got v" +
-               std::to_string(vfs->current_version())).c_str());
-        check(is_readable(*vfs, "ab/a.bin", v90.bytes.at("ab/a.bin")),
-              "the new seed's content must be readable, not the stale stored one");
-        check(!fs::exists(storage2 / "current_manifest.bin", ec),
-              "a changed seed must clear the stored manifest");
-        check(!fs::exists(storage2 / "seed_binding.bin", ec),
-              "a changed seed must clear the stale binding");
+        check(vfs->current_version() == 105, "a changed seed downgraded the hot update");
+        check(fs::exists(storage2 / "current_manifest.bin", ec) &&
+              fs::exists(storage2 / "seed_binding.bin", ec), "init deleted persisted state");
+
+        const auto hot = vfs->current_target();
+        const auto seed = vfs->seed_target();
+        check(vfs->mount_target(seed) && vfs->current_version() == 90, "temporary seed mount");
+        vfs->remove_key(0);
+        vfs->add_key(0, key0);
+        check(is_readable(*vfs, "ab/a.bin", v90.bytes.at("ab/a.bin")), "temporary key reload");
+        vfs->run_gc(0, 8);
+        check(vfs->init() && vfs->current_version() == 105, "temporary mount leaked to disk");
+        {
+            CasVfs::UpdateSessionGuard session(*vfs);
+            check(vfs->compute_missing_chunks(hot, {}).empty(), "GC lost persisted target");
+        }
+        check(vfs->persist_target(seed) && vfs->current_version() == 105, "staging switched readers");
+        vfs->remove_key(0);
+        vfs->add_key(0, key0);
+        check(vfs->current_target().base.version == 105, "staging lost mounted base");
+        check(vfs->init() && vfs->current_version() == 90, "restart missed staged target");
 
         // The volumes are kept: they are this install's own bytes and a later release may still
         // reference them.
@@ -10537,7 +10678,7 @@ void test_seed_rebinding_across_cover_installs() {
         cfg.storage_dir = storage4.string();
         cfg.seed_dir    = (dir / "seed_v200_starter").string();
         auto vfs = std::make_unique<CasVfs>(cfg);
-        check(vfs->init(), "storefront upgrade to v200 failed");
+        check(vfs->init() && vfs->mount_target(vfs->seed_target()), "storefront upgrade to v200 failed");
         vfs->add_key(0, key0);
         check(vfs->current_version() == 200,
               ("the installer's v200 must be mounted; got v" +
@@ -10615,13 +10756,13 @@ void test_content_hash_normalisation_contract() {
               "a repeated tag must not weigh more than one");
     }
 
-    // -- No tags means the default tag, everywhere --
+    // -- An empty tag set is distinct from explicit classification --
     {
         FileEntry untagged = make_entry("f.bin", 100, {});
         FileEntry explicit_default = make_entry("f.bin", 100, {kDefaultTag});
-        check(to_hex(compute_envelope_content_hash(0, {&untagged})) ==
+        check(to_hex(compute_envelope_content_hash(0, {&untagged})) !=
                   to_hex(compute_envelope_content_hash(0, {&explicit_default})),
-              "an untagged entry must hash like one tagged kDefaultTag, matching how it routes");
+              "untagged content must differ from explicitly tagged content");
     }
 
     // -- Entry order in the input must not matter --
@@ -12406,12 +12547,12 @@ void test_security_review_fixes() {
         check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session failed");
         casvfs_gc_stats_t stats{};
         stats.volumes_scanned = 99;
-        check(casvfs_run_gc(eng, 0.0, 4, nullptr, nullptr, nullptr, nullptr, 0, &stats) ==
+        check(casvfs_run_gc(eng, 0.0, 4, nullptr, nullptr, nullptr, 0, &stats) ==
                   CASVFS_ERR_BUSY,
               "casvfs_run_gc must return CASVFS_ERR_BUSY during an active update session");
         check(stats.volumes_scanned == 0, "busy GC must zero out_stats");
         check(casvfs_end_update_session(eng) == CASVFS_OK, "end session failed");
-        check(casvfs_run_gc(eng, 0.0, 4, nullptr, nullptr, nullptr, nullptr, 0, &stats) ==
+        check(casvfs_run_gc(eng, 0.0, 4, nullptr, nullptr, nullptr, 0, &stats) ==
                   CASVFS_OK,
               "casvfs_run_gc must succeed once the update session ends");
 
@@ -13134,8 +13275,8 @@ void test_reuse_same_version_repack_checkpoint() {
     // carried over rather than re-read, and the sealed volume must be reused as-is.
     // Only a.bin carries a digest: b.bin is about to change, and a digest that claims otherwise
     // would let the carry-over path skip re-reading the file that actually did change.
-    std::unordered_map<std::string, std::string> expected_md5;
-    expected_md5["ab/a.bin"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    std::unordered_map<std::string, std::string> source_digests;
+    source_digests["ab/a.bin"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     {
         IngestOptions o{};
         o.input_dirs            = {src.string()};
@@ -13148,8 +13289,8 @@ void test_reuse_same_version_repack_checkpoint() {
         o.previous_manifests   = {m99, m100a};
         o.cdc_config           = FastCdcConfig{4096, 8192, 16384};
         o.reuse_same_version   = true;
-        o.expected_md5         = expected_md5;
-        o.previous_md5         = expected_md5;  // unchanged digests => carry-over eligible
+        o.source_digests         = source_digests;
+        o.previous_digests         = source_digests;  // unchanged digests => carry-over eligible
         o.auto_patch           = false;
         // b.bin changes; a.bin keeps its digest and must be skipped.
         write_file(src / "ab/b.bin", shaped(3, 18000));
@@ -15315,6 +15456,20 @@ void test_mounted_version_after_patch_chain_and_same_base_no_rewrite() {
         casvfs_close(fh);
     }
 
+    auto chain = casvfs_target_from_mounted(eng);
+    check(chain && casvfs_target_add_patch(chain, p100_101.data(), p100_101.size()) == CASVFS_OK &&
+          casvfs_target_add_patch(chain, p101_102.data(), p101_102.size()) == CASVFS_OK,
+          "build chain for separate mount and persist");
+    check(casvfs_mount_target(eng, chain) == CASVFS_OK && casvfs_mounted_version(eng) == 102 &&
+          file_identity_id(cm_path) == file_id_before, "temporary chain mount changed disk");
+    check(casvfs_revert_patch(eng) == CASVFS_OK && casvfs_mounted_version(eng) == 100,
+          "temporary chain lost its base");
+    check(casvfs_persist_target(eng, chain) == CASVFS_OK && casvfs_mounted_version(eng) == 100 &&
+          read_file(cm_path) == read_file(r102.manifest_path), "persist chain without switching");
+    casvfs_target_destroy(chain);
+    casvfs_destroy(eng);
+    eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
+    check(eng && casvfs_mounted_version(eng) == 102, "restart missed the persisted chain tip");
     casvfs_destroy(eng);
     fs::remove_all(root, ec);
     std::cout << "[PASS] test_mounted_version_after_patch_chain_and_same_base_no_rewrite\n";
@@ -15461,7 +15616,7 @@ void test_activate_target_persist_restart_gc_and_chaining() {
 
         // Run aggressive GC: v102 chunks MUST survive while old v100 chunks are reclaimed!
         casvfs_gc_stats_t gcs{};
-        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
+        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
               "run_gc after restart failed");
 
         Hash32 got_hash{}, got_env0{};
@@ -15701,10 +15856,10 @@ void test_carried_chunk_hash_mismatch_is_refused() {
 
     const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
     IngestOptions o101 = cfg_for(101);
-    // Both halves are needed: expected_md5 says what the source should hash to, previous_md5 says
+    // Both halves are needed: source_digests says what the source should hash to, previous_digests says
     // what it hashed to last time, and carry-over only fires when the two agree.
-    o101.expected_md5["ab/a.bin"] = digest;
-    o101.previous_md5["ab/a.bin"] = digest;
+    o101.source_digests["ab/a.bin"] = digest;
+    o101.previous_digests["ab/a.bin"] = digest;
     check(load_previous_manifest_chain(rep100.manifest_path, o101.previous_manifests,
                                        err, "", nullptr, PathLayout{}),
           ("carry-hash fixture could not load v100: " + err).c_str());
@@ -15812,8 +15967,8 @@ void test_carry_over_tags_are_normalized() {
     // v101 with the same content carries the entry over instead of re-reading it.
     const std::string digest = to_hex(blake3_hash(payload.data(), payload.size()));
     IngestOptions o101 = cfg_for(101);
-    o101.expected_md5["ab/a.bin"] = digest;
-    o101.previous_md5["ab/a.bin"] = digest;
+    o101.source_digests["ab/a.bin"] = digest;
+    o101.previous_digests["ab/a.bin"] = digest;
     check(load_previous_manifest_chain(rep100.manifest_path, o101.previous_manifests,
                                        err, "", nullptr, PathLayout{}),
           ("carry-tag fixture could not load v100: " + err).c_str());
@@ -15966,6 +16121,14 @@ void test_plan_buffer_blocks_session_end_until_durable() {
     check(casvfs_last_error() != nullptr && casvfs_last_error()[0] != '\0',
           "the refusal must say why");
 
+    casvfs_plan_destroy(plan);
+    plan = casvfs_plan_create(e, t);
+    uint64_t retry_total = 0;
+    check(casvfs_plan_build(plan, &ranges, &retry_total) == CASVFS_OK && retry_total == total,
+          "destroy committed a pending range");
+    check(casvfs_plan_commit_range(e, plan, 0, range_bytes.data(), range_bytes.size()) == CASVFS_OK,
+          "recommit after discard");
+
     // Flushing makes it durable, and then the session ends normally.
     check(casvfs_plan_flush(e, plan) == CASVFS_OK,
           ("plan_flush failed: " + std::string(casvfs_last_error())).c_str());
@@ -15973,8 +16136,7 @@ void test_plan_buffer_blocks_session_end_until_durable() {
           ("ending the session after a flush must succeed: " +
            std::string(casvfs_last_error())).c_str());
 
-    // The other documented order works too: destroy the plan while the session is still open, and
-    // the buffer is written on the way out.
+    // Destroy discards any remaining buffer and unregisters the plan.
     check(casvfs_begin_update_session(e) == CASVFS_OK, "re-begin session failed");
     const int32_t recommitted = casvfs_plan_commit_range(e, plan, 0, range_bytes.data(),
                                                          range_bytes.size());
@@ -16081,7 +16243,7 @@ void test_c_abi_activation_failures_explain_themselves() {
         return why != nullptr && why[0] != '\0';
     };
 
-    // An engine with no key for the envelope: activation has to refuse and say so.
+    // A locked target can be installed and later unlocked.
     {
         casvfs_engine_t* e = casvfs_create((dir / "store_nokey").string().c_str(), 1u << 20, 4u << 20);
         check(e != nullptr, "engine create failed");
@@ -16100,15 +16262,9 @@ void test_c_abi_activation_failures_explain_themselves() {
         }
         casvfs_plan_destroy(plan);
 
-        check(casvfs_activate_target(e, t) != CASVFS_OK,
-              "activating an envelope with no key must fail");
-        check(why_is_set(), "activate_target must record why it refused");
-        check(std::string(casvfs_last_error()).find("activate") == std::string::npos,
-              "activate_target must record the library's reason, not a generic placeholder");
-
-        check(casvfs_activate_target_persist(e, t) != CASVFS_OK,
-              "persisting an envelope with no key must fail");
-        check(why_is_set(), "activate_target_persist must record why it refused");
+        check(casvfs_activate_target(e, t) == CASVFS_OK, "locked activation failed");
+        check(casvfs_activate_target_persist(e, t) == CASVFS_OK, "locked install failed");
+        check(casvfs_mounted_version(e) == casvfs_target_tip_version(t), "locked version");
 
         check(casvfs_end_update_session(e) == CASVFS_OK, "end session failed");
         casvfs_target_destroy(t);
@@ -16603,7 +16759,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0 restart");
         check(casvfs_mounted_version(eng) == 102, "restarted version must be 102");
         check(casvfs_open(eng, "event/boss.bin") == nullptr, "locked event must stay hidden");
-        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
+        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
               "GC without event key failed");
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "unlock keyEvt");
         read_all_file(eng, "ab/pub.bin", pub102);
@@ -16644,7 +16800,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
         casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0 v103 check");
         check(casvfs_mounted_version(eng) == 103, "restarted version must be 103");
-        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
+        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
               "GC after v103");
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "unlock keyEvt v103");
         read_all_file(eng, "event/boss.bin", evt103);
@@ -16672,7 +16828,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
               "persisted v104 current_manifest.bin must be byte-identical to server manifest_v104");
         casvfs_target_destroy(t104);
         casvfs_gc_stats_t gcs{};
-        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
+        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
               "GC after retirement");
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "add keyEvt after retire");
         check(casvfs_open(eng, "event/boss.bin") == nullptr, "retired event file must be gone");
@@ -16793,7 +16949,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
     check(casvfs_open(meng, "shared/hero.bin") == nullptr,
           "after 0->20101 migration, shared/hero.bin must be invisible without key 20101");
     // Run GC without keyEvt, then unlock keyEvt -> shared/hero.bin MUST survive and match fresh v202!
-    check(casvfs_run_gc(meng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
+    check(casvfs_run_gc(meng, 0.0, 16, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
           "mig GC v202");
     check(casvfs_add_key(meng, 20101, keyEvt.data()) == CASVFS_OK, "mig unlock keyEvt v202");
     read_all_file(meng, "shared/hero.bin", hero_bytes);
@@ -17337,7 +17493,7 @@ void test_keyless_hotupdate_byte_isomorphism_and_locked_gc() {
               "persisted current_manifest.bin must be byte-for-byte identical to server manifest_v3");
 
         // Run GC STILL WITHOUT key 20101 -> deleted locked file's chunks must be reclaimed!
-        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
+        check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
               "GC without key 20101 failed");
         casvfs_destroy(eng);
     }
@@ -18527,8 +18683,8 @@ void test_external_glob_matching() {
 
     ExternalRule default_tag_rule{};
     default_tag_rule.tag_globs = {"core"};
-    check(external_rule_matches(default_tag_rule, "untagged.bin", {}),
-          "untagged file normalizes to kDefaultTag ('core')");
+    check(!external_rule_matches(default_tag_rule, "untagged.bin", {}),
+          "untagged file matched a tag rule");
 
     std::cout << "[PASS] test_external_glob_matching\n";
 }
@@ -18691,6 +18847,25 @@ void test_external_direct_write_and_transparent_read() {
     check(got == mp4_data, "transparent read_at bytes must match original mp4");
     uint8_t eof_byte = 0;
     check(vfs.read_at(*h, mp4_data.size() + 10, &eof_byte, 1) == 0, "EOF read returns 0");
+
+    {
+        CasVfs::UpdateSessionGuard guard(vfs);
+        ExternalRule volume = ext_rule;
+        volume.storage = ExternalStorage::VolumeOnly;
+        check(!vfs.build_range_sync_plan_with_external_rule(target, {}, volume).empty(),
+              "volume-only plan accepted an external copy");
+        ExternalRule both = ext_rule;
+        both.storage = ExternalStorage::Both;
+        const auto ranges = vfs.build_range_sync_plan_with_external_rule(target, {}, both);
+        check(!ranges.empty(), "existing external file hid missing volume copies");
+        check(vfs.commit_downloaded_chunks_for_target(target, fetch_chunks(ranges), both),
+              "cannot add volume copies");
+    }
+    GcOptions copies{};
+    copies.keep_volume_copies = true;
+    vfs.run_gc(0, 8, {}, {}, nullptr, copies);
+    for (const auto& c : mp4_entry->chunks)
+        check(vfs.store().has_chunk(c.chunk_id), "requested volume copy reclaimed");
 
     // Open handle pins external file during GC even when keep_filter drops it.
     SyncFilter keep_only_normal{};
@@ -19305,8 +19480,24 @@ void test_external_seed_dir_and_c_api() {
     casvfs_target_t* target = casvfs_target_create(manifest_bytes.data(), manifest_bytes.size());
     check(target != nullptr, "c target_create");
     check(casvfs_begin_update_session(eng) == CASVFS_OK, "c begin_session");
+    auto plan_movie = [&](const char* tag, int storage) {
+        auto p = casvfs_plan_create(eng, target);
+        size_t count = 0;
+        check(p && casvfs_plan_add_tag(p, tag) == CASVFS_OK &&
+              casvfs_plan_set_storage(p, storage) == CASVFS_OK &&
+              casvfs_plan_build(p, &count, nullptr) == CASVFS_OK, "build C storage plan");
+        check(casvfs_plan_set_storage(p, CASVFS_STORAGE_AUTO) == CASVFS_ERR_INVALID_ARG,
+              "storage changed after build");
+        casvfs_plan_destroy(p);
+        return count;
+    };
+    check(plan_movie("starter", CASVFS_STORAGE_AUTO) == 0 &&
+          plan_movie("starter", CASVFS_STORAGE_VOLUME) > 0 &&
+          plan_movie("starter", CASVFS_STORAGE_BOTH) > 0,
+          "C storage mode ignored existing external-only copy");
     casvfs_plan_t* plan = casvfs_plan_create(eng, target);
-    check(plan != nullptr, "c plan_create");
+    check(plan && casvfs_plan_set_storage(plan, CASVFS_STORAGE_BOTH) == CASVFS_OK &&
+          casvfs_plan_add_tag(plan, "extra_video") == CASVFS_OK, "c plan_create");
     check(casvfs_plan_add_external_tag_glob(plan, "extra_*") == CASVFS_OK,
           "c plan_add_external_tag_glob");
     size_t n_ranges = 0;
@@ -19330,6 +19521,7 @@ void test_external_seed_dir_and_c_api() {
               "c commit_range");
     }
     check(casvfs_plan_flush(eng, plan) == CASVFS_OK, "c plan_flush");
+    check(plan_movie("extra_video", CASVFS_STORAGE_VOLUME) == 0, "BOTH omitted volume chunks");
     casvfs_plan_destroy(plan);
     check(casvfs_end_update_session(eng) == CASVFS_OK, "c end_session");
     casvfs_target_destroy(target);
@@ -19375,10 +19567,19 @@ void test_external_seed_dir_and_c_api() {
     fs::copy_file(starter_path, dup_writable, fs::copy_options::overwrite_existing);
     check(fs::exists(dup_writable), "created duplicate writable ext file");
     casvfs_gc_stats_t gcs{};
-    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
+    check(casvfs_run_gc(eng, 0.35, 3, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
           "c run_gc");
     check(!fs::exists(dup_writable), "GC must remove writable ext copy duplicated in seed_dir/ext/");
     check(fs::exists(starter_path), "read-only seed_dir/ext/ must remain untouched");
+    fs::copy_file(starter_path, dup_writable);
+    casvfs_gc_options_t copies{};
+    copies.keep_seed_copies = 1;
+    check(casvfs_run_gc(eng, 0.35, 3, &copies, nullptr, nullptr, 0, &gcs) == CASVFS_OK &&
+          fs::exists(dup_writable), "live writable external seed copy lost");
+    copies.select_files = 1;
+    check(casvfs_run_gc(eng, 0.35, 3, &copies, nullptr, nullptr, 0, &gcs) == CASVFS_OK &&
+          !fs::exists(dup_writable) && !fs::exists(extra_path) && fs::exists(starter_path),
+          "C GC empty selection kept unreferenced external files");
 
     casvfs_destroy(eng);
     fs::remove_all(root, ec);
@@ -21123,7 +21324,7 @@ void test_repair_and_release_regressions() {
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     check(held != INVALID_HANDLE_VALUE, "hold release index during repack");
     opts.reuse_same_version = true;
-    opts.expected_md5[path] = std::string(32, 'b');
+    opts.source_digests[path] = std::string(32, 'b');
     write_file(root / "input" / path, b.plaintext);
     IngestReport failed{};
     const bool published = run_ingest(opts, failed, err);
@@ -21177,6 +21378,7 @@ int main() {
     test_windows_atomic_replace_contention();
 #endif
     test_manifest_wire_format_holds_its_stated_sizes();
+    test_pack_without_release();
     test_tag_whitelist_packing();
     test_chunk_boundaries_match_between_streaming_and_buffer();
     test_parallel_reads_do_not_change_output();

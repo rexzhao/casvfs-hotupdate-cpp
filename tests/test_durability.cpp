@@ -1,7 +1,7 @@
 // Linux-only syscall-order and I/O-failure tests. Linked with --wrap=fsync/rename.
 #include "test_temp_dir.hpp"
 #include "casvfs/crypto.hpp"
-#include "casvfs/ingest.hpp"
+#include "../tools/release.hpp"
 #include "casvfs/vfs.hpp"
 #include <cerrno>
 #include <cstdio>
