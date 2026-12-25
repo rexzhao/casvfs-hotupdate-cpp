@@ -20,9 +20,9 @@ option(CASVFS_BUILD_SHARED "Build shared library (.so / .dll / .dylib)" ON)
 option(CASVFS_BUILD_STATIC "Build static library (.a / .lib)" ON)
 option(CASVFS_BUILD_TOOLS  "Build the offline casvfs_cli tool" ON)
 option(CASVFS_BUILD_TESTS  "Build unit and end-to-end tests" ON)
-# The reference content-transform plugin (plugins/unity_transform). On by default because a CLI
-# without it silently packs the wrappers instead of decrypting them; a project with different
-# wrappers turns this off and ships its own.
+# The reference content-transform plugin (plugins/unity_transform). Built by default so the CLI
+# and its matching plugin come from the same toolchain; pass it with --transform-dll. A project
+# with different wrappers turns this off and ships its own.
 option(CASVFS_BUILD_PLUGIN "Build the reference content-transform plugin" ON)
 # zstd is the wire default: the packer writes zstd chunks and zstd sub-manifest images, and a
 # reader without it cannot even open an envelope. So it is ON unless asked off - the old OFF
@@ -211,8 +211,8 @@ endif()
 # CLI Tools (PC / CI)
 if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
     # The content transform (decrypt / decompress before chunking) is NOT linked in. It is a
-    # plugin loaded at run time from next to this executable; see
-    # include/casvfs/casvfs_transform.h. Absent plugin, bytes are packed as they sit on disk.
+    # plugin loaded at run time from the path given by --transform-dll; see
+    # include/casvfs/casvfs_transform.h. Without that flag, bytes are packed as they sit on disk.
     add_executable(casvfs_cli
         tools/casvfs_cli.cpp tools/release.cpp ${CASVFS_CJSON_SRC}
         tools/transform_plugin.cpp
@@ -268,10 +268,10 @@ if(CASVFS_BUILD_TOOLS AND NOT ANDROID AND NOT IOS AND TARGET casvfs_static)
             ${CASVFS_CODEC_DIR}/LzmaDec.c PROPERTIES COMPILE_OPTIONS
             "$<$<C_COMPILER_ID:MSVC>:/W0>$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
 
-        # The file name has to be what transform_library_name() looks for, which is platform
-        # specific: casvfs_transform.dll, libcasvfs_transform.dylib, libcasvfs_transform.so.
-        # MODULE libraries get no "lib" prefix on Unix and their suffix is ".so" even on Apple, so
-        # both have to be set rather than assumed.
+        # Keep the conventional platform-specific file name (casvfs_transform.dll,
+        # libcasvfs_transform.so, libcasvfs_transform.dylib) so scripts have a predictable path to
+        # pass to --transform-dll. MODULE libraries get no "lib" prefix on Unix and their suffix
+        # is ".so" even on Apple, so both have to be set rather than assumed.
         if(WIN32)
             set_target_properties(casvfs_transform PROPERTIES PREFIX "")
         elseif(APPLE)

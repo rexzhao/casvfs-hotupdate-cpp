@@ -203,7 +203,7 @@ $(BUILD_DIR)/release.o: tools/release.cpp | $(BUILD_DIR)
 -include $(BUILD_DIR)/release.d
 
 TOOL_HEADERS := $(wildcard tools/*.hpp)
-# The content transform is a plugin loaded at run time from next to this binary
+# The content transform is a plugin loaded at run time from the path passed to --transform-dll
 # (include/casvfs/casvfs_transform.h), so the CLI links the loader and nothing else.
 $(CLI_BIN): tools/casvfs_cli.cpp tools/transform_plugin.cpp $(TOOL_HEADERS) $(RELEASE_OBJS) $(STATIC_LIB)
 	$(CXX) $(CXXFLAGS) $(ZSTD_CPPFLAGS) -MMD -MP -DCASVFS_STATIC -Itools \

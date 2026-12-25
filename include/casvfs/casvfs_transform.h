@@ -6,15 +6,15 @@
 // the transform does lives in this repository - that belongs to whoever builds the plugin, and
 // a project with no use for one simply ships without the DLL.
 //
-// Discovery is by file name next to the CLI executable:
+// Loading is opt-in: the CLI loads a plugin only when --transform-dll names its path. Without
+// that flag every file is packed exactly as it sits on disk, even if a plugin file happens to sit
+// next to the CLI. The path can have any name; the reference build produces:
 //
-//     casvfs_transform.dll     (Windows)
-//     libcasvfs_transform.so   (Linux)
+//     casvfs_transform.dll      (Windows)
+//     libcasvfs_transform.so    (Linux)
 //     libcasvfs_transform.dylib (macOS)
 //
-// Present and loadable, it runs; absent, every file is packed exactly as it sits on disk. There
-// is no flag to turn on, which keeps one release reproducible with a single config file and
-// makes "the plugin silently did not load" the only failure mode worth reporting.
+// Once named, a plugin that fails to load is an error rather than a silent fallback to raw bytes.
 //
 // ABI rules, because the plugin is a separate binary from the CLI:
 //

@@ -1,5 +1,5 @@
 // Loader for the optional content transform plugin. See include/casvfs/casvfs_transform.h for
-// the ABI and for why the plugin is discovered by file name rather than by flag.
+// the ABI. The CLI passes the path given by --transform-dll; nothing is auto-discovered.
 //
 // This lives in the CLI, not the library: the library takes a std::function and knows nothing
 // about shared libraries, paths or ABI versions. A host that embeds casvfs into an engine can
@@ -25,21 +25,13 @@ struct TransformStats {
     std::atomic<uint64_t> rejected{0};
 };
 
-// The file name looked for next to the executable. Platform-specific because the loader is.
-const char* transform_library_name();
-
-// Directory the running executable lives in, or "" when it cannot be determined. Empty means
-// the near-executable lookup is skipped, not that the plugin is disabled.
-std::string executable_directory();
-
 class TransformPlugin {
 public:
     // Loads the plugin at `path` and opens a context with `options`.
     //
-    // Returns null and fills `reason` on failure. Callers distinguish "no plugin" from "broken
-    // plugin" themselves: probing a path that does not exist is the normal case and must stay
-    // quiet, while a plugin that is present and fails to load is an error the operator has to
-    // see - otherwise a release ships untransformed and nobody notices until players do.
+    // Returns null and fills `reason` on failure. Callers only call this for an explicitly
+    // requested plugin, so any failure - missing file, bad export, ABI mismatch - is reported to
+    // the operator rather than treated as "no plugin".
     static std::unique_ptr<TransformPlugin> load(const std::string& path,
                                                  const std::string& options,
                                                  std::string& reason);

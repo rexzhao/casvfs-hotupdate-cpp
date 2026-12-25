@@ -20656,8 +20656,8 @@ void test_cli_help_and_missing_args() {
                               "--no-patch-rollup", "--patch-rollup-max-steps",
                               "--patch-rollup-size-ratio", "--file-list", "--tags",
                               "--tag-prefix", "--exclude-tags", "--transform-dll",
-                              "--transform-options", "--no-transform",
-                              "--assume-transform-unchanged", "--read-threads",
+                              "--transform-options", "--assume-transform-unchanged",
+                              "--read-threads",
                               "--min", "--avg", "--max", "--level"}) {
             check(out.find(f) != std::string::npos,
                   (std::string("pack --help missing flag: ") + f).c_str());

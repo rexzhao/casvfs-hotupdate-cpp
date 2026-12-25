@@ -342,9 +342,8 @@ void print_pack_help(std::ostream& os, const char* prog) {
     print_opt(os, "--tags <csv>", "Pack only whitelisted files matching tags (requires --file-list) [repeatable]");
     print_opt(os, "--tag-prefix <csv>", "Pack only whitelisted files matching tag prefixes (requires --file-list) [repeatable]");
     print_opt(os, "--exclude-tags <csv>", "Exclude whitelisted files matching tags (requires --file-list) [repeatable]");
-    print_opt(os, "--transform-dll <path>", "Override path to content transform plugin shared library");
+    print_opt(os, "--transform-dll <path>", "Load content transform plugin from this shared library (transform off without it)");
     print_opt(os, "--transform-options <str>", "Opaque option string passed to transform plugin open()");
-    print_opt(os, "--no-transform", "Disable content transform plugin even if present next to CLI");
     print_opt(os, "--assume-transform-unchanged", "Allow MD5 carry-over skip while transform plugin is active");
     print_opt(os, "--read-threads <N>", "Concurrent file reader threads; 0 = auto [default: 0]");
     print_opt(os, "--min <bytes>", "FastCDC minimum chunk size [default: 32768]");
@@ -807,15 +806,12 @@ int cmd_pack(int argc, char** argv) {
     // plugin is unchanged; asserting it wrongly publishes previous bytes for a changed file, so
     // it is an explicit flag rather than an inference.
     bool assume_transform_unchanged = false;
-    // Explicit override for the plugin's location. Empty means "look next to the executable",
-    // which is the normal case and needs no flag at all.
-    std::string transform_path_override;
+    // Explicit plugin path. Empty means the transform is off: there is no auto-discovery, so a
+    // release only runs a plugin when the operator names it.
+    std::string transform_path;
     // Passed verbatim to the plugin's open(). The CLI does not parse it: the option's meaning
     // belongs to whoever wrote the plugin.
     std::string transform_options;
-    // Set by --no-transform, for the case where an operator wants a byte-for-byte release with
-    // the plugin still sitting next to the CLI.
-    bool no_transform = false;
     casvfs::IngestOptions opts{};
     std::string channel;
     bool has_version = false;
@@ -984,9 +980,8 @@ int cmd_pack(int argc, char** argv) {
             transform_options = v;
         } else if (a == "--transform-dll") {
             const char* v = need_val(); if (!v) return 1;
-            transform_path_override = v;
-        } else if (a == "--no-transform") {
-            no_transform = true;
+            if (!*v) { std::cerr << "--transform-dll requires a nonempty path\n"; return 1; }
+            transform_path = v;
         } else if (a == "--no-patch") {
             opts.auto_patch = false;
         } else if (a == "--no-patch-rollup") {
@@ -1464,48 +1459,25 @@ int cmd_pack(int argc, char** argv) {
             (!source_digests.empty() && !read_pack_digests(source_digests, opts.source_digests))) return 1;
     }
 
-    // The content transform is an optional plugin that sits next to this executable. Its absence
-    // is the normal case - a project with nothing to decrypt ships no DLL and packs source bytes
-    // verbatim. Its *presence* and failure is an error: silently packing untransformed assets
-    // would publish a release that looks fine here and breaks on a device.
+    // The content transform is opt-in: only loaded when --transform-dll names the library.
+    // Without the flag every file is packed exactly as it sits on disk. Once named, failure to
+    // load is an error: silently packing untransformed assets would publish a release that looks
+    // fine here and breaks on a device.
     std::unique_ptr<casvfs_cli::TransformPlugin> transform;
-    std::string transform_searched;
-    if (!no_transform) {
-        std::string candidate = transform_path_override;
-        if (candidate.empty()) {
-            const std::string dir = casvfs_cli::executable_directory();
-            if (!dir.empty()) {
-                candidate = dir + "/" + casvfs_cli::transform_library_name();
-            }
+    if (!transform_path.empty()) {
+        std::string why;
+        transform = casvfs_cli::TransformPlugin::load(transform_path, transform_options, why);
+        if (!transform) {
+            std::cerr << "Transform plugin failed to load: " << why << "\n";
+            return 1;
         }
-        transform_searched = candidate;
-        if (!candidate.empty()) {
-            // path_from_utf8 yields an empty path for an invalid sequence, so a non-empty result
-            // is the "the name is representable" check; the stat then answers the real question.
-            const std::filesystem::path probe = casvfs::fsutf8::path_from_utf8(candidate);
-            std::error_code probe_ec;
-            const bool present =
-                !probe.empty() && std::filesystem::is_regular_file(probe, probe_ec);
-            if (present) {
-                std::string why;
-                transform = casvfs_cli::TransformPlugin::load(candidate, transform_options, why);
-                if (!transform) {
-                    std::cerr << "Transform plugin failed to load: " << why << "\n";
-                    return 1;
-                }
-                opts.transform_unchanged_since_previous = assume_transform_unchanged;
-                casvfs_cli::TransformPlugin* plugin = transform.get();
-                opts.content_transform = [plugin](const std::string& vpath,
-                                                   std::vector<uint8_t>& data,
-                                                   std::string& err) {
-                    return plugin->apply(vpath, data, err);
-                };
-            } else if (!transform_path_override.empty()) {
-                // An explicit path that does not exist is a typo, not an absent plugin.
-                std::cerr << "Transform plugin not found: " << transform_path_override << "\n";
-                return 1;
-            }
-        }
+        opts.transform_unchanged_since_previous = assume_transform_unchanged;
+        casvfs_cli::TransformPlugin* plugin = transform.get();
+        opts.content_transform = [plugin](const std::string& vpath,
+                                           std::vector<uint8_t>& data,
+                                           std::string& err) {
+            return plugin->apply(vpath, data, err);
+        };
     }
 
     casvfs::IngestReport rep{};
@@ -1590,9 +1562,8 @@ int cmd_pack(int argc, char** argv) {
                 std::cout << "  Transform:       " << ts.changed.load(rel) << " changed, "
                           << ts.unchanged.load(rel) << " passed through, "
                           << ts.rejected.load(rel) << " rejected" << "\n";
-            } else if (!transform_searched.empty()) {
-                std::cout << "  Transform:       unused (no "
-                          << casvfs_cli::transform_library_name() << " next to the CLI)\n";
+            } else {
+                std::cout << "  Transform:       unused (no --transform-dll)\n";
             }
             std::cout << "  Pack Refs:       ";
             const size_t listed = std::min<size_t>(packs.size(), 8);

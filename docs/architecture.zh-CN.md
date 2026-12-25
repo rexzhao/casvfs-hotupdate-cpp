@@ -33,7 +33,7 @@
 | **C ABI** | `include/casvfs/casvfs_c.h`, `src/casvfs_c.cpp` | 隐藏内部符号，只导出 `CASVFS_API` 入口（含 `casvfs_activate_target_persist`、4 参无密钥 `casvfs_target_manifest` 及 5 个外部落盘入口）。下载计划用不透明句柄 `casvfs_plan_t`：外部只要「哪一卷、哪些 Range」和「字节交回来」，切片与校验都在库内 |
 | **CLI 工具链** | `tools/casvfs_cli.cpp` | `pack` / `make-patch` / `plan` / `sync` / `activate` / `dump` / `ls` / `gc` / `verify` / `retain` / `inspect` / `rebuild-index` / `diff-dedup` / `genkey` |
 | **只读 Seed 层** | `VolumeStore` 的 `seed_dir`；C ABI `casvfs_create_with_seed` | 商店包内置的只读 store 挂在可写目录下面。已有块直接读不复制，优先挂载可写层清单，仅在它缺失时默认使用 Seed |
-| **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给一个运行时加载的共享库（CLI 同目录的 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。没有这个库就原样打包。转换什么内容属于具体项目，不进本仓库 |
+| **内容转换插件** | `include/casvfs/casvfs_transform.h`, `tools/transform_plugin.*` | 打包前把源文件交给 `--transform-dll` 指定的共享库（如 `casvfs_transform.dll` / `libcasvfs_transform.so`），由它决定存什么字节。不传该参数就原样打包，即使 CLI 同目录有插件也不会自动加载。转换什么内容属于具体项目，不进本仓库 |
 
 ### 开发版调用迁移
 

@@ -9,7 +9,6 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
-#include <unistd.h>
 #endif
 
 namespace casvfs_cli {
@@ -40,7 +39,7 @@ std::string last_load_error() {
 
 void* open_library(const std::string& path) {
 #if defined(_WIN32)
-    // Convert UTF-8 path (e.g. from executable_directory() or CLI argv) to UTF-16 so non-ASCII
+    // Convert UTF-8 path (from CLI argv) to UTF-16 so non-ASCII
     // directories work regardless of the Windows ANSI code page. Keep flags=0 so relative paths
     // stay valid and the plugin's co-located dependencies follow normal Windows search rules.
     if (path.empty()) {
@@ -80,51 +79,6 @@ void* find_symbol(void* h, const char* name) {
 }
 
 }  // namespace
-
-const char* transform_library_name() {
-#if defined(_WIN32)
-    return "casvfs_transform.dll";
-#elif defined(__APPLE__)
-    return "libcasvfs_transform.dylib";
-#else
-    return "libcasvfs_transform.so";
-#endif
-}
-
-std::string executable_directory() {
-#if defined(_WIN32)
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-        if (n == 0) return std::string();
-        if (n < buf.size()) {
-            buf.resize(n);
-            break;
-        }
-        buf.resize(buf.size() * 2);
-    }
-    const size_t slash = buf.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) return std::string();
-    buf.resize(slash);
-    // Wide to UTF-8 by hand: the library's converter is an internal header the CLI does not
-    // include, and duplicating six lines beats widening the CLI's include path for one caller.
-    if (buf.empty()) return std::string();
-    const int n = WideCharToMultiByte(CP_UTF8, 0, buf.c_str(), static_cast<int>(buf.size()),
-                                      nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, buf.c_str(), static_cast<int>(buf.size()), out.data(), n,
-                        nullptr, nullptr);
-    return out;
-#else
-    char buf[4096];
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n <= 0) return std::string();
-    std::string s(buf, static_cast<size_t>(n));
-    const size_t slash = s.find_last_of('/');
-    return slash == std::string::npos ? std::string() : s.substr(0, slash);
-#endif
-}
 
 std::unique_ptr<TransformPlugin> TransformPlugin::load(const std::string& path,
                                                        const std::string& options,
