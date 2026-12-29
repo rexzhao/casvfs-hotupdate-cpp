@@ -4848,6 +4848,17 @@ void test_versioned_file_ids() {
               casvfs_file_exists_by_path(nullptr, path) == CASVFS_ERR_INVALID_ARG &&
               casvfs_file_exists_by_id(engine, kInvalidFileId) == CASVFS_ERR_INVALID_ARG,
               "C file existence and invalid arguments");
+        size = 42;
+        check(casvfs_file_size_by_path(engine, "", &size) == CASVFS_ERR_NOT_FOUND &&
+              casvfs_file_size_by_id(engine, 0, &size) == CASVFS_ERR_NOT_FOUND &&
+              casvfs_file_size_by_id(engine, kInvalidFileId, &size) == CASVFS_ERR_INVALID_ARG &&
+              size == 42, "C failed lookups must preserve the size output");
+        auto checked = casvfs_open_by_id_checked(engine, id, mounted.data());
+        check(checked && casvfs_file_size(checked) == payload.size(), "C matching mapping rejected");
+        casvfs_close(checked);
+        check(casvfs_file_tags_by_path(engine, path, nullptr, 1, &count) == CASVFS_ERR_INVALID_ARG &&
+              casvfs_file_tags_by_id(engine, id, nullptr, 1, &count) == CASVFS_ERR_INVALID_ARG,
+              "C tag query accepted a null buffer with nonzero capacity");
         check(casvfs_list_file_paths(engine, nullptr, nullptr, 0, &count) == CASVFS_OK &&
               count == std::strlen(path) &&
               casvfs_list_file_paths(engine, "", buf, count, &count) == CASVFS_ERR_INVALID_ARG &&
@@ -4879,6 +4890,9 @@ void test_versioned_file_ids() {
               casvfs_begin_update_session(engine) == CASVFS_OK, "ID plan session");
         auto empty_plan = casvfs_plan_create(engine, t);
         size_t n = 1;
+        check(casvfs_plan_add_file_by_path(empty_plan, nullptr) == CASVFS_ERR_INVALID_ARG &&
+              casvfs_plan_add_file_by_id(empty_plan, kInvalidFileId) == CASVFS_ERR_INVALID_ARG,
+              "C plan accepted an invalid file selector");
         check(casvfs_plan_add_file_by_id(empty_plan, 0) == CASVFS_OK &&
               casvfs_plan_select_none(empty_plan) == CASVFS_OK &&
               casvfs_plan_build(empty_plan, &n, nullptr) == CASVFS_OK && n == 0,
