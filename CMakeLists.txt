@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(casvfs VERSION 1.0.0 LANGUAGES C CXX)
+project(casvfs VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -135,13 +135,13 @@ if(CASVFS_BUILD_SHARED AND NOT IOS)
     # which is the point: "the shipped library contains no encoder" stops being a promise.
     add_library(casvfs_shared SHARED ${CASVFS_RUNTIME_SOURCES} ${CASVFS_ZSTD_DEC_SRC})
     set_target_properties(casvfs_shared PROPERTIES OUTPUT_NAME "casvfs")
-    # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.1 and create symlinks.
+    # VERSION/SOVERSION make the linker emit DT_SONAME = libcasvfs.so.2 and create symlinks.
     # Android loads the file straight from jniLibs by its exact name, so a versioned soname
     # does not resolve there - keep the plain libcasvfs.so.
     if(NOT ANDROID)
         set_target_properties(casvfs_shared PROPERTIES
             VERSION ${PROJECT_VERSION}
-            SOVERSION 1
+            SOVERSION ${PROJECT_VERSION_MAJOR}
         )
     endif()
     target_include_directories(casvfs_shared

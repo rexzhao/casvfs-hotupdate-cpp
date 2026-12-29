@@ -236,6 +236,12 @@ $CLI sync --store ./store --cdn ./cdn \
 
 ## C ABI
 
+C ABI 2 removes the old entry points. Update bindings and rebuild callers with the new library.
+Single-file operations and plan selectors use `_by_path` or `_by_id`. For cached IDs, use
+`casvfs_open_by_id_checked` with the mapping hash. Use `casvfs_list_file_paths` or
+`casvfs_list_file_ids` with a tag to filter results, or pass NULL to list all visible files.
+Pathless mounts need a matching file index for path lookup and listing.
+
 Read:
 
 ```c
@@ -245,7 +251,7 @@ casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len);
 casvfs_activate_target(e, t);
 casvfs_target_destroy(t);
 
-casvfs_file_t* h = casvfs_open(e, "ab/scene_01.ab");
+casvfs_file_t* h = casvfs_open_by_path(e, "ab/scene_01.ab");
 casvfs_read_at(e, h, offset, buf, len);
 casvfs_close(h);
 ```

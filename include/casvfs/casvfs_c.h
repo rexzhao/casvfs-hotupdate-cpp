@@ -132,7 +132,7 @@ CASVFS_API casvfs_engine_t* CASVFS_CALL casvfs_create_with_mount_mode(
  * Threading contract, stated because it cannot be enforced without reference counting every handle
  * and is not worth that cost: casvfs_destroy() must be the last call on this engine. No other thread
  * may be inside *any* call taking this engine, this engine's targets or this engine's plans when it
- * runs - reads included (casvfs_open, casvfs_read_at, casvfs_is_file_ready, casvfs_run_gc,
+ * runs - reads included (casvfs_open_by_path, casvfs_read_at, casvfs_is_file_ready_by_path, casvfs_run_gc,
  * casvfs_add_key / casvfs_remove_key, casvfs_begin_update_session / casvfs_end_update_session,
  * every casvfs_target_* and every casvfs_plan_*). This is the same rule a C library has for
  * free(): the handle is released, and anything still holding it is a caller bug.
@@ -458,9 +458,11 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const ch
  * host wants when it downloads a release minus a chapter that has not been released. */
 CASVFS_API int32_t CASVFS_CALL casvfs_plan_exclude_tag(casvfs_plan_t* plan, const char* tag);
 
-/* Include this exact virtual path. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
-                                                    const char* virtual_path);
+/* Select a file in the target mapping before building the plan. */
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_by_path(
+    casvfs_plan_t* plan, const char* virtual_path);
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_by_id(
+    casvfs_plan_t* plan, uint32_t id);
 
 /* Take this envelope wholesale without holding its key - "pre-download this event before it goes
  * live". Applies to locked envelopes only: once the key is in the keyring, tags and files decide,
@@ -568,53 +570,31 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan);
 // These values are part of the ABI: a host switches on them. -6 was internal and stays internal;
 // nothing may be inserted above without a documented version bump on the binding side.
 
-/* Minimal VFS Stream C ABI (thread-safe for Unity AssetBundle.LoadFromStream) */
-/* Zero-based IDs are local to one mapping. UINT32_MAX is invalid. Locked
- * shards reserve IDs. The 32-byte mapping digest includes the release version.
- * Use checked open for cached IDs. list_file_ids measures cap/count in IDs,
- * and accepts a NULL tag for all accessible files. */
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_id(casvfs_plan_t* plan, uint32_t id);
-CASVFS_API int32_t CASVFS_CALL casvfs_load_file_index(casvfs_engine_t* engine, const uint8_t* data, size_t len);
-/* Includes all patches and locked shards. Both hash queries write exactly 32 bytes. */
-CASVFS_API int32_t CASVFS_CALL casvfs_target_file_mapping_hash(const casvfs_target_t* target, uint8_t* out_hash32);
-CASVFS_API int32_t CASVFS_CALL casvfs_current_file_mapping_hash(casvfs_engine_t* engine, uint8_t* out_hash32);
-CASVFS_API int32_t CASVFS_CALL casvfs_resolve_file_id(casvfs_engine_t* engine, const char* path, uint32_t* out_id);
+/* File mapping. IDs are zero-based, local to a mapping, and reserved even for
+ * locked shards. UINT32_MAX is invalid. Both hashes cover the release version,
+ * patches and locked shards and write exactly 32 bytes. */
+CASVFS_API int32_t CASVFS_CALL casvfs_target_file_mapping_hash(
+    const casvfs_target_t* target, uint8_t* out_hash32);
+CASVFS_API int32_t CASVFS_CALL casvfs_current_file_mapping_hash(
+    casvfs_engine_t* engine, uint8_t* out_hash32);
+
+/* A pathless mount needs a matching index for path lookup and enumeration. */
+CASVFS_API int32_t CASVFS_CALL casvfs_load_file_index(
+    casvfs_engine_t* engine, const uint8_t* data, size_t len);
+CASVFS_API int32_t CASVFS_CALL casvfs_resolve_file_id(
+    casvfs_engine_t* engine, const char* path, uint32_t* out_id);
+
+/* Open a visible file or return NULL. For a cached ID, pass its 32-byte mapping
+ * hash to the checked variant to reject a stale ID atomically during open. */
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_path(
+    casvfs_engine_t* engine, const char* virtual_path);
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id(
+    casvfs_engine_t* engine, uint32_t id);
 CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id_checked(
     casvfs_engine_t* engine, uint32_t id, const uint8_t* expected_hash32);
-CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_id(casvfs_engine_t* engine, uint32_t id);
-CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_id(casvfs_engine_t* engine, uint32_t id, uint64_t* out_size);
-CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_id(casvfs_engine_t* engine, uint32_t id);
-CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready_by_id(casvfs_engine_t* engine, uint32_t id);
-CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes_by_id(casvfs_engine_t* engine, uint32_t id, uint64_t* out_bytes);
-CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file_by_id(casvfs_engine_t* engine, uint32_t id, const char* dest_path);
-CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path_by_id(casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
-CASVFS_API int32_t CASVFS_CALL casvfs_file_tags_by_id(casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
-CASVFS_API int32_t CASVFS_CALL casvfs_list_file_ids(casvfs_engine_t* engine, const char* tag, uint32_t* buf, size_t cap, size_t* count);
-CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_id(casvfs_engine_t* engine, uint32_t id,
-    char* buf, size_t cap, size_t* out_len);
-
-CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
-    casvfs_engine_t* engine,
-    const char* virtual_path);
 
 /* Size of the file `file` was opened for. 0 for a NULL or closed handle. */
 CASVFS_API uint64_t CASVFS_CALL casvfs_file_size(const casvfs_file_t* file);
-
-/* Size of a served file, without opening it.
- *
- * Same answer as casvfs_open + casvfs_file_size + casvfs_close, minus the handle: opening allocates
- * a reference-counted node for a value the file table already holds. Callers that poll a batch of
- * paths per frame should use this one.
- *
- *   CASVFS_OK             - *out_size written
- *   CASVFS_ERR_INVALID_ARG - engine, virtual_path or out_size is NULL
- *   CASVFS_ERR_NOT_FOUND  - this engine serves no such path (locked envelope, not in this release,
- *                           or never activated)
- */
-CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_path(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    uint64_t* out_size);
 
 /* Returns bytes read (>=0; 0 at/past EOF with graceful truncation), or negative error code */
 CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
@@ -626,70 +606,83 @@ CASVFS_API int64_t CASVFS_CALL casvfs_read_at(
 
 CASVFS_API void CASVFS_CALL casvfs_close(casvfs_file_t* file);
 
-/* Exception helper: materialize physical temp file (e.g., VideoPlayer, SQLite) */
-CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    const char* dest_path);
+/* File queries accept a UTF-8 virtual path or a current mapping ID.
+ * NULL paths and UINT32_MAX IDs return CASVFS_ERR_INVALID_ARG.
+ * Existence returns 1 for a visible file even if chunks are missing,
+ * 0 for unknown or locked files, or a negative error code. */
+CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_path(
+    casvfs_engine_t* engine, const char* virtual_path);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_id(
+    casvfs_engine_t* engine, uint32_t id);
+
+/* Size without opening a handle. Returns CASVFS_OK with *out_size set,
+ * CASVFS_ERR_NOT_FOUND for invisible files, or a negative error code. */
+CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_path(
+    casvfs_engine_t* engine, const char* virtual_path, uint64_t* out_size);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_id(
+    casvfs_engine_t* engine, uint32_t id, uint64_t* out_size);
+
+/* Returns 1 when all chunks are ready, 0 for incomplete or invisible files,
+ * or a negative error code. */
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready_by_path(
+    casvfs_engine_t* engine, const char* virtual_path);
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready_by_id(
+    casvfs_engine_t* engine, uint32_t id);
+
+/* Returns CASVFS_OK with *out_bytes set to zero for complete or invisible files. */
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes_by_path(
+    casvfs_engine_t* engine, const char* virtual_path, uint64_t* out_bytes);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes_by_id(
+    casvfs_engine_t* engine, uint32_t id, uint64_t* out_bytes);
+
+/* Extract to a physical file (e.g., for VideoPlayer or SQLite). */
+CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file_by_path(
+    casvfs_engine_t* engine, const char* virtual_path, const char* dest_path);
+CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file_by_id(
+    casvfs_engine_t* engine, uint32_t id, const char* dest_path);
 
 /* Read-only query for an already-materialized external file under <storage_dir>/ext/ or
  * <seed_dir>/ext/. Never triggers writes. Callers MUST open the returned file read-only.
  *
- * Two-call sizing contract (same as casvfs_file_tags):
+ * Two-call sizing contract (same as casvfs_file_tags_by_path):
  *   - *out_len receives the required UTF-8 byte length excluding the NUL terminator.
  *   - Pass buf == NULL, cap == 0 to query length (returns CASVFS_OK when materialized).
  *   - Returns CASVFS_ERR_NOT_FOUND if the file is unknown, locked, or not materialized in ext/.
  *   - Returns CASVFS_ERR_INVALID_ARG if cap < *out_len + 1 when buf != NULL. */
-CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    char* buf,
-    size_t cap,
-    size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path_by_path(
+    casvfs_engine_t* engine, const char* virtual_path, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path_by_id(
+    casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
 
 /* On-demand materialization: if already ready under ext/, returns its OS path; otherwise if all
  * chunks are present in vol_XXXX.dat / seed_dir, streams plaintext into .part and atomically
- * promotes it to <storage_dir>/ext/. Same two-call sizing contract as casvfs_get_external_path.
+ * promotes it to <storage_dir>/ext/. Same two-call sizing contract as casvfs_get_external_path_by_path.
  * Callers MUST open the returned file read-only.
  *
  * Returns CASVFS_OK, CASVFS_ERR_INVALID_ARG, CASVFS_ERR_NOT_FOUND (missing/locked/incomplete),
  * CASVFS_ERR_CRYPTO (decrypt/decompress failure), CASVFS_ERR_CORRUPT (manifest error), or
  * CASVFS_ERR_IO (external file write/sync/rename failure). */
-CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    char* buf,
-    size_t cap,
-    size_t* out_len);
-
-/* Readiness of one virtual file, answered from memory (no disk I/O).
- * Returns 1 ready, 0 not ready or not visible (locked envelope / unknown path), or a
- * negative CASVFS_ERR_* code. */
-CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
-    casvfs_engine_t* engine,
-    const char* virtual_path);
-
-/* Bytes still missing for one virtual file; *out_bytes is set to 0 for a path that is
- * not visible. Returns CASVFS_OK or a negative error code. */
-CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    uint64_t* out_bytes);
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_path(
+    casvfs_engine_t* engine, const char* virtual_path, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_id(
+    casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
 
 /* Tags of one virtual file, written as a '\n'-separated UTF-8 list (no trailing
  * newline). *out_len always receives the required length excluding the NUL. A buffer
  * that is too small returns CASVFS_ERR_INVALID_ARG without writing, so the caller can
  * size it from a first call with buf == NULL, cap == 0. */
-CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
-    casvfs_engine_t* engine,
-    const char* virtual_path,
-    char* buf,
-    size_t cap,
-    size_t* out_len);
-/* Files of one tag as a '\n'-separated list, same buffer contract. A tag with no local
- * files yields a zero-length list, which is not an error. */
-CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags_by_path(
+    casvfs_engine_t* engine, const char* virtual_path, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags_by_id(
+    casvfs_engine_t* engine, uint32_t id, char* buf, size_t cap, size_t* out_len);
+
+/* List visible files. A NULL or empty tag selects all. Paths use the same
+ * newline-separated UTF-8 buffer contract as tags. For IDs, cap and *count
+ * are measured in IDs. Pass NULL and zero to query the required size. */
+CASVFS_API int32_t CASVFS_CALL casvfs_list_file_paths(
     casvfs_engine_t* engine, const char* tag, char* buf, size_t cap, size_t* out_len);
+CASVFS_API int32_t CASVFS_CALL casvfs_list_file_ids(
+    casvfs_engine_t* engine, const char* tag, uint32_t* buf, size_t cap, size_t* count);
 
 /* Drops every applied patch at once, returning the mounted release's own file table - the undo of
  * casvfs_activate_target, back to the base. */

@@ -242,7 +242,7 @@ extern "C" {
 
 CASVFS_API const char* CASVFS_CALL casvfs_version(void) {
     ErrorScope scope;
-    return "1.0.0";
+    return "2.0.0";
 }
 
 CASVFS_API const char* CASVFS_CALL casvfs_codec_name(void) {
@@ -907,8 +907,8 @@ CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_tag(casvfs_plan_t* plan, const ch
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file(casvfs_plan_t* plan,
-                                                    const char* virtual_path) {
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_by_path(
+    casvfs_plan_t* plan, const char* virtual_path) {
     ErrorScope scope;
     if (!configure_allowed(plan) || virtual_path == nullptr || virtual_path[0] == '\0') {
         return fail(CASVFS_ERR_INVALID_ARG,
@@ -1258,7 +1258,7 @@ CASVFS_API void CASVFS_CALL casvfs_plan_destroy(casvfs_plan_t* plan) {
     delete plan;
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_id(casvfs_plan_t* plan, uint32_t id) {
+CASVFS_API int32_t CASVFS_CALL casvfs_plan_add_file_by_id(casvfs_plan_t* plan, uint32_t id) {
     ErrorScope scope;
     if (!configure_allowed(plan) || id == casvfs::kInvalidFileId)
         return fail(CASVFS_ERR_INVALID_ARG, "invalid plan or FileId");
@@ -1361,6 +1361,16 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_size_by_id(casvfs_engine_t* engine, u
     CASVFS_GUARD_END
 }
 
+CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_path(
+    casvfs_engine_t* engine, const char* virtual_path) {
+    ErrorScope scope;
+    if (!engine || !engine->impl || !virtual_path)
+        return fail(CASVFS_ERR_INVALID_ARG, "engine or virtual_path is NULL");
+    CASVFS_GUARD_BEGIN
+        return engine->impl->file_exists(virtual_path) ? 1 : 0;
+    CASVFS_GUARD_END
+}
+
 CASVFS_API int32_t CASVFS_CALL casvfs_file_exists_by_id(casvfs_engine_t* engine, uint32_t id) {
     ErrorScope scope;
     if (!engine || !engine->impl || id == casvfs::kInvalidFileId)
@@ -1436,7 +1446,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_list_file_ids(casvfs_engine_t* engine, con
     CASVFS_GUARD_END
 }
 
-CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open(
+CASVFS_API casvfs_file_t* CASVFS_CALL casvfs_open_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path) {
     ErrorScope scope;
@@ -1530,7 +1540,7 @@ CASVFS_API void CASVFS_CALL casvfs_close(casvfs_file_t* file) {
     delete file;
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
+CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path,
     const char* dest_path) {
@@ -1546,7 +1556,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_extract_to_file(
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path(
+CASVFS_API int32_t CASVFS_CALL casvfs_get_external_path_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path,
     char* buf,
@@ -1612,7 +1622,7 @@ static int32_t ensure_external_impl(casvfs_engine_t* engine, casvfs::FileRef fil
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external(
+CASVFS_API int32_t CASVFS_CALL casvfs_ensure_external_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path,
     char* buf,
@@ -1736,7 +1746,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_run_gc(
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
+CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path) {
     ErrorScope scope;
@@ -1747,7 +1757,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_is_file_ready(
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
+CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path,
     uint64_t* out_bytes) {
@@ -1760,7 +1770,7 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_missing_bytes(
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
+CASVFS_API int32_t CASVFS_CALL casvfs_file_tags_by_path(
     casvfs_engine_t* engine,
     const char* virtual_path,
     char* buf,
@@ -1775,13 +1785,15 @@ CASVFS_API int32_t CASVFS_CALL casvfs_file_tags(
     CASVFS_GUARD_END
 }
 
-CASVFS_API int32_t CASVFS_CALL casvfs_list_files_by_tag(
+CASVFS_API int32_t CASVFS_CALL casvfs_list_file_paths(
     casvfs_engine_t* engine, const char* tag, char* buf, size_t cap, size_t* out_len) {
     ErrorScope scope;
-    if (!engine || !engine->impl || !tag)
-        return fail(CASVFS_ERR_INVALID_ARG, "engine or tag is NULL");
+    if (!engine || !engine->impl || !out_len || (!buf && cap))
+        return fail(CASVFS_ERR_INVALID_ARG, "invalid list_file_paths argument");
     CASVFS_GUARD_BEGIN
-        return write_list(engine->impl->list_files_by_tag(tag), buf, cap, out_len);
+        const auto paths = tag && *tag ? engine->impl->list_files_by_tag(tag)
+                                       : engine->impl->list_files();
+        return write_list(paths, buf, cap, out_len);
     CASVFS_GUARD_END
 }
 

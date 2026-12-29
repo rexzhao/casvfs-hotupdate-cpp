@@ -199,6 +199,11 @@ $CLI sync --store ./store --cdn ./cdn \
 
 ## C ABI
 
+C ABI 2 已移除旧入口，升级时请同步更新绑定并重新编译调用方。
+单文件操作和计划选文件统一使用 `_by_path` 或 `_by_id` 后缀。打开缓存的 ID 时，使用
+`casvfs_open_by_id_checked` 校验映射摘要。`casvfs_list_file_paths` 和 `casvfs_list_file_ids`
+都支持按标签筛选，传入 NULL 可列出全部可见文件。无路径清单需先加载匹配的文件索引才能按路径查询或列出路径。
+
 读取：
 
 ```c
@@ -208,7 +213,7 @@ casvfs_target_t* t = casvfs_target_create(manifest_bytes, manifest_len);
 casvfs_activate_target(e, t);
 casvfs_target_destroy(t);
 
-casvfs_file_t* h = casvfs_open(e, "ab/scene_01.ab");
+casvfs_file_t* h = casvfs_open_by_path(e, "ab/scene_01.ab");
 casvfs_read_at(e, h, offset, buf, len);
 casvfs_close(h);
 ```

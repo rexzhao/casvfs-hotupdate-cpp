@@ -37,6 +37,13 @@ namespace CasVfs.Tests
         {
             var hash = CasVfsStream.CurrentFileMappingHash(engine);
             var id = CasVfsStream.ResolveFileId(engine, path);
+            Check(CasVfsStream.FileExists(engine, path) && CasVfsStream.IsFileReady(engine, path));
+            Check(CasVfsStream.FileSize(engine, path) == (ulong)expected.Length);
+            Check(CasVfsStream.MissingBytes(engine, path) == 0);
+            Check(Array.IndexOf(CasVfsStream.ListFilePaths(engine), path) >= 0);
+            Check(Array.IndexOf(CasVfsStream.ListFileIds(engine), id) >= 0);
+            Check(string.Join("\n", CasVfsStream.FileTags(engine, path)) ==
+                  string.Join("\n", CasVfsStream.FileTags(engine, id)));
             Check(CasVfsStream.FileExists(engine, id) && CasVfsStream.IsFileReady(engine, id));
             Check(CasVfsStream.FileSize(engine, id) == (ulong)expected.Length);
             Check(CasVfsStream.MissingBytes(engine, id) == 0);

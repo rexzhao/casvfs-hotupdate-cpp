@@ -222,14 +222,14 @@ int main(int argc, char** argv) {
     /* 5. Read a file back. The key stays in memory for the process lifetime; a new process must
      *    add it again, which is why mounting and decrypting are separate steps. */
     if (want_file != NULL) {
-        if (!casvfs_is_file_ready(engine, want_file)) {
+        if (!casvfs_is_file_ready_by_path(engine, want_file)) {
             uint64_t missing = 0;
-            casvfs_file_missing_bytes(engine, want_file, &missing);
+            casvfs_file_missing_bytes_by_path(engine, want_file, &missing);
             printf("%s is not ready yet (%llu byte(s) still missing)\n",
                    want_file, (unsigned long long)missing);
         } else {
-            casvfs_file_t* f = casvfs_open(engine, want_file);
-            if (f == NULL) die("casvfs_open");
+            casvfs_file_t* f = casvfs_open_by_path(engine, want_file);
+            if (f == NULL) die("casvfs_open_by_path");
             const uint64_t size = casvfs_file_size(f);
             uint8_t* buf = (uint8_t*)malloc(size > 0 ? (size_t)size : 1);
             if (buf != NULL) {

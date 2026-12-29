@@ -36,7 +36,7 @@ namespace CasVfs
 
         /// <summary>
         /// Opens <paramref name="virtualPath"/> and wraps it. Throws CasVfsException when the path
-        /// is unknown or its envelope is locked - check IsFileReady first to distinguish.
+        /// is unknown or its envelope is locked.
         /// </summary>
         public CasVfsStream(IntPtr engine, string virtualPath)
             : this(engine, virtualPath ?? throw new ArgumentNullException(nameof(virtualPath)), 0, null) { }
@@ -52,7 +52,7 @@ namespace CasVfs
             _engine = engine;
             _path = path;
             _fileId = id;
-            var file = path != null ? Native.casvfs_open(engine, Native.Utf8(path))
+            var file = path != null ? Native.casvfs_open_by_path(engine, Native.Utf8(path))
                 : mapping == null ? Native.casvfs_open_by_id(engine, id)
                 : Native.casvfs_open_by_id_checked(engine, id, mapping);
             _file.Initialize(file);
@@ -120,23 +120,42 @@ namespace CasVfs
             return ids;
         }
 
-        public static bool FileExists(IntPtr engine, uint id)
+        public static string[] ListFilePaths(IntPtr engine, string tag = null) =>
+            SplitList(Query(engine, Native.Utf8(tag), Native.casvfs_list_file_paths));
+
+        private static bool ReadFlag(int rc, string operation)
         {
-            int rc = Native.casvfs_file_exists_by_id(engine, id);
-            if (rc < 0) Native.ThrowIfFailed(rc, "file_exists_by_id");
+            if (rc < 0) Native.ThrowIfFailed(rc, operation);
             return rc == 1;
         }
 
-        public static bool IsFileReady(IntPtr engine, uint id)
+        public static bool FileExists(IntPtr engine, string virtualPath) =>
+            ReadFlag(Native.casvfs_file_exists_by_path(engine, Native.Utf8(virtualPath)), "file_exists_by_path");
+
+        public static bool FileExists(IntPtr engine, uint id) =>
+            ReadFlag(Native.casvfs_file_exists_by_id(engine, id), "file_exists_by_id");
+
+        public static ulong FileSize(IntPtr engine, string virtualPath)
         {
-            int rc = Native.casvfs_is_file_ready_by_id(engine, id);
-            if (rc < 0) Native.ThrowIfFailed(rc, "is_file_ready_by_id");
-            return rc == 1;
+            Native.ThrowIfFailed(Native.casvfs_file_size_by_path(engine, Native.Utf8(virtualPath), out var size), "file_size_by_path");
+            return size;
         }
 
         public static ulong FileSize(IntPtr engine, uint id)
         {
             Native.ThrowIfFailed(Native.casvfs_file_size_by_id(engine, id, out var size), "file_size_by_id");
+            return size;
+        }
+
+        public static bool IsFileReady(IntPtr engine, string virtualPath) =>
+            ReadFlag(Native.casvfs_is_file_ready_by_path(engine, Native.Utf8(virtualPath)), "is_file_ready_by_path");
+
+        public static bool IsFileReady(IntPtr engine, uint id) =>
+            ReadFlag(Native.casvfs_is_file_ready_by_id(engine, id), "is_file_ready_by_id");
+
+        public static ulong MissingBytes(IntPtr engine, string virtualPath)
+        {
+            Native.ThrowIfFailed(Native.casvfs_file_missing_bytes_by_path(engine, Native.Utf8(virtualPath), out var size), "file_missing_bytes_by_path");
             return size;
         }
 
@@ -146,52 +165,48 @@ namespace CasVfs
             return size;
         }
 
-        public static void AddPlanFileId(IntPtr plan, uint id) =>
-            Native.ThrowIfFailed(Native.casvfs_plan_add_file_id(plan, id), "plan_add_file_id");
+        public static void AddPlanFile(IntPtr plan, string virtualPath) =>
+            Native.ThrowIfFailed(Native.casvfs_plan_add_file_by_path(plan, Native.Utf8(virtualPath)), "plan_add_file_by_path");
+
+        public static void AddPlanFile(IntPtr plan, uint id) =>
+            Native.ThrowIfFailed(Native.casvfs_plan_add_file_by_id(plan, id), "plan_add_file_by_id");
+
+        public static void ExtractToFile(IntPtr engine, string virtualPath, string destination) =>
+            Native.ThrowIfFailed(Native.casvfs_extract_to_file_by_path(engine, Native.Utf8(virtualPath), Native.Utf8(destination)), "extract_to_file_by_path");
 
         public static void ExtractToFile(IntPtr engine, uint id, string destination) =>
             Native.ThrowIfFailed(Native.casvfs_extract_to_file_by_id(engine, id, Native.Utf8(destination)), "extract_to_file_by_id");
 
-        private delegate int StringQuery(IntPtr engine, uint id, byte[] buf, UIntPtr cap, out UIntPtr length);
+        private delegate int StringQuery<T>(IntPtr engine, T key, byte[] buf, UIntPtr cap, out UIntPtr length);
 
-        private static string Query(IntPtr engine, uint id, StringQuery query)
+        private static string Query<T>(IntPtr engine, T key, StringQuery<T> query)
         {
-            Native.ThrowIfFailed(query(engine, id, null, UIntPtr.Zero, out var size), "FileId query");
+            Native.ThrowIfFailed(query(engine, key, null, UIntPtr.Zero, out var size), "file query");
             var bytes = new byte[checked((int)size.ToUInt64() + 1)];
-            Native.ThrowIfFailed(query(engine, id, bytes, (UIntPtr)bytes.Length, out size), "FileId query");
+            Native.ThrowIfFailed(query(engine, key, bytes, (UIntPtr)bytes.Length, out size), "file query");
             return System.Text.Encoding.UTF8.GetString(bytes, 0, checked((int)size.ToUInt64()));
         }
+
+        private static string[] SplitList(string text) =>
+            text.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+        public static string EnsureExternal(IntPtr engine, string virtualPath) =>
+            Query(engine, Native.Utf8(virtualPath), Native.casvfs_ensure_external_by_path);
 
         public static string EnsureExternal(IntPtr engine, uint id) =>
             Query(engine, id, Native.casvfs_ensure_external_by_id);
 
+        public static string GetExternalPath(IntPtr engine, string virtualPath) =>
+            Query(engine, Native.Utf8(virtualPath), Native.casvfs_get_external_path_by_path);
+
         public static string GetExternalPath(IntPtr engine, uint id) =>
             Query(engine, id, Native.casvfs_get_external_path_by_id);
 
+        public static string[] FileTags(IntPtr engine, string virtualPath) =>
+            SplitList(Query(engine, Native.Utf8(virtualPath), Native.casvfs_file_tags_by_path));
+
         public static string[] FileTags(IntPtr engine, uint id) =>
-            Query(engine, id, Native.casvfs_file_tags_by_id).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
-
-        /// <summary>True when every chunk the file needs is already in the store.</summary>
-        /// <remarks>
-        /// This entry point answers with 1 for ready and 0 for not ready, not with CASVFS_OK.
-        /// Comparing against Native.OK inverted the answer for every caller.
-        /// </remarks>
-        public static bool IsFileReady(IntPtr engine, string virtualPath)
-        {
-            int rc = Native.casvfs_is_file_ready(engine, Native.Utf8(virtualPath));
-            if (rc < 0) throw new CasVfsException(rc, "casvfs_is_file_ready failed");
-            return rc == 1;
-        }
-
-        /// <summary>How many bytes this file is still missing, or 0 when it is complete.</summary>
-        public static ulong MissingBytes(IntPtr engine, string virtualPath)
-        {
-            int rc = Native.casvfs_file_missing_bytes(engine, Native.Utf8(virtualPath), out var missing);
-            // Without this the caller cannot tell "nothing missing" from "the call failed", and an
-            // out parameter left untouched by a failure reads as a complete file.
-            if (rc < 0) throw new CasVfsException(rc, "casvfs_file_missing_bytes failed");
-            return missing;
-        }
+            SplitList(Query(engine, id, Native.casvfs_file_tags_by_id));
 
         public override bool CanRead => !_disposed;
         public override bool CanSeek => !_disposed;

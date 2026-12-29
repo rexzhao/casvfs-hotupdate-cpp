@@ -121,8 +121,8 @@ def build_linux(args):
         ])
         run(["cmake", "--build", str(build_dir), "--parallel"])
         # Through `cmake --install`, not a copy of libcasvfs.so: the shared library carries
-        # DT_SONAME = libcasvfs.so.1, and the linker resolves a consumer's dependency to
-        # libcasvfs.so.1, not to the plain name. Copying only the plain file produces a package
+        # DT_SONAME = libcasvfs.so.2, and the linker resolves a consumer's dependency to
+        # libcasvfs.so.2, not to the plain name. Copying only the plain file produces a package
         # that fails to load at runtime on the machine it was built for.
         staging = build_dir / ".install"
         if staging.exists():

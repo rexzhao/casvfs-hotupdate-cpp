@@ -129,11 +129,16 @@ finally
 
 Check `casvfs_plan_flush` before destroying the plan. Destruction discards buffered data and leaves earlier flushes intact. Destroy the plan on cancellation too, before `end_update_session`.
 
-### Unity FileIds
+### Unity file paths and IDs
+
+`CasVfsStream` accepts a string path or a uint ID for the constructor, `FileExists`,
+`FileSize`, `IsFileReady`, `MissingBytes`, `FileTags`, `ExtractToFile`, `GetExternalPath`,
+`EnsureExternal` and `AddPlanFile`. Use `ListFilePaths(engine, tag)` or `ListFileIds(engine, tag)`
+to filter by tag. Omit the tag to list all visible files.
 
 When the game owns its asset catalog, store the 32-byte mapping hash alongside its uint IDs.
 Compare it with `CasVfsStream.TargetFileMappingHash(target)` before selecting downloads via
-`CasVfsStream.AddPlanFileId(plan, id)`. Pass the catalog hash when opening a cached ID.
+`CasVfsStream.AddPlanFile(plan, id)`. Pass the catalog hash when opening a cached ID.
 
 ```csharp
 using (var stream = new CasVfsStream(engine, id, catalogMappingHash))

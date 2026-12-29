@@ -470,8 +470,8 @@ void test_end_to_end_lifecycle() {
 
     // Multi-threaded C ABI reads + EOF truncation check
     {
-        casvfs_file_t* f = casvfs_open(eng, "ab/scene_01.ab");
-        check(f != nullptr, "casvfs_open v1 scene_01 failed");
+        casvfs_file_t* f = casvfs_open_by_path(eng, "ab/scene_01.ab");
+        check(f != nullptr, "casvfs_open_by_path v1 scene_01 failed");
         check(casvfs_file_size(f) == scene_v1.size(), "v1 file_size mismatch");
 
         // The by-path form must agree with the handle form, and must not need one.
@@ -562,13 +562,13 @@ void test_end_to_end_lifecycle() {
               "activate v2 with the public key failed");
         casvfs_target_destroy(t);
     }
-    check(casvfs_open(eng, "event/boss_201.ab") == nullptr,
+    check(casvfs_open_by_path(eng, "event/boss_201.ab") == nullptr,
           "Locked event file should NOT be openable before release key");
 
     // Server sends 32B ReleaseKey_20101 -> zero-download instant unlock!
     check(casvfs_add_key(eng, 20101, key_event.data()) == CASVFS_OK, "add event key failed");
     {
-        casvfs_file_t* ef = casvfs_open(eng, "event/boss_201.ab");
+        casvfs_file_t* ef = casvfs_open_by_path(eng, "event/boss_201.ab");
         check(ef != nullptr, "Event file should unlock instantly after adding ReleaseKey");
         std::vector<uint8_t> got(event_v2.size());
         int64_t n = casvfs_read_at(eng, ef, 0, got.data(), got.size());
@@ -579,7 +579,7 @@ void test_end_to_end_lifecycle() {
 
     // Test exception helper: extract_to_file (e.g., VideoPlayer) with whole-file BLAKE3 verification
     const fs::path ext_path = tmp_root / "extracted_boss.ab";
-    check(casvfs_extract_to_file(eng, "event/boss_201.ab", ext_path.string().c_str()) == CASVFS_OK,
+    check(casvfs_extract_to_file_by_path(eng, "event/boss_201.ab", ext_path.string().c_str()) == CASVFS_OK,
           "extract_to_file failed");
     check(read_file(ext_path) == event_v2, "Extracted file content mismatch");
 
@@ -592,7 +592,7 @@ void test_end_to_end_lifecycle() {
         for (int i = 0; i < 6; ++i) {
             extractors.emplace_back([&] {
                 for (int k = 0; k < 4; ++k) {
-                    if (casvfs_extract_to_file(eng, "event/boss_201.ab", race_path.string().c_str()) != CASVFS_OK) {
+                    if (casvfs_extract_to_file_by_path(eng, "event/boss_201.ab", race_path.string().c_str()) != CASVFS_OK) {
                         ++extract_failures;
                     }
                 }
@@ -617,11 +617,11 @@ void test_end_to_end_lifecycle() {
     check(eng != nullptr, "Re-open after index loss failed");
     {
         // Without keys the mount is there but unreadable - the point of not persisting them.
-        check(casvfs_open(eng, "ab/scene_01.ab") == nullptr,
+        check(casvfs_open_by_path(eng, "ab/scene_01.ab") == nullptr,
               "a re-created engine without keys must not serve envelope content");
         check(casvfs_add_key(eng, 0, key_public.data()) == CASVFS_OK, "re-add public key failed");
         check(casvfs_add_key(eng, 20101, key_event.data()) == CASVFS_OK, "re-add event key failed");
-        casvfs_file_t* ef = casvfs_open(eng, "event/boss_201.ab");
+        casvfs_file_t* ef = casvfs_open_by_path(eng, "event/boss_201.ab");
         check(ef != nullptr, "Open after index rebuild failed");
         std::vector<uint8_t> got(event_v2.size());
         check(casvfs_read_at(eng, ef, 0, got.data(), got.size()) == static_cast<int64_t>(event_v2.size()),
@@ -634,7 +634,7 @@ void test_end_to_end_lifecycle() {
         // The file is fully staged, so nothing is missing. Asserted rather than printed: a stray
         // line on stdout is noise in every run and tells a reader nothing.
         uint64_t m = 1;
-        check(casvfs_file_missing_bytes(eng, "ab/scene_01.ab", &m) == CASVFS_OK && m == 0,
+        check(casvfs_file_missing_bytes_by_path(eng, "ab/scene_01.ab", &m) == CASVFS_OK && m == 0,
               "a fully staged file must report nothing missing");
     }
     // Activate v2, then run GC to reclaim dead v1 chunks.
@@ -650,7 +650,7 @@ void test_end_to_end_lifecycle() {
           "Final GC failed");
     // Verify v2 files are still 100% intact after GC
     {
-        casvfs_file_t* sf = casvfs_open(eng, "ab/scene_01.ab");
+        casvfs_file_t* sf = casvfs_open_by_path(eng, "ab/scene_01.ab");
         check(sf != nullptr, "scene_01 missing after GC");
         std::vector<uint8_t> got(scene_v2.size());
         check(casvfs_read_at(eng, sf, 0, got.data(), got.size()) ==
@@ -4821,6 +4821,9 @@ void test_versioned_file_ids() {
               read_file(ext) == payload, "external by ID");
         auto engine = casvfs_create(cfg.storage_dir.c_str(), 0, 0);
         check(engine && casvfs_add_key(engine, 7, event.data()) == CASVFS_OK, "ID C init");
+        constexpr const char* path = "event/a.bundle";
+        check(casvfs_file_exists_by_path(engine, path) == (named ? 1 : 0) &&
+              casvfs_file_exists_by_id(engine, 2) == 1, "path visibility before index load");
         uint32_t id = 0;
         check(casvfs_load_file_index(engine, second.data(), second.size()) == CASVFS_OK &&
               casvfs_resolve_file_id(engine, "event/a.bundle", &id) == CASVFS_OK && id == 2 &&
@@ -4838,6 +4841,25 @@ void test_versioned_file_ids() {
               casvfs_file_missing_bytes_by_id(engine, id, &size) == CASVFS_OK && !size,
               "ID C queries with locked prefix");
         char buf[1024]{};
+        check(casvfs_file_exists_by_path(engine, path) == 1 &&
+              casvfs_file_exists_by_path(engine, "z.bin") == 0 &&
+              casvfs_file_exists_by_path(engine, "unknown") == 0 &&
+              casvfs_file_exists_by_path(engine, nullptr) == CASVFS_ERR_INVALID_ARG &&
+              casvfs_file_exists_by_path(nullptr, path) == CASVFS_ERR_INVALID_ARG &&
+              casvfs_file_exists_by_id(engine, kInvalidFileId) == CASVFS_ERR_INVALID_ARG,
+              "C file existence and invalid arguments");
+        check(casvfs_list_file_paths(engine, nullptr, nullptr, 0, &count) == CASVFS_OK &&
+              count == std::strlen(path) &&
+              casvfs_list_file_paths(engine, "", buf, count, &count) == CASVFS_ERR_INVALID_ARG &&
+              !buf[0] && count == std::strlen(path) &&
+              casvfs_list_file_paths(engine, kDefaultTag, buf, count + 1, &count) == CASVFS_OK &&
+              std::strcmp(buf, path) == 0 &&
+              casvfs_list_file_ids(engine, kDefaultTag, &listed, 1, &count) == CASVFS_OK &&
+              count == 1 && listed == id &&
+              casvfs_list_file_paths(engine, "unknown", buf, sizeof(buf), &count) == CASVFS_OK &&
+              !count && !buf[0], "C path and ID enumeration");
+        check(casvfs_file_tags_by_path(engine, path, buf, sizeof(buf), &count) == CASVFS_OK &&
+              std::string(buf) == kDefaultTag, "C tags by path");
         const auto dest = dir / "extract.bundle";
         check(casvfs_file_tags_by_id(engine, id, buf, sizeof(buf), &count) == CASVFS_OK &&
               casvfs_extract_to_file_by_id(engine, id, dest.string().c_str()) == CASVFS_OK &&
@@ -4857,7 +4879,7 @@ void test_versioned_file_ids() {
               casvfs_begin_update_session(engine) == CASVFS_OK, "ID plan session");
         auto empty_plan = casvfs_plan_create(engine, t);
         size_t n = 1;
-        check(casvfs_plan_add_file_id(empty_plan, 0) == CASVFS_OK &&
+        check(casvfs_plan_add_file_by_id(empty_plan, 0) == CASVFS_OK &&
               casvfs_plan_select_none(empty_plan) == CASVFS_OK &&
               casvfs_plan_build(empty_plan, &n, nullptr) == CASVFS_OK && n == 0,
               "empty selection downloaded files");
@@ -4873,7 +4895,7 @@ void test_versioned_file_ids() {
         auto plan = casvfs_plan_create(engine, t);
         size_t ranges = 0;
         check(plan && casvfs_plan_select_none(plan) == CASVFS_OK &&
-              casvfs_plan_add_file_id(plan, 0) == CASVFS_OK &&
+              casvfs_plan_add_file_by_id(plan, 0) == CASVFS_OK &&
               casvfs_plan_build(plan, &ranges, nullptr) == CASVFS_OK && ranges == 1,
               "ID cached download plan");
         casvfs_target_release_cache(t);
@@ -5149,7 +5171,7 @@ void test_chunk_storage_modes() {
         opts.backend = CASVFS_READ_MMAP;
         auto* engine = casvfs_create_with_options(store.string().c_str(), nullptr, 65536, 0, nullptr, 0, &opts);
         check(engine != nullptr, "Keyless C ABI init failed");
-        auto* file = casvfs_open(engine, "asset.bin");
+        auto* file = casvfs_open_by_path(engine, "asset.bin");
         std::vector<uint8_t> sample(1000);
         check(file && casvfs_read_at(engine, file, 4567, sample.data(), sample.size()) == 1000 &&
               std::equal(sample.begin(), sample.end(), data.begin() + 4567), "Keyless C ABI read failed");
@@ -6731,7 +6753,7 @@ void test_plan_two_phase_state_machine() {
           "an empty tag must be refused");
     check(casvfs_plan_add_tag(plan, nullptr) == CASVFS_ERR_INVALID_ARG,
           "a NULL tag must be refused");
-    check(casvfs_plan_add_file(plan, "") == CASVFS_ERR_INVALID_ARG,
+    check(casvfs_plan_add_file_by_path(plan, "") == CASVFS_ERR_INVALID_ARG,
           "an empty path must be refused");
     check(casvfs_plan_add_tag(plan, "core") == CASVFS_OK, "a real tag must be accepted");
 
@@ -6744,7 +6766,7 @@ void test_plan_two_phase_state_machine() {
           "a second build must be refused");
     check(casvfs_plan_add_tag(plan, "hd") == CASVFS_ERR_INVALID_ARG,
           "add_tag after build must be refused");
-    check(casvfs_plan_add_file(plan, "ab/a.bin") == CASVFS_ERR_INVALID_ARG,
+    check(casvfs_plan_add_file_by_path(plan, "ab/a.bin") == CASVFS_ERR_INVALID_ARG,
           "add_file after build must be refused");
     check(casvfs_plan_add_locked_key_id(plan, 7) == CASVFS_ERR_INVALID_ARG,
           "add_locked_key_id after build must be refused");
@@ -7184,7 +7206,7 @@ void test_c_abi_target_chain_end_to_end() {
                        " range(s)").c_str());
         check(bytes == 0, "an empty plan must claim no bytes");
 
-        casvfs_file_t* f = casvfs_open(eng, "ab/a.bin");
+        casvfs_file_t* f = casvfs_open_by_path(eng, "ab/a.bin");
         check(f != nullptr, "A must be readable before the switch");
         std::vector<uint8_t> got(a1.size());
         check(casvfs_read_at(eng, f, 0, got.data(), got.size()) ==
@@ -7200,10 +7222,10 @@ void test_c_abi_target_chain_end_to_end() {
 
     // After the switch: v202's view, and the chain is what from_mounted reports now.
     {
-        casvfs_file_t* gone = casvfs_open(eng, "ab/b.bin");
+        casvfs_file_t* gone = casvfs_open_by_path(eng, "ab/b.bin");
         check(gone == nullptr, "B must be gone after the chain");
         if (gone) casvfs_close(gone);
-        casvfs_file_t* k = casvfs_open(eng, "ab/k.bin");
+        casvfs_file_t* k = casvfs_open_by_path(eng, "ab/k.bin");
         check(k != nullptr, "the untouched file must survive the chain");
         if (k) casvfs_close(k);
     }
@@ -7218,7 +7240,7 @@ void test_c_abi_target_chain_end_to_end() {
     // revert_patch drops the whole chain at once.
     check(casvfs_revert_patch(eng) == CASVFS_OK, "revert_patch failed");
     {
-        casvfs_file_t* gone = casvfs_open(eng, "ab/b.bin");
+        casvfs_file_t* gone = casvfs_open_by_path(eng, "ab/b.bin");
         check(gone == nullptr, "after reverting to v200, B (added by p1) must be gone again");
         if (gone) casvfs_close(gone);
     }
@@ -9115,8 +9137,8 @@ void test_pack_auto_patch_and_client_release_index() {
 
     // The bytes have to agree too, not just the digest.
     {
-        casvfs_file_t* a = casvfs_open(chained, "ab/a.bin");
-        casvfs_file_t* b = casvfs_open(fresh, "ab/a.bin");
+        casvfs_file_t* a = casvfs_open_by_path(chained, "ab/a.bin");
+        casvfs_file_t* b = casvfs_open_by_path(fresh, "ab/a.bin");
         check(a != nullptr && b != nullptr, "both installs must serve ab/a.bin");
         if (a != nullptr && b != nullptr) {
             check(casvfs_file_size(a) == casvfs_file_size(b), "ab/a.bin must be the same size");
@@ -10410,8 +10432,8 @@ void test_readonly_seed_overlay_lifecycle() {
         casvfs_destroy(chunks);
         if (e) {
             check(casvfs_add_key(e, 0, key0.data()) == CASVFS_OK, "abi add key failed");
-            check(casvfs_is_file_ready(e, "ab/starter.bin") != 0 ||
-                      casvfs_is_file_ready(e, "ab/starter.bin") == 1,
+            check(casvfs_is_file_ready_by_path(e, "ab/starter.bin") != 0 ||
+                      casvfs_is_file_ready_by_path(e, "ab/starter.bin") == 1,
                   "the seed's file must be addressable through the ABI");
             casvfs_destroy(e);
         }
@@ -10425,7 +10447,7 @@ void test_readonly_seed_overlay_lifecycle() {
         std::copy(key0.begin(), key0.end(), key.key32);
         const auto seeded = (dir / "storage_keyed").string();
         e = casvfs_create_with_keys(seeded.c_str(), seed_dir.string().c_str(), 0, 0, &key, 1);
-        check(e && casvfs_is_file_ready(e, "ab/starter.bin") == 1,
+        check(e && casvfs_is_file_ready_by_path(e, "ab/starter.bin") == 1,
               "initial key must unlock the seed on the first mount");
         casvfs_destroy(e);
         check(!casvfs_create_with_keys(seeded.c_str(), nullptr, 0, 0, nullptr, 1),
@@ -11442,7 +11464,7 @@ void test_mode_a_runtime_download_and_gc() {
         casvfs_engine_t* eng = casvfs_create((root / "store").string().c_str(), 64 * 1024, 0);
         check(eng != nullptr, "mode_a C ABI create failed");
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "mode_a C ABI add_key failed");
-        check(casvfs_is_file_ready(eng, "extra/side.bin") == 0, "extra/side.bin should not be ready yet");
+        check(casvfs_is_file_ready_by_path(eng, "extra/side.bin") == 0, "extra/side.bin should not be ready yet");
 
         casvfs_target_t* target = casvfs_target_from_mounted(eng);
         check(target != nullptr, "casvfs_target_from_mounted failed");
@@ -11466,10 +11488,10 @@ void test_mode_a_runtime_download_and_gc() {
         check(casvfs_end_update_session(eng) == CASVFS_OK, "mode_a end_update_session failed");
         casvfs_target_destroy(target);
 
-        check(casvfs_is_file_ready(eng, "extra/side.bin") == 1,
+        check(casvfs_is_file_ready_by_path(eng, "extra/side.bin") == 1,
               "extra/side.bin must be ready right after C ABI plan destroy");
-        casvfs_file_t* f = casvfs_open(eng, "extra/side.bin");
-        check(f != nullptr, "casvfs_open extra/side.bin failed");
+        casvfs_file_t* f = casvfs_open_by_path(eng, "extra/side.bin");
+        check(f != nullptr, "casvfs_open_by_path extra/side.bin failed");
         std::vector<uint8_t> got(extra_bytes.size());
         check(casvfs_read_at(eng, f, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
               got == extra_bytes, "C ABI read extra/side.bin mismatch");
@@ -11895,8 +11917,8 @@ void test_incremental_rebind_and_offlock_fallback() {
         casvfs_plan_t* p2 = casvfs_plan_create(eng, t);
         check(p2 != nullptr, "cow plan2 create failed");
 
-        check(casvfs_plan_add_file(p1, "s/c.bin") == CASVFS_OK, "p1 add_file failed");
-        check(casvfs_plan_add_file(p2, "s/c.bin") == CASVFS_OK, "p2 add_file failed");
+        check(casvfs_plan_add_file_by_path(p1, "s/c.bin") == CASVFS_OK, "p1 add_file failed");
+        check(casvfs_plan_add_file_by_path(p2, "s/c.bin") == CASVFS_OK, "p2 add_file failed");
 
         size_t n1 = 0, n2 = 0;
         check(casvfs_plan_build(p1, &n1, nullptr) == CASVFS_OK, "p1 build failed");
@@ -12159,7 +12181,7 @@ void test_review_hardening_fixes() {
         check(eng_a != nullptr && eng_b != nullptr, "cabi engines create failed");
         check(casvfs_add_key(eng_a, 0, key0.data()) == CASVFS_OK, "cabi_a add_key failed");
 
-        casvfs_file_t* fa = casvfs_open(eng_a, "item.bin");
+        casvfs_file_t* fa = casvfs_open_by_path(eng_a, "item.bin");
         check(fa != nullptr, "cabi_a open failed");
         std::vector<uint8_t> buf(raw.size());
         check(casvfs_read_at(eng_b, fa, 0, buf.data(), buf.size()) == CASVFS_ERR_INVALID_ARG,
@@ -12417,7 +12439,7 @@ void test_strict_update_session_and_target_cache() {
         check(casvfs_begin_update_session(eng) == CASVFS_OK, "begin session 2 failed");
         casvfs_plan_t* p_built = casvfs_plan_create(eng, t);
         check(p_built != nullptr, "p_built create failed");
-        check(casvfs_plan_add_file(p_built, "main/hero.bin") == CASVFS_OK, "p_built add_file failed");
+        check(casvfs_plan_add_file_by_path(p_built, "main/hero.bin") == CASVFS_OK, "p_built add_file failed");
         size_t n_built = 0;
         check(casvfs_plan_build(p_built, &n_built, nullptr) == CASVFS_OK && n_built > 0,
               "p_built build failed");
@@ -12432,7 +12454,7 @@ void test_strict_update_session_and_target_cache() {
 
         // Activate target outside session (allowed!).
         check(casvfs_activate_target(eng, t) == CASVFS_OK, "activate_target outside session failed");
-        check(casvfs_is_file_ready(eng, "main/hero.bin") == 0, "main/hero.bin not downloaded yet");
+        check(casvfs_is_file_ready_by_path(eng, "main/hero.bin") == 0, "main/hero.bin not downloaded yet");
 
         // The cheap version query must agree with the expensive one and must not need a session.
         // A host reads the mounted version at startup for its upgrade check; doing that through
@@ -12455,7 +12477,7 @@ void test_strict_update_session_and_target_cache() {
         auto run_plan_and_commit = [&](const char* file_or_null, const char* tag_or_null) -> size_t {
             casvfs_plan_t* p = casvfs_plan_create(eng, t);
             check(p != nullptr, "plan create failed");
-            if (file_or_null) check(casvfs_plan_add_file(p, file_or_null) == CASVFS_OK, "add_file failed");
+            if (file_or_null) check(casvfs_plan_add_file_by_path(p, file_or_null) == CASVFS_OK, "add_file failed");
             if (tag_or_null)  check(casvfs_plan_add_tag(p, tag_or_null) == CASVFS_OK, "add_tag failed");
             size_t nr = 0;
             check(casvfs_plan_build(p, &nr, nullptr) == CASVFS_OK, "plan build failed");
@@ -12512,7 +12534,7 @@ void test_strict_update_session_and_target_cache() {
         check(run_plan_and_commit("main/hero.bin", nullptr) == 0, "warm locked plan");
         check(casvfs_add_key(eng, 1, key1.data()) == CASVFS_OK, "restore event key");
         check(casvfs_activate_target(eng, t) == CASVFS_OK &&
-                  casvfs_is_file_ready(eng, "evt/boss.bin") == 1,
+                  casvfs_is_file_ready_by_path(eng, "evt/boss.bin") == 1,
               "newly unlocked event must be bound from the current store");
         check(run_plan_and_commit("evt/boss.bin", nullptr) == 0, "warm unlocked plan");
         check(casvfs_activate_target_persist(eng, t) == CASVFS_OK, "persist planned base");
@@ -12545,9 +12567,9 @@ void test_strict_update_session_and_target_cache() {
         check(casvfs_end_update_session(eng) == CASVFS_OK, "end session 3 failed");
 
         // Verify all 3 downloaded files became ready and readable after session ended!
-        check(casvfs_is_file_ready(eng, "main/hero.bin") == 1, "main/hero.bin must be ready");
-        check(casvfs_is_file_ready(eng, "dlc/map.bin") == 1,   "dlc/map.bin must be ready");
-        check(casvfs_is_file_ready(eng, "evt/boss.bin") == 1,  "evt/boss.bin must be ready");
+        check(casvfs_is_file_ready_by_path(eng, "main/hero.bin") == 1, "main/hero.bin must be ready");
+        check(casvfs_is_file_ready_by_path(eng, "dlc/map.bin") == 1,   "dlc/map.bin must be ready");
+        check(casvfs_is_file_ready_by_path(eng, "evt/boss.bin") == 1,  "evt/boss.bin must be ready");
 
         casvfs_target_destroy(t);
         casvfs_destroy(eng);
@@ -12558,8 +12580,8 @@ void test_strict_update_session_and_target_cache() {
         std::copy(key1.begin(), key1.end(), keys[1].key32);
         eng = casvfs_create_with_keys((root / "cabi_store").string().c_str(), nullptr,
                                       32 * 1024, 0, keys, 2);
-        check(eng && casvfs_is_file_ready(eng, "main/hero.bin") == 1 &&
-                  casvfs_is_file_ready(eng, "evt/boss.bin") == 1,
+        check(eng && casvfs_is_file_ready_by_path(eng, "main/hero.bin") == 1 &&
+                  casvfs_is_file_ready_by_path(eng, "evt/boss.bin") == 1,
               "restart must mount both keys without a second key registration");
         casvfs_destroy(eng);
     }
@@ -12736,7 +12758,7 @@ void test_security_review_fixes() {
         casvfs_engine_t* e1 = casvfs_create(store_dir.string().c_str(), 64 * 1024, 1024 * 1024);
         check(e1 != nullptr, "e1 create failed");
         check(casvfs_add_key(e1, 0, zero_key.data()) == CASVFS_OK, "e1 add_key failed");
-        casvfs_file_t* stale = casvfs_open(e1, "asset.bin");
+        casvfs_file_t* stale = casvfs_open_by_path(e1, "asset.bin");
         check(stale != nullptr, "stale open failed");
         casvfs_destroy(e1);
 
@@ -13773,7 +13795,7 @@ void test_cdn_volume_lifecycle_and_compact() {
 
         // Verify all 5 files read back byte-for-byte.
         auto verify_file = [&](const char* vpath, const std::vector<uint8_t>& want) {
-            casvfs_file_t* fh = casvfs_open(eng, vpath);
+            casvfs_file_t* fh = casvfs_open_by_path(eng, vpath);
             check(fh != nullptr, (std::string("missing file ") + vpath).c_str());
             std::vector<uint8_t> got(want.size());
             check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
@@ -14288,7 +14310,7 @@ void test_patch_rollup_epochs_and_retain() {
               "client upgraded via v1->v4 rollup + v4->v5 must match full v5 content_hash");
 
         auto check_file = [&](const char* vp, const std::vector<uint8_t>& want) {
-            casvfs_file_t* fh = casvfs_open(eng, vp);
+            casvfs_file_t* fh = casvfs_open_by_path(eng, vp);
             check(fh != nullptr, (std::string("missing ") + vp).c_str());
             std::vector<uint8_t> got(want.size());
             check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
@@ -15583,7 +15605,7 @@ void test_mounted_version_after_patch_chain_and_same_base_no_rewrite() {
           ("revert_patch must restore mounted_version to 100, got " +
            std::to_string(casvfs_mounted_version(eng))).c_str());
     {
-        casvfs_file_t* fh = casvfs_open(eng, "ab/a.bin");
+        casvfs_file_t* fh = casvfs_open_by_path(eng, "ab/a.bin");
         check(fh != nullptr, "open ab/a.bin after revert failed");
         std::vector<uint8_t> got(a100.size());
         check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) == static_cast<int64_t>(a100.size()) &&
@@ -15762,9 +15784,9 @@ void test_activate_target_persist_restart_gc_and_chaining() {
         check(got_env0 == r102.envelope_content_hashes.at(0),
               "restarted v102 envelope 0 content hash must match fresh v102");
 
-        check(casvfs_open(eng, "ab/gone.bin") == nullptr, "deleted file must remain gone");
+        check(casvfs_open_by_path(eng, "ab/gone.bin") == nullptr, "deleted file must remain gone");
         auto check_read = [&](const char* vp, const std::vector<uint8_t>& want) {
-            casvfs_file_t* fh = casvfs_open(eng, vp);
+            casvfs_file_t* fh = casvfs_open_by_path(eng, vp);
             check(fh != nullptr, (std::string("missing after restart+GC: ") + vp).c_str());
             std::vector<uint8_t> got(want.size());
             check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
@@ -16467,7 +16489,7 @@ void test_last_error_reports_why_for_c_callers() {
 
     // A NULL argument names the argument, not just "invalid argument".
     {
-        check(casvfs_open(nullptr, "ab/a.bin") == nullptr, "open with a NULL engine must fail");
+        check(casvfs_open_by_path(nullptr, "ab/a.bin") == nullptr, "open with a NULL engine must fail");
         const char* why = casvfs_last_error();
         check(why != nullptr && why[0] != '\0', "a failed call must record why");
         check(std::string(why).find("engine") != std::string::npos,
@@ -16710,7 +16732,7 @@ void test_target_manifest_abi_contract_and_failure_preservation() {
                   ("failed persist left leftover temp file: " + fn).c_str());
         }
         // Verify prior v100 file is still readable!
-        casvfs_file_t* fh = casvfs_open(eng, "ab/pub.bin");
+        casvfs_file_t* fh = casvfs_open_by_path(eng, "ab/pub.bin");
         check(fh != nullptr, "prior v100 file must remain readable after failed persist");
         std::vector<uint8_t> got(20 * 1024);
         check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) == static_cast<int64_t>(got.size()) &&
@@ -16809,7 +16831,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
     };
 
     auto read_all_file = [](casvfs_engine_t* eng, const char* vp, const std::vector<uint8_t>& want) {
-        casvfs_file_t* fh = casvfs_open(eng, vp);
+        casvfs_file_t* fh = casvfs_open_by_path(eng, vp);
         check(fh != nullptr, (std::string("missing file: ") + vp).c_str());
         std::vector<uint8_t> got(want.size());
         check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) == static_cast<int64_t>(want.size()) &&
@@ -16894,7 +16916,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
         casvfs_engine_t* eng = casvfs_create(store.string().c_str(), 1u << 20, 4u << 20);
         check(casvfs_add_key(eng, 0, key0.data()) == CASVFS_OK, "add key0 restart");
         check(casvfs_mounted_version(eng) == 102, "restarted version must be 102");
-        check(casvfs_open(eng, "event/boss.bin") == nullptr, "locked event must stay hidden");
+        check(casvfs_open_by_path(eng, "event/boss.bin") == nullptr, "locked event must stay hidden");
         check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
               "GC without event key failed");
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "unlock keyEvt");
@@ -16967,7 +16989,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
         check(casvfs_run_gc(eng, 0.0, 16, nullptr, nullptr, nullptr, 0, &gcs) == CASVFS_OK,
               "GC after retirement");
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "add keyEvt after retire");
-        check(casvfs_open(eng, "event/boss.bin") == nullptr, "retired event file must be gone");
+        check(casvfs_open_by_path(eng, "event/boss.bin") == nullptr, "retired event file must be gone");
         casvfs_destroy(eng);
     }
 
@@ -17044,7 +17066,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
         check(casvfs_activate_target(meng, t200) == CASVFS_OK, "mig activate v200");
         casvfs_target_destroy(t200);
     }
-    check(casvfs_open(meng, "shared/hero.bin") == nullptr,
+    check(casvfs_open_by_path(meng, "shared/hero.bin") == nullptr,
           "in v200 shared/hero.bin is in locked 20101 and must be invisible");
 
     // Upgrade v200 -> v201 (20101 -> 0) via single keyless CPAT v4 patch!
@@ -17082,7 +17104,7 @@ void test_shard_locked_reuse_replace_retire_and_envelope_migration() {
         casvfs_target_destroy(t202);
     }
     // With ONLY key0, shared/hero.bin is invisible again!
-    check(casvfs_open(meng, "shared/hero.bin") == nullptr,
+    check(casvfs_open_by_path(meng, "shared/hero.bin") == nullptr,
           "after 0->20101 migration, shared/hero.bin must be invisible without key 20101");
     // Run GC without keyEvt, then unlock keyEvt -> shared/hero.bin MUST survive and match fresh v202!
     check(casvfs_run_gc(meng, 0.0, 16, nullptr, nullptr, nullptr, 0, nullptr) == CASVFS_OK,
@@ -17653,7 +17675,7 @@ void test_keyless_hotupdate_byte_isomorphism_and_locked_gc() {
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "inject key 20101");
 
         auto check_read = [&](const char* vp, const std::vector<uint8_t>& want) {
-            casvfs_file_t* fh = casvfs_open(eng, vp);
+            casvfs_file_t* fh = casvfs_open_by_path(eng, vp);
             check(fh != nullptr, (std::string("missing after restart: ") + vp).c_str());
             std::vector<uint8_t> got(want.size());
             check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
@@ -17666,8 +17688,8 @@ void test_keyless_hotupdate_byte_isomorphism_and_locked_gc() {
         check_read("event/e1.bin", evt1_v3);
         check_read("event/e2.bin", evt2_v2);
         check_read("event/e3.bin", evt3_v3);
-        check(casvfs_open(eng, "ab/pub_del.bin") == nullptr, "deleted pub_del must not exist");
-        check(casvfs_open(eng, "event/e_del.bin") == nullptr, "deleted event/e_del must not exist");
+        check(casvfs_open_by_path(eng, "ab/pub_del.bin") == nullptr, "deleted pub_del must not exist");
+        check(casvfs_open_by_path(eng, "event/e_del.bin") == nullptr, "deleted event/e_del must not exist");
         casvfs_destroy(eng);
     }
 
@@ -17953,7 +17975,7 @@ void test_shard_anti_tamper_duplicate_path_and_compaction() {
 
         // Unlock key 20101 and read back untouched event/keep.bin!
         check(casvfs_add_key(eng, 20101, keyEvt.data()) == CASVFS_OK, "unlock 20101");
-        casvfs_file_t* fh = casvfs_open(eng, "event/keep.bin");
+        casvfs_file_t* fh = casvfs_open_by_path(eng, "event/keep.bin");
         check(fh != nullptr, "open event/keep.bin after compaction");
         std::vector<uint8_t> got(evt_data.size());
         check(casvfs_read_at(eng, fh, 0, got.data(), got.size()) ==
@@ -19594,19 +19616,19 @@ void test_external_seed_dir_and_c_api() {
 
     // 1. starter.mp4 is immediately served from seed/ext/ with zero copy.
     size_t path_len = 0;
-    check(casvfs_get_external_path(eng, "movies/starter.mp4", nullptr, 0, &path_len) == CASVFS_OK,
+    check(casvfs_get_external_path_by_path(eng, "movies/starter.mp4", nullptr, 0, &path_len) == CASVFS_OK,
           "c get_external_path sizing");
     check(path_len > 0, "starter external path non-empty");
     // Too-small buffer must fail with INVALID_ARG and report required length.
     char tiny[2] = {0};
     size_t req_len = 0;
-    check(casvfs_get_external_path(eng, "movies/starter.mp4", tiny, sizeof(tiny), &req_len) ==
+    check(casvfs_get_external_path_by_path(eng, "movies/starter.mp4", tiny, sizeof(tiny), &req_len) ==
               CASVFS_ERR_INVALID_ARG,
           "short buffer must fail");
     check(req_len == path_len, "short buffer still sets out_len");
 
     std::string starter_path(path_len, '\0');
-    check(casvfs_get_external_path(eng, "movies/starter.mp4", &starter_path[0],
+    check(casvfs_get_external_path_by_path(eng, "movies/starter.mp4", &starter_path[0],
                                    starter_path.size() + 1, &path_len) == CASVFS_OK,
           "c get_external_path copy");
     check(starter_path.find("seed") != std::string::npos,
@@ -19662,18 +19684,18 @@ void test_external_seed_dir_and_c_api() {
     check(casvfs_end_update_session(eng) == CASVFS_OK, "c end_session");
     casvfs_target_destroy(target);
 
-    // extra.mp4 must now be ready in client/ext/ and readable through casvfs_open/read_at.
-    check(casvfs_is_file_ready(eng, "movies/extra.mp4") == 1, "c is_file_ready extra.mp4");
+    // extra.mp4 must now be ready in client/ext/ and readable through casvfs_open_by_path/read_at.
+    check(casvfs_is_file_ready_by_path(eng, "movies/extra.mp4") == 1, "c is_file_ready extra.mp4");
     size_t extra_len = 0;
-    check(casvfs_get_external_path(eng, "movies/extra.mp4", nullptr, 0, &extra_len) == CASVFS_OK,
+    check(casvfs_get_external_path_by_path(eng, "movies/extra.mp4", nullptr, 0, &extra_len) == CASVFS_OK,
           "c get_external_path extra.mp4");
     std::string extra_path(extra_len, '\0');
-    check(casvfs_get_external_path(eng, "movies/extra.mp4", &extra_path[0], extra_path.size() + 1,
+    check(casvfs_get_external_path_by_path(eng, "movies/extra.mp4", &extra_path[0], extra_path.size() + 1,
                                    &extra_len) == CASVFS_OK,
           "c get_external_path extra.mp4 copy");
     check(fs::exists(extra_path), "extra.mp4 exists on disk");
 
-    casvfs_file_t* cf = casvfs_open(eng, "movies/extra.mp4");
+    casvfs_file_t* cf = casvfs_open_by_path(eng, "movies/extra.mp4");
     check(cf != nullptr, "c open extra.mp4");
     std::vector<uint8_t> got_extra(dl_vid.size());
     check(casvfs_read_at(eng, cf, 0, got_extra.data(), got_extra.size()) ==
@@ -19682,15 +19704,15 @@ void test_external_seed_dir_and_c_api() {
     check(got_extra == dl_vid, "c read_at extra.mp4 matches");
     casvfs_close(cf);
 
-    // 3. casvfs_ensure_external on db/main.sqlite (which lives in seed vol_XXXX.dat)
+    // 3. casvfs_ensure_external_by_path on db/main.sqlite (which lives in seed vol_XXXX.dat)
     size_t db_len = 0;
-    check(casvfs_get_external_path(eng, "db/main.sqlite", nullptr, 0, &db_len) ==
+    check(casvfs_get_external_path_by_path(eng, "db/main.sqlite", nullptr, 0, &db_len) ==
               CASVFS_ERR_NOT_FOUND,
           "db/main.sqlite not external yet");
-    check(casvfs_ensure_external(eng, "db/main.sqlite", nullptr, 0, &db_len) == CASVFS_OK,
+    check(casvfs_ensure_external_by_path(eng, "db/main.sqlite", nullptr, 0, &db_len) == CASVFS_OK,
           "c ensure_external sizing");
     std::string db_path(db_len, '\0');
-    check(casvfs_ensure_external(eng, "db/main.sqlite", &db_path[0], db_path.size() + 1, &db_len) ==
+    check(casvfs_ensure_external_by_path(eng, "db/main.sqlite", &db_path[0], db_path.size() + 1, &db_len) ==
               CASVFS_OK,
           "c ensure_external copy");
     std::ifstream dbfs(db_path, std::ios::binary);
@@ -19961,7 +19983,7 @@ void test_external_review_regressions() {
               "valid seed copy of a.mp4 must survive GC");
     }
 
-    // ---- Regression #6: casvfs_ensure_external distinguishes I/O error from NOT_FOUND ----
+    // ---- Regression #6: casvfs_ensure_external_by_path distinguishes I/O error from NOT_FOUND ----
     {
         const fs::path st = root / "reg6_store";
         const auto m_bytes = test_bundle_bytes(rep.manifest_path);
@@ -19972,7 +19994,7 @@ void test_external_review_regressions() {
         check(t != nullptr, "reg6 target");
         check(casvfs_begin_update_session(eng) == CASVFS_OK, "reg6 begin");
         casvfs_plan_t* p = casvfs_plan_create(eng, t);
-        check(casvfs_plan_add_file(p, "data/norm.bin") == CASVFS_OK, "reg6 add_file");
+        check(casvfs_plan_add_file_by_path(p, "data/norm.bin") == CASVFS_OK, "reg6 add_file");
         size_t nr = 0;
         check(casvfs_plan_build(p, &nr, nullptr) == CASVFS_OK, "reg6 build");
         for (size_t i = 0; i < nr; ++i) {
@@ -19994,13 +20016,13 @@ void test_external_review_regressions() {
 
         // Missing file -> CASVFS_ERR_NOT_FOUND
         size_t len = 0;
-        check(casvfs_ensure_external(eng, "does/not/exist.mp4", nullptr, 0, &len) ==
+        check(casvfs_ensure_external_by_path(eng, "does/not/exist.mp4", nullptr, 0, &len) ==
                   CASVFS_ERR_NOT_FOUND,
               "unknown file must report CASVFS_ERR_NOT_FOUND");
 
         // Block creation of <storage_dir>/ext/ by placing a regular file named "ext".
         write_bin(st / "ext", std::vector<uint8_t>{1, 2, 3});
-        const int32_t rc = casvfs_ensure_external(eng, "data/norm.bin", nullptr, 0, &len);
+        const int32_t rc = casvfs_ensure_external_by_path(eng, "data/norm.bin", nullptr, 0, &len);
         check(rc == CASVFS_ERR_IO,
               ("blocked ext/ dir must report CASVFS_ERR_IO, got " + std::to_string(rc) +
                " (" + casvfs_last_error() + ")").c_str());
@@ -21232,10 +21254,10 @@ void test_scrub_tail_cancel_busy_seed_c_api_and_cli() {
 
     // Verify ALL 4 files are ready and readable (f0 fell back to seed_dir seamlessly!).
     for (const auto& kv : orig_files) {
-        check(casvfs_is_file_ready(engine, kv.first.c_str()) == 1,
+        check(casvfs_is_file_ready_by_path(engine, kv.first.c_str()) == 1,
               ("file not ready after seed fallback scrub: " + kv.first).c_str());
-        casvfs_file_t* fh = casvfs_open(engine, kv.first.c_str());
-        check(fh != nullptr, ("casvfs_open failed: " + kv.first).c_str());
+        casvfs_file_t* fh = casvfs_open_by_path(engine, kv.first.c_str());
+        check(fh != nullptr, ("casvfs_open_by_path failed: " + kv.first).c_str());
         std::vector<uint8_t> got(kv.second.size());
         const int64_t n = casvfs_read_at(engine, fh, 0, got.data(), got.size());
         casvfs_close(fh);
