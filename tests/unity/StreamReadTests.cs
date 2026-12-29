@@ -37,16 +37,22 @@ namespace CasVfs.Tests
         {
             var hash = CasVfsStream.CurrentFileMappingHash(engine);
             var id = CasVfsStream.ResolveFileId(engine, path);
-            Check(CasVfsStream.FileExists(engine, path) && CasVfsStream.IsFileReady(engine, path));
-            Check(CasVfsStream.FileSize(engine, path) == (ulong)expected.Length);
-            Check(CasVfsStream.MissingBytes(engine, path) == 0);
+            foreach (var file in new FileRef[] { path, id })
+            {
+                Check(CasVfsStream.FileExists(engine, file) && CasVfsStream.IsFileReady(engine, file));
+                Check(CasVfsStream.FileSize(engine, file) == (ulong)expected.Length);
+                Check(CasVfsStream.MissingBytes(engine, file) == 0);
+                using (var stream = new CasVfsStream(engine, file))
+                    Check(stream.Length == expected.Length);
+            }
             Check(Array.IndexOf(CasVfsStream.ListFilePaths(engine), path) >= 0);
             Check(Array.IndexOf(CasVfsStream.ListFileIds(engine), id) >= 0);
             Check(string.Join("\n", CasVfsStream.FileTags(engine, path)) ==
                   string.Join("\n", CasVfsStream.FileTags(engine, id)));
-            Check(CasVfsStream.FileExists(engine, id) && CasVfsStream.IsFileReady(engine, id));
-            Check(CasVfsStream.FileSize(engine, id) == (ulong)expected.Length);
-            Check(CasVfsStream.MissingBytes(engine, id) == 0);
+            Throws<ArgumentNullException>(() => new CasVfsStream(engine, (string)null).Dispose());
+            Throws<ArgumentException>(() => CasVfsStream.FileExists(engine, default(FileRef)));
+            Throws<ArgumentException>(() => new CasVfsStream(engine, path, hash).Dispose());
+            Throws<ArgumentException>(() => new CasVfsStream(engine, id, new byte[31]).Dispose());
             using (var stream = new CasVfsStream(engine, id, hash))
             {
                 CasVfsStream.SetCacheCapacity(engine, 0);

@@ -13,6 +13,32 @@ using System.Runtime.InteropServices;
 
 namespace CasVfs
 {
+    /// <summary>A virtual path or a zero-based ID in one file mapping.</summary>
+    public readonly struct FileRef
+    {
+        private readonly string _path;
+        internal readonly uint Id;
+        internal readonly bool IsId;
+
+        public FileRef(string virtualPath) : this()
+        {
+            _path = virtualPath ?? throw new ArgumentNullException(nameof(virtualPath));
+        }
+
+        public FileRef(uint id) : this()
+        {
+            Id = id;
+            IsId = true;
+        }
+
+        public static implicit operator FileRef(string path) => new FileRef(path);
+        public static implicit operator FileRef(uint id) => new FileRef(id);
+
+        // A default FileRef has no path and must never select ID zero.
+        internal byte[] Utf8Path => Native.Utf8(_path ?? throw new ArgumentException("Uninitialized FileRef."));
+        public override string ToString() => IsId ? "FileId " + Id : _path ?? string.Empty;
+    }
+
     public sealed class CasVfsStream : Stream
     {
         private readonly IntPtr _engine;
@@ -30,35 +56,25 @@ namespace CasVfs
 
         private readonly FileHandle _file = new FileHandle();
         private readonly long _length;
-        private readonly string _path;
+        private readonly FileRef _source;
         private long _position;
         private volatile bool _disposed;
 
-        /// <summary>
-        /// Opens <paramref name="virtualPath"/> and wraps it. Throws CasVfsException when the path
-        /// is unknown or its envelope is locked.
-        /// </summary>
-        public CasVfsStream(IntPtr engine, string virtualPath)
-            : this(engine, virtualPath ?? throw new ArgumentNullException(nameof(virtualPath)), 0, null) { }
-
-        /// <summary>Pass a cached mapping hash to reject stale IDs atomically during open.</summary>
-        public CasVfsStream(IntPtr engine, uint fileId, byte[] expectedMapping = null)
-            : this(engine, null, fileId, expectedMapping) { }
-
-        private CasVfsStream(IntPtr engine, string path, uint id, byte[] mapping)
+        /// <summary>For cached IDs, pass the mapping hash to reject stale IDs atomically during open.</summary>
+        public CasVfsStream(IntPtr engine, FileRef file, byte[] expectedMapping = null)
         {
             if (engine == IntPtr.Zero) throw new ArgumentNullException(nameof(engine));
-            if (mapping != null && mapping.Length != 32) throw new ArgumentException("Expected 32 bytes.", nameof(mapping));
+            if (expectedMapping != null && (!file.IsId || expectedMapping.Length != 32))
+                throw new ArgumentException("A mapping hash requires a file ID and 32 bytes.", nameof(expectedMapping));
             _engine = engine;
-            _path = path;
-            _fileId = id;
-            var file = path != null ? Native.casvfs_open_by_path(engine, Native.Utf8(path))
-                : mapping == null ? Native.casvfs_open_by_id(engine, id)
-                : Native.casvfs_open_by_id_checked(engine, id, mapping);
-            _file.Initialize(file);
+            _source = file;
+            var handle = !file.IsId ? Native.casvfs_open_by_path(engine, file.Utf8Path)
+                : expectedMapping == null ? Native.casvfs_open_by_id(engine, file.Id)
+                : Native.casvfs_open_by_id_checked(engine, file.Id, expectedMapping);
+            _file.Initialize(handle);
             if (_file.IsInvalid)
                 throw new CasVfsException(Native.ERR_NOT_FOUND, "cannot open '" + Name + "': " + Native.LastError());
-            var size = Native.casvfs_file_size(file);
+            var size = Native.casvfs_file_size(handle);
             if (size > long.MaxValue)
             {
                 _file.Dispose();
@@ -67,8 +83,7 @@ namespace CasVfs
             _length = (long)size;
         }
 
-        private readonly uint _fileId;
-        private string Name => _path ?? ("FileId " + _fileId);
+        private string Name => _source.ToString();
 
         public static void SetCacheCapacity(IntPtr engine, uint bytes) =>
             Native.ThrowIfFailed(Native.casvfs_set_cache_capacity(engine, (UIntPtr)bytes), "set_cache_capacity");
@@ -129,53 +144,48 @@ namespace CasVfs
             return rc == 1;
         }
 
-        public static bool FileExists(IntPtr engine, string virtualPath) =>
-            ReadFlag(Native.casvfs_file_exists_by_path(engine, Native.Utf8(virtualPath)), "file_exists_by_path");
+        public static bool FileExists(IntPtr engine, FileRef file) =>
+            ReadFlag(file.IsId
+                ? Native.casvfs_file_exists_by_id(engine, file.Id)
+                : Native.casvfs_file_exists_by_path(engine, file.Utf8Path), nameof(FileExists));
 
-        public static bool FileExists(IntPtr engine, uint id) =>
-            ReadFlag(Native.casvfs_file_exists_by_id(engine, id), "file_exists_by_id");
-
-        public static ulong FileSize(IntPtr engine, string virtualPath)
+        public static ulong FileSize(IntPtr engine, FileRef file)
         {
-            Native.ThrowIfFailed(Native.casvfs_file_size_by_path(engine, Native.Utf8(virtualPath), out var size), "file_size_by_path");
+            ulong size;
+            int rc = file.IsId
+                ? Native.casvfs_file_size_by_id(engine, file.Id, out size)
+                : Native.casvfs_file_size_by_path(engine, file.Utf8Path, out size);
+            Native.ThrowIfFailed(rc, nameof(FileSize));
             return size;
         }
 
-        public static ulong FileSize(IntPtr engine, uint id)
+        public static bool IsFileReady(IntPtr engine, FileRef file) =>
+            ReadFlag(file.IsId
+                ? Native.casvfs_is_file_ready_by_id(engine, file.Id)
+                : Native.casvfs_is_file_ready_by_path(engine, file.Utf8Path), nameof(IsFileReady));
+
+        public static ulong MissingBytes(IntPtr engine, FileRef file)
         {
-            Native.ThrowIfFailed(Native.casvfs_file_size_by_id(engine, id, out var size), "file_size_by_id");
-            return size;
+            ulong missing;
+            int rc = file.IsId
+                ? Native.casvfs_file_missing_bytes_by_id(engine, file.Id, out missing)
+                : Native.casvfs_file_missing_bytes_by_path(engine, file.Utf8Path, out missing);
+            Native.ThrowIfFailed(rc, nameof(MissingBytes));
+            return missing;
         }
 
-        public static bool IsFileReady(IntPtr engine, string virtualPath) =>
-            ReadFlag(Native.casvfs_is_file_ready_by_path(engine, Native.Utf8(virtualPath)), "is_file_ready_by_path");
+        public static void AddPlanFile(IntPtr plan, FileRef file) =>
+            Native.ThrowIfFailed(file.IsId
+                ? Native.casvfs_plan_add_file_by_id(plan, file.Id)
+                : Native.casvfs_plan_add_file_by_path(plan, file.Utf8Path), nameof(AddPlanFile));
 
-        public static bool IsFileReady(IntPtr engine, uint id) =>
-            ReadFlag(Native.casvfs_is_file_ready_by_id(engine, id), "is_file_ready_by_id");
-
-        public static ulong MissingBytes(IntPtr engine, string virtualPath)
+        public static void ExtractToFile(IntPtr engine, FileRef file, string destination)
         {
-            Native.ThrowIfFailed(Native.casvfs_file_missing_bytes_by_path(engine, Native.Utf8(virtualPath), out var size), "file_missing_bytes_by_path");
-            return size;
+            var dest = Native.Utf8(destination);
+            Native.ThrowIfFailed(file.IsId
+                ? Native.casvfs_extract_to_file_by_id(engine, file.Id, dest)
+                : Native.casvfs_extract_to_file_by_path(engine, file.Utf8Path, dest), nameof(ExtractToFile));
         }
-
-        public static ulong MissingBytes(IntPtr engine, uint id)
-        {
-            Native.ThrowIfFailed(Native.casvfs_file_missing_bytes_by_id(engine, id, out var size), "file_missing_bytes_by_id");
-            return size;
-        }
-
-        public static void AddPlanFile(IntPtr plan, string virtualPath) =>
-            Native.ThrowIfFailed(Native.casvfs_plan_add_file_by_path(plan, Native.Utf8(virtualPath)), "plan_add_file_by_path");
-
-        public static void AddPlanFile(IntPtr plan, uint id) =>
-            Native.ThrowIfFailed(Native.casvfs_plan_add_file_by_id(plan, id), "plan_add_file_by_id");
-
-        public static void ExtractToFile(IntPtr engine, string virtualPath, string destination) =>
-            Native.ThrowIfFailed(Native.casvfs_extract_to_file_by_path(engine, Native.Utf8(virtualPath), Native.Utf8(destination)), "extract_to_file_by_path");
-
-        public static void ExtractToFile(IntPtr engine, uint id, string destination) =>
-            Native.ThrowIfFailed(Native.casvfs_extract_to_file_by_id(engine, id, Native.Utf8(destination)), "extract_to_file_by_id");
 
         private delegate int StringQuery<T>(IntPtr engine, T key, byte[] buf, UIntPtr cap, out UIntPtr length);
 
@@ -190,23 +200,17 @@ namespace CasVfs
         private static string[] SplitList(string text) =>
             text.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
-        public static string EnsureExternal(IntPtr engine, string virtualPath) =>
-            Query(engine, Native.Utf8(virtualPath), Native.casvfs_ensure_external_by_path);
+        public static string EnsureExternal(IntPtr engine, FileRef file) =>
+            file.IsId ? Query(engine, file.Id, Native.casvfs_ensure_external_by_id)
+                      : Query(engine, file.Utf8Path, Native.casvfs_ensure_external_by_path);
 
-        public static string EnsureExternal(IntPtr engine, uint id) =>
-            Query(engine, id, Native.casvfs_ensure_external_by_id);
+        public static string GetExternalPath(IntPtr engine, FileRef file) =>
+            file.IsId ? Query(engine, file.Id, Native.casvfs_get_external_path_by_id)
+                      : Query(engine, file.Utf8Path, Native.casvfs_get_external_path_by_path);
 
-        public static string GetExternalPath(IntPtr engine, string virtualPath) =>
-            Query(engine, Native.Utf8(virtualPath), Native.casvfs_get_external_path_by_path);
-
-        public static string GetExternalPath(IntPtr engine, uint id) =>
-            Query(engine, id, Native.casvfs_get_external_path_by_id);
-
-        public static string[] FileTags(IntPtr engine, string virtualPath) =>
-            SplitList(Query(engine, Native.Utf8(virtualPath), Native.casvfs_file_tags_by_path));
-
-        public static string[] FileTags(IntPtr engine, uint id) =>
-            SplitList(Query(engine, id, Native.casvfs_file_tags_by_id));
+        public static string[] FileTags(IntPtr engine, FileRef file) =>
+            SplitList(file.IsId ? Query(engine, file.Id, Native.casvfs_file_tags_by_id)
+                                : Query(engine, file.Utf8Path, Native.casvfs_file_tags_by_path));
 
         public override bool CanRead => !_disposed;
         public override bool CanSeek => !_disposed;

@@ -131,10 +131,18 @@ Check `casvfs_plan_flush` before destroying the plan. Destruction discards buffe
 
 ### Unity file paths and IDs
 
-`CasVfsStream` accepts a string path or a uint ID for the constructor, `FileExists`,
-`FileSize`, `IsFileReady`, `MissingBytes`, `FileTags`, `ExtractToFile`, `GetExternalPath`,
-`EnsureExternal` and `AddPlanFile`. Use `ListFilePaths(engine, tag)` or `ListFileIds(engine, tag)`
-to filter by tag. Omit the tag to list all visible files.
+The stream constructor, `FileExists`, `FileSize`, `IsFileReady`, `MissingBytes`, `FileTags`,
+`ExtractToFile`, `GetExternalPath`, `EnsureExternal` and `AddPlanFile` each take a `FileRef`.
+String paths and uint IDs convert implicitly. ID zero is valid. `default(FileRef)` is invalid.
+
+```csharp
+FileRef file = "ab/scene_01.ab";
+if (CasVfsStream.IsFileReady(engine, file))
+    CasVfsStream.ExtractToFile(engine, file, destinationPath);
+```
+
+Use `ListFilePaths(engine, tag)` or `ListFileIds(engine, tag)` to filter by tag.
+Omit the tag to list all visible files.
 
 When the game owns its asset catalog, store the 32-byte mapping hash alongside its uint IDs.
 Compare it with `CasVfsStream.TargetFileMappingHash(target)` before selecting downloads via
